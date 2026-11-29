@@ -1,4 +1,5 @@
 // Start the lifted entry point and report the first missing hardware operation.
+#include "boot_mmio.hpp"
 #include "command_line.hpp"
 #include "dol.hpp"
 #include "functions.hpp"
@@ -17,6 +18,18 @@
 #include <utility>
 
 namespace {
+qilin::BootMmio boot_mmio;
+
+uint32_t read_boot_mmio(qilin::rt::Cpu& cpu, uint32_t address, unsigned size) {
+    if (const auto value = boot_mmio.read(address, size)) return *value;
+    qilin::rt::fatal(&cpu, "load of %u bytes from hardware register %08X: not handled", size, address);
+}
+
+void write_boot_mmio(qilin::rt::Cpu& cpu, uint32_t address, uint32_t value, unsigned size) {
+    if (boot_mmio.write(address, size, value)) return;
+    qilin::rt::fatal(&cpu, "store of %u bytes (%08X) to hardware register %08X: not handled", size, value, address);
+}
+
 void check_deadline(qilin::rt::Cpu& cpu) {
     if (qilin::rt::g_poll_due.load(std::memory_order_relaxed))
         qilin::rt::fatal(&cpu, "boot probe reached its time limit");
@@ -95,6 +108,7 @@ int boot(const char* input) {
     cpu.msr = 0x00002032u;
     cpu.hid0 = 0x0011C464u;
     cpu.hid2 = 0xE0000000u;
+    rt::set_mmio(read_boot_mmio, write_boot_mmio);
     rt::set_idle(check_deadline);
     rt::set_poll(check_deadline);
     std::println("{}: entering lifted code at {:08X}.", build->disc_id, dol->entry);
