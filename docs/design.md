@@ -1,0 +1,26 @@
+# Design targets
+
+## Static recompilation and the host
+
+Translate the GameCube's PowerPC code ahead of time to C++23. Use native implementations for the guest hardware interfaces, including threads and interrupts, disc I/O, GPU, audio, controller ports, and memory cards. Keep the guest's memory layout, instruction side effects, and frame timing testable independently of host presentation.
+
+Use Vulkan 1.3 throughout the desktop renderer on Windows, Linux, and macOS through MoltenVK. Keep the core portable to x86-64 and ARM64. Target playable performance on low-power Vulkan hardware, with the Raspberry Pi 4 as a measurement target.
+
+The shared controller-friendly launcher, local disc validation, local builds, per-platform downloads, and GitHub release updates follow the other QilinRecomp projects. The current tree builds and tests the launcher framework and real disc validation contract. The Play action and player packages depend on a playable runtime.
+
+## Performance and correctness
+
+- Read disc files in place. Keep guest addresses and endian conversion explicit.
+- Use direct calls for discovered functions and shared fallback handling for indirect calls. Keep trimming and idle-loop substitutions tied to measured, reproducible behaviour.
+- Preserve the PowerPC floating-point rules. Test ordinary operations and explicitly fused instructions independently of the host compiler's optimization.
+- Cache immutable GX state and Vulkan pipelines once the renderer has a matching implementation. Measure CPU time in guest code, host submission time, GPU time, memory, and frame pacing before tuning.
+- Validate PAL and other regional variants independently if supported later. Keep any eventual frame-rate and aspect-ratio enhancements behind settings and test them separately from the stock presentation.
+
+## Boot milestones
+
+1. Fingerprint the USA executable and use the lifter's coverage report to establish which functions it can discover and translate.
+2. Build a game-specific map of startup and hardware-facing functions. Run the entry point with bounded tracing and report the first unsupported call or machine behaviour.
+3. Bring up disc, video, input, and audio together through the first rendered scene. Compare the scene and frame timings against a reference GameCube run.
+4. Verify game progression and saves, and connect the shared player launcher and packaging workflows.
+
+The first native probe reaches the startup routine at `0x80003400` and reports its unsupported `mfmsr` operation. Establish the required CPU state around that routine before moving on to the OS and GX initialization calls.
