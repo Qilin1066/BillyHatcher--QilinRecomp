@@ -126,6 +126,11 @@ if(QILIN_VULKAN)
 endif()
 
 if(BUILD_TESTING)
+    add_executable(qilin_boot_mmio_test host/tests/boot_mmio_test.cpp)
+    target_include_directories(qilin_boot_mmio_test PRIVATE host/src)
+    target_link_libraries(qilin_boot_mmio_test PRIVATE qilin_warnings)
+    add_test(NAME qilin_boot_mmio_test COMMAND qilin_boot_mmio_test)
+
     add_executable(qilin_guest_clock_test runtime/tests/guest_clock_test.cpp)
     target_include_directories(qilin_guest_clock_test PRIVATE runtime/src)
     target_link_libraries(qilin_guest_clock_test PRIVATE qilin_warnings Threads::Threads)

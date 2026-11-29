@@ -6,7 +6,7 @@ The supported input for development is the USA disc, `GEZE8P`, revision 0. Use a
 
 ## Current status
 
-The USA executable has 15,605 discovered functions. The lifter translates 15,555 and reports the remaining 50 as stubs. The Windows native boot probe passes performance-monitor setup with the USA disc image and the extracted DOL. It stops at the processor-interface interrupt-mask write to `0xCC003004`. The host probe submits a Vulkan 1.3 dynamic-rendering pass. The game-specific runtime and GX renderer are still ahead, so this is a developer build without a playable game.
+The USA executable has 15,605 discovered functions. The lifter translates 15,555 and reports the remaining 50 as stubs. The Windows native boot probe reaches the Expansion Interface (EXI) status read at `0xCC006800` with the USA disc image and the extracted DOL. The host probe submits a Vulkan 1.3 dynamic-rendering pass. The game-specific runtime and GX renderer are still ahead, so this is a developer build without a playable game.
 
 ## Build and test
 

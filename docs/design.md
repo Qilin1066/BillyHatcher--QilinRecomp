@@ -25,7 +25,9 @@ The shared controller-friendly launcher, local disc validation, local builds, pe
 
 The native probe starts with GameCube post-bootstrap MSR, HID0, and HID2 values. The lifter supports reads and writes of these registers in supervisor mode, including HID0's instruction-cache-invalidate control and HID2's read-only DMA queue length. The native runtime uses fixed mappings and coherent memory. Register writes currently do not change address translation, schedule interrupts, or drive DMA.
 
-The L2 register model treats invalidate as complete immediately because the runtime uses coherent host memory. The supervisor performance-monitor registers support the startup reset of MMCR0, MMCR1, and PMC1 through PMC4. The guest can freeze and seed the counters. Active event counting and counter interrupts are unsupported, and unsupported control writes trap with a diagnostic. Both Windows boot paths continue past performance-monitor setup to the processor-interface interrupt-mask write at `0xCC003004`.
+The L2 register model treats invalidate as complete immediately because the runtime uses coherent host memory. The supervisor performance-monitor registers support the startup reset of MMCR0, MMCR1, and PMC1 through PMC4. The guest can freeze and seed the counters. Active event counting and counter interrupts are unsupported, and unsupported control writes trap with a diagnostic.
+
+The boot probe implements the Processor Interface cause and mask, the Memory Interface interrupt mask, DSP interrupt enables and flags, and the Audio Interface's stopped control state. These registers preserve the guest's startup settings. Device interrupt scheduling, DSP execution, and streaming audio are still pending. Both Windows boot paths reach the EXI channel 0 status read at `0xCC006800`.
 
 When booting from an image, the probe uses Mario Kart's boot-memory layout to place the disc header, BI2, and FST in guest memory. The 40.5 MHz time base uses Mario Kart's monotonic guest clock and the host's startup date. The DOL-only path remains available for comparison.
 
