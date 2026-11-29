@@ -80,15 +80,15 @@ int main(int argc, char** argv) {
         bare.op = s.op;
         bare.word = s.match;
         // (SPRs are picked below; lmw's all-zero word has its base among the loaded registers, which the slice leaves out.)
-        if (!in_slice(bare, nullptr) && s.op != Op::mfspr && s.op != Op::mtspr && s.op != Op::lmw) continue;
+        if (!in_slice(bare, nullptr) && s.op != Op::mfspr && s.op != Op::mtspr && s.op != Op::mftb && s.op != Op::lmw) continue;
         int made = 0;
         for (int tries = 0; made < per && tries < per * 400; ++tries) {
             uint32_t w = s.match;
             for (ppc::Opnd o : s.operands) w |= rng() & ppc::field_mask(o);
             if (s.flags & ppc::kRc) w |= rng() & 1;
-            if (s.op == Op::mfspr || s.op == Op::mtspr) {
-                static const unsigned sprs[] = {1, 8, 9, 912, 913, 914, 915, 916, 917, 918, 919, 920, 1008};
-                const unsigned n = sprs[rng() % std::size(sprs)];
+            if (s.op == Op::mfspr || s.op == Op::mtspr || s.op == Op::mftb) {
+                static const unsigned sprs[] = {1, 8, 9, 268, 269, 912, 913, 914, 915, 916, 917, 918, 919, 920, 1008, 1017};
+                const unsigned n = s.op == Op::mftb ? 268u + (rng() & 1u) : sprs[rng() % std::size(sprs)];
                 w = (w & ~0x001FF800u) | ((n & 31) << 16) | ((n >> 5) << 11);
             }
             const Insn in = ppc::decode(w);

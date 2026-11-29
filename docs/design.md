@@ -25,7 +25,9 @@ The shared controller-friendly launcher, local disc validation, local builds, pe
 
 The native probe starts with GameCube post-bootstrap MSR, HID0, and HID2 values. The lifter supports reads and writes of these registers in supervisor mode, including HID0's instruction-cache-invalidate control and HID2's read-only DMA queue length. The native runtime uses fixed mappings and coherent memory. Register writes currently do not change address translation, schedule interrupts, or drive DMA.
 
-The probe passes the original `mfmsr` and `mtfsf` stops. It now reaches cache initialization and stops at the `L2CR` read (SPR 1017) at `0x801D1CC0`.
+The probe passes the original `mfmsr`, `mtfsf`, `L2CR`, and time-base stops. It now reaches performance-monitor setup and stops at `MMCR0` (SPR 952) at `0x801D1CF4`. The L2 register model treats invalidate as complete immediately because the runtime uses coherent host memory.
+
+When booting from an image, the probe uses Mario Kart's boot-memory layout to place the disc header, BI2, and FST in guest memory. The 40.5 MHz time base uses Mario Kart's monotonic guest clock and the host's startup date. The DOL-only path remains available for comparison.
 
 The lifter models the FPSCR access instructions used by startup, including field masks, the reserved bit, the invalid-operation summary, and CR1 for the record forms. It stops if a write enables FP exceptions or requests a different rounding direction. Lifted arithmetic still uses fixed non-IEEE denormal handling and does not produce the full set of guest arithmetic flags.
 

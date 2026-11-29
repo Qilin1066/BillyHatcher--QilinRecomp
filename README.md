@@ -6,7 +6,7 @@ The supported input for development is the USA disc, `GEZE8P`, revision 0. Use a
 
 ## Current status
 
-The USA executable has 15,605 discovered functions. The lifter translates 15,544 and reports the remaining 61 as stubs. On Windows the compiled boot probe enters at `0x80003154`, passes floating-point setup, and reaches cache initialization. Its current stop is a read of the L2 cache control register (`L2CR`, SPR 1017) at `0x801D1CC0`. The host probe submits a Vulkan 1.3 dynamic-rendering pass. The game-specific runtime and GX renderer are still ahead, so this is a developer build without a playable game.
+The USA executable has 15,605 discovered functions. The lifter translates 15,549 and reports the remaining 56 as stubs. On Windows the native boot probe passes the previous L2 cache and time-base stops. It currently reaches performance-monitor setup and stops at `MMCR0` (SPR 952) at `0x801D1CF4`. The host probe submits a Vulkan 1.3 dynamic-rendering pass. The game-specific runtime and GX renderer are still ahead, so this is a developer build without a playable game.
 
 ## Build and test
 
@@ -36,10 +36,10 @@ The generated C++ is in `build/billyhatcher/lifted/`. The boot probe compiles th
 
 ```sh
 cmake --build build --config Release --target billyhatcher_boot_probe
-build/billyhatcher_boot_probe build/billyhatcher/main.dol
+build/billyhatcher_boot_probe "/path/to/disc.ciso"
 ```
 
-See [the design targets](docs/design.md) for the runtime work and performance goals.
+The disc-image path populates boot memory with the disc header, BI2, and file table. The probe still accepts `build/billyhatcher/main.dol` for DOL-only diagnostics. See [the design targets](docs/design.md) for the runtime work and performance goals.
 
 ## License and provenance
 

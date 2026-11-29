@@ -447,13 +447,18 @@ bool step(State& s, const ppc::Insn& in, uint32_t pc) {
         else if (in.op == Op::mfmsr) r[D] = s.msr;
         else s.msr = r[D];
         return true;
-    case Op::mfspr: case Op::mtspr: {
+    case Op::mftb: case Op::mfspr: case Op::mtspr: {
         const unsigned n = (bits(w, 16, 20) << 5) | bits(w, 11, 15);
-        if (n == 920 || n == 1008) {
+        if (in.op != Op::mtspr && (n == 268 || n == 269)) {
+            r[D] = n == 268 ? static_cast<uint32_t>(s.time_base) : static_cast<uint32_t>(s.time_base >> 32);
+            return true;
+        }
+        if (n == 920 || n == 1008 || n == 1017) {
             if (s.msr & 0x4000u) s.trapped = true;
-            else if (in.op == Op::mfspr) r[D] = n == 920 ? s.hid2 : s.hid0;
+            else if (in.op == Op::mfspr) r[D] = n == 920 ? s.hid2 : n == 1008 ? s.hid0 : s.l2cr;
             else if (n == 920) s.hid2 = (s.hid2 & 0x0F000000u) | (r[D] & 0xF0FF0000u);
-            else s.hid0 = r[D] & 0xFFFFF7FFu;
+            else if (n == 1008) s.hid0 = r[D] & 0xFFFFF7FFu;
+            else s.l2cr = r[D] & 0xFFFFFFFEu;
             return true;
         }
         uint32_t* reg = n == 1 ? &s.xer : n == 8 ? &s.lr : n == 9 ? &s.ctr : (n >= 912 && n < 920) ? &s.gqr[n - 912] : nullptr;

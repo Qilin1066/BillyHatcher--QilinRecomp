@@ -74,6 +74,8 @@ void set_poll(IdleHook hook);
 
 // A Cpu for a new guest thread: zeroed registers, guest memory and the hooks.
 Cpu new_cpu();
+// The GameCube time base runs at one quarter of the bus clock (40.5 MHz).
+uint64_t time_base();
 uint8_t* guest_base();
 
 // The lifted original of a function the plan wraps (plan.tsv's `wrap`), for its

@@ -3,6 +3,7 @@
 #include "dol.hpp"
 #include "functions.hpp"
 #include "path.hpp"
+#include "qilin/disc/disc.hpp"
 
 #include <chrono>
 #include <condition_variable>
@@ -10,8 +11,10 @@
 #include <cstring>
 #include <exception>
 #include <mutex>
+#include <optional>
 #include <print>
 #include <thread>
+#include <utility>
 
 namespace {
 void check_deadline(qilin::rt::Cpu& cpu) {
@@ -19,16 +22,65 @@ void check_deadline(qilin::rt::Cpu& cpu) {
         qilin::rt::fatal(&cpu, "boot probe reached its time limit");
 }
 
+// Adapted from Mario Kart QilinRecomp's GameCube boot code. The disc reader
+// supplies the original header, BI2 and FST at run time.
+void write_disc_boot_info(const qilin::disc::Disc& disc, uint32_t image_end) {
+    using namespace qilin;
+    constexpr uint32_t mem_end = kMem1Base + kMem1Size;
+    const auto header = disc.boot_bin();
+    const auto bi2 = disc.bi2_bin();
+    const auto fst = disc.fst();
+    const auto fst_max = disc.header().fst_max_size;
+    if (fst.empty() || fst.size() > fst_max || fst_max > 0x00400000u)
+        rt::fatal(nullptr, "invalid size for the disc file table");
+    const uint32_t fst_at = (mem_end - fst_max) & ~31u;
+    const uint32_t bi2_at = fst_at - qilin::disc::kBi2Size;
+    if (bi2_at < image_end)
+        rt::fatal(nullptr, "the disc file table and BI2 overlap the loaded DOL");
+    const uint32_t simulated = read_be32(bi2.data() + 4);
+    if (read_be32(bi2.data()) || (simulated && simulated != kMem1Size))
+        rt::fatal(nullptr, "this probe expects a retail GameCube without a debug monitor");
+
+    std::memcpy(rt::guest_ptr(kMem1Base), header.data(), 0x20);
+    std::memcpy(rt::guest_ptr(fst_at), fst.data(), fst.size());
+    std::memcpy(rt::guest_ptr(bi2_at), bi2.data(), bi2.size());
+    rt::poke32(0x80000020u, 0x0D15EA5Eu);
+    rt::poke32(0x80000024u, 1);
+    rt::poke32(0x80000028u, kMem1Size);
+    rt::poke32(0x8000002Cu, 3); // Retail HW2.
+    rt::poke32(0x80000034u, fst_at);
+    rt::poke32(0x80000038u, fst_at);
+    rt::poke32(0x8000003Cu, fst_max);
+    rt::poke32(0x800000CCu, 0); // NTSC.
+    rt::poke32(0x800000D0u, 0x01000000u); // ARAM size.
+    rt::poke32(0x800000ECu, mem_end);
+    rt::poke32(0x800000F0u, kMem1Size);
+    rt::poke32(0x800000F4u, bi2_at);
+    rt::poke32(0x800000F8u, 162000000u);
+    rt::poke32(0x800000FCu, 486000000u);
+}
+
 int boot(const char* input) {
     using namespace qilin;
-    const auto dol = Dol::load(native_path(input));
+    const auto path = native_path(input);
+    std::optional<disc::Disc> image;
+    if (path.extension() != ".dol" && path.extension() != ".DOL") {
+        auto opened = disc::Disc::open(path);
+        if (!opened) {
+            std::println(stderr, "{}", opened.error());
+            return 1;
+        }
+        image.emplace(std::move(*opened));
+    }
+    const auto dol = image ? image->dol().and_then([](const auto& bytes) { return Dol::parse(bytes); }) : Dol::load(path);
     if (!dol) {
         std::println(stderr, "{}", dol.error());
         return 1;
     }
     const auto* build = known_build(dol->sha256);
-    if (!build) {
-        std::println(stderr, "This probe requires the verified USA revision 0 main.dol.");
+    if (!build || (image && (image->header().game_id != build->disc_id ||
+                            image->header().revision != build->revision || image->header().disc_number != 0))) {
+        std::println(stderr, "This probe requires the verified USA revision 0 disc or its main.dol.");
         return 1;
     }
     const rt::Program program{
@@ -37,6 +89,7 @@ int boot(const char* input) {
         {gen::kWrapped, gen::kWrappedCount}};
     rt::init(program);
     std::memcpy(rt::guest_ptr(dol->base()), dol->image().data(), dol->image().size());
+    if (image) write_disc_boot_info(*image, dol->image_end());
     auto cpu = rt::new_cpu();
     // Initial architectural settings for a GameCube boot that enters at the DOL.
     cpu.msr = 0x00002032u;
@@ -63,7 +116,7 @@ int main(int argc, char** argv) {
     try {
         const qilin::CommandLine command(argc, argv);
         if (command.count() == 2) return boot(command.values()[1]);
-        std::println(stderr, "usage: billyhatcher_boot_probe <main.dol>");
+        std::println(stderr, "usage: billyhatcher_boot_probe <disc image | main.dol>");
         return 2;
     } catch (const std::exception& e) {
         std::println(stderr, "{}", e.what());

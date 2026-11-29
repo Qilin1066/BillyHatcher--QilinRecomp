@@ -2,9 +2,12 @@
 // Runtime code: no std::format (macOS 10.15, see CMakeLists.txt).
 #include "qilin/rt/system.hpp"
 #include "qilin/rt/report.hpp"
+#include "guest_clock.hpp"
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <ctime>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -62,8 +65,24 @@ struct Registered {
     Replacement fn;
 };
 
+constexpr uint64_t kTimeBaseHz = 40'500'000u;
+uint64_t initial_time_base() {
+    using namespace std::chrono;
+    const auto now = std::time(nullptr);
+    const auto* local = std::localtime(&now);  // Called only at init, before guest threads.
+    if (!local) return 0;
+    const auto date = year{local->tm_year + 1900} / (local->tm_mon + 1) / local->tm_mday;
+    const auto days_since_2000 = sys_days(date) - sys_days(year{2000}/1/1);
+    const auto seconds = duration_cast<std::chrono::seconds>(
+        days_since_2000 + hours(local->tm_hour) + minutes(local->tm_min) + std::chrono::seconds(std::min(local->tm_sec, 59)));
+    return static_cast<uint64_t>(std::max<int64_t>(seconds.count(), 0)) * kTimeBaseHz;
+}
+
 struct State {
     GuestMemory memory;
+    const std::chrono::steady_clock::time_point clock_start = std::chrono::steady_clock::now();
+    const uint64_t time_base_start = initial_time_base();
+    GuestClock clock;
     Program program;
     std::vector<Registered> registered;  // sorted by address
     bool trace = false;  // BILLYHATCHER_TRACE=1: log every call into a replacement
@@ -129,7 +148,7 @@ void on_poll(Cpu& c) {
     else g_poll_due.store(false, std::memory_order_relaxed);
 }
 
-const CpuHooks kHooks{on_read, on_write, on_call, on_trap, on_replaced, on_idle, on_poll};
+const CpuHooks kHooks{on_read, on_write, on_call, on_trap, on_replaced, on_idle, on_poll, time_base};
 
 bool in_ram(uint32_t a, uint32_t n) {
     return a >= kMem1 && a - kMem1 + n <= kMem1Size;
@@ -195,6 +214,15 @@ void set_poll(IdleHook hook) { g_poll = hook; }
 void set_mmio(MmioRead read, MmioWrite write) {
     g->mmio_read = read;
     g->mmio_write = write;
+}
+
+uint64_t time_base() {
+    using namespace std::chrono;
+    const auto ns = static_cast<uint64_t>(g->clock.read([] {
+        return duration_cast<nanoseconds>(steady_clock::now() - g->clock_start).count();
+    }));
+    // 40.5 MHz = 81 ticks per 2000 ns. Split the quotient to avoid overflow.
+    return g->time_base_start + (ns / 2000u) * 81u + (ns % 2000u) * 81u / 2000u;
 }
 
 Cpu new_cpu() {

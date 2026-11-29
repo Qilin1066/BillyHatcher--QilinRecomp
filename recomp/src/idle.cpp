@@ -19,7 +19,7 @@ bool simple_effects(const Insn& in, RegEffects& e) {
     if (s.flags & (ppc::kBranch | ppc::kFloat | ppc::kPaired | ppc::kPrivileged | ppc::kCache | ppc::kSync)) return false;
     const std::string_view n = s.name;
     switch (in.op) {
-        case Op::sc: case Op::tw: case Op::twi: case Op::mtspr: case Op::mfspr: case Op::mtcrf: case Op::mcrxr:
+        case Op::mftb: case Op::sc: case Op::tw: case Op::twi: case Op::mtspr: case Op::mfspr: case Op::mtcrf: case Op::mcrxr:
         case Op::lmw: case Op::stmw: case Op::lswi: case Op::lswx: case Op::stswi: case Op::stswx:
         case Op::eciwx: case Op::ecowx:
             return false;

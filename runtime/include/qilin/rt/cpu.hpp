@@ -81,6 +81,7 @@ struct CpuHooks {
     void (*replaced)(Cpu&, uint32_t function);         // a function the plan replaces or drops was called
     void (*idle)(Cpu&);  // the back edge of a poll loop: a chance for interrupts to arrive (registers written back)
     void (*poll)(Cpu&);  // the back edge of any other loop, when g_poll_due is set: likewise, with only r1 written back
+    uint64_t (*time_base)();
 };
 
 // Safe points in long loops. Interrupts reach lifted code only where it lets
@@ -114,7 +115,9 @@ struct Cpu {
     uint32_t r[32] = {};
     uint32_t cr = 0;  // CR0 in the top four bits, as mfcr reads it
     uint32_t lr = 0, ctr = 0;
-    uint32_t msr = 0, hid0 = 0, hid2 = 0;
+    // L2 invalidation is immediate with coherent host memory.
+    uint32_t msr = 0, hid0 = 0, hid2 = 0, l2cr = 0;
+    void set_l2cr(uint32_t value) { l2cr = value & ~1u; } // L2IP is read-only.
     uint32_t xer_so = 0, xer_ov = 0, xer_ca = 0, xer_bc = 0;  // XER's bits, one per word
     uint32_t gqr[8] = {};
     double ps0[32] = {}, ps1[32] = {};  // FPRs: ps0 is the double the FP instructions use, ps1 the paired-single half
