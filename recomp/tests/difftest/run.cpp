@@ -142,6 +142,13 @@ int main() {
             c.hid2 = static_cast<uint32_t>(rng());
             c.fpscr = c.cr & ~0xFBu;
             c.l2cr = c.cr & ~1u;
+            c.mmcr0 = c.cr & 0x80000000u;
+            for (auto& counter : c.pmc) counter = value();
+            if (in.op == ppc::Op::mtspr && (in.spr() == 952 || in.spr() == 956)) {
+                c.msr &= ~rt::Cpu::kProblemState;
+                c.r[in.rd()] = trial % 3 == 0 ? 0u : trial % 3 == 1 ? 0x80000000u : 1u;
+                if (trial % 4 == 3) c.msr |= rt::Cpu::kProblemState;
+            }
             c.set_xer(static_cast<uint32_t>(rng()));
             c.lr = value();
             c.ctr = t.kind ? (rng() % 2 ? rng() % 3 : value()) : value();
@@ -179,6 +186,8 @@ int main() {
             s.hid2 = c.hid2;
             s.fpscr = c.fpscr;
             s.l2cr = c.l2cr;
+            s.mmcr0 = c.mmcr0;
+            for (unsigned i = 0; i < 4; ++i) s.pmc[i] = c.pmc[i];
             s.time_base = test_time_base();
             s.xer = c.xer();
             s.lr = c.lr;
@@ -238,6 +247,9 @@ int main() {
             if (c.hid2 != s.hid2) diffs.push_back("hid2 differs");
             if (c.fpscr != s.fpscr) diffs.push_back("fpscr differs");
             if (c.l2cr != s.l2cr) diffs.push_back("l2cr differs");
+            if (c.mmcr0 != s.mmcr0) diffs.push_back("mmcr0 differs");
+            for (unsigned i = 0; i < 4; ++i)
+                if (c.pmc[i] != s.pmc[i]) diffs.push_back(std::format("pmc{} differs", i + 1));
             if (c.cr != s.cr) diffs.push_back(std::format("cr {:08X} vs {:08X}", c.cr, s.cr));
             if (c.xer() != (s.xer & 0xE000007Fu)) diffs.push_back(std::format("xer {:08X} vs {:08X}", c.xer(), s.xer & 0xE000007Fu));
             if (c.lr != s.lr) diffs.push_back(std::format("lr {:08X} vs {:08X}", c.lr, s.lr));

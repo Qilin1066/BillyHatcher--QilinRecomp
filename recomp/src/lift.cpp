@@ -17,6 +17,19 @@ namespace {
 
 constexpr unsigned kTbl = 268, kTbu = 269;
 constexpr unsigned kXer = 1, kLr = 8, kCtr = 9, kGqr0 = 912, kHid2 = 920, kHid0 = 1008, kL2cr = 1017;
+constexpr unsigned kMmcr0 = 952, kPmc1 = 953, kPmc2 = 954, kMmcr1 = 956, kPmc3 = 957, kPmc4 = 958;
+
+constexpr std::string_view performance_register(unsigned spr) {
+    switch (spr) {
+    case kMmcr0: return "c.mmcr0";
+    case kMmcr1: return "0u";
+    case kPmc1: return "c.pmc[0]";
+    case kPmc2: return "c.pmc[1]";
+    case kPmc3: return "c.pmc[2]";
+    case kPmc4: return "c.pmc[3]";
+    default: return {};
+    }
+}
 
 // The mask rlwinm and friends build from MB and ME (IBM bit numbering).
 uint32_t rot_mask(unsigned mb, unsigned me) {
@@ -79,7 +92,8 @@ bool in_slice(const Insn& in, std::string* why) {
     case Op::mfspr: case Op::mtspr: {
         const unsigned n = in.spr();
         if (in.op == Op::mfspr && (n == kTbl || n == kTbu)) return true;
-        if (n == kXer || n == kLr || n == kCtr || (n >= kGqr0 && n < kGqr0 + 8) || n == kHid0 || n == kHid2 || n == kL2cr)
+        if (n == kXer || n == kLr || n == kCtr || (n >= kGqr0 && n < kGqr0 + 8) || n == kHid0 || n == kHid2 || n == kL2cr ||
+            !performance_register(n).empty())
             return true;
         return no(std::format("special-purpose register {}", n));
     }
@@ -1262,10 +1276,11 @@ private:
             else if (n == kCtr) line(std::format("{} = {};", R(d), CTR()));
             else if (n == kXer) {
                 line(std::format("{} = ({} << 31) | ({} << 30) | ({} << 29) | (c.xer_bc & 0x7Fu);", R(d), SO(), OV(), CA()));
-            } else if (n == kHid0 || n == kHid2 || n == kL2cr) {
+            } else if (n == kHid0 || n == kHid2 || n == kL2cr || !performance_register(n).empty()) {
                 const auto reg = R(d);
-                line(std::format("if (c.msr & Cpu::kProblemState) {{ {} }} else {{ {} = c.{}; }}",
-                                 trap(pc, "supervisor register access"), reg, n == kHid0 ? "hid0" : n == kHid2 ? "hid2" : "l2cr"));
+                const auto value = n == kHid0 ? "c.hid0" : n == kHid2 ? "c.hid2" : n == kL2cr ? "c.l2cr" : performance_register(n);
+                line(std::format("if (c.msr & Cpu::kProblemState) {{ {} }} else {{ {} = {}; }}",
+                                 trap(pc, "supervisor register access"), reg, value));
             } else line(std::format("{} = c.gqr[{}];", R(d), n - kGqr0));
             return true;
         }
@@ -1275,12 +1290,18 @@ private:
             else if (n == kCtr) line(std::format("{} = {};", CTR(), R(d)));
             else if (n == kXer)
                 line(std::format("{0} = {4} >> 31; {1} = ({4} >> 30) & 1u; {2} = ({4} >> 29) & 1u; c.xer_bc = {4} & 0x7Fu;", SO(), OV(), CA(), "", R(d)));
-            else if (n == kHid0 || n == kHid2 || n == kL2cr) {
+            else if (n == kHid0 || n == kHid2 || n == kL2cr || !performance_register(n).empty()) {
                 const auto reg = R(d);
                 std::string write;
                 if (n == kHid0) write = std::format("c.hid0 = {} & ~Cpu::kInstructionCacheInvalidate;", reg);
                 else if (n == kHid2) write = std::format("c.hid2 = (c.hid2 & Cpu::kHid2QueueLength) | ({} & Cpu::kHid2Writable);", reg);
-                else write = std::format("c.set_l2cr({});", reg);
+                else if (n == kL2cr) write = std::format("c.set_l2cr({});", reg);
+                else if (n == kMmcr0)
+                    write = std::format("if ({} & ~Cpu::kPerformanceFreeze) {{ {} }} else {{ c.mmcr0 = {}; }}",
+                                        reg, trap(pc, "unsupported performance counter configuration"), reg);
+                else if (n == kMmcr1)
+                    write = std::format("if ({}) {{ {} }}", reg, trap(pc, "unsupported performance counter configuration"));
+                else write = std::format("{} = {};", performance_register(n), reg);
                 line(std::format("if (c.msr & Cpu::kProblemState) {{ {} }} else {{ {} }}",
                                  trap(pc, "supervisor register access"), write));
             } else line(std::format("c.gqr[{}] = {};", n - kGqr0, R(d)));
