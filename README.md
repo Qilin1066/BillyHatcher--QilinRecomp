@@ -1,0 +1,46 @@
+# BillyHatcher--QilinRecomp
+
+An ahead-of-time recompilation project for **Billy Hatcher and the Giant Egg** (GameCube). The target is native C++23 and a Vulkan 1.3 renderer on 64-bit Windows, Linux, and macOS.
+
+The supported input for development is the USA disc, `GEZE8P`, revision 0. Use your own disc dump as `.iso`, `.gcm`, or standard `.ciso`. Game data and generated game code stay in your local build.
+
+## Current status
+
+The first pass on the USA executable discovered 15,605 functions and lifted 15,518 of them. The other 87 report what remains unsupported. On Windows the compiled boot probe entered at `0x80003154` and reached its first missing operation at `0x80003400`, a PowerPC `mfmsr` read. The host probe submits a Vulkan 1.3 dynamic-rendering pass. The game-specific runtime and GX renderer are still ahead, so this is a developer build without a playable game.
+
+## Build and test
+
+Use CMake 3.25 or newer, Git, and a C++23 toolchain with `std::expected`, `std::format`, and `std::print`. The toolchains used by the CI setup are Visual Studio, GCC 14, and Apple Clang. Configuration fetches pinned Vulkan-Headers and Volk revisions. To build the disc and recompiler tools without those dependencies, configure with `-DQILIN_VULKAN=OFF`.
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --config Release --parallel
+ctest --test-dir build -C Release --output-on-failure
+```
+
+Run `qilin-vulkan` with a Vulkan 1.3 driver to check device creation and command submission. On macOS this requires a Vulkan loader and MoltenVK. Tests run without a game disc or Vulkan device.
+
+## Analyze a disc and lift its code
+
+With a single-config build, the tools are directly under `build/`. Visual Studio places them under `build/Release/` with the `.exe` suffix.
+
+```sh
+build/qilin identify "/path/to/disc.ciso" --json
+build/qilin-disc info "/path/to/disc.ciso" --json
+cmake -S . -B build -DQILIN_DISC_IMAGE="/path/to/disc.ciso"
+cmake --build build --config Release --target billyhatcher_lift
+build/qilin coverage build/billyhatcher/main.dol
+```
+
+The generated C++ is in `build/billyhatcher/lifted/`. The boot probe compiles those generated files, loads the DOL into mapped guest memory, and runs its lifted entry point until an unsupported operation is reached.
+
+```sh
+cmake --build build --config Release --target billyhatcher_boot_probe
+build/billyhatcher_boot_probe build/billyhatcher/main.dol
+```
+
+See [the design targets](docs/design.md) for the runtime work and performance goals.
+
+## License and provenance
+
+GPL-3.0. The reusable disc reader, PowerPC lifter, guest support code, tests, and shared launcher framework came from [Mario Kart Double Dash QilinRecomp](https://github.com/Qilin1066/MarioKartDD--QilinRecomp/tree/2722d51152526613d8e1dbef08ed3cda5daff1e2). Dependency licenses remain with their respective projects.

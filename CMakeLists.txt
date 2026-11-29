@@ -1,0 +1,162 @@
+cmake_minimum_required(VERSION 3.25)
+project(BillyHatcherQilinRecomp VERSION 0.1.0 LANGUAGES C CXX)
+
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+    message(FATAL_ERROR "QilinRecomp requires a 64-bit host")
+endif()
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+
+option(QILIN_VULKAN "Build the Vulkan 1.3 host" ON)
+option(QILIN_NATIVE "Optimize for the local CPU with GCC/Clang" OFF)
+include(CTest)
+find_package(Threads REQUIRED)
+
+# The guest has explicit fused instructions. Preserve the rounding of ordinary
+# multiplies and adds even in an optimized host build.
+add_library(qilin_warnings INTERFACE)
+if(MSVC)
+    target_compile_options(qilin_warnings INTERFACE /W4 /permissive- /utf-8 /Zc:__cplusplus /Zc:preprocessor /fp:precise)
+    target_compile_definitions(qilin_warnings INTERFACE _CRT_SECURE_NO_WARNINGS)
+else()
+    target_compile_options(qilin_warnings INTERFACE -Wall -Wextra -Wpedantic -Wshadow -ffp-contract=off)
+    if(QILIN_NATIVE)
+        if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+            target_compile_options(qilin_warnings INTERFACE -mcpu=native)
+        else()
+            target_compile_options(qilin_warnings INTERFACE -march=native)
+        endif()
+    endif()
+endif()
+
+add_library(qilin_dol STATIC recomp/src/dol.cpp recomp/src/sha256.cpp)
+target_include_directories(qilin_dol PUBLIC recomp/src)
+target_link_libraries(qilin_dol PRIVATE qilin_warnings)
+
+add_library(qilin_disc STATIC disc/src/disc.cpp disc/src/file.cpp disc/src/tools.cpp)
+target_include_directories(qilin_disc PUBLIC disc/include)
+target_link_libraries(qilin_disc PRIVATE qilin_warnings)
+
+add_library(qilin_identify STATIC recomp/src/identify.cpp)
+target_include_directories(qilin_identify PUBLIC recomp/src)
+target_link_libraries(qilin_identify PUBLIC qilin_dol qilin_disc PRIVATE qilin_warnings)
+
+add_library(qilin_core STATIC recomp/src/dol_json.cpp recomp/src/decoder.cpp
+    recomp/src/cfg.cpp recomp/src/lift.cpp recomp/src/idle.cpp)
+target_link_libraries(qilin_core PUBLIC qilin_dol PRIVATE qilin_warnings)
+
+add_library(qilin_rt STATIC runtime/src/memory.cpp runtime/src/system.cpp runtime/src/report.cpp)
+target_include_directories(qilin_rt PUBLIC runtime/include)
+target_link_libraries(qilin_rt PRIVATE qilin_warnings)
+
+add_executable(qilin recomp/src/main.cpp)
+target_compile_definitions(qilin PRIVATE QILIN_VERSION="${PROJECT_VERSION}")
+target_link_libraries(qilin PRIVATE qilin_core qilin_identify qilin_warnings)
+
+add_executable(qilin_disc_tool disc/src/main.cpp)
+set_target_properties(qilin_disc_tool PROPERTIES OUTPUT_NAME qilin-disc)
+target_link_libraries(qilin_disc_tool PRIVATE qilin_disc qilin_dol qilin_warnings)
+if(WIN32)
+    target_link_libraries(qilin PRIVATE shell32)
+    target_link_libraries(qilin_disc_tool PRIVATE shell32)
+endif()
+
+set(QILIN_DISC_IMAGE "" CACHE FILEPATH "Local Billy Hatcher USA disc image")
+if(QILIN_DISC_IMAGE)
+    set(disc_dol "${CMAKE_CURRENT_BINARY_DIR}/billyhatcher/main.dol")
+    set(lifted_dir "${CMAKE_CURRENT_BINARY_DIR}/billyhatcher/lifted")
+    add_custom_command(OUTPUT "${disc_dol}"
+        COMMAND qilin identify "${QILIN_DISC_IMAGE}" --json
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/billyhatcher"
+        COMMAND qilin_disc_tool dol "${QILIN_DISC_IMAGE}" "${disc_dol}"
+        DEPENDS qilin qilin_disc_tool "${QILIN_DISC_IMAGE}" VERBATIM)
+    set(lifted_sources "${lifted_dir}/table.cpp" "${lifted_dir}/replaced.cpp")
+    foreach(index RANGE 0 31)
+        if(index LESS 10)
+            list(APPEND lifted_sources "${lifted_dir}/lifted_00${index}.cpp")
+        else()
+            list(APPEND lifted_sources "${lifted_dir}/lifted_0${index}.cpp")
+        endif()
+    endforeach()
+    set(lift_stamp "${lifted_dir}/complete.stamp")
+    add_custom_command(OUTPUT "${lift_stamp}"
+        BYPRODUCTS "${lifted_dir}/functions.hpp" "${lifted_dir}/unlifted.txt" ${lifted_sources}
+        COMMAND qilin lift "${disc_dol}" -o "${lifted_dir}" --files 32
+        COMMAND "${CMAKE_COMMAND}" -E touch "${lift_stamp}"
+        DEPENDS qilin "${disc_dol}" VERBATIM)
+    add_custom_target(billyhatcher_lift DEPENDS "${lift_stamp}")
+    add_executable(billyhatcher_boot_probe EXCLUDE_FROM_ALL host/src/boot_probe.cpp ${lifted_sources})
+    add_dependencies(billyhatcher_boot_probe billyhatcher_lift)
+    target_include_directories(billyhatcher_boot_probe PRIVATE "${lifted_dir}")
+    target_link_libraries(billyhatcher_boot_probe PRIVATE qilin_dol qilin_rt Threads::Threads)
+    if(MSVC)
+        target_compile_options(billyhatcher_boot_probe PRIVATE /bigobj /fp:precise /utf-8)
+        target_link_options(billyhatcher_boot_probe PRIVATE /STACK:8388608)
+    else()
+        target_compile_options(billyhatcher_boot_probe PRIVATE -ffp-contract=off)
+    endif()
+    if(WIN32)
+        target_link_libraries(billyhatcher_boot_probe PRIVATE shell32)
+    endif()
+    if(BUILD_TESTING)
+        add_test(NAME billyhatcher_identify_usa COMMAND qilin identify "${QILIN_DISC_IMAGE}"
+            --json --build "Billy Hatcher and the Giant Egg (USA)")
+    endif()
+endif()
+
+if(QILIN_VULKAN)
+    include(FetchContent)
+    FetchContent_Declare(VulkanHeaders
+        GIT_REPOSITORY https://github.com/KhronosGroup/Vulkan-Headers.git
+        GIT_TAG vulkan-sdk-1.4.363.0 GIT_SHALLOW ON)
+    FetchContent_Declare(volk
+        GIT_REPOSITORY https://github.com/zeux/volk.git
+        GIT_TAG vulkan-sdk-1.4.363.0 GIT_SHALLOW ON SOURCE_SUBDIR no-cmake)
+    FetchContent_MakeAvailable(VulkanHeaders volk)
+    add_library(qilin_volk STATIC "${volk_SOURCE_DIR}/volk.c")
+    target_include_directories(qilin_volk SYSTEM PUBLIC "${volk_SOURCE_DIR}")
+    target_compile_definitions(qilin_volk PUBLIC VK_NO_PROTOTYPES)
+    target_link_libraries(qilin_volk PUBLIC Vulkan::Headers ${CMAKE_DL_LIBS})
+    add_executable(qilin-vulkan host/src/vulkan_probe.cpp)
+    target_link_libraries(qilin-vulkan PRIVATE qilin_volk qilin_warnings)
+endif()
+
+if(BUILD_TESTING)
+    add_executable(qilin_disc_tests disc/tests/tests.cpp)
+    target_link_libraries(qilin_disc_tests PRIVATE qilin_disc qilin_warnings Threads::Threads)
+    add_test(NAME qilin_disc_tests COMMAND qilin_disc_tests)
+
+    add_executable(qilin_identify_test recomp/tests/identify_test.cpp)
+    target_link_libraries(qilin_identify_test PRIVATE qilin_identify qilin_warnings)
+    add_test(NAME qilin_identify_test COMMAND qilin_identify_test)
+
+    add_executable(qilin_tests recomp/tests/tests.cpp)
+    target_link_libraries(qilin_tests PRIVATE qilin_core qilin_rt qilin_warnings)
+    add_test(NAME qilin_tests COMMAND qilin_tests)
+
+    add_executable(qilin_difftest_gen recomp/tests/difftest/gen.cpp)
+    target_link_libraries(qilin_difftest_gen PRIVATE qilin_core qilin_warnings)
+    set(test_cases "${CMAKE_CURRENT_BINARY_DIR}/difftest_cases.cpp")
+    add_custom_command(OUTPUT "${test_cases}"
+        COMMAND qilin_difftest_gen "${test_cases}"
+        DEPENDS qilin_difftest_gen VERBATIM)
+    add_executable(qilin_difftest recomp/tests/difftest/run.cpp recomp/tests/difftest/ref.cpp "${test_cases}")
+    target_include_directories(qilin_difftest PRIVATE recomp/tests/difftest)
+    target_link_libraries(qilin_difftest PRIVATE qilin_core qilin_rt qilin_warnings)
+    if(MSVC)
+        set_source_files_properties("${test_cases}" PROPERTIES COMPILE_OPTIONS "/w")
+    else()
+        set_source_files_properties("${test_cases}" PROPERTIES COMPILE_OPTIONS "-w")
+    endif()
+    add_test(NAME qilin_difftest COMMAND qilin_difftest)
+
+    include(tools/player-kit/launcher/launcher.cmake)
+    target_link_libraries(qilin_launcher_core PRIVATE Threads::Threads)
+    if(TARGET qilin_launcher_build_test)
+        add_dependencies(qilin_launcher_build_test qilin qilin_launcher_stub)
+    endif()
+endif()
