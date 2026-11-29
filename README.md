@@ -2,7 +2,7 @@
 
 An ahead-of-time recompilation project for **Billy Hatcher and the Giant Egg** (GameCube). The target is native C++23 and a Vulkan 1.3 renderer on 64-bit Windows, Linux, and macOS.
 
-The supported input for development is the USA disc, `GEZE8P`, revision 0. Use your own disc dump as `.iso`, `.gcm`, or standard `.ciso`. Game data and generated game code stay in your local build.
+The supported input for development is the USA disc, `GEZE8P`, revision 0. Use a disc dump you are legally entitled to make and use, as `.iso`, `.gcm`, or standard `.ciso`. Game data and generated game code stay in your local build.
 
 ## Current status
 
@@ -43,4 +43,6 @@ See [the design targets](docs/design.md) for the runtime work and performance go
 
 ## License and provenance
 
-GPL-3.0. The reusable disc reader, PowerPC lifter, guest support code, tests, and shared launcher framework came from [Mario Kart Double Dash QilinRecomp](https://github.com/Qilin1066/MarioKartDD--QilinRecomp/tree/2722d51152526613d8e1dbef08ed3cda5daff1e2). Dependency licenses remain with their respective projects.
+The project source is distributed under [GPL-3.0](LICENSE). See [source provenance and publication rules](docs/provenance.md) for upstream credits and dependency licenses.
+
+This is an independent project with no affiliation with or endorsement from SEGA or Nintendo. The game name identifies the intended disc.

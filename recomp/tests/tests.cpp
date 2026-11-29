@@ -643,6 +643,8 @@ void test_fp() {
     CHECK(fp::quantize(0, 0, d(0x3810000000000000ull)) == 0x00800000u);                          // 2^-126: smallest normal kept
     // frsqrte: input and Broadway's result, from the Dolphin project's hardware-derived
     // unit tests (Source/UnitTests/Common/FloatUtilsTest.cpp, Core/PowerPC/TestValues.h).
+    // Copyright 2018 and 2021 Dolphin Emulator Project (GPL-2.0-or-later).
+    // Adapted for QilinRecomp. See docs/provenance.md.
     static const std::pair<uint64_t, uint64_t> rsqrt[] = {
         {0x0000000000000000ull, 0x7FF0000000000000ull}, {0x0000000000000001ull, 0x617FFE8000000000ull}, {0x0000000001000000ull, 0x60BFFE8000000000ull},
         {0x000FFFFFFFFFFFFFull, 0x5FE000082C000000ull}, {0x0010000000000000ull, 0x5FDFFE8000000000ull}, {0x0010000000000002ull, 0x5FDFFE8000000000ull},
