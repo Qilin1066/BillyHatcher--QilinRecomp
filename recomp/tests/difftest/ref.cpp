@@ -406,6 +406,42 @@ bool step(State& s, const ppc::Insn& in, uint32_t pc) {
         s.cr = (r[D] & m) | (s.cr & ~m);
         return true;
     }
+    case Op::mffs: case Op::mtfsf: case Op::mtfsfi: case Op::mtfsb0: case Op::mtfsb1: {
+        if (!(s.msr & 0x2000u)) {
+            s.trapped = true;
+            return true;
+        }
+        uint32_t next = s.fpscr;
+        if (in.op == Op::mffs) {
+            s.ps0[D] = 0xFFF8000000000000ull + next;
+        } else if (in.op == Op::mtfsf) {
+            for (unsigned i = 0; i < 8; ++i) {
+                const uint32_t nibble = 0xF0000000u >> (i * 4);
+                if (bits(w, 7 + i, 7 + i)) next = (next & ~nibble) | (static_cast<uint32_t>(s.ps0[B]) & nibble);
+            }
+        } else if (in.op == Op::mtfsfi) {
+            const unsigned shift = (7 - bits(w, 6, 8)) * 4;
+            next = (next & ~(15u << shift)) | (bits(w, 16, 19) << shift);
+        } else {
+            const uint32_t bit = 1u << (31 - D);
+            if (in.op == Op::mtfsb0) next &= ~bit;
+            else {
+                if (!(next & bit) && (bit & 0x1FF80700u)) next |= 0x80000000u;
+                next |= bit;
+            }
+        }
+        if (in.op != Op::mffs) {
+            if (next & 0xFBu) {
+                s.trapped = true;
+                return true;
+            }
+            next &= 0x9FFFF7FFu;
+            if (next & 0x01F80700u) next |= 0x20000000u;
+            s.fpscr = next;
+        }
+        if (bits(w, 31, 31)) set_crf(s, 1, s.fpscr >> 28);
+        return true;
+    }
     case Op::mfmsr: case Op::mtmsr:
         if (s.msr & 0x4000u) s.trapped = true;
         else if (in.op == Op::mfmsr) r[D] = s.msr;

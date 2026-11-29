@@ -25,6 +25,8 @@ The shared controller-friendly launcher, local disc validation, local builds, pe
 
 The native probe starts with GameCube post-bootstrap MSR, HID0, and HID2 values. The lifter supports reads and writes of these registers in supervisor mode, including HID0's instruction-cache-invalidate control and HID2's read-only DMA queue length. The native runtime uses fixed mappings and coherent memory. Register writes currently do not change address translation, schedule interrupts, or drive DMA.
 
-The probe passes the original `mfmsr` stop at `0x80003400` and reaches the floating-point startup routine at `0x801D1EA0`. That function still stops on its `mtfsf` at `0x801D1FC0`. The next CPU milestone is FPSCR access and its effects on floating-point execution.
+The probe passes the original `mfmsr` and `mtfsf` stops. It now reaches cache initialization and stops at the `L2CR` read (SPR 1017) at `0x801D1CC0`.
+
+The lifter models the FPSCR access instructions used by startup, including field masks, the reserved bit, the invalid-operation summary, and CR1 for the record forms. It stops if a write enables FP exceptions or requests a different rounding direction. Lifted arithmetic still uses fixed non-IEEE denormal handling and does not produce the full set of guest arithmetic flags.
 
 The startup values and register behaviour were cross-checked against the [IBM 750CL processor manual](https://fail0verflow.com/media/files/ppc_750cl.pdf), [Dolphin's GameCube bootstrap](https://github.com/dolphin-emu/dolphin/blob/master/Source/Core/Core/Boot/Boot_BS2Emu.cpp), and [Dolphin's register model](https://github.com/dolphin-emu/dolphin/blob/master/Source/Core/Core/PowerPC/Interpreter/Interpreter_SystemRegisters.cpp).
