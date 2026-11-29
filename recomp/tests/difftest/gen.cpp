@@ -87,7 +87,7 @@ int main(int argc, char** argv) {
             for (ppc::Opnd o : s.operands) w |= rng() & ppc::field_mask(o);
             if (s.flags & ppc::kRc) w |= rng() & 1;
             if (s.op == Op::mfspr || s.op == Op::mtspr) {
-                static const unsigned sprs[] = {1, 8, 9, 912, 913, 914, 915, 916, 917, 918, 919};
+                static const unsigned sprs[] = {1, 8, 9, 912, 913, 914, 915, 916, 917, 918, 919, 920, 1008};
                 const unsigned n = sprs[rng() % std::size(sprs)];
                 w = (w & ~0x001FF800u) | ((n & 31) << 16) | ((n >> 5) << 11);
             }

@@ -15,7 +15,7 @@ std::string fn_name(uint32_t address) { return std::format("fn_{:08X}", address)
 
 namespace {
 
-constexpr unsigned kXer = 1, kLr = 8, kCtr = 9, kGqr0 = 912;
+constexpr unsigned kXer = 1, kLr = 8, kCtr = 9, kGqr0 = 912, kHid2 = 920, kHid0 = 1008;
 
 // The mask rlwinm and friends build from MB and ME (IBM bit numbering).
 uint32_t rot_mask(unsigned mb, unsigned me) {
@@ -64,7 +64,8 @@ bool in_slice(const Insn& in, std::string* why) {
         }
         if ((s.flags & ppc::kRc) && in.rc()) return no(std::format("floating-point record form ({}.)", s.name));
     }
-    if (s.flags & ppc::kPrivileged) return no(std::format("privileged ({})", s.name));
+    if ((s.flags & ppc::kPrivileged) && in.op != Op::mfmsr && in.op != Op::mtmsr)
+        return no(std::format("privileged ({})", s.name));
     if ((s.flags & ppc::kOe) && in.oe()) return no(std::format("overflow-enable form ({}o)", s.name));
     if (ppc::lmw_loads_base(in)) return no("lmw with its base among the registers loaded");
     switch (in.op) {
@@ -74,7 +75,8 @@ bool in_slice(const Insn& in, std::string* why) {
     case Op::eciwx: case Op::ecowx: return no("external control");
     case Op::mfspr: case Op::mtspr: {
         const unsigned n = in.spr();
-        if (n == kXer || n == kLr || n == kCtr || (n >= kGqr0 && n < kGqr0 + 8)) return true;
+        if (n == kXer || n == kLr || n == kCtr || (n >= kGqr0 && n < kGqr0 + 8) || n == kHid0 || n == kHid2)
+            return true;
         return no(std::format("special-purpose register {}", n));
     }
     default: return true;
@@ -1242,12 +1244,22 @@ private:
             return true;
         }
         // ---------------------------------------------------------------- special-purpose registers
+        case Op::mfmsr: case Op::mtmsr: {
+            const auto reg = R(d);
+            line(std::format("if (c.msr & Cpu::kProblemState) {{ {} }} else {{ {}; }}",
+                             trap(pc, "supervisor register access"), in.op == Op::mfmsr ? reg + " = c.msr" : "c.msr = " + reg));
+            return true;
+        }
         case Op::mfspr: {
             const unsigned n = in.spr();
             if (n == kLr) line(std::format("{} = {};", R(d), LR()));
             else if (n == kCtr) line(std::format("{} = {};", R(d), CTR()));
             else if (n == kXer) {
                 line(std::format("{} = ({} << 31) | ({} << 30) | ({} << 29) | (c.xer_bc & 0x7Fu);", R(d), SO(), OV(), CA()));
+            } else if (n == kHid0 || n == kHid2) {
+                const auto reg = R(d);
+                line(std::format("if (c.msr & Cpu::kProblemState) {{ {} }} else {{ {} = c.{}; }}",
+                                 trap(pc, "supervisor register access"), reg, n == kHid0 ? "hid0" : "hid2"));
             } else line(std::format("{} = c.gqr[{}];", R(d), n - kGqr0));
             return true;
         }
@@ -1257,7 +1269,13 @@ private:
             else if (n == kCtr) line(std::format("{} = {};", CTR(), R(d)));
             else if (n == kXer)
                 line(std::format("{0} = {4} >> 31; {1} = ({4} >> 30) & 1u; {2} = ({4} >> 29) & 1u; c.xer_bc = {4} & 0x7Fu;", SO(), OV(), CA(), "", R(d)));
-            else line(std::format("c.gqr[{}] = {};", n - kGqr0, R(d)));
+            else if (n == kHid0 || n == kHid2) {
+                const auto reg = R(d);
+                const auto write = n == kHid0 ? std::format("c.hid0 = {} & ~Cpu::kInstructionCacheInvalidate;", reg)
+                                             : std::format("c.hid2 = (c.hid2 & Cpu::kHid2QueueLength) | ({} & Cpu::kHid2Writable);", reg);
+                line(std::format("if (c.msr & Cpu::kProblemState) {{ {} }} else {{ {} }}",
+                                 trap(pc, "supervisor register access"), write));
+            } else line(std::format("c.gqr[{}] = {};", n - kGqr0, R(d)));
             return true;
         }
         // ---------------------------------------------------------------- traps

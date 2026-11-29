@@ -38,6 +38,10 @@ int boot(const char* input) {
     rt::init(program);
     std::memcpy(rt::guest_ptr(dol->base()), dol->image().data(), dol->image().size());
     auto cpu = rt::new_cpu();
+    // Initial architectural settings for a GameCube boot that enters at the DOL.
+    cpu.msr = 0x00002032u;
+    cpu.hid0 = 0x0011C464u;
+    cpu.hid2 = 0xE0000000u;
     rt::set_idle(check_deadline);
     rt::set_poll(check_deadline);
     std::println("{}: entering lifted code at {:08X}.", build->disc_id, dol->entry);
