@@ -6,7 +6,7 @@ The supported input for development is the USA disc, `GEZE8P`, revision 0. Use a
 
 ## Current status
 
-The USA executable has 15,605 discovered functions. The lifter translates 15,538 and reports the remaining 67 as stubs. On Windows the compiled boot probe enters at `0x80003154`, passes the initial machine-state register access, and reaches floating-point setup. Its current stop is an unsupported `mtfsf` at `0x801D1FC0`. The host probe submits a Vulkan 1.3 dynamic-rendering pass. The game-specific runtime and GX renderer are still ahead, so this is a developer build without a playable game.
+The USA executable has 15,605 discovered functions. The lifter translates 15,544 and reports the remaining 61 as stubs. On Windows the compiled boot probe enters at `0x80003154`, passes floating-point setup, and reaches cache initialization. Its current stop is a read of the L2 cache control register (`L2CR`, SPR 1017) at `0x801D1CC0`. The host probe submits a Vulkan 1.3 dynamic-rendering pass. The game-specific runtime and GX renderer are still ahead, so this is a developer build without a playable game.
 
 ## Build and test
 

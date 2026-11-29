@@ -58,11 +58,13 @@ bool in_slice(const Insn& in, std::string* why) {
     }
     if (s.flags & ppc::kFloat) {
         switch (in.op) {
-        case Op::mffs: case Op::mtfsf: case Op::mtfsfi: case Op::mtfsb0: case Op::mtfsb1: case Op::mcrfs:
-            return no(std::format("FPSCR access ({})", s.name));
-        default: break;
+        case Op::mffs: case Op::mtfsf: case Op::mtfsfi: case Op::mtfsb0: case Op::mtfsb1:
+            break;
+        case Op::mcrfs: return no(std::format("FPSCR access ({})", s.name));
+        default:
+            if ((s.flags & ppc::kRc) && in.rc()) return no(std::format("floating-point record form ({}.)", s.name));
+            break;
         }
-        if ((s.flags & ppc::kRc) && in.rc()) return no(std::format("floating-point record form ({}.)", s.name));
     }
     if ((s.flags & ppc::kPrivileged) && in.op != Op::mfmsr && in.op != Op::mtmsr)
         return no(std::format("privileged ({})", s.name));
@@ -1387,6 +1389,34 @@ private:
             return true;
         }
         // ---------------------------------------------------------------- floating point (rt::fp)
+        case Op::mffs: case Op::mtfsf: case Op::mtfsfi: case Op::mtfsb0: case Op::mtfsb1: {
+            std::string body;
+            if (in.op == Op::mffs) {
+                body = std::format("{} = fp::from_bits(0xFFF8000000000000ull | c.fpscr);", F(d));
+            } else {
+                uint32_t mask = 0;
+                std::string value;
+                if (in.op == Op::mtfsf) {
+                    for (unsigned field = 0; field < 8; ++field)
+                        if (in.fm() & (1u << field)) mask |= 15u << (4 * field);
+                    value = std::format("static_cast<uint32_t>(fp::bits({}))", F(b));
+                } else if (in.op == Op::mtfsfi) {
+                    const unsigned shift = 28 - 4 * in.crfd();
+                    mask = 15u << shift;
+                    value = hex(((in.word >> 12) & 15u) << shift);
+                } else {
+                    mask = 0x80000000u >> d;
+                    value = hex(in.op == Op::mtfsb1 ? mask : 0u);
+                }
+                body = std::format("if (!fp::write_fpscr(c, {}, {}, {})) {{ {} }}",
+                                   value, hex(mask), in.op == Op::mtfsb1,
+                                   trap(pc, "unsupported FPSCR rounding or exception mode"));
+            }
+            if (record_form) body += std::format(" {} = c.fpscr >> 28;", CR(1));
+            line(std::format("if (!(c.msr & Cpu::kFloatingPointAvailable)) {{ {} }} else {{ {} }}",
+                             trap(pc, "floating-point unit unavailable"), body));
+            return true;
+        }
         case Op::fadd: line(std::format("{} = fp::flush(fp::add({}, {}));", F(d), F(a), F(b))); return true;
         case Op::fsub: line(std::format("{} = fp::flush(fp::sub({}, {}));", F(d), F(a), F(b))); return true;
         case Op::fmul: line(std::format("{} = fp::flush(fp::mul({}, {}));", F(d), F(a), F(in.rc_reg()))); return true;

@@ -139,6 +139,7 @@ int main() {
             c.msr = static_cast<uint32_t>(rng());
             c.hid0 = static_cast<uint32_t>(rng());
             c.hid2 = static_cast<uint32_t>(rng());
+            c.fpscr = c.cr & ~0xFBu;
             c.set_xer(static_cast<uint32_t>(rng()));
             c.lr = value();
             c.ctr = t.kind ? (rng() % 2 ? rng() % 3 : value()) : value();
@@ -174,6 +175,7 @@ int main() {
             s.msr = c.msr;
             s.hid0 = c.hid0;
             s.hid2 = c.hid2;
+            s.fpscr = c.fpscr;
             s.xer = c.xer();
             s.lr = c.lr;
             s.ctr = c.ctr;
@@ -230,6 +232,7 @@ int main() {
             if (c.msr != s.msr) diffs.push_back("msr differs");
             if (c.hid0 != s.hid0) diffs.push_back("hid0 differs");
             if (c.hid2 != s.hid2) diffs.push_back("hid2 differs");
+            if (c.fpscr != s.fpscr) diffs.push_back("fpscr differs");
             if (c.cr != s.cr) diffs.push_back(std::format("cr {:08X} vs {:08X}", c.cr, s.cr));
             if (c.xer() != (s.xer & 0xE000007Fu)) diffs.push_back(std::format("xer {:08X} vs {:08X}", c.xer(), s.xer & 0xE000007Fu));
             if (c.lr != s.lr) diffs.push_back(std::format("lr {:08X} vs {:08X}", c.lr, s.lr));

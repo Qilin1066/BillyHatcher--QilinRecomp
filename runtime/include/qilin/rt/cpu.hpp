@@ -107,6 +107,7 @@ QILIN_INLINE bool poll_due() {
 // and coherent memory; these fields do not schedule interrupts or cache DMA.
 struct Cpu {
     static constexpr uint32_t kProblemState = 1u << 14;
+    static constexpr uint32_t kFloatingPointAvailable = 1u << 13;
     static constexpr uint32_t kInstructionCacheInvalidate = 1u << 11;
     static constexpr uint32_t kHid2Writable = 0xF0FF0000u;
     static constexpr uint32_t kHid2QueueLength = 0x0F000000u;
@@ -356,9 +357,9 @@ QILIN_INLINE uint32_t mulhwu(uint32_t a, uint32_t b) { return static_cast<uint32
 // Gekko's floating-point results (Broadway's are the same), bit for bit, as Dolphin's interpreter
 // records them from hardware tests (Source/Core/Core/PowerPC/Interpreter/
 // Interpreter_FPUtils.h, Common/FloatUtils.cpp; written here from those rules).
-// The game runs with FPSCR[NI] set (OSInit calls PPCSetFpNonIEEEMode), round
-// to nearest, and every exception disabled, so those are fixed here; the FPSCR
-// flags themselves aren't kept (only the replaced OS reads them).
+// Lifted arithmetic uses the GameCube SDK's normal settings: round to nearest,
+// disabled FP exceptions, and non-IEEE denormal handling. FPSCR access keeps the
+// guest register, but host arithmetic does not yet update its exception flags.
 namespace fp {
 
 constexpr uint64_t kSign = 0x8000000000000000ull, kExp = 0x7FF0000000000000ull, kFrac = 0x000FFFFFFFFFFFFFull;
@@ -366,6 +367,20 @@ constexpr uint64_t kQuiet = 0x0008000000000000ull, kDefaultNan = 0x7FF8000000000
 
 QILIN_INLINE uint64_t bits(double d) { return std::bit_cast<uint64_t>(d); }
 QILIN_INLINE double from_bits(uint64_t b) { return std::bit_cast<double>(b); }
+
+inline bool write_fpscr(Cpu& cpu, uint32_t value, uint32_t mask, bool sticky = false) {
+    constexpr uint32_t kInvalidCauses = 0x01F80700u;
+    constexpr uint32_t kExceptionCauses = kInvalidCauses | 0x1E000000u;
+    constexpr uint32_t kUnsupportedControls = 0x000000FBu; // exception enables and rounding direction
+    constexpr uint32_t kReservedAndSummaries = 0x60000800u;
+    uint32_t next = (cpu.fpscr & ~mask) | (value & mask);
+    if (next & kUnsupportedControls) return false;
+    if (sticky && (next & ~cpu.fpscr & kExceptionCauses)) next |= 0x80000000u;
+    next &= ~kReservedAndSummaries;
+    if (next & kInvalidCauses) next |= 0x20000000u;
+    cpu.fpscr = next;
+    return true;
+}
 // (Compares, not bit tests, wherever the two say the same: MSVC takes a double's bits through memory.)
 QILIN_INLINE bool is_nan(double d) { return d != d; }
 QILIN_INLINE double quiet(double d) { return from_bits(bits(d) | kQuiet); }

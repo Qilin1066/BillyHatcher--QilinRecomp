@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- Lift the FPSCR accesses used by startup. The native boot probe now reaches L2 cache setup.
 - Lift MSR, HID0, and HID2 accesses used by native GameCube startup. The boot probe now reaches floating-point setup.
 
 ## [0.1.0]
