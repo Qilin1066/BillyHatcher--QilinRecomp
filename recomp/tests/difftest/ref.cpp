@@ -461,6 +461,20 @@ bool step(State& s, const ppc::Insn& in, uint32_t pc) {
             else s.l2cr = r[D] & 0xFFFFFFFEu;
             return true;
         }
+        if ((n >= 952 && n <= 954) || (n >= 956 && n <= 958)) {
+            if (s.msr & 0x4000u) {
+                s.trapped = true;
+            } else if (n == 952 || n == 956) {
+                if (in.op == Op::mfspr) r[D] = n == 952 ? s.mmcr0 : 0;
+                else if (n == 952 && (r[D] == 0 || r[D] == 0x80000000u)) s.mmcr0 = r[D];
+                else if (r[D] != 0) s.trapped = true;
+            } else {
+                auto& counter = s.pmc[n < 956 ? n - 953 : n - 955];
+                if (in.op == Op::mfspr) r[D] = counter;
+                else counter = r[D];
+            }
+            return true;
+        }
         uint32_t* reg = n == 1 ? &s.xer : n == 8 ? &s.lr : n == 9 ? &s.ctr : (n >= 912 && n < 920) ? &s.gqr[n - 912] : nullptr;
         if (!reg) return false;
         if (in.op == Op::mfspr) r[D] = n == 1 ? (*reg & 0xE000007Fu) : *reg;

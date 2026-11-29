@@ -117,6 +117,10 @@ struct Cpu {
     uint32_t lr = 0, ctr = 0;
     // L2 invalidation is immediate with coherent host memory.
     uint32_t msr = 0, hid0 = 0, hid2 = 0, l2cr = 0;
+    // Startup can clear or freeze the counters. No performance events are generated.
+    static constexpr uint32_t kPerformanceFreeze = 0x80000000u;
+    uint32_t mmcr0 = 0;
+    uint32_t pmc[4] = {};
     void set_l2cr(uint32_t value) { l2cr = value & ~1u; } // L2IP is read-only.
     uint32_t xer_so = 0, xer_ov = 0, xer_ca = 0, xer_bc = 0;  // XER's bits, one per word
     uint32_t gqr[8] = {};

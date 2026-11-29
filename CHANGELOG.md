@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- Lift the performance-monitor register accesses used by startup and cover control writes, privilege checks, and counter values in the differential tests.
 - Reuse Mario Kart’s GameCube boot-memory layout and guest clock. Lift L2CR accesses and time-base reads so both native boot paths reach performance-monitor setup.
 - Lift the FPSCR accesses used by startup. The native boot probe now reaches L2 cache setup.
 - Lift MSR, HID0, and HID2 accesses used by native GameCube startup. The boot probe now reaches floating-point setup.
