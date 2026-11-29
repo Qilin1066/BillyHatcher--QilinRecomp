@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased]
+
+- Lift MSR, HID0, and HID2 accesses used by native GameCube startup. The boot probe now reaches floating-point setup.
+
 ## [0.1.0]
 
 - Added the C++23 GameCube disc reader, USA disc validation, PowerPC lifter, and runtime primitives.

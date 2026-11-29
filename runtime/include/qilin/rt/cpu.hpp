@@ -103,10 +103,17 @@ QILIN_INLINE bool poll_due() {
 #endif
 }
 
+// State visible to guest startup code. The host still uses fixed memory mappings
+// and coherent memory; these fields do not schedule interrupts or cache DMA.
 struct Cpu {
+    static constexpr uint32_t kProblemState = 1u << 14;
+    static constexpr uint32_t kInstructionCacheInvalidate = 1u << 11;
+    static constexpr uint32_t kHid2Writable = 0xF0FF0000u;
+    static constexpr uint32_t kHid2QueueLength = 0x0F000000u;
     uint32_t r[32] = {};
     uint32_t cr = 0;  // CR0 in the top four bits, as mfcr reads it
     uint32_t lr = 0, ctr = 0;
+    uint32_t msr = 0, hid0 = 0, hid2 = 0;
     uint32_t xer_so = 0, xer_ov = 0, xer_ca = 0, xer_bc = 0;  // XER's bits, one per word
     uint32_t gqr[8] = {};
     double ps0[32] = {}, ps1[32] = {};  // FPRs: ps0 is the double the FP instructions use, ps1 the paired-single half

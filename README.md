@@ -6,7 +6,7 @@ The supported input for development is the USA disc, `GEZE8P`, revision 0. Use a
 
 ## Current status
 
-The first pass on the USA executable discovered 15,605 functions and lifted 15,518 of them. The other 87 report what remains unsupported. On Windows the compiled boot probe entered at `0x80003154` and reached its first missing operation at `0x80003400`, a PowerPC `mfmsr` read. The host probe submits a Vulkan 1.3 dynamic-rendering pass. The game-specific runtime and GX renderer are still ahead, so this is a developer build without a playable game.
+The USA executable has 15,605 discovered functions. The lifter translates 15,538 and reports the remaining 67 as stubs. On Windows the compiled boot probe enters at `0x80003154`, passes the initial machine-state register access, and reaches floating-point setup. Its current stop is an unsupported `mtfsf` at `0x801D1FC0`. The host probe submits a Vulkan 1.3 dynamic-rendering pass. The game-specific runtime and GX renderer are still ahead, so this is a developer build without a playable game.
 
 ## Build and test
 

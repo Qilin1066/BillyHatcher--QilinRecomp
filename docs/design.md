@@ -23,4 +23,8 @@ The shared controller-friendly launcher, local disc validation, local builds, pe
 3. Bring up disc, video, input, and audio together through the first rendered scene. Compare the scene and frame timings against a reference GameCube run.
 4. Verify game progression and saves, and connect the shared player launcher and packaging workflows.
 
-The first native probe reaches the startup routine at `0x80003400` and reports its unsupported `mfmsr` operation. Establish the required CPU state around that routine before moving on to the OS and GX initialization calls.
+The native probe starts with GameCube post-bootstrap MSR, HID0, and HID2 values. The lifter supports reads and writes of these registers in supervisor mode, including HID0's instruction-cache-invalidate control and HID2's read-only DMA queue length. The native runtime uses fixed mappings and coherent memory. Register writes currently do not change address translation, schedule interrupts, or drive DMA.
+
+The probe passes the original `mfmsr` stop at `0x80003400` and reaches the floating-point startup routine at `0x801D1EA0`. That function still stops on its `mtfsf` at `0x801D1FC0`. The next CPU milestone is FPSCR access and its effects on floating-point execution.
+
+The startup values and register behaviour were cross-checked against the [IBM 750CL processor manual](https://fail0verflow.com/media/files/ppc_750cl.pdf), [Dolphin's GameCube bootstrap](https://github.com/dolphin-emu/dolphin/blob/master/Source/Core/Core/Boot/Boot_BS2Emu.cpp), and [Dolphin's register model](https://github.com/dolphin-emu/dolphin/blob/master/Source/Core/Core/PowerPC/Interpreter/Interpreter_SystemRegisters.cpp).

@@ -406,8 +406,20 @@ bool step(State& s, const ppc::Insn& in, uint32_t pc) {
         s.cr = (r[D] & m) | (s.cr & ~m);
         return true;
     }
+    case Op::mfmsr: case Op::mtmsr:
+        if (s.msr & 0x4000u) s.trapped = true;
+        else if (in.op == Op::mfmsr) r[D] = s.msr;
+        else s.msr = r[D];
+        return true;
     case Op::mfspr: case Op::mtspr: {
         const unsigned n = (bits(w, 16, 20) << 5) | bits(w, 11, 15);
+        if (n == 920 || n == 1008) {
+            if (s.msr & 0x4000u) s.trapped = true;
+            else if (in.op == Op::mfspr) r[D] = n == 920 ? s.hid2 : s.hid0;
+            else if (n == 920) s.hid2 = (s.hid2 & 0x0F000000u) | (r[D] & 0xF0FF0000u);
+            else s.hid0 = r[D] & 0xFFFFF7FFu;
+            return true;
+        }
         uint32_t* reg = n == 1 ? &s.xer : n == 8 ? &s.lr : n == 9 ? &s.ctr : (n >= 912 && n < 920) ? &s.gqr[n - 912] : nullptr;
         if (!reg) return false;
         if (in.op == Op::mfspr) r[D] = n == 1 ? (*reg & 0xE000007Fu) : *reg;
