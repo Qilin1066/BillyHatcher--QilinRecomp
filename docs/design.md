@@ -29,7 +29,9 @@ The L2 register model treats invalidate as complete immediately because the runt
 
 The boot probe implements the Processor Interface cause and mask, the Memory Interface interrupt mask, DSP interrupt enables and flags, and the Audio Interface's stopped control state. These registers preserve the guest's startup settings. Device interrupt scheduling, DSP execution, and streaming audio are still pending.
 
-The EXI model preserves status, control, and immediate data independently for all three channels. It completes immediate reads and writes to empty slots and reports transfer completion through the Processor Interface when enabled. IPL device transfers and EXI DMA are pending. The Disc Interface exposes its read-only retail boot configuration. On Windows, the USA disc image reaches the Video Interface clock read at `0xCC00206C`. DOL-only startup diverges and stops at an unsupported EXI transfer through `0xCC00680C`.
+The EXI model preserves status, control, and immediate data independently for all three channels. It completes immediate reads and writes to empty slots and reports transfer completion through the Processor Interface when enabled. IPL device transfers and EXI DMA are pending. The Disc Interface exposes its read-only retail boot configuration. DOL-only startup diverges and stops at an unsupported EXI transfer through `0xCC00680C`.
+
+The Video Interface clock select starts at the NTSC 54 MHz setting. The Serial Interface retains its polling configuration and communication buffer. Commands to empty controller ports complete with a per-port no-response error and can assert the Processor Interface interrupt when enabled. Video scan timing and live controller reads are pending. The Windows USA disc probe reaches a cache-invalidation routine at `0x801D39A0`, which remains a stub because it uses `dcbi` at `0x801D39BC`.
 
 When booting from an image, the probe uses Mario Kart's boot-memory layout to place the disc header, BI2, and FST in guest memory. The 40.5 MHz time base uses Mario Kart's monotonic guest clock and the host's startup date. The DOL-only path remains available for comparison.
 

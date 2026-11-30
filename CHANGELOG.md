@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- Handle the Video Interface clock select and Serial Interface startup requests with empty controller ports. The USA disc image now reaches data-cache invalidation.
 - Model EXI channel status, empty-slot immediate transfers, and the retail Disc Interface configuration word. Booting from the USA disc image now reaches Video Interface setup.
 - Handle boot-time interrupt controls for the Processor Interface, Memory Interface, DSP, and Audio Interface. Both boot paths now reach the Expansion Interface.
 - Lift the performance-monitor register accesses used by startup and cover control writes, privilege checks, and counter values in the differential tests.

@@ -8,6 +8,8 @@ The boot probe's DSP interrupt enables and startup state follow Mario Kart's [DS
 
 EXI register layouts and empty-slot behavior were cross-checked against Dolphin's [EXI channel](https://github.com/dolphin-emu/dolphin/blob/master/Source/Core/Core/HW/EXI/EXI_Channel.cpp) and [device](https://github.com/dolphin-emu/dolphin/blob/master/Source/Core/Core/HW/EXI/EXI_Device.cpp) models. The Disc Interface boot configuration follows the [DVD interface register model](https://github.com/dolphin-emu/dolphin/blob/master/Source/Core/Core/HW/DVD/DVDInterface.cpp).
 
+The Video Interface clock and Serial Interface register behavior were cross-checked against Dolphin's [Video Interface](https://github.com/dolphin-emu/dolphin/blob/master/Source/Core/Core/HW/VideoInterface.cpp) and [Serial Interface](https://github.com/dolphin-emu/dolphin/blob/master/Source/Core/Core/HW/SI/SI.cpp).
+
 ## Third-party material
 
 - The PowerPC floating-point estimate tables and code in `runtime/include/qilin/rt/cpu.hpp` adapt hardware measurements and formulas from Dolphin's [FloatUtils.cpp](https://github.com/dolphin-emu/dolphin/blob/master/Source/Core/Common/FloatUtils.cpp). Copyright 2018 Dolphin Emulator Project, GPL-2.0-or-later.
