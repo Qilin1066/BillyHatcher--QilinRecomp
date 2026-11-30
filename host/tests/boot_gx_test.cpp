@@ -85,6 +85,30 @@ int main() {
     check(copy_count == 1 && with_backend.bp_state(0x52) == 0x4800u && with_backend.bp_state(0x25) == 0xABCDEFu,
           "successful copy commits the BP write and consumes the rest of the burst");
 
+    qilin::BootGx with_draw;
+    unsigned draw_count = 0;
+    with_draw.set_draw_backend(&draw_count, [](void* context, const qilin::BootGx&, const qilin::BootGx::Draw& draw,
+                                               std::span<const uint8_t> vertices, std::span<const uint8_t>) -> const char* {
+        ++*static_cast<unsigned*>(context);
+        if (draw.opcode != 0x90u || draw.stride != 8 || draw.count != 3 || vertices.size() != 24 ||
+            vertices.front() != 0x80u || vertices.back() != 0x97u)
+            return "incorrect draw payload";
+        return nullptr;
+    });
+    check(with_draw.write(pi + 0x10, 4, 32u, mem) && with_draw.write(cp + 2, 2, 0x11u, mem),
+          "link the FIFO for a synthetic draw");
+    std::array<uint8_t, 64> draw_bursts{8, 0x50, 0, 0, 2, 0, 8, 0x70, 0, 0, 0, 8};
+    draw_bursts[31] = 0x90;
+    draw_bursts[33] = 3;
+    for (unsigned i = 0; i < 24; ++i) draw_bursts[34 + i] = static_cast<uint8_t>(0x80u + i);
+    draw_bursts[58] = 0x61;
+    draw_bursts[59] = 0x25;
+    draw_bursts[62] = 0x7F;
+    for (const auto byte : draw_bursts)
+        check(with_draw.write(pipe, 1, byte, mem), "consume a split draw header and its vertices");
+    check(draw_count == 1 && with_draw.bp_state(0x25) == 0x7Fu,
+          "a draw is submitted once and its opcode-like vertices never become commands");
+
     qilin::BootGx invalid;
     check(invalid.write(pi + 0x10, 4, 128u, mem), "an invalid FIFO can be programmed");
     for (unsigned i = 0; i < 7; ++i) check(invalid.write(pipe, 4, 0u, mem), "buffer writes before validating the burst");

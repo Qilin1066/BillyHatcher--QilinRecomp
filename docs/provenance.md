@@ -24,6 +24,8 @@ VI timing and display interrupt register fields were checked against Dolphin's [
 
 Timed poll requests and callback delivery follow the same division of work as Mario Kart’s [OS runtime](https://github.com/Qilin1066/MarioKartDD--QilinRecomp/blob/2722d51152526613d8e1dbef08ed3cda5daff1e2/mkdd/src/os.cpp). Billy Hatcher invokes the observed scheduler entry points from its own USA SDK. Serial Interface interrupt behavior was checked against Dolphin’s [Serial Interface](https://github.com/dolphin-emu/dolphin/blob/master/Source/Core/Core/HW/SI/SI.cpp).
 
+GX packet sizing, projection, and CMPR decode were adapted from Mario Kart's [GPU front end](https://github.com/Qilin1066/MarioKartDD--QilinRecomp/blob/2722d51152526613d8e1dbef08ed3cda5daff1e2/mkdd/src/gpu.cpp), [recorder](https://github.com/Qilin1066/MarioKartDD--QilinRecomp/blob/2722d51152526613d8e1dbef08ed3cda5daff1e2/mkdd/src/recorder.cpp), and [texture decoder](https://github.com/Qilin1066/MarioKartDD--QilinRecomp/blob/2722d51152526613d8e1dbef08ed3cda5daff1e2/mkdd/src/texture.cpp). Pixel Engine behavior was checked against Dolphin's [BP register model](https://github.com/dolphin-emu/dolphin/blob/master/Source/Core/VideoCommon/BPStructs.cpp). The boot shader word arrays are compiled from this project's GLSL with [glslang 16.6.0](https://github.com/KhronosGroup/glslang/releases/tag/16.6.0). The textures are read from guest memory during a local boot.
+
 ## Third-party material
 
 - The PowerPC floating-point estimate tables and code in `runtime/include/qilin/rt/cpu.hpp` adapt hardware measurements and formulas from Dolphin's [FloatUtils.cpp](https://github.com/dolphin-emu/dolphin/blob/master/Source/Core/Common/FloatUtils.cpp). Copyright 2018 Dolphin Emulator Project, GPL-2.0-or-later.

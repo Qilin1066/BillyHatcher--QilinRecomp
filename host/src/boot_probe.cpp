@@ -34,6 +34,7 @@ namespace {
 qilin::BootMmio boot_mmio;
 bool dispatching_boot_interrupt = false;
 unsigned disc_reads = 0;
+unsigned gx_draws = 0, xfb_copies = 0;
 std::array<unsigned, 32> interrupt_count{};
 std::atomic<bool> boot_deadline_expired{false};
 qilin::BootThreads* boot_threads = nullptr;
@@ -125,6 +126,15 @@ void write_boot_mmio(qilin::rt::Cpu& cpu, uint32_t address, uint32_t value, unsi
             qilin::rt::log("GX EFB copy: %ux%u at %u,%u to %s %08X, stride %u, control %06X, scale %03X, format %u",
                            copy->width, copy->height, copy->x, copy->y, copy->to_xfb ? "XFB" : "texture",
                            copy->destination, copy->stride, copy->control, copy->y_scale, copy->pixel_format);
+        if (const auto& draw = boot_mmio.gx().draw(); (stop->opcode & 0xC0u) == 0x80u && draw) {
+            const auto& gx = boot_mmio.gx();
+            const auto vat = static_cast<uint8_t>(draw->opcode & 7u);
+            qilin::rt::log("GX draw: opcode %02X, %u vertices, %u bytes per vertex, VCD %08X %08X, VAT %08X %08X %08X",
+                           unsigned(draw->opcode), unsigned(draw->count), unsigned(draw->stride),
+                           gx.cp_state(0x50), gx.cp_state(0x60), gx.cp_state(0x70 + vat),
+                           gx.cp_state(0x80 + vat), gx.cp_state(0x90 + vat));
+        }
+        qilin::rt::log("Boot graphics: %u draws, %u XFB copies", gx_draws, xfb_copies);
         qilin::rt::fatal(&cpu, "GX FIFO at byte %llu, opcode %02X, register %02X: %s",
                          static_cast<unsigned long long>(stop->stream_offset), unsigned(stop->opcode),
                          unsigned(stop->reg), stop->reason);
@@ -144,6 +154,7 @@ void check_deadline(qilin::rt::Cpu& cpu) {
         qilin::rt::log("Boot I/O: %u disc reads, %u SI IRQs, %u DI IRQs, %u VI IRQs, pending OS IRQs %08X",
                        disc_reads, interrupt_count[20], interrupt_count[21], interrupt_count[24],
                        boot_mmio.pending_os_interrupts());
+        qilin::rt::log("Boot graphics: %u draws, %u XFB copies", gx_draws, xfb_copies);
         qilin::rt::fatal(&cpu, "boot probe reached its time limit");
     }
 }
@@ -301,11 +312,27 @@ int boot(const char* input, const char* western_font_path = nullptr) {
     });
 #ifdef QILIN_BOOT_VULKAN
     BootVulkan graphics;
+    boot_mmio.gx().set_draw_backend(&graphics, [](void* context, const BootGx& gx, const BootGx::Draw& draw,
+                                                  std::span<const uint8_t> vertices, std::span<const uint8_t> mem1) -> const char* {
+        const auto quad = decode_boot_quads(gx, draw, vertices, mem1);
+        if (!quad) return quad.error();
+        try {
+            static_cast<BootVulkan*>(context)->draw(*quad);
+            if (++gx_draws == 1)
+                rt::log("GX Vulkan draw: %u vertices using a %ux%u CMPR texture",
+                        unsigned(draw.count), quad->width, quad->height);
+            return nullptr;
+        } catch (const std::exception& error) {
+            rt::log("%s", error.what());
+            return "Vulkan draw submission failed";
+        }
+    });
     boot_mmio.gx().set_copy_backend(&graphics, [](void* context, const BootGx::EfbCopy& copy, std::span<uint8_t> mem1) -> const char* {
         try {
             if (const auto* error = static_cast<BootVulkan*>(context)->copy(copy, mem1.size())) return error;
-            rt::log("GX Vulkan copy: %ux%u to XFB %08X, stride %u bytes, clear %u",
-                    copy.width, copy.height, copy.destination, copy.stride, unsigned(copy.clear));
+            if (++xfb_copies <= 2)
+                rt::log("GX Vulkan copy: %ux%u to XFB %08X after %u draws",
+                        copy.width, copy.height, copy.destination, gx_draws);
             return nullptr;
         } catch (const std::exception& error) {
             rt::log("%s", error.what());
@@ -326,7 +353,7 @@ int boot(const char* input, const char* western_font_path = nullptr) {
         std::mutex mutex;
         std::unique_lock lock(mutex);
         using namespace std::chrono;
-        const auto deadline = steady_clock::now() + seconds(5);
+        const auto deadline = steady_clock::now() + seconds(20);
         // This thread only publishes requests. The active guest thread owns
         // the device models and delivers callbacks at a safe point.
         while (!stop.stop_requested()) {

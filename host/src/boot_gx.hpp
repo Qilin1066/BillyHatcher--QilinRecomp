@@ -2,9 +2,11 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <vector>
 
 namespace qilin {
 
@@ -19,6 +21,11 @@ public:
         uint32_t control, y_scale, pixel_format, blend, depth_mode, clear_ar, clear_gb, clear_z;
     };
 
+    struct Draw {
+        uint16_t count, stride;
+        uint8_t opcode;
+    };
+
     struct Stop {
         uint64_t stream_offset = 0;
         uint8_t opcode = 0;
@@ -27,10 +34,14 @@ public:
     };
 
     using CopyBackend = const char* (*)(void*, const EfbCopy&, std::span<uint8_t>);
+    using DrawBackend = const char* (*)(void*, const BootGx&, const Draw&,
+                                        std::span<const uint8_t>, std::span<const uint8_t>);
 
 private:
     CopyBackend copy_backend_ = nullptr;
     void* copy_context_ = nullptr;
+    DrawBackend draw_backend_ = nullptr;
+    void* draw_context_ = nullptr;
     static constexpr uint32_t kAddressMask = 0x03FFFFE0u;
     static constexpr uint32_t kWrapped = 0x04000000u;
     static constexpr uint16_t kFifoLink = 1u << 4;
@@ -44,6 +55,7 @@ private:
 
     std::array<uint16_t, 32> cp_io_{};
     std::array<uint16_t, 8> pe_io_{};
+    uint16_t pe_events_ = 0;
     uint32_t fifo_base_ = 0, fifo_end_ = 0, fifo_write_ = 0;
     std::array<uint8_t, kBurst> gather_{};
     unsigned gathered_ = 0;
@@ -57,6 +69,9 @@ private:
     uint64_t decoded_ = 0;
     Stop stop_;
     std::optional<EfbCopy> copy_;
+    std::optional<Draw> draw_;
+    std::vector<uint8_t> vertex_bytes_;
+    std::size_t draw_bytes_ = 0;
 
     static uint32_t be32(const uint8_t* p) {
         return (uint32_t{p[0]} << 24) | (uint32_t{p[1]} << 16) | (uint32_t{p[2]} << 8) | p[3];
@@ -67,8 +82,62 @@ private:
         return false;
     }
 
+    // The CP's vertex descriptor picks direct attributes or 8/16-bit
+    // indices. The VAT supplies the component counts and encodings.
+    unsigned vertex_stride(unsigned vat) const {
+        const auto lo = cp_[0x50], hi = cp_[0x60];
+        const auto a = cp_[0x70 + vat], b = cp_[0x80 + vat], c = cp_[0x90 + vat];
+        constexpr unsigned color_bytes[8]{2, 3, 4, 2, 3, 4, 0, 0};
+        const auto component = [](unsigned format) { return format < 2 ? 1u : format < 4 ? 2u : 4u; };
+        const auto part = [](unsigned mode, unsigned direct) { return mode < 2 ? mode * direct : mode - 1; };
+        auto stride = static_cast<unsigned>(std::popcount(lo & 0x1FFu));
+        stride += part((lo >> 9) & 3u, (2u + (a & 1u)) * component((a >> 1) & 7u));
+        const auto normals = (a >> 9) & 1u;
+        const auto normal_mode = (lo >> 11) & 3u;
+        const auto normal_indices = normals && (a >> 31) ? 3u : 1u;
+        stride += normal_mode <= 1 ? normal_mode * (3u + 6u * normals) * component((a >> 10) & 7u)
+                                   : normal_indices * (normal_mode - 1u);
+        stride += part((lo >> 13) & 3u, color_bytes[(a >> 14) & 7u]);
+        stride += part((lo >> 15) & 3u, color_bytes[(a >> 18) & 7u]);
+        const unsigned tex_fields[8]{a >> 21, b, b >> 9, b >> 18, b >> 27, c >> 5, c >> 14, c >> 23};
+        for (unsigned i = 0; i < 8; ++i) {
+            const auto field = tex_fields[i];
+            stride += part((hi >> (2 * i)) & 3u, (1u + (field & 1u)) * component((field >> 1) & 7u));
+        }
+        return stride;
+    }
+
+    bool finish_draw(std::span<const uint8_t> mem1) {
+        if (const char* error = draw_backend_(draw_context_, *this, *draw_, vertex_bytes_, mem1)) return fail(error);
+        decoded_ += 3 + draw_bytes_;
+        command_size_ = 0;
+        draw_bytes_ = 0;
+        return true;
+    }
+
     bool consume_byte(uint8_t byte, std::span<uint8_t> mem1) {
+        if (draw_bytes_) {
+            vertex_bytes_.push_back(byte);
+            return vertex_bytes_.size() < draw_bytes_ || finish_draw(mem1);
+        }
         command_[command_size_++] = byte;
+        if ((command_[0] & 0xC0u) == 0x80u) {
+            if (command_size_ < 3) return true;
+            const auto count = static_cast<uint16_t>((uint16_t{command_[1]} << 8) | command_[2]);
+            const auto stride = static_cast<uint16_t>(vertex_stride(command_[0] & 7u));
+            draw_ = Draw{count, stride, command_[0]};
+            if (!count) {
+                decoded_ += 3;
+                command_size_ = 0;
+                return true;
+            }
+            if (!stride) return fail("GX draw has an empty vertex format");
+            if (!draw_backend_) return fail("GX draw needs a graphics backend");
+            draw_bytes_ = std::size_t{count} * stride;
+            vertex_bytes_.clear();
+            vertex_bytes_.reserve(draw_bytes_);
+            return true;
+        }
         unsigned size;
         switch (command_[0]) {
         case 0x00: case 0x48:
@@ -110,8 +179,13 @@ private:
                     if (!copy_backend_) return fail("EFB copy needs a graphics backend", reg);
                     if (const char* error = copy_backend_(copy_context_, *copy_, mem1)) return fail(error, reg);
                 }
-                if (reg == 0x45 || reg == 0x47 || reg == 0x48)
-                    return fail("pixel-engine synchronization needs a graphics backend", reg);
+                // Copies and draws complete synchronously before the following
+                // FIFO command is consumed, so PE events can latch here.
+                if (reg == 0x45 && (next & 0xFFu) == 2u) pe_events_ |= 8u;
+                if (reg == 0x47 || reg == 0x48) {
+                    pe_io_[0x0E / 2] = static_cast<uint16_t>(next);
+                    if (reg == 0x48) pe_events_ |= 4u;
+                }
                 bp_[reg] = next;
                 bp_mask_ = 0xFFFFFFu;
             }
@@ -154,16 +228,19 @@ private:
 public:
     const Stop* stop() const { return stop_.reason ? &stop_ : nullptr; }
     const std::optional<EfbCopy>& framebuffer_copy() const { return copy_; }
+    const std::optional<Draw>& draw() const { return draw_; }
     uint32_t cp_state(uint8_t reg) const { return cp_[reg]; }
     uint32_t bp_state(uint8_t reg) const { return bp_[reg]; }
     uint32_t xf_state(unsigned reg) const { return xf_[reg]; }
+    uint16_t pe_interrupts() const { return static_cast<uint16_t>((pe_events_ >> 2) & pe_io_[0x0A / 2]); }
     bool is_pipe(uint32_t address) const { return (address & ~31u) == 0xCC008000u; }
 
     std::optional<uint32_t> read(uint32_t address, unsigned size) const {
         const auto cp = address - kCpBase;
         const auto pe = address - kPeBase;
         if (size == 2 && cp_register(cp)) return cp == 0 ? 0xCu : cp_io_[cp / 2];
-        if (size == 2 && pe < pe_io_.size() * 2 && !(pe & 1u)) return pe_io_[pe / 2];
+        if (size == 2 && pe < pe_io_.size() * 2 && !(pe & 1u))
+            return pe_io_[pe / 2] | (pe == 0x0A ? pe_events_ : 0u);
         if (size == 4) {
             switch (address) {
             case kPiBase: return fifo_base_;
@@ -180,6 +257,11 @@ public:
         copy_backend_ = backend;
     }
 
+    void set_draw_backend(void* context, DrawBackend backend) {
+        draw_context_ = context;
+        draw_backend_ = backend;
+    }
+
     void reset_gather() { gathered_ = 0; }
 
     bool write(uint32_t address, unsigned size, uint32_t value, std::span<uint8_t> mem1) {
@@ -192,6 +274,7 @@ public:
             return true;
         }
         if (size == 2 && pe < pe_io_.size() * 2 && !(pe & 1u) && pe != 0x0E) {
+            if (pe == 0x0A) pe_events_ &= static_cast<uint16_t>(~(value & 0xCu));
             pe_io_[pe / 2] = static_cast<uint16_t>(pe == 0x0A ? value & 3u : value);
             return true;
         }
@@ -201,7 +284,10 @@ public:
             case kPiEnd: fifo_end_ = value & kAddressMask; return true;
             case kPiWrite: fifo_write_ = value & (kAddressMask | kWrapped); return true;
             case kPiReset:
-                if (value & 1u) command_size_ = 0;
+                if (value & 1u) {
+                    command_size_ = 0;
+                    draw_bytes_ = 0;
+                }
                 return true;
             default: break;
             }
