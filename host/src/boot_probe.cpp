@@ -7,6 +7,9 @@
 #include "command_line.hpp"
 #include "dol.hpp"
 #include "functions.hpp"
+#include "movie_rel.hpp"
+#include "rel.hpp"
+#include "sha256.hpp"
 #include "path.hpp"
 #include "qilin/disc/disc.hpp"
 
@@ -74,7 +77,22 @@ void set_write_gather_address(qilin::rt::Cpu& cpu) {
     boot_mmio.gx().reset_gather();
 }
 
+void enter_movie_rel(qilin::rt::Cpu& cpu) {
+    using namespace qilin;
+    if (cpu.r[3] != movie_rel::address)
+        rt::fatal(&cpu, "movie REL was linked at %08X, expected %08X", cpu.r[3], movie_rel::address);
+    for (const auto& section : gen::kMovieText) {
+        const std::span<const uint8_t> bytes{rt::guest_ptr(section.address), section.size};
+        if (sha256_hex(bytes) != section.sha256)
+            rt::fatal(&cpu, "movie REL executable section %08X differs from the locally linked code", section.address);
+    }
+    rt::log("Movie REL: verified linked text, entering ahead-of-time prolog");
+    rt::wrapped(movie_rel::prolog)(cpu);
+    rt::log("Movie REL: native prolog returned");
+}
+
 constexpr qilin::rt::Provided kBootReplacements[] = {
+    {qilin::movie_rel::prolog, "MovieRelProlog", enter_movie_rel},
     {0x801D1CD8u, "PPCSync", cache_sync},
     {0x801D1D7Cu, "PPCMtwpar", set_write_gather_address},
     {0x801D39CCu, "DCFlushRange", cache_sync},
@@ -133,6 +151,8 @@ void write_boot_mmio(qilin::rt::Cpu& cpu, uint32_t address, uint32_t value, unsi
                            unsigned(draw->opcode), unsigned(draw->count), unsigned(draw->stride),
                            gx.cp_state(0x50), gx.cp_state(0x60), gx.cp_state(0x70 + vat),
                            gx.cp_state(0x80 + vat), gx.cp_state(0x90 + vat));
+            qilin::rt::log("GX pixel state: Z %06X, blend %06X, destination alpha %06X, PE %06X",
+                           gx.bp_state(0x40), gx.bp_state(0x41), gx.bp_state(0x42), gx.bp_state(0x43));
         }
         qilin::rt::log("Boot graphics: %u draws, %u XFB copies", gx_draws, xfb_copies);
         qilin::rt::fatal(&cpu, "GX FIFO at byte %llu, opcode %02X, register %02X: %s",

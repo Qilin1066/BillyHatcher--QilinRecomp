@@ -51,7 +51,7 @@ const rt::CpuHooks kHooks{slow_read, slow_write, on_call, on_trap, on_replaced, 
 
 bool memory_op(ppc::Op op) {
     const auto f = ppc::spec(op).flags;
-    return (f & (ppc::kLoad | ppc::kStore)) || op == ppc::Op::dcbz || op == ppc::Op::lwarx || op == ppc::Op::stwcx_rc;
+    return (f & (ppc::kLoad | ppc::kStore)) || op == ppc::Op::dcbz || op == ppc::Op::dcbz_l || op == ppc::Op::lwarx || op == ppc::Op::stwcx_rc;
 }
 bool indexed(ppc::Op op) {
     for (ppc::Opnd o : ppc::spec(op).operands)
@@ -140,6 +140,11 @@ int main() {
             c.msr = static_cast<uint32_t>(rng());
             c.hid0 = static_cast<uint32_t>(rng());
             c.hid2 = static_cast<uint32_t>(rng());
+            if (in.op == ppc::Op::dcbz_l) {
+                // Cover all combinations of HID0.DCE and HID2.LCE.
+                c.hid0 = (c.hid0 & ~0x4000u) | ((trial & 1) ? 0x4000u : 0u);
+                c.hid2 = (c.hid2 & ~0x10000000u) | ((trial & 2) ? 0x10000000u : 0u);
+            }
             c.fpscr = c.cr & ~0xFBu;
             c.l2cr = c.cr & ~1u;
             c.mmcr0 = c.cr & 0x80000000u;

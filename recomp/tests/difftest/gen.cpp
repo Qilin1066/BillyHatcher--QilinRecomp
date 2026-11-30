@@ -31,7 +31,7 @@ constexpr uint32_t kBlr = 0x4E800020u;
 
 bool memory_op(Op op) {
     const auto f = ppc::spec(op).flags;
-    return (f & (ppc::kLoad | ppc::kStore)) || op == Op::dcbz || op == Op::lwarx || op == Op::stwcx_rc;
+    return (f & (ppc::kLoad | ppc::kStore)) || op == Op::dcbz || op == Op::dcbz_l || op == Op::lwarx || op == Op::stwcx_rc;
 }
 bool indexed(const ppc::Spec& s) {
     for (ppc::Opnd o : s.operands)

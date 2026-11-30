@@ -75,6 +75,10 @@ public:
     uint8_t u8(uint32_t a) const;
     uint32_t u32(uint32_t a) const;  // big-endian
 
+    // Extend the lifter's view with already linked module sections.
+    std::expected<void, std::string> add_analysis_sections(
+        std::span<const DolSection> extra, std::span<const uint8_t> file);
+
     const DolSection* section_at(uint32_t a) const;
     const DolSection* text_section_at(uint32_t a) const;
 

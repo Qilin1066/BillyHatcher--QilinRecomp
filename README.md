@@ -6,7 +6,7 @@ The supported input for development is the USA disc, `GEZE8P`, revision 0. Use a
 
 ## Current status
 
-The USA executable has 15,605 discovered PowerPC functions. The boot build lifts 15,557 functions directly, wraps one lifted function, replaces seven with native functions, and reports 40 stubs. Booted from the USA disc image, the Windows native probe starts the game’s worker threads, decodes GX setup, and completes its first 640 × 480 framebuffer copy through Vulkan. Video interrupts wake the guest from its initial thread wait. With a local Western font, the probe passes the IPL font read and renders the textured startup sequence and the first direct-color quad to the offscreen Vulkan framebuffer. It stops at a later TEV combiner program. The extracted DOL reaches an unsupported Expansion Interface (EXI) transfer. The framebuffer is offscreen and the game is not yet playable.
+The USA main DOL and movie module have 16,374 discovered PowerPC functions together. The boot build lifts 16,325 functions directly, wraps two, replaces seven with native functions, and reports 40 stubs. With a local Western font, the Windows boot probe renders the startup quads offscreen through Vulkan, verifies and runs the native movie module, and reaches a draw that requires RGBA6 framebuffer rendering with constant destination alpha. The extracted DOL reaches an unsupported Expansion Interface (EXI) transfer. The framebuffer is offscreen and the game is not yet playable.
 
 ## Build and test
 
@@ -32,7 +32,7 @@ cmake --build build --config Release --target billyhatcher_lift
 build/qilin coverage build/billyhatcher/main.dol
 ```
 
-The generated PowerPC and DSP C++ is in `build/billyhatcher/lifted/`. The boot probe compiles those files locally, loads the DOL into mapped guest memory, and runs its lifted entry point until an unsupported operation is reached.
+The generated PowerPC and DSP C++ is in `build/billyhatcher/lifted/`. The local build reads the DOL and `movie_module.rel` from the disc. The boot probe starts the lifted DOL in mapped guest memory. When the guest links the movie module, the probe verifies its relocated code before entering the native prolog.
 
 ```sh
 cmake --build build --config Release --target billyhatcher_boot_probe

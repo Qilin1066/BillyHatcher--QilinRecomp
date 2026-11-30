@@ -1,5 +1,6 @@
 # Start, end (exclusive), action, library
 80000000	81800000	lift	GameCube MEM1
+80EE2BA4	80EE2BA8	wrap	MovieRelProlog
 801D1CD8	801D1CDC	replace	PPCSync
 801D1D7C	801D1D80	replace	PPCMtwpar
 801D39CC	801D39D0	replace	DCFlushRange

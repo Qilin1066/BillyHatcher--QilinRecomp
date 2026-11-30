@@ -14,6 +14,7 @@
 *.wia
 *.wbfs
 *.dol
+*.rel
 *.elf
 *.7z
 *.zip

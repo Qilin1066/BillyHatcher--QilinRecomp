@@ -46,7 +46,7 @@ target_include_directories(qilin_identify PUBLIC recomp/src)
 target_link_libraries(qilin_identify PUBLIC qilin_dol qilin_disc PRIVATE qilin_warnings)
 
 add_library(qilin_core STATIC recomp/src/dol_json.cpp recomp/src/decoder.cpp
-    recomp/src/cfg.cpp recomp/src/lift.cpp recomp/src/idle.cpp)
+    recomp/src/cfg.cpp recomp/src/lift.cpp recomp/src/idle.cpp recomp/src/rel.cpp)
 target_link_libraries(qilin_core PUBLIC qilin_dol PRIVATE qilin_warnings)
 
 add_library(qilin_rt STATIC runtime/src/memory.cpp runtime/src/system.cpp runtime/src/report.cpp)
@@ -92,10 +92,10 @@ if(QILIN_DISC_IMAGE)
     set(lift_stamp "${lifted_dir}/complete.stamp")
     set(lift_plan "${CMAKE_CURRENT_SOURCE_DIR}/host/billyhatcher-usa-boot.plan.tsv")
     add_custom_command(OUTPUT "${lift_stamp}"
-        BYPRODUCTS "${lifted_dir}/functions.hpp" "${lifted_dir}/unlifted.txt" ${lifted_sources}
-        COMMAND qilin lift "${disc_dol}" -o "${lifted_dir}" --files 32 --plan "${lift_plan}"
+        BYPRODUCTS "${lifted_dir}/functions.hpp" "${lifted_dir}/movie_rel.hpp" "${lifted_dir}/unlifted.txt" ${lifted_sources}
+        COMMAND qilin lift "${disc_dol}" -o "${lifted_dir}" --files 32 --plan "${lift_plan}" --movie-disc "${QILIN_DISC_IMAGE}"
         COMMAND "${CMAKE_COMMAND}" -E touch "${lift_stamp}"
-        DEPENDS qilin "${disc_dol}" "${lift_plan}" VERBATIM)
+        DEPENDS qilin "${disc_dol}" "${lift_plan}" "${QILIN_DISC_IMAGE}" VERBATIM)
     add_custom_target(billyhatcher_lift DEPENDS "${lift_stamp}")
     set(dsp_source "${lifted_dir}/dsp_ucode.cpp")
     add_custom_command(OUTPUT "${dsp_source}"

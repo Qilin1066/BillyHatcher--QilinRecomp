@@ -109,7 +109,7 @@ std::string percent(uint64_t part, uint64_t whole, int decimals);
 class Cfg {
 public:
     explicit Cfg(const Dol& dol);
-    void run();
+    void run(std::span<const uint32_t> extra_entries = {});
 
     const std::map<uint32_t, Function>& functions() const { return funcs_; }
     const std::vector<Suspect>& suspects() const { return suspects_; }

@@ -383,6 +383,12 @@ bool step(State& s, const ppc::Insn& in, uint32_t pc) {
         s.reserve = false;
         return true;
     }
+    case Op::dcbz_l:
+        if ((s.hid0 & 0x4000u) == 0 || (s.hid2 & 0x10000000u) == 0) {
+            s.trapped = true;
+            return true;
+        }
+        [[fallthrough]];
     case Op::dcbz: { const uint32_t ea = ea_x & ~31u; for (unsigned k = 0; k < 32; k += 4) store(s, ea + k, 0, 4); return true; }
     case Op::dcbi:
         s.trapped = (s.msr & 0x4000u) != 0;

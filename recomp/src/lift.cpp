@@ -71,7 +71,6 @@ bool in_slice(const Insn& in, std::string* why) {
     if (!in.valid()) return no("an invalid word");
     const ppc::Spec& s = ppc::spec(in.op);
     if (s.flags & ppc::kPaired) {
-        if (in.op == Op::dcbz_l) return no("locked cache (dcbz_l)");
         if ((s.flags & ppc::kRc) && in.rc()) return no(std::format("paired-single record form ({}.)", s.name));
     }
     if (s.flags & ppc::kFloat) {
@@ -1221,6 +1220,12 @@ private:
                              ea_x(), R(d), CR(0), SO()));
             return true;
         case Op::dcbz: line(std::format("zero_block(m, {});", ea_x())); return true;
+        case Op::dcbz_l:
+            // HID2.LCE and HID0.DCE must both be enabled. The native
+            // runtime already maps the guest's 16 KiB locked cache.
+            line(std::format("if (!(c.hid2 & 0x10000000u) || !(c.hid0 & 0x4000u)) {{ {} }} zero_block(m, {});",
+                             trap(pc, "locked-cache zero requires enabled locked and data caches"), ea_x()));
+            return true;
         case Op::dcbi:
             // Guest RAM has no separate dirty cache lines to discard.
             line(std::format("if (c.msr & Cpu::kProblemState) {{ {} }}", trap(pc, "privileged data-cache invalidate")));

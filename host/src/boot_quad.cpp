@@ -73,19 +73,21 @@ std::expected<BootQuad, const char*> decode_boot_quads(
         draw.stride != (two_colors ? 28u : 24u) || vertices.size() != std::size_t{draw.count} * draw.stride)
         return std::unexpected("GX quad vertex layout is outside the boot renderer");
 
-    // The startup shader handles texture modulation with a secondary
-    // RGB add and direct raster color with a programmable alpha reference.
+    // The startup shader handles texture modulation, a secondary RGB
+    // add when enabled, and direct raster color.
     const auto alpha = gx.bp_state(0xF3);
+    const auto color_combine = gx.bp_state(0xC0), alpha_combine = gx.bp_state(0xC1);
+    const bool textured = color_combine == 0x08F8AFu && alpha_combine == 0x08F2F0u;
     if (two_colors) {
         if (gx.bp_state(0) != 0x421u || gx.bp_state(0x28) != 0x080040u ||
-            gx.bp_state(0xC0) != 0x08F8AFu || gx.bp_state(0xC1) != 0x08F2F0u ||
+            !textured ||
             gx.bp_state(0xC2) != 0x08FAC0u || gx.bp_state(0xC3) != 0x08FF80u ||
             (alpha & 0xFFFF00u) != 0x3C0000u)
             return std::unexpected("GX textured quad requires an unsupported TEV program");
-    } else if (gx.bp_state(0) != 0x4011u || (gx.bp_state(0x28) & 0x380u) ||
-               gx.bp_state(0xC0) != 0x08FFFAu || gx.bp_state(0xC1) != 0x08FFD0u ||
+    } else if (gx.bp_state(0) != 0x4011u || (gx.bp_state(0x28) & 0x3FFu) != 0x40u ||
+               (!textured && (color_combine != 0x08FFFAu || alpha_combine != 0x08FFD0u)) ||
                (alpha & 0xFFFF00u) != 0x1CFF00u) {
-        return std::unexpected("GX raster-color quad requires an unsupported TEV program");
+        return std::unexpected("GX single-stage quad requires an unsupported TEV program");
     }
     // Logic mode is ignored when blending is enabled.
     if (gx.bp_state(0x40) != 0xFu || (gx.bp_state(0x41) & 0xFFFu) != 0x4BDu ||
@@ -103,7 +105,7 @@ std::expected<BootQuad, const char*> decode_boot_quads(
     BootQuad result;
     result.cull_front = !two_colors;
     result.alpha_reference = alpha & 255u;
-    if (two_colors) {
+    if (textured) {
         const auto image = gx.bp_state(0x88);
         result.width = (image & 0x3FFu) + 1u;
         result.height = ((image >> 10) & 0x3FFu) + 1u;
@@ -133,7 +135,7 @@ std::expected<BootQuad, const char*> decode_boot_quads(
     const auto matrices = gx.xf_state(0x1018);
     const auto pm = (matrices & 63u) * 4u;
     const auto tm = ((matrices >> 6) & 63u) * 4u;
-    if (pm > 61u * 4u || (two_colors && tm > 62u * 4u))
+    if (pm > 61u * 4u || (textured && tm > 62u * 4u))
         return std::unexpected("GX quad matrix extends past XF position storage");
     const auto post = gx.xf_state(0x1050) & 63u;
     const bool perspective = gx.xf_state(0x1026) == 0;
