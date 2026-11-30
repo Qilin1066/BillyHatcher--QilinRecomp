@@ -21,7 +21,8 @@ struct State {
     uint32_t msr = 0, hid0 = 0, hid2 = 0, l2cr = 0, fpscr = 0;
     uint32_t mmcr0 = 0, pmc[4] = {};
     uint32_t gqr[8] = {};
-    uint64_t time_base = 0;
+    uint64_t time_base = 0, dec_written_at = 0;
+    uint32_t dec_value = 0;
     uint64_t ps0[32] = {}, ps1[32] = {};  // FPRs as bit patterns
     bool reserve = false;
     uint32_t reserve_addr = 0;

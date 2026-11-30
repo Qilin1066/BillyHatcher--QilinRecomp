@@ -6,7 +6,7 @@ The supported input for development is the USA disc, `GEZE8P`, revision 0. Use a
 
 ## Current status
 
-The USA executable has 15,605 discovered functions. The lifter translates 15,557 and reports the remaining 48 as stubs. The Windows native boot probe passes cache invalidation and reads console settings from synthetic SRAM. When started from the USA disc image, it stops at a PowerPC system call at `0x801D39F4`. The extracted DOL reaches an unsupported Expansion Interface (EXI) transfer. The host probe submits a Vulkan 1.3 dynamic-rendering pass. The game-specific runtime and GX renderer are still ahead, so this is a developer build without a playable game.
+The USA executable has 15,605 discovered PowerPC functions. The boot build lifts 15,558, replaces four with native functions, and reports 43 stubs. Booted from the USA disc image, the Windows native probe enters the game’s initialization, runs the first lifted DSP task, and reaches thread context restoration at the PowerPC SRR0 write at `0x801D42F0`. The extracted DOL reaches an unsupported Expansion Interface (EXI) transfer. The host probe submits a Vulkan 1.3 dynamic-rendering pass. The game-specific runtime and GX renderer are still ahead, so this is a developer build without a playable game.
 
 ## Build and test
 
@@ -32,7 +32,7 @@ cmake --build build --config Release --target billyhatcher_lift
 build/qilin coverage build/billyhatcher/main.dol
 ```
 
-The generated C++ is in `build/billyhatcher/lifted/`. The boot probe compiles those generated files, loads the DOL into mapped guest memory, and runs its lifted entry point until an unsupported operation is reached.
+The generated PowerPC and DSP C++ is in `build/billyhatcher/lifted/`. The boot probe compiles those files locally, loads the DOL into mapped guest memory, and runs its lifted entry point until an unsupported operation is reached.
 
 ```sh
 cmake --build build --config Release --target billyhatcher_boot_probe

@@ -143,6 +143,8 @@ int main() {
             c.fpscr = c.cr & ~0xFBu;
             c.l2cr = c.cr & ~1u;
             c.mmcr0 = c.cr & 0x80000000u;
+            c.dec_value = c.cr;
+            c.dec_written_at = test_time_base() - c.hid0;
             for (auto& counter : c.pmc) counter = value();
             if (in.op == ppc::Op::mtspr && (in.spr() == 952 || in.spr() == 956)) {
                 c.msr &= ~rt::Cpu::kProblemState;
@@ -189,6 +191,8 @@ int main() {
             s.mmcr0 = c.mmcr0;
             for (unsigned i = 0; i < 4; ++i) s.pmc[i] = c.pmc[i];
             s.time_base = test_time_base();
+            s.dec_written_at = c.dec_written_at;
+            s.dec_value = c.dec_value;
             s.xer = c.xer();
             s.lr = c.lr;
             s.ctr = c.ctr;
@@ -248,6 +252,8 @@ int main() {
             if (c.fpscr != s.fpscr) diffs.push_back("fpscr differs");
             if (c.l2cr != s.l2cr) diffs.push_back("l2cr differs");
             if (c.mmcr0 != s.mmcr0) diffs.push_back("mmcr0 differs");
+            if (c.dec_value != s.dec_value || c.dec_written_at != s.dec_written_at)
+                diffs.push_back("decrementer differs");
             for (unsigned i = 0; i < 4; ++i)
                 if (c.pmc[i] != s.pmc[i]) diffs.push_back(std::format("pmc{} differs", i + 1));
             if (c.cr != s.cr) diffs.push_back(std::format("cr {:08X} vs {:08X}", c.cr, s.cr));
