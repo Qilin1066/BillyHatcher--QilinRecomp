@@ -1,5 +1,6 @@
 // Start the lifted entry point and report the first missing hardware operation.
 #include "boot_mmio.hpp"
+#include "boot_threads.hpp"
 #include "command_line.hpp"
 #include "dol.hpp"
 #include "functions.hpp"
@@ -23,11 +24,23 @@
 namespace {
 qilin::BootMmio boot_mmio;
 bool dispatching_boot_interrupt = false;
+qilin::BootThreads* boot_threads = nullptr;
 void check_deadline(qilin::rt::Cpu& cpu);
 
 void cache_sync(qilin::rt::Cpu&) {
     // Mario Kart replaces the same SDK cache routines on coherent guest RAM.
     std::atomic_thread_fence(std::memory_order_seq_cst);
+}
+
+void enable_locked_cache(qilin::rt::Cpu& cpu) {
+    if (cpu.msr & qilin::rt::Cpu::kProblemState)
+        qilin::rt::fatal(&cpu, "locked-cache configuration requires supervisor mode");
+    constexpr uint32_t machine_check_enable = 1u << 12;
+    constexpr uint32_t locked_cache_controls = 0x100F0000u;
+    cpu.msr |= machine_check_enable;
+    cpu.hid2 |= locked_cache_controls & qilin::rt::Cpu::kHid2Writable;
+    // The runtime reserves the locked-cache mapping at startup.
+    std::memset(qilin::rt::guest_ptr(0xE0000000u), 0, 16u * 1024u);
 }
 
 void configure_boot_memory(qilin::rt::Cpu& cpu) {
@@ -45,7 +58,10 @@ constexpr qilin::rt::Provided kBootReplacements[] = {
     {0x801D1CD8u, "PPCSync", cache_sync},
     {0x801D39CCu, "DCFlushRange", cache_sync},
     {0x801D39FCu, "DCStoreRange", cache_sync},
+    {0x801D3ADCu, "LCEnable", enable_locked_cache},
     {0x801D6C3Cu, "ConfigureBootMemory", configure_boot_memory},
+    {0x801D4230u, "OSLoadContext", [](qilin::rt::Cpu& cpu) { boot_threads->load(cpu); }},
+    {0x801D8A7Cu, "SelectThread", [](qilin::rt::Cpu& cpu) { boot_threads->select(cpu); }},
 };
 
 bool read_disc(const void* context, uint64_t offset, std::span<uint8_t> out) {
@@ -195,6 +211,8 @@ int boot(const char* input) {
         boot_mmio.set_disc_reader(&*image, read_disc);
     }
     auto cpu = rt::new_cpu();
+    BootThreads threads(cpu);
+    boot_threads = &threads;
     // Initial architectural settings for a GameCube boot that enters at the DOL.
     cpu.msr = 0x00002032u;
     cpu.hid0 = 0x0011C464u;

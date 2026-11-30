@@ -6,7 +6,7 @@ The supported input for development is the USA disc, `GEZE8P`, revision 0. Use a
 
 ## Current status
 
-The USA executable has 15,605 discovered PowerPC functions. The boot build lifts 15,558, replaces four with native functions, and reports 43 stubs. Booted from the USA disc image, the Windows native probe enters the game’s initialization, runs the first lifted DSP task, and reaches thread context restoration at the PowerPC SRR0 write at `0x801D42F0`. The extracted DOL reaches an unsupported Expansion Interface (EXI) transfer. The host probe submits a Vulkan 1.3 dynamic-rendering pass. The game-specific runtime and GX renderer are still ahead, so this is a developer build without a playable game.
+The USA executable has 15,605 discovered PowerPC functions. The boot build lifts 15,557 functions directly, wraps one lifted function, replaces six with native functions, and reports 41 stubs. Booted from the USA disc image, the Windows native probe starts the game’s worker threads and reaches GX command-processor setup at `0xCC000002`. The extracted DOL reaches an unsupported Expansion Interface (EXI) transfer. The host probe submits a Vulkan 1.3 dynamic-rendering pass. The game-specific runtime and GX renderer are still ahead, so this is a developer build without a playable game.
 
 ## Build and test
 

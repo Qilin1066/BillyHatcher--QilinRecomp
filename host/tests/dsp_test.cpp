@@ -276,7 +276,7 @@ void program() {
     CHECK_EQ(c.sp[1], 0);
 }
 
-void stack_moves() {
+void register_moves() {
     Core c;
     c.boot(qilin::dsp::g_programs, 0x011Bu);
     c.halted = false;
@@ -287,6 +287,16 @@ void stack_moves() {
     CHECK_EQ(c.sp[0], 0);
     CHECK_EQ(c.sp[1], 0);
     CHECK_EQ(c.sp[2], 0);
+    CHECK_EQ(c.r.ar2, 0xFF);
+    CHECK_EQ(c.r.ar3, 3);
+    CHECK_EQ(c.r.product(), 0x17654);
+    c.r.clear_product();
+    CHECK_EQ(c.r.product(), 0);
+    CHECK_EQ(c.r.product_word(1), 0xFFF0);
+    CHECK_EQ(c.r.product_word(3), 0x0010);
+    c.r.set_product(-1);
+    CHECK_EQ(c.r.product(), -1);
+    CHECK_EQ(c.r.product_word(3), 0);
 }
 
 }  // namespace
@@ -294,7 +304,7 @@ void stack_moves() {
 int main() {
     arithmetic();
     program();
-    stack_moves();
+    register_moves();
     if (g_failed) {
         std::printf("%d checks failed\n", g_failed);
         return 1;

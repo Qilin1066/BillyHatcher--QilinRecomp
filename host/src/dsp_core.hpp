@@ -65,9 +65,28 @@ enum : uint16_t {
 };
 
 // The registers but the stacks. Accumulators are 40 bits kept sign-extended;
-// the product is the sum of its parts, 40 bits sign-extended.
+// the product keeps its individual hardware registers for explicit moves.
 struct Regs {
-    int64_t ac0 = 0, ac1 = 0, prod = 0;
+    int64_t ac0 = 0, ac1 = 0;
+    uint64_t product_parts = 0;
+
+    uint16_t product_word(unsigned part) const {
+        return static_cast<uint16_t>(product_parts >> (part * 16));
+    }
+    void set_product_word(unsigned part, uint16_t value) {
+        const auto shift = part * 16;
+        const auto mask = part == 2 ? 0xFFu : 0xFFFFu;
+        product_parts = (product_parts & ~(uint64_t{0xFFFF} << shift)) | (uint64_t{value & mask} << shift);
+    }
+    int64_t product() const {
+        const auto high = static_cast<int8_t>(product_word(2));
+        const auto mid = uint32_t{product_word(1)} + product_word(3);
+        return int64_t{high} * 0x100000000LL + (int64_t{mid} << 16) + product_word(0);
+    }
+    void set_product(int64_t value) { product_parts = static_cast<uint64_t>(value) & 0xFFFFFFFFFFull; }
+    void clear_product() {
+        product_parts = (uint64_t{0x10} << 48) | (uint64_t{0xFF} << 32) | (uint64_t{0xFFF0} << 16);
+    }
     uint16_t ar0 = 0, ar1 = 0, ar2 = 0, ar3 = 0, ix0 = 0, ix1 = 0, ix2 = 0, ix3 = 0;
     uint16_t wr0 = 0xFFFF, wr1 = 0xFFFF, wr2 = 0xFFFF, wr3 = 0xFFFF;
     uint16_t axl0 = 0, axl1 = 0, axh0 = 0, axh1 = 0;

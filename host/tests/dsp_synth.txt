@@ -183,4 +183,10 @@ b800      ; 0066  mulx $ax0.h, $ax1.h
 008d 5678 ; 011e  lri st1, #0x5678
 1dcd      ; 0120  mrr st2, st1
 1c2e      ; 0121  mrr ar1, st2
-0021      ; 0122  halt
+0094 7654 ; 0122  lri prod.l, #0x7654
+0095 fffe ; 0124  lri prod.m, #0xfffe
+0096 01ff ; 0126  lri prod.h, #0x01ff
+0097 0003 ; 0128  lri prod.m2, #0x0003
+1c56      ; 012a  mrr ar2, prod.h
+1c77      ; 012b  mrr ar3, prod.m2
+0021      ; 012c  halt
