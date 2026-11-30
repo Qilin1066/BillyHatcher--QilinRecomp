@@ -147,7 +147,7 @@ if(BUILD_TESTING)
     set(dsp_synth "${CMAKE_CURRENT_BINARY_DIR}/dsp_test/dsp_synth.cpp")
     set(dsp_fixture "${CMAKE_CURRENT_SOURCE_DIR}/host/tests/dsp_synth.txt")
     add_custom_command(OUTPUT "${dsp_synth}"
-        COMMAND qilin-dsp lift --words "${dsp_fixture}" --roots 00e8,00ea,011b -o "${dsp_synth}"
+        COMMAND qilin-dsp lift --words "${dsp_fixture}" --roots 00e8,00ea,011b,012d -o "${dsp_synth}"
         DEPENDS qilin-dsp "${dsp_fixture}" VERBATIM)
     add_executable(qilin_dsp_test host/tests/dsp_test.cpp "${dsp_synth}")
     target_link_libraries(qilin_dsp_test PRIVATE qilin_dsp_core qilin_warnings)

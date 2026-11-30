@@ -10,6 +10,15 @@ float be_float(const uint8_t* p) {
     return std::bit_cast<float>((uint32_t{p[0]} << 24) | (uint32_t{p[1]} << 16) | (uint32_t{p[2]} << 8) | p[3]);
 }
 
+const uint8_t* indexed_attribute(const BootGx& gx, std::span<const uint8_t> mem1,
+                                 unsigned array, uint16_t index, unsigned size) {
+    const auto base = gx.cp_state(static_cast<uint8_t>(0xA0 + array)) & 0x03FFFFFFu;
+    const auto stride = gx.cp_state(static_cast<uint8_t>(0xB0 + array)) & 255u;
+    const auto address = base + index * stride;
+    if (address > mem1.size() || size > mem1.size() - address) return nullptr;
+    return mem1.data() + address;
+}
+
 float xf_float(const BootGx& gx, unsigned reg) { return std::bit_cast<float>(gx.xf_state(reg)); }
 
 float transform(const BootGx& gx, unsigned column, const std::array<float, 4>& p) {
@@ -19,8 +28,14 @@ float transform(const BootGx& gx, unsigned column, const std::array<float, 4>& p
 
 } // namespace
 
-std::size_t cmpr_size(uint32_t width, uint32_t height) {
-    return std::size_t{(width + 7) / 8} * ((height + 7) / 8) * 32;
+std::size_t cmpr_size(uint32_t width, uint32_t height, uint32_t levels) {
+    std::size_t bytes = 0;
+    for (uint32_t level = 0; level < levels; ++level) {
+        bytes += std::size_t{(width + 7) / 8} * ((height + 7) / 8) * 32;
+        width = std::max(1u, width / 2);
+        height = std::max(1u, height / 2);
+    }
+    return bytes;
 }
 
 // CMPR tiles are two-by-two groups of 4x4 blocks. Their interpolation
@@ -61,24 +76,37 @@ std::vector<uint8_t> decode_cmpr(std::span<const uint8_t> data, uint32_t w, uint
 std::expected<BootQuad, const char*> decode_boot_quads(
     const BootGx& gx, const BootGx::Draw& draw, std::span<const uint8_t> vertices,
     std::span<const uint8_t> mem1) {
-    if ((draw.opcode & 0xF0u) != 0x80u || draw.count % 4 || !draw.count)
-        return std::unexpected("GX primitive is outside the boot quad renderer");
+    const bool strip = (draw.opcode & 0xF8u) == 0x98u;
+    if ((!strip && ((draw.opcode & 0xF0u) != 0x80u || draw.count % 4 || !draw.count)) ||
+        (strip && draw.count < 3))
+        return std::unexpected("GX primitive is outside the boot renderer");
     const auto vat = gx.cp_state(static_cast<uint8_t>(0x70 + (draw.opcode & 7u)));
     constexpr uint32_t used_vat_fields = 0x01FDC00Fu;
     constexpr uint32_t float_xyz_rgba8_rgba8_float_st = 0x01354009u;
     const auto vcd = gx.cp_state(0x50);
     const bool two_colors = vcd == 0xA200u;
-    if ((!two_colors && vcd != 0x2200u) || gx.cp_state(0x60) != 1u ||
-        (vat & used_vat_fields) != float_xyz_rgba8_rgba8_float_st ||
-        draw.stride != (two_colors ? 28u : 24u) || vertices.size() != std::size_t{draw.count} * draw.stride)
-        return std::unexpected("GX quad vertex layout is outside the boot renderer");
+    constexpr uint32_t indexed_vat_fields = 0x7FE1E00Fu;
+    constexpr uint32_t float_xyz_rgba8_s16_st = 0x50E16009u;
+    const bool supported_layout = strip ?
+        (vcd == 0x6600u && gx.cp_state(0x60) == 3u && draw.stride == 6 &&
+         (vat & indexed_vat_fields) == (float_xyz_rgba8_s16_st & indexed_vat_fields)) :
+        ((two_colors || vcd == 0x2200u) && gx.cp_state(0x60) == 1u &&
+         (vat & used_vat_fields) == float_xyz_rgba8_rgba8_float_st && draw.stride == (two_colors ? 28u : 24u));
+    if (!supported_layout || vertices.size() != std::size_t{draw.count} * draw.stride)
+        return std::unexpected("GX vertex layout is outside the boot renderer");
 
     // The startup shader handles texture modulation, a secondary RGB
     // add when enabled, and direct raster color.
     const auto alpha = gx.bp_state(0xF3);
     const auto color_combine = gx.bp_state(0xC0), alpha_combine = gx.bp_state(0xC1);
     const bool textured = color_combine == 0x08F8AFu && alpha_combine == 0x08F2F0u;
-    if (two_colors) {
+    const auto gen_mode = gx.bp_state(0);
+    const bool alpha_always = (alpha & 0xFFFF00u) == 0x3F0000u;
+    if (strip) {
+        if ((gen_mode & ~0xC000u) != 0x11u || (gx.bp_state(0x28) & 0x3FFu) != 0x40u ||
+            !textured || (!alpha_always && (alpha & 0xFFFF00u) != 0x3C0000u))
+            return std::unexpected("GX strip requires an unsupported TEV program");
+    } else if (two_colors) {
         if (gx.bp_state(0) != 0x421u || gx.bp_state(0x28) != 0x080040u ||
             !textured ||
             gx.bp_state(0xC2) != 0x08FAC0u || gx.bp_state(0xC3) != 0x08FF80u ||
@@ -90,15 +118,19 @@ std::expected<BootQuad, const char*> decode_boot_quads(
         return std::unexpected("GX single-stage quad requires an unsupported TEV program");
     }
     const auto pe = gx.bp_state(0x43), destination_alpha = gx.bp_state(0x42);
-    const bool rgba6 = pe == 1u;
+    const bool rgba6 = (pe & 7u) == 1u;
     // Logic mode is ignored when blending is enabled.
-    if (gx.bp_state(0x40) != 0xFu || (gx.bp_state(0x41) & 0xFFFu) != 0x4BDu ||
-        (!rgba6 && (pe != 0u || destination_alpha != 0u)) ||
+    const auto blend = gx.bp_state(0x41) & 0xFFFu;
+    const bool supported_pixel = strip ?
+        (gx.bp_state(0x40) == 0x17u &&
+         (alpha_always ? blend == 0x4BCu && pe == 0x41u : blend == 0x4BDu && pe == 1u)) :
+        (gx.bp_state(0x40) == 0xFu && blend == 0x4BDu && pe <= 1u);
+    if (!supported_pixel || (!rgba6 && destination_alpha != 0u) ||
         (rgba6 && (destination_alpha & ~255u) != 0x100u))
-        return std::unexpected("GX quad requires unsupported EFB or blend state");
+        return std::unexpected("GX draw requires unsupported EFB, depth or blend state");
 
     if ((gx.xf_state(0x1009) & 3u) != (two_colors ? 2u : 1u) || (gx.xf_state(0x103F) & 15u) != 1u ||
-        (gx.xf_state(0x1040) & 0xFFEu) != 0x280u || (gx.xf_state(0x1050) & 0x100u) ||
+        (gx.xf_state(0x1040) & 0xFFEu) != (strip ? 0x282u : 0x280u) || (gx.xf_state(0x1050) & 0x100u) ||
         gx.xf_state(0x1026) > 1u)
         return std::unexpected("GX quad requires unsupported XF state");
     for (unsigned i = 0; i < (two_colors ? 2u : 1u); ++i)
@@ -106,18 +138,45 @@ std::expected<BootQuad, const char*> decode_boot_quads(
             return std::unexpected("GX quad requires lighting or a material register");
 
     BootQuad result;
-    result.cull_front = !two_colors;
-    result.alpha_reference = alpha & 255u;
+    using Cull = BootQuad::Cull;
+    constexpr std::array strip_cull{Cull::none, Cull::back, Cull::front, Cull::both};
+    result.cull = strip ? strip_cull[(gen_mode >> 14) & 3u] : (two_colors ? Cull::none : Cull::front);
+    result.triangle_strip = strip;
+    result.depth_test = strip;
+    result.blend = (blend & 1u) != 0;
+    result.alpha_reference = alpha_always ? 256u : alpha & 255u;
     result.rgba6 = rgba6;
     if (rgba6) result.destination_alpha = destination_alpha & 255u;
+    const auto fog = gx.bp_state(0xF1);
+    if (strip && (fog >> 21) != 0) {
+        if ((fog >> 21) != 2 || (gx.bp_state(0xE8) & 0x400u))
+            return std::unexpected("GX strip requires an unsupported fog mode");
+        result.fog_a = std::bit_cast<float>((gx.bp_state(0xEE) & 0xFFFFFu) << 12);
+        result.fog_c = std::bit_cast<float>((fog & 0xFFFFFu) << 12);
+        result.fog_b = gx.bp_state(0xEF);
+        result.fog_shift = gx.bp_state(0xF0) & 31u;
+        result.fog_color = gx.bp_state(0xF2) | 0x1000000u;
+        result.perspective_fog = !(fog & 0x100000u);
+        if (!std::isfinite(result.fog_a) || !std::isfinite(result.fog_c))
+            return std::unexpected("GX fog contains non-finite coefficients");
+    }
     if (textured) {
         const auto image = gx.bp_state(0x88);
         result.width = (image & 0x3FFu) + 1u;
         result.height = ((image >> 10) & 0x3FFu) + 1u;
-        if ((image >> 20) != 14u || gx.bp_state(0x80) != 0x90u || gx.bp_state(0x84) != 0u)
-            return std::unexpected("GX quad requires an unsupported texture or sampler");
+        const auto mode0 = gx.bp_state(0x80), mode1 = gx.bp_state(0x84);
+        const auto wrap_s = mode0 & 3u, wrap_t = (mode0 >> 2) & 3u;
+        const auto filter = mode0 & ~15u;
+        const bool mipmapped = filter == 0xD0u && (mode1 & 0xFFFu) == 0;
+        if ((image >> 20) != 14u || wrap_s == 3 || wrap_t == 3 ||
+            (!mipmapped && (filter != 0x90u || mode1 != 0u)))
+            return std::unexpected("GX draw requires an unsupported texture or sampler");
+        result.wrap_s = static_cast<BootQuad::Wrap>(wrap_s);
+        result.wrap_t = static_cast<BootQuad::Wrap>(wrap_t);
+        if (mipmapped)
+            result.mip_levels = std::min(1u + (mode1 >> 12), uint32_t(std::bit_width(std::max(result.width, result.height))));
         const auto address = (gx.bp_state(0x94) & 0x1FFFFFu) << 5;
-        const auto bytes = cmpr_size(result.width, result.height);
+        const auto bytes = cmpr_size(result.width, result.height, result.mip_levels);
         if (address > mem1.size() || bytes > mem1.size() - address)
             return std::unexpected("GX quad texture is outside MEM1");
         result.texture = mem1.subspan(address, bytes);
@@ -137,10 +196,10 @@ std::expected<BootQuad, const char*> decode_boot_quads(
     result.right = int32_t((br >> 12) & 0x7FFu) - x_bias + 1;
     result.bottom = int32_t(br & 0x7FFu) - y_bias + 1;
 
-    const auto matrices = gx.xf_state(0x1018);
+    const auto matrices = strip ? gx.cp_state(0x30) : gx.xf_state(0x1018);
     const auto pm = (matrices & 63u) * 4u;
     const auto tm = ((matrices >> 6) & 63u) * 4u;
-    if (pm > 61u * 4u || (textured && tm > 62u * 4u))
+    if (pm > 61u * 4u || (textured && tm > (strip ? 61u : 62u) * 4u))
         return std::unexpected("GX quad matrix extends past XF position storage");
     const auto post = gx.xf_state(0x1050) & 63u;
     const bool perspective = gx.xf_state(0x1026) == 0;
@@ -148,7 +207,6 @@ std::expected<BootQuad, const char*> decode_boot_quads(
     const float u_scale = float((gx.bp_state(0x30) & 0xFFFFu) + 1u) / float(result.width);
     const float v_scale = float((gx.bp_state(0x31) & 0xFFFFu) + 1u) / float(result.height);
     constexpr float center = 0.5f - 7.f / 12.f;
-    constexpr float depth_range = 16777215.0f;
     const auto vx = xf_float(gx, 0x101A), vy = xf_float(gx, 0x101B);
     const auto zrange = xf_float(gx, 0x101C), far_z = xf_float(gx, 0x101F);
     const auto x_origin = xf_float(gx, 0x101D) - float(x_bias) + center;
@@ -157,28 +215,37 @@ std::expected<BootQuad, const char*> decode_boot_quads(
     result.vertices.reserve(draw.count);
     for (unsigned i = 0; i < draw.count; ++i) {
         const auto* raw = vertices.data() + i * draw.stride;
-        const std::array position{be_float(raw), be_float(raw + 4), be_float(raw + 8), 1.f};
+        const auto* xyz = strip ? indexed_attribute(gx, mem1, 0, be16(raw), 12) : raw;
+        const auto* rgba = strip ? indexed_attribute(gx, mem1, 2, be16(raw + 2), 4) : raw + 12;
+        const auto* texcoord = strip ? indexed_attribute(gx, mem1, 4, be16(raw + 4), 4) : raw + (two_colors ? 20 : 16);
+        if (!xyz || !rgba || !texcoord)
+            return std::unexpected("GX indexed vertex attribute is outside MEM1");
+        const std::array position{be_float(xyz), be_float(xyz + 4), be_float(xyz + 8), 1.f};
         const auto x = transform(gx, pm, position), y = transform(gx, pm + 4, position), z = transform(gx, pm + 8, position);
         const auto w = perspective ? -z : 1.f;
         const auto translate = perspective ? z : 1.f;
         const auto cx = xf_float(gx, 0x1020) * x + xf_float(gx, 0x1021) * translate;
         const auto cy = xf_float(gx, 0x1022) * y + xf_float(gx, 0x1023) * translate;
         const auto cz = xf_float(gx, 0x1024) * z + xf_float(gx, 0x1025);
-        const auto* texcoord = raw + (two_colors ? 20 : 16);
-        const std::array uv{be_float(texcoord), be_float(texcoord + 4), 1.f, 1.f};
-        const std::array stq{transform(gx, tm, uv), transform(gx, tm + 4, uv), 1.f, 1.f};
+        const auto fixed_st = [&](const uint8_t* p) {
+            return float(std::bit_cast<int16_t>(be16(p))) / float(1u << ((vat >> 25) & 31u));
+        };
+        const std::array uv{strip ? fixed_st(texcoord) : be_float(texcoord),
+                            strip ? fixed_st(texcoord + 2) : be_float(texcoord + 4), 1.f, 1.f};
+        const std::array stq{transform(gx, tm, uv), transform(gx, tm + 4, uv),
+                             strip ? transform(gx, tm + 8, uv) : 1.f, 1.f};
         const auto post_component = [&](unsigned row) { return transform(gx, 0x500u + ((post + row) & 63u) * 4u, stq); };
 
         BootQuad::Vertex vertex{
             {(2.f * vx / 640.f) * cx + (2.f * x_origin / 640.f - 1.f) * w,
              (2.f * vy / 528.f) * cy + (2.f * y_origin / 528.f - 1.f) * w,
-             ((depth_range - far_z) * w - zrange * cz) / depth_range, w},
+             (far_z * w + zrange * cz) / 16777216.f, w},
             {(dual ? post_component(0) : stq[0]) * u_scale, (dual ? post_component(1) : stq[1]) * v_scale,
              dual ? post_component(2) : stq[2]}, {}, {}};
         if (!std::ranges::all_of(vertex.position, [](float v) { return std::isfinite(v); }) ||
             !std::ranges::all_of(vertex.texture, [](float v) { return std::isfinite(v); }))
             return std::unexpected("GX quad contains non-finite projected attributes");
-        std::copy_n(raw + 12, 4, vertex.color.begin());
+        std::copy_n(rgba, 4, vertex.color.begin());
         if (two_colors) std::copy_n(raw + 16, 4, vertex.secondary.begin());
         result.vertices.push_back(vertex);
     }

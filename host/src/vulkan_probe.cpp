@@ -58,7 +58,7 @@ int main() {
         texel = {0, 0, 255, 100};
         host.draw(draw);
         draw.alpha_reference = 0;
-        draw.cull_front = true;
+        draw.cull = qilin::BootQuad::Cull::front;
         texel = {0, 0, 255, 255};
         host.draw(draw);
         copy.width = 640;
@@ -77,7 +77,7 @@ int main() {
         copy.clear_gb = 0x070B;
         if (const auto* error = host.copy(copy, 1024 * 1024)) throw std::runtime_error(error);
         copy.clear = false;
-        draw.cull_front = false;
+        draw.cull = qilin::BootQuad::Cull::none;
         draw.rgba6 = true;
         draw.destination_alpha = 16;
         draw.alpha_reference = 100;
@@ -106,8 +106,77 @@ int main() {
             host.read_xfb_pixel(320, 265) != high || host.read_xfb_pixel(321, 265) != low)
             throw std::runtime_error("RGBA6 dither pattern did not match the expected pixels");
 
+        copy.clear = true;
+        copy.clear_z = 0xFFFFFFu;
+        if (const auto* error = host.copy(copy, 1024 * 1024)) throw std::runtime_error(error);
+        copy.clear = false;
+        draw.triangle_strip = draw.depth_test = true;
+        draw.blend = false;
+        draw.alpha_reference = 256;
+        draw.destination_alpha = 16;
+        draw.fog_a = 1.f;
+        draw.fog_color = 0x10000FFu;
+        texel = {255, 0, 0, 128};
+        std::swap(draw.vertices[1], draw.vertices[3]);
+        std::swap(draw.vertices[2], draw.vertices[3]);
+        for (auto& vertex : draw.vertices) vertex.position[2] = 0.25f;
+        host.draw(draw);
+        draw.fog_color = 0;
+        texel = {0, 255, 0, 255};
+        draw.cull = qilin::BootQuad::Cull::back;
+        for (auto& vertex : draw.vertices) vertex.position[2] = 0.125f;
+        host.draw(draw);
+        draw.cull = qilin::BootQuad::Cull::none;
+        for (auto& vertex : draw.vertices) vertex.position[2] = 0.75f;
+        host.draw(draw);
+        if (const auto* error = host.copy(copy, 1024 * 1024)) throw std::runtime_error(error);
+        const auto fogged_a = host.read_xfb_pixel(160, 220);
+        const auto fogged_b = host.read_xfb_pixel(480, 300);
+        if (fogged_a != std::array<uint8_t, 4>{190, 0, 60, 16} || fogged_b != fogged_a)
+            throw std::runtime_error("Strip winding, linear fog, opaque alpha or depth ordering was incorrect");
+
+        draw.cmpr = true;
+        draw.wrap_s = draw.wrap_t = qilin::BootQuad::Wrap::repeat;
+        draw.width = draw.height = 4;
+        draw.mip_levels = 3;
+        std::array<uint8_t, 96> mip_chain{};
+        mip_chain[0] = 0xF8;
+        mip_chain[32] = 0xF8;
+        mip_chain[65] = 0x1F;
+        draw.texture = mip_chain;
+        for (auto& vertex : draw.vertices) {
+            vertex.position[2] = 0.125f;
+            vertex.texture = {vertex.position[0] * 1024.f, vertex.position[1] * 1024.f, 1.f};
+        }
+        host.draw(draw);
+        if (const auto* error = host.copy(copy, 1024 * 1024)) throw std::runtime_error(error);
+        if (host.read_xfb_pixel(320, 264) != std::array<uint8_t, 4>{0, 0, 255, 16})
+            throw std::runtime_error("CMPR mip selection did not use the uploaded last level");
+
+        // A late alpha test must suppress both depth and the constant-alpha replay.
+        draw.texture = texel;
+        draw.cmpr = false;
+        draw.width = draw.height = draw.mip_levels = 1;
+        draw.alpha_reference = 120;
+        draw.destination_alpha = 80;
+        draw.blend = true;
+        texel = {255, 0, 0, 80};
+        for (auto& vertex : draw.vertices) vertex.position[2] = 0.03125f;
+        host.draw(draw);
+        texel = {255, 0, 0, 128};
+        for (auto& vertex : draw.vertices) vertex.position[2] = 0.0625f;
+        host.draw(draw);
+        draw.destination_alpha = 160;
+        texel = {0, 255, 0, 128};
+        for (auto& vertex : draw.vertices) vertex.position[2] = 0.09375f;
+        host.draw(draw);
+        if (const auto* error = host.copy(copy, 1024 * 1024)) throw std::runtime_error(error);
+        const auto blend = host.read_xfb_pixel(320, 264);
+        if (blend[0] != 128 || blend[1] != 0 || blend[2] < 126 || blend[2] > 128 || blend[3] != 81)
+            throw std::runtime_error("Blended strip's late alpha test or depth-tested alpha replay was incorrect");
+
         const auto& props = host.properties();
-        std::println("Vulkan {}.{}.{} on {}: textured draw, RGBA6 destination alpha and dither, EFB copy, and XFB readback passed.",
+        std::println("Vulkan {}.{}.{} on {}: RGBA6, triangle strip depth and fog, CMPR mip sampling, and XFB readback passed.",
             VK_API_VERSION_MAJOR(props.apiVersion), VK_API_VERSION_MINOR(props.apiVersion),
             VK_API_VERSION_PATCH(props.apiVersion), props.deviceName);
         return 0;

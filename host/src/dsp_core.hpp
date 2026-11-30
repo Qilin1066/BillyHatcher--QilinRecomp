@@ -279,6 +279,7 @@ struct Core {
 
     uint16_t ifx[0x100] = {};  // hardware registers as last written
     uint32_t acc_start = 0, acc_end = 0, acc_current = 0;
+    bool acc_samples_stopped = false, acc_sample_exception = false;
 
     uint16_t dram[0x1000] = {};
     uint16_t iram[0x1000] = {};
@@ -371,6 +372,17 @@ struct Core {
         return sr & ~uint16_t(kEIE);
     }
 
+    bool sample_exception_due(uint16_t sr) const { return acc_sample_exception && (sr & kIE); }
+    uint16_t take_sample_exception(uint16_t sr, uint16_t resume) {
+        acc_sample_exception = false;
+        push(0, resume);
+        push(1, sr);
+        return sr & ~uint16_t(kIE);
+    }
+    uint16_t sample_exception_resume(uint16_t last, uint16_t next) {
+        return loop_hit(last) && loop_again() ? loop_start() : next;
+    }
+
     // At a taken backward jump: false if the DSP has certainly done something since it last took
     // this jump; otherwise the caller stores its registers back and asks idle_slow().
     MKDD_DSP_INLINE bool maybe_idle(uint16_t edge) {
@@ -385,8 +397,11 @@ struct Core {
     }
     bool idle_slow();  // true: provably waiting for the CPU
 
+    bool run_rom_mixer(uint16_t address);
     void dma();                  // DSBL was written
+    uint16_t accelerator_unit(uint32_t address, uint16_t size);
     uint16_t accelerator_read();  // ACDRAW
+    uint16_t accelerator_sample();  // ACDSAMP
     void accelerator_write(uint16_t v);
 };
 

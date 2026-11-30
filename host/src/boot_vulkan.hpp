@@ -14,6 +14,7 @@ class BootVulkan {
         VkImageView view = VK_NULL_HANDLE;
         VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
         VkImageAspectFlags aspect = 0;
+        uint32_t levels = 1;
     };
 
     VkInstance instance_ = VK_NULL_HANDLE;
@@ -34,12 +35,13 @@ class BootVulkan {
     Image color_, depth_, xfb_;
     std::array<Texture, 4> textures_;
     uint64_t draw_serial_ = 0;
-    VkSampler sampler_ = VK_NULL_HANDLE;
+    std::array<VkSampler, 18> samplers_{};
     VkDescriptorSetLayout texture_layout_ = VK_NULL_HANDLE;
     VkDescriptorPool descriptors_ = VK_NULL_HANDLE;
     VkDescriptorSet texture_set_ = VK_NULL_HANDLE;
     VkPipelineLayout quad_layout_ = VK_NULL_HANDLE;
-    std::array<VkPipeline, 4> quad_pipelines_{};
+    enum Pipeline { blended, alpha_only, opaque_depth, blended_depth, alpha_depth, pipeline_count };
+    std::array<VkPipeline, pipeline_count> quad_pipelines_{};
     VkBuffer upload_ = VK_NULL_HANDLE;
     VkDeviceMemory upload_memory_ = VK_NULL_HANDLE;
     VkDeviceSize upload_capacity_ = 0;
@@ -48,9 +50,10 @@ class BootVulkan {
 
     void init();
     uint32_t memory_type(uint32_t bits, VkMemoryPropertyFlags required) const;
-    void create_image(Image&, VkExtent3D, VkFormat, VkImageAspectFlags, VkImageUsageFlags);
+    void create_image(Image&, VkExtent3D, VkFormat, VkImageAspectFlags, VkImageUsageFlags, uint32_t levels = 1);
     void create_quad_pipeline();
     Texture& choose_texture(const BootQuad&);
+    VkSampler choose_sampler(const BootQuad&);
     void ensure_upload(VkDeviceSize);
     void destroy_upload();
     void initialize_efb();

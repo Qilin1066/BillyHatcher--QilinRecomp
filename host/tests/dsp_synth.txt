@@ -1,5 +1,5 @@
 ; A synthetic DSP program for mkdd_dsp_test (dsp_test.cpp says what it does and checks).
-; Hexadecimal words; qilin-dsp lifts it with --roots 00e8,00ea. Written for this test: not game code.
+; Hexadecimal words; qilin-dsp lifts it with --roots 00e8,00ea,011b,012d. Written for this test: not game code.
 029f 0012 ; 0000  jmp 0x0012
 0000      ; 0002  nop
 0000      ; 0003  nop
@@ -9,8 +9,7 @@
 0000      ; 0007  nop
 02ff      ; 0008  rti
 0000      ; 0009  nop
-02ff      ; 000a  rti
-0000      ; 000b  nop
+029f 0134 ; 000a  jmp 0x0134 ; sample-end exception
 02ff      ; 000c  rti
 0000      ; 000d  nop
 029f 0109 ; 000e  jmp 0x0109
@@ -190,3 +189,12 @@ b800      ; 0066  mulx $ax0.h, $ax1.h
 1c56      ; 012a  mrr ar2, prod.h
 1c77      ; 012b  mrr ar3, prod.m2
 0021      ; 012c  halt
+0092 00ff ; 012d  lri $config, #0x00ff
+1003      ; 012f  loopi #3
+21dd      ; 0130  lrs $ax1.l, @0xdd
+00f9 0060 ; 0131  sr @0x0060, $ax1.l
+0021      ; 0133  halt
+0098 0001 ; 0134  lri $ax0.l, #1
+00f8 0061 ; 0136  sr @0x0061, $ax0.l
+16dc 0000 ; 0138  si @0xdc, #0 ; history write resumes the accelerator
+02ff      ; 013a  rti
