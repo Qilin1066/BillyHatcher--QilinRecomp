@@ -6,21 +6,28 @@
 
 namespace qilin {
 
+struct BootTexture {
+    enum class Format : uint8_t { rgba8, cmpr, i4 };
+    enum class Wrap : uint8_t { clamp, repeat, mirror };
+    std::span<const uint8_t> bytes;
+    Format format = Format::rgba8;
+    Wrap wrap_s = Wrap::clamp, wrap_t = Wrap::clamp;
+    uint32_t width = 0, height = 0, mip_levels = 1;
+};
+
 struct BootQuad {
     struct Vertex {
         std::array<float, 4> position;
         std::array<float, 3> texture;
         std::array<uint8_t, 4> color, secondary;
+        std::array<float, 3> projected_texture{};
     };
     std::vector<Vertex> vertices;
-    std::span<const uint8_t> texture;
-    bool cmpr = false;
+    BootTexture texture, projected_texture;
     bool triangle_strip = false;
-    enum class Wrap : uint8_t { clamp, repeat, mirror };
-    Wrap wrap_s = Wrap::clamp, wrap_t = Wrap::clamp;
+    bool invalid_projected_texture = false;
     bool depth_test = false;
     bool blend = true;
-    uint32_t mip_levels = 1;
     enum class Cull { none, front, back, both };
     Cull cull = Cull::none;
     uint32_t alpha_reference = 0;
@@ -29,12 +36,12 @@ struct BootQuad {
     uint32_t fog_color = 0, fog_b = 0, fog_shift = 0;
     float fog_a = 0.f, fog_c = 0.f;
     bool perspective_fog = false;
-    uint32_t width = 0, height = 0;
     int32_t left = 0, top = 0, right = 0, bottom = 0;
 };
 
 std::size_t cmpr_size(uint32_t width, uint32_t height, uint32_t levels = 1);
 std::vector<uint8_t> decode_cmpr(std::span<const uint8_t>, uint32_t width, uint32_t height);
+std::vector<uint8_t> decode_i4(std::span<const uint8_t>, uint32_t width, uint32_t height);
 
 std::expected<BootQuad, const char*> decode_boot_quads(
     const BootGx&, const BootGx::Draw&, std::span<const uint8_t> vertices,

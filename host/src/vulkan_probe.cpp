@@ -4,8 +4,94 @@
 #include <print>
 #include <stdexcept>
 
+namespace {
+void check_projected_strip_decoder() {
+    qilin::BootGx gx;
+    std::array<uint8_t, 1024> mem{};
+    std::vector<uint8_t> fifo;
+    const auto push_word = [](auto& bytes, uint32_t value) {
+        for (int shift = 24; shift >= 0; shift -= 8) bytes.push_back(static_cast<uint8_t>(value >> shift));
+    };
+    const auto cp = [&](uint8_t reg, uint32_t value) {
+        fifo.insert(fifo.end(), {0x08, reg});
+        push_word(fifo, value);
+    };
+    const auto bp = [&](uint8_t reg, uint32_t value) {
+        fifo.push_back(0x61);
+        push_word(fifo, (uint32_t{reg} << 24) | value);
+    };
+    const auto xf = [&](uint16_t reg, uint32_t value) {
+        fifo.push_back(0x10);
+        push_word(fifo, reg);
+        push_word(fifo, value);
+    };
+    const auto submit = [&] {
+        fifo.resize((fifo.size() + 31u) & ~std::size_t{31});
+        for (auto byte : fifo)
+            if (!gx.write(0xCC008000u, 1, byte, mem)) throw std::runtime_error("Synthetic GX register setup failed");
+        fifo.clear();
+    };
+    if (!gx.write(0xCC003010u, 4, 32, mem) || !gx.write(0xCC000002u, 2, 0x11, mem))
+        throw std::runtime_error("Synthetic GX FIFO setup failed");
+    cp(0x30, (3u << 6) | (6u << 12));
+    cp(0x50, 0x600);
+    cp(0x60, 3);
+    cp(0x70, 0x50F77009);
+    cp(0xA0, 0x100);
+    cp(0xA4, 0x180);
+    bp(0, 0x4412);
+    bp(0x28, 0x3CD040);
+    for (auto reg : std::array<uint8_t, 4>{0x30, 0x31, 0x32, 0x33}) bp(reg, 7);
+    bp(0x40, 0x17);
+    bp(0x41, 0x4BC);
+    bp(0x42, 0x110);
+    bp(0x43, 0x41);
+    bp(0x80, 0x90);
+    bp(0x88, 0x1C07);
+    bp(0x94, 0x18);
+    bp(0xA1, 0x90);
+    bp(0xA9, 0x1C07);
+    bp(0xB5, 0x19);
+    bp(0xC0, 0x08F8AF);
+    bp(0xC1, 0x08F2F0);
+    bp(0xC2, 0x080F8F);
+    bp(0xC3, 0x08FF80);
+    bp(0xF3, 0x3F0000);
+    xf(0x1009, 1);
+    xf(0x100C, 0x11223344);
+    xf(0x1026, 1);
+    xf(0x103F, 2);
+    xf(0x1040, 0x282);
+    xf(0x1041, 6);
+    for (auto reg : std::array<uint16_t, 8>{0, 5, 10, 12, 17, 22, 24, 29}) xf(reg, 0x3F800000);
+    xf(35, 0x40000000);
+    submit();
+
+    std::vector<uint8_t> position;
+    for (float x : {0.25f, 0.5f, -0.5f}) push_word(position, std::bit_cast<uint32_t>(x));
+    std::ranges::copy(position, mem.begin() + 0x100);
+    mem[0x181] = 128;
+    mem[0x183] = 64;
+    constexpr qilin::BootGx::Draw draw{3, 4, 0x98};
+    constexpr std::array<uint8_t, 12> packet{};
+    const auto decoded = qilin::decode_boot_quads(gx, draw, packet, mem);
+    if (!decoded || decoded->projected_texture.bytes.data() != mem.data() + 0x320 ||
+        decoded->vertices[0].color != std::array<uint8_t, 4>{17, 34, 51, 68} ||
+        decoded->vertices[0].texture != std::array{0.5f, 0.25f, 1.f} ||
+        decoded->vertices[0].projected_texture != std::array{0.25f, 0.5f, 2.f})
+        throw std::runtime_error("Indexed material-color or projected texgen decode was incorrect");
+
+    xf(24, 0x7FC00000);
+    submit();
+    const auto invalid = qilin::decode_boot_quads(gx, draw, packet, mem);
+    if (!invalid || !invalid->invalid_projected_texture || !invalid->projected_texture.bytes.empty())
+        throw std::runtime_error("Invalid projected matrix did not preserve the base draw");
+}
+} // namespace
+
 int main() {
     try {
+        check_projected_strip_decoder();
         constexpr std::array<uint8_t, 32> cmpr_tile{
             0xF8, 0, 0, 0x1F, 0x1B, 0, 0, 0,
             0x07, 0xE0, 0, 0, 0, 0, 0, 0,
@@ -40,12 +126,12 @@ int main() {
             throw std::runtime_error("EFB clear did not preserve pixels outside the copy rectangle");
 
         qilin::BootQuad draw;
-        draw.width = draw.height = 1;
+        draw.texture.width = draw.texture.height = 1;
         draw.left = draw.top = 32;
         draw.right = 608;
         draw.bottom = 496;
         std::array<uint8_t, 4> texel{160, 60, 20, 255};
-        draw.texture = texel;
+        draw.texture.bytes = texel;
         for (const auto& point : std::array<std::array<float, 2>, 4>{{{-1, -1}, {1, -1}, {1, 1}, {-1, 1}}})
             draw.vertices.push_back({{point[0], point[1], 0.5f, 1.f}, {0.5f, 0.5f, 1.f},
                                      {128, 255, 255, 255}, {7, 10, 13, 0}});
@@ -135,15 +221,15 @@ int main() {
         if (fogged_a != std::array<uint8_t, 4>{190, 0, 60, 16} || fogged_b != fogged_a)
             throw std::runtime_error("Strip winding, linear fog, opaque alpha or depth ordering was incorrect");
 
-        draw.cmpr = true;
-        draw.wrap_s = draw.wrap_t = qilin::BootQuad::Wrap::repeat;
-        draw.width = draw.height = 4;
-        draw.mip_levels = 3;
+        draw.texture.format = qilin::BootTexture::Format::cmpr;
+        draw.texture.wrap_s = draw.texture.wrap_t = qilin::BootTexture::Wrap::repeat;
+        draw.texture.width = draw.texture.height = 4;
+        draw.texture.mip_levels = 3;
         std::array<uint8_t, 96> mip_chain{};
         mip_chain[0] = 0xF8;
         mip_chain[32] = 0xF8;
         mip_chain[65] = 0x1F;
-        draw.texture = mip_chain;
+        draw.texture.bytes = mip_chain;
         for (auto& vertex : draw.vertices) {
             vertex.position[2] = 0.125f;
             vertex.texture = {vertex.position[0] * 1024.f, vertex.position[1] * 1024.f, 1.f};
@@ -154,9 +240,9 @@ int main() {
             throw std::runtime_error("CMPR mip selection did not use the uploaded last level");
 
         // A late alpha test must suppress both depth and the constant-alpha replay.
-        draw.texture = texel;
-        draw.cmpr = false;
-        draw.width = draw.height = draw.mip_levels = 1;
+        draw.texture.bytes = texel;
+        draw.texture.format = qilin::BootTexture::Format::rgba8;
+        draw.texture.width = draw.texture.height = draw.texture.mip_levels = 1;
         draw.alpha_reference = 120;
         draw.destination_alpha = 80;
         draw.blend = true;
@@ -175,8 +261,35 @@ int main() {
         if (blend[0] != 128 || blend[1] != 0 || blend[2] < 126 || blend[2] > 128 || blend[3] != 81)
             throw std::runtime_error("Blended strip's late alpha test or depth-tested alpha replay was incorrect");
 
+        std::array<uint8_t, 128> i4_tiles{};
+        i4_tiles[0] = 0x1F;
+        i4_tiles[32] = 0x80;
+        i4_tiles[64] = 0x20;
+        i4_tiles[96] = 0xC0;
+        const auto intensity = qilin::decode_i4(i4_tiles, 9, 9);
+        if (intensity.size() != 9 * 9 * 4 || intensity[0] != 17 || intensity[3] != 17 || intensity[4] != 255 ||
+            intensity[8 * 4] != 136 || intensity[8 * 9 * 4] != 34 || intensity[(8 * 9 + 8) * 4] != 204)
+            throw std::runtime_error("I4 tile or nibble order did not match the expected layout");
+
+        std::array<uint8_t, 32> mask{};
+        for (unsigned row = 0; row < 8; ++row) mask[row * 4 + 2] = mask[row * 4 + 3] = 0xFF;
+        draw.projected_texture = {.bytes = mask, .format = qilin::BootTexture::Format::i4, .width = 8, .height = 8};
+        draw.blend = false;
+        draw.alpha_reference = 256;
+        draw.destination_alpha = 16;
+        texel = {255, 0, 0, 255};
+        for (auto& vertex : draw.vertices) {
+            vertex.position[2] = 0.015625f;
+            vertex.projected_texture = {1.f + vertex.position[0], 1.f, 2.f};
+        }
+        host.draw(draw);
+        if (const auto* error = host.copy(copy, 1024 * 1024)) throw std::runtime_error(error);
+        if (host.read_xfb_pixel(160, 264) != std::array<uint8_t, 4>{255, 0, 0, 16} ||
+            host.read_xfb_pixel(480, 264) != std::array<uint8_t, 4>{0, 0, 0, 16})
+            throw std::runtime_error("Projected I4 texture did not darken the expected half of the strip");
+
         const auto& props = host.properties();
-        std::println("Vulkan {}.{}.{} on {}: RGBA6, triangle strip depth and fog, CMPR mip sampling, and XFB readback passed.",
+        std::println("Vulkan {}.{}.{} on {}: RGBA6, triangle strip depth and fog, CMPR mips, projected I4, and XFB readback passed.",
             VK_API_VERSION_MAJOR(props.apiVersion), VK_API_VERSION_MINOR(props.apiVersion),
             VK_API_VERSION_PATCH(props.apiVersion), props.deviceName);
         return 0;
