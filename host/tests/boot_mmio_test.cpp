@@ -72,5 +72,33 @@ int main() {
     constexpr uint32_t di_config = 0xCC006024u;
     check(mmio.read(di_config, 4) == 1u && !mmio.read(di_config, 2) && !mmio.write(di_config, 4, 0u),
           "DI configuration is a read-only retail boot word");
+
+    constexpr uint32_t vi_clock = 0xCC00206Cu;
+    check(mmio.read(vi_clock, 2) == 1u, "VI starts with the NTSC 54 MHz clock selected");
+    check(mmio.write(vi_clock, 2, 0xFFFEu) && mmio.read(vi_clock, 2) == 0u &&
+              !mmio.read(vi_clock, 4) && !mmio.write(vi_clock, 4, 1u), "VI clock keeps its select bit on halfword writes");
+
+    constexpr uint32_t si_poll = 0xCC006430u, si_control = 0xCC006434u, si_status = 0xCC006438u;
+    constexpr uint32_t si_buffer = 0xCC006480u;
+    check(mmio.read(si_poll, 4) == 0x01EC0000u && mmio.write(si_poll, 4, 0xFDEC0200u) &&
+              mmio.read(si_poll, 4) == 0x01EC0200u, "SI poll keeps its timing and masks reserved bits");
+    check(mmio.write(si_buffer, 4, 0x12345678u) && mmio.write(si_buffer + 2, 2, 0x9ABCu) &&
+              mmio.read(si_buffer, 4) == 0x12349ABCu && mmio.read(si_buffer, 2) == 0x1234u &&
+              mmio.read(si_buffer + 2, 2) == 0x9ABCu, "SI buffer shares big-endian word and halfword accesses");
+    check(mmio.write(si_buffer + 126, 2, 0x4321u) && mmio.read(si_buffer + 124, 4) == 0x4321u &&
+              !mmio.read(si_buffer + 128, 2) && !mmio.write(si_buffer + 126, 4, 0u) &&
+              !mmio.write(si_buffer + 1, 2, 0u), "SI buffer enforces its alignment and bounds");
+    check(mmio.write(si_control, 4, 0x40010305u) && mmio.read(si_control, 4) == 0xE0010304u &&
+              mmio.read(si_status, 4) == 0x00000800u && mmio.read(pi_cause, 4) == 0x10008u &&
+              mmio.read(si_buffer, 4) == 0x12349ABCu,
+          "SI port 2 completes with no response, leaves the buffer intact, and asserts PI");
+    check(mmio.write(si_control, 4, 0xC0000000u) && mmio.read(si_control, 4) == 0x60000000u &&
+              mmio.read(pi_cause, 4) == 0x10000u && mmio.read(si_status, 4) == 0x800u,
+          "acknowledging SI completion leaves the no-response status latched");
+    check(mmio.write(si_control, 4, 0x00010301u) && mmio.read(si_control, 4) == 0xA0010300u &&
+              mmio.read(si_status, 4) == 0x08000800u && mmio.read(pi_cause, 4) == 0x10000u,
+          "SI completion stays pending while masked and tracks the two ports separately");
+    check(mmio.write(si_status, 4, 0x800u) && mmio.read(si_status, 4) == 0x08000000u &&
+              !mmio.write(si_control, 2, 0u), "SI status acknowledges only the requested errors");
     return failures != 0;
 }

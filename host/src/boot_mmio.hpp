@@ -10,12 +10,28 @@ namespace qilin {
 // Register state for interrupt setup in the boot probe. The probe does not
 // schedule device interrupts or start the DSP or audio stream.
 class BootMmio {
+    static constexpr uint32_t kViClock = 0xCC00206Cu;
+    static constexpr uint16_t kViClock54MHz = 1u;
     static constexpr uint32_t kPiCause = 0xCC003000u;
     static constexpr uint32_t kPiMask = 0xCC003004u;
     static constexpr uint32_t kMiMask = 0xCC00401Cu;
     static constexpr uint32_t kDspControl = 0xCC00500Au;
     static constexpr uint32_t kDiConfig = 0xCC006024u;
     static constexpr uint32_t kDiBootRomDescramblerDisabled = 1u;
+    static constexpr uint32_t kSiPoll = 0xCC006430u;
+    static constexpr uint32_t kSiControl = 0xCC006434u;
+    static constexpr uint32_t kSiStatus = 0xCC006438u;
+    static constexpr uint32_t kSiBuffer = 0xCC006480u;
+    static constexpr uint32_t kSiPollFields = 0x03FFFFFFu;
+    static constexpr uint32_t kSiInterrupt = 1u << 3;
+    static constexpr uint32_t kSiTransferStart = 1u;
+    static constexpr uint32_t kSiChannel = 3u << 1;
+    static constexpr uint32_t kSiTransferLengths = (0x7Fu << 8) | (0x7Fu << 16);
+    static constexpr uint32_t kSiReadInterruptEnable = 1u << 27;
+    static constexpr uint32_t kSiCommunicationError = 1u << 29;
+    static constexpr uint32_t kSiTransferInterruptEnable = 1u << 30;
+    static constexpr uint32_t kSiTransferComplete = 1u << 31;
+    static constexpr uint32_t kSiNoResponsePort0 = 1u << 27;
     static constexpr uint32_t kExiBase = 0xCC006800u;
     static constexpr uint32_t kExiChannelStride = 0x14u;
     static constexpr uint32_t kExiControlOffset = 0x0Cu;
@@ -50,6 +66,7 @@ class BootMmio {
     static constexpr uint32_t kAiDmaRate = 1u << 6;
     static constexpr uint32_t kAiSettings = kAiStreamRate | kAiInterruptEnable | kAiInterruptTimingValid | kAiDmaRate;
 
+    uint16_t vi_clock_ = kViClock54MHz;
     uint32_t pi_cause_ = kResetButtonReleased | kVideoInterrupt;
     uint32_t pi_mask_ = 0;
     uint16_t mi_mask_ = 0;
@@ -62,7 +79,30 @@ class BootMmio {
         uint32_t data = 0;
     };
     std::array<ExiChannel, 3> exi_{{{kExiExternalFlag}, {kExiExternalFlag | (1u << 7)}, {0}}};
+    uint32_t si_poll_ = 492u << 16;
+    uint32_t si_control_ = 0;
+    uint32_t si_status_ = 0;
+    std::array<uint32_t, 32> si_buffer_{};
     uint32_t ai_control_ = kAiStreamRate | kAiDmaRate;
+
+    bool is_si_buffer(uint32_t offset, unsigned size) const {
+        return offset < si_buffer_.size() * sizeof(uint32_t) &&
+               ((size == 4 && (offset & 3u) == 0) || (size == 2 && (offset & 1u) == 0));
+    }
+
+    void write_si_control(uint32_t value) {
+        constexpr auto settings = kSiChannel | kSiTransferLengths | kSiReadInterruptEnable | kSiTransferInterruptEnable;
+        si_control_ = (si_control_ & (kSiCommunicationError | (kSiTransferComplete & ~value))) | (value & settings);
+        if (value & kSiTransferStart) {
+            const auto port = (value & kSiChannel) >> 1;
+            // The probe has no controllers. Complete immediately with no response.
+            si_status_ |= kSiNoResponsePort0 >> (port * 8u);
+            si_control_ |= kSiTransferComplete | kSiCommunicationError;
+        }
+        pi_cause_ &= ~kSiInterrupt;
+        if ((si_control_ & (kSiTransferComplete | kSiTransferInterruptEnable)) ==
+            (kSiTransferComplete | kSiTransferInterruptEnable)) pi_cause_ |= kSiInterrupt;
+    }
 
     bool is_exi_register(uint32_t address, unsigned size) const {
         return size == 4 && address - kExiBase < exi_.size() * kExiChannelStride;
@@ -103,10 +143,19 @@ class BootMmio {
 
 public:
     std::optional<uint32_t> read(uint32_t address, unsigned size) const {
+        if (size == 2 && address == kViClock) return vi_clock_;
         if (size == 2 && address == kMiMask) return mi_mask_;
         if (size == 2 && address == kDspControl) return kDspBootControl | dsp_interrupt_enables_;
         if (size == 4 && address == kAiControl) return ai_control_;
         if (size == 4 && address == kDiConfig) return kDiBootRomDescramblerDisabled;
+        if (size == 4 && address == kSiPoll) return si_poll_;
+        if (size == 4 && address == kSiControl) return si_control_;
+        if (size == 4 && address == kSiStatus) return si_status_;
+        const auto si_offset = address - kSiBuffer;
+        if (is_si_buffer(si_offset, size)) {
+            const auto value = si_buffer_[si_offset / 4];
+            return size == 4 ? value : (value >> ((si_offset & 2u) ? 0 : 16)) & 0xFFFFu;
+        }
         if (is_exi_register(address, size)) {
             const auto offset = address - kExiBase;
             const auto& exi = exi_[offset / kExiChannelStride];
@@ -127,6 +176,10 @@ public:
     }
 
     bool write(uint32_t address, unsigned size, uint32_t value) {
+        if (size == 2 && address == kViClock) {
+            vi_clock_ = static_cast<uint16_t>(value & kViClock54MHz);
+            return true;
+        }
         if (size == 2 && address == kMiMask) {
             mi_mask_ = static_cast<uint16_t>(value);
             return true;
@@ -135,6 +188,29 @@ public:
             (value & ~(kDspInterruptEnables | kDspInterruptFlags)) == kDspBootControl) {
             // Interrupt flags acknowledge events. No DSP events are raised during the probe.
             dsp_interrupt_enables_ = static_cast<uint16_t>(value & kDspInterruptEnables);
+            return true;
+        }
+        if (size == 4 && address == kSiPoll) {
+            si_poll_ = value & kSiPollFields;
+            return true;
+        }
+        if (size == 4 && address == kSiControl) {
+            write_si_control(value);
+            return true;
+        }
+        if (size == 4 && address == kSiStatus) {
+            // The four low bits of each status byte are write-one-to-clear errors.
+            si_status_ &= ~(value & 0x0F0F0F0Fu);
+            return true;
+        }
+        const auto si_offset = address - kSiBuffer;
+        if (is_si_buffer(si_offset, size)) {
+            auto& word = si_buffer_[si_offset / 4];
+            if (size == 4) word = value;
+            else {
+                const auto shift = (si_offset & 2u) ? 0 : 16;
+                word = (word & ~(0xFFFFu << shift)) | ((value & 0xFFFFu) << shift);
+            }
             return true;
         }
         if (size == 4 && address == kAiControl && !(value & kAiStreaming)) {
