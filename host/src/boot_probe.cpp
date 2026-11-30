@@ -14,6 +14,7 @@
 #include <mutex>
 #include <optional>
 #include <print>
+#include <span>
 #include <thread>
 #include <utility>
 
@@ -26,7 +27,8 @@ uint32_t read_boot_mmio(qilin::rt::Cpu& cpu, uint32_t address, unsigned size) {
 }
 
 void write_boot_mmio(qilin::rt::Cpu& cpu, uint32_t address, uint32_t value, unsigned size) {
-    if (boot_mmio.write(address, size, value)) return;
+    const std::span mem1{qilin::rt::guest_ptr(qilin::kMem1Base), qilin::kMem1Size};
+    if (boot_mmio.write(address, size, value, mem1)) return;
     qilin::rt::fatal(&cpu, "store of %u bytes (%08X) to hardware register %08X: not handled", size, value, address);
 }
 

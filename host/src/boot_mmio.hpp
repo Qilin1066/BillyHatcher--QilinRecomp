@@ -1,9 +1,11 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cstdint>
 #include <optional>
+#include <span>
 
 namespace qilin {
 
@@ -34,6 +36,11 @@ class BootMmio {
     static constexpr uint32_t kSiNoResponsePort0 = 1u << 27;
     static constexpr uint32_t kExiBase = 0xCC006800u;
     static constexpr uint32_t kExiChannelStride = 0x14u;
+    static constexpr uint32_t kExiDmaAddressOffset = 0x04u;
+    static constexpr uint32_t kExiDmaLengthOffset = 0x08u;
+    static constexpr uint32_t kExiDmaAlignment = 32u;
+    static constexpr uint32_t kExiIplWriteFlag = 1u << 31;
+    static constexpr uint32_t kExiIplSettingsBase = 0x800004u; // Follows the four-byte RTC.
     static constexpr uint32_t kExiControlOffset = 0x0Cu;
     static constexpr uint32_t kExiDataOffset = 0x10u;
     static constexpr uint32_t kExiTransferStart = 1u;
@@ -77,8 +84,29 @@ class BootMmio {
         uint32_t status;
         uint32_t control = 0;
         uint32_t data = 0;
+        uint32_t dma_address = 0;
+        uint32_t dma_length = 0;
     };
     std::array<ExiChannel, 3> exi_{{{kExiExternalFlag}, {kExiExternalFlag | (1u << 7)}, {0}}};
+    static constexpr auto kSram = [] {
+        // Same settings as Mario Kart's NTSC default: English, stereo, interlaced.
+        std::array<uint8_t, 64> data{};
+        data[0x13] = 4;
+        // Checksum and complemented checksum cover the four big-endian words at 0x0C.
+        uint16_t sum = 0;
+        uint16_t inverse = 0;
+        for (std::size_t i = 0x0C; i < 0x14; i += 2) {
+            const auto word = static_cast<uint16_t>((data[i] << 8) | data[i + 1]);
+            sum = static_cast<uint16_t>(sum + word);
+            inverse = static_cast<uint16_t>(inverse + static_cast<uint16_t>(~word));
+        }
+        data[0] = static_cast<uint8_t>(sum >> 8);
+        data[1] = static_cast<uint8_t>(sum);
+        data[2] = static_cast<uint8_t>(inverse >> 8);
+        data[3] = static_cast<uint8_t>(inverse);
+        return data;
+    }();
+    std::optional<uint32_t> sram_cursor_;
     uint32_t si_poll_ = 492u << 16;
     uint32_t si_control_ = 0;
     uint32_t si_status_ = 0;
@@ -120,20 +148,43 @@ class BootMmio {
                               (channel < 2 ? kExiExternalEnable : 0u) | (channel == 0 ? kExiRomDisable : 0u);
         const auto flags = kExiInterruptFlags | kExiExternalFlag;
         auto& status = exi_[channel].status;
+        if (channel == 0 && ((status ^ value) & kExiChipSelect)) sram_cursor_.reset();
         status = (value & writable) | (status & flags & ~value);
         update_exi_interrupt();
     }
 
-    bool write_exi_control(unsigned channel, uint32_t value) {
+    bool transfer_ipl_sram(ExiChannel& exi, uint32_t value, std::span<uint8_t> mem1) {
+        const auto direction = value & kExiDirection;
+        if (!(value & kExiDma)) {
+            const auto address = (exi.data & ~kExiIplWriteFlag) >> 6;
+            if (sram_cursor_ || direction != kExiWrite || ((value & 0x30u) != 0x30u) ||
+                (exi.data & kExiIplWriteFlag) || address - kExiIplSettingsBase >= kSram.size()) return false;
+            sram_cursor_ = address - kExiIplSettingsBase;
+            return true;
+        }
+
+        if (!sram_cursor_ || direction != 0) return false;
+        const auto length = exi.dma_length;
+        if (length == 0 || (length % kExiDmaAlignment) || (exi.dma_address % kExiDmaAlignment) ||
+            length > kSram.size() - *sram_cursor_ || exi.dma_address > mem1.size() ||
+            length > mem1.size() - exi.dma_address) return false;
+        std::copy_n(kSram.begin() + *sram_cursor_, length, mem1.data() + exi.dma_address);
+        *sram_cursor_ += length;
+        return true;
+    }
+
+    bool write_exi_control(unsigned channel, uint32_t value, std::span<uint8_t> mem1) {
         auto& exi = exi_[channel];
         if (value & kExiTransferStart) {
             const auto selected = exi.status & kExiChipSelect;
             const auto direction = value & kExiDirection;
-            if ((value & kExiDma) || !std::has_single_bit(selected) ||
-                (channel == 0 && selected == kExiIplSelect) || direction > kExiWrite) return false;
-
-            // Unpopulated slots return zero on an immediate read and discard writes.
-            if (direction == 0) exi.data = 0;
+            if (channel == 0 && selected == kExiIplSelect) {
+                if (!transfer_ipl_sram(exi, value, mem1)) return false;
+            } else {
+                if ((value & kExiDma) || !std::has_single_bit(selected) || direction > kExiWrite) return false;
+                // Unpopulated slots return zero on an immediate read and discard writes.
+                if (direction == 0) exi.data = 0;
+            }
             exi.status |= kExiTransferComplete;
             update_exi_interrupt();
         }
@@ -161,6 +212,8 @@ public:
             const auto& exi = exi_[offset / kExiChannelStride];
             switch (offset % kExiChannelStride) {
             case 0: return exi.status;
+            case kExiDmaAddressOffset: return exi.dma_address;
+            case kExiDmaLengthOffset: return exi.dma_length;
             case kExiControlOffset: return exi.control;
             case kExiDataOffset: return exi.data;
             default: return std::nullopt;
@@ -175,7 +228,7 @@ public:
         return std::nullopt;
     }
 
-    bool write(uint32_t address, unsigned size, uint32_t value) {
+    bool write(uint32_t address, unsigned size, uint32_t value, std::span<uint8_t> mem1 = {}) {
         if (size == 2 && address == kViClock) {
             vi_clock_ = static_cast<uint16_t>(value & kViClock54MHz);
             return true;
@@ -222,7 +275,9 @@ public:
             const auto channel = offset / kExiChannelStride;
             switch (offset % kExiChannelStride) {
             case 0: write_exi_status(channel, value); return true;
-            case kExiControlOffset: return write_exi_control(channel, value);
+            case kExiDmaAddressOffset: exi_[channel].dma_address = value; return true;
+            case kExiDmaLengthOffset: exi_[channel].dma_length = value; return true;
+            case kExiControlOffset: return write_exi_control(channel, value, mem1);
             case kExiDataOffset: exi_[channel].data = value; return true;
             default: return false;
             }

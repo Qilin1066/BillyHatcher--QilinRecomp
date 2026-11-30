@@ -80,7 +80,7 @@ bool in_slice(const Insn& in, std::string* why) {
             break;
         }
     }
-    if ((s.flags & ppc::kPrivileged) && in.op != Op::mfmsr && in.op != Op::mtmsr)
+    if ((s.flags & ppc::kPrivileged) && in.op != Op::mfmsr && in.op != Op::mtmsr && in.op != Op::dcbi)
         return no(std::format("privileged ({})", s.name));
     if ((s.flags & ppc::kOe) && in.oe()) return no(std::format("overflow-enable form ({}o)", s.name));
     if (ppc::lmw_loads_base(in)) return no("lmw with its base among the registers loaded");
@@ -1217,6 +1217,10 @@ private:
                              ea_x(), R(d), CR(0), SO()));
             return true;
         case Op::dcbz: line(std::format("zero_block(m, {});", ea_x())); return true;
+        case Op::dcbi:
+            // Guest RAM has no separate dirty cache lines to discard.
+            line(std::format("if (c.msr & Cpu::kProblemState) {{ {} }}", trap(pc, "privileged data-cache invalidate")));
+            return true;
         case Op::dcbf: case Op::dcbst: case Op::dcbt: case Op::dcbtst: case Op::icbi:
         case Op::sync: case Op::isync: case Op::eieio:
             line("/* cache or ordering hint: nothing to do on a coherent host */");
