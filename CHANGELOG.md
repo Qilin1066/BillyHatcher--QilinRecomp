@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- Model EXI channel status, empty-slot immediate transfers, and the retail Disc Interface configuration word. Booting from the USA disc image now reaches Video Interface setup.
 - Handle boot-time interrupt controls for the Processor Interface, Memory Interface, DSP, and Audio Interface. Both boot paths now reach the Expansion Interface.
 - Lift the performance-monitor register accesses used by startup and cover control writes, privilege checks, and counter values in the differential tests.
 - Reuse Mario Kart’s GameCube boot-memory layout and guest clock. Lift L2CR accesses and time-base reads so both native boot paths reach performance-monitor setup.
