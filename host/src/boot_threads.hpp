@@ -11,6 +11,8 @@ class BootThreads {
     static constexpr uint32_t kSelectSaveReturn = 0x801D8B80u;
     static constexpr uint32_t kSelectLoadReturn = 0x801D8C88u;
     static constexpr uint32_t kCurrentThread = 0x800000E4u;
+    static constexpr uint32_t kReschedule = 0x801D8CA4u;
+    static constexpr uint32_t kInterruptEnable = 1u << 15;
     static constexpr uint32_t kSavedPc = 0x198;
     static constexpr uint32_t kSavedMsr = 0x19C;
     static constexpr uint32_t kContextState = 0x1A2;
@@ -32,16 +34,16 @@ class BootThreads {
     BootHandoff handoff_;
     static inline thread_local const Selection* selection_ = nullptr;
 
-    void restore_hardware(rt::Cpu& cpu) const {
-        cpu.dec_value = hardware_.dec_value;
-        cpu.dec_written_at = hardware_.dec_written_at;
-        cpu.hid0 = hardware_.hid0;
-        cpu.hid2 = hardware_.hid2;
-        cpu.l2cr = hardware_.l2cr;
-        cpu.mmcr0 = hardware_.mmcr0;
-        cpu.gqr[0] = hardware_.gqr[0];
-        cpu.reserved = 0;
-        for (unsigned i = 0; i < 4; ++i) cpu.pmc[i] = hardware_.pmc[i];
+    static void copy_hardware(rt::Cpu& target, const rt::Cpu& source) {
+        target.dec_value = source.dec_value;
+        target.dec_written_at = source.dec_written_at;
+        target.hid0 = source.hid0;
+        target.hid2 = source.hid2;
+        target.l2cr = source.l2cr;
+        target.mmcr0 = source.mmcr0;
+        target.gqr[0] = source.gqr[0];
+        target.reserved = 0;
+        for (unsigned i = 0; i < 4; ++i) target.pmc[i] = source.pmc[i];
     }
 
     static bool in_mem1(uint32_t address, uint32_t size) {
@@ -57,7 +59,7 @@ class BootThreads {
         struct ClearReportCpu {
             ~ClearReportCpu() { rt::set_thread_cpu(nullptr); }
         } clear_report_cpu;
-        restore_hardware(cpu);
+        copy_hardware(cpu, hardware_);
         for (unsigned i = 0; i < 32; ++i) cpu.r[i] = rt::peek32(context + i * 4);
         for (unsigned i = 1; i < 8; ++i) cpu.gqr[i] = rt::peek32(context + kSavedGqr1 + (i - 1) * 4);
         cpu.cr = rt::peek32(context + 0x80);
@@ -77,6 +79,22 @@ class BootThreads {
 public:
     explicit BootThreads(rt::Cpu& main_cpu) : active_cpu_(&main_cpu) {}
 
+    void reschedule_after_interrupt(rt::Cpu& cpu, uint32_t interrupt_stack) {
+        // If SelectThread is already idle, it will see the runnable queue
+        // when the handler returns. No nested scheduler call is needed.
+        if (!rt::peek32(kCurrentThread)) return;
+        auto interrupted = cpu;
+        cpu.msr &= ~kInterruptEnable;
+        cpu.r[1] = interrupt_stack;
+        rt::poke32(cpu.r[1], interrupted.r[1]);
+        cpu.lr = 0;
+        // Use the active CPU and host stack so SelectThread can park it and
+        // the interrupted lifted function can resume with its locals intact.
+        rt::call(cpu, kReschedule);
+        copy_hardware(interrupted, cpu);
+        cpu = interrupted;
+    }
+
     void select(rt::Cpu& cpu) {
         const Selection local{&cpu, rt::peek32(kCurrentThread)};
         const auto* previous = selection_;
@@ -94,7 +112,7 @@ public:
             // This is the SDK's nonzero return from OSSaveContext inside SelectThread.
             // The SDK then returns zero from SelectThread to its caller.
             cpu = saved;
-            restore_hardware(cpu);
+            copy_hardware(cpu, hardware_);
             cpu.r[3] = 0;
             cpu.cr = (cpu.cr & 0x0FFFFFFFu) | ((4u | cpu.xer_so) << 28);
         }

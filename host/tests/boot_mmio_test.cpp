@@ -201,13 +201,15 @@ int main() {
     check(mmio.write(si_buffer + 126, 2, 0x4321u) && mmio.read(si_buffer + 124, 4) == 0x4321u &&
               !mmio.read(si_buffer + 128, 2) && !mmio.write(si_buffer + 126, 4, 0u) &&
               !mmio.write(si_buffer + 1, 2, 0u), "SI buffer enforces its alignment and bounds");
+    check(mmio.write(pi_mask, 4, 0x8u), "enable the SI interrupt in PI");
     check(mmio.write(si_control, 4, 0x40010305u) && mmio.read(si_control, 4) == 0xE0010304u &&
               mmio.read(si_status, 4) == 0x00000800u && mmio.read(pi_cause, 4) == 0x10008u &&
-              mmio.read(si_buffer, 4) == 0x12349ABCu,
-          "SI port 2 completes with no response, leaves the buffer intact, and asserts PI");
+              mmio.read(si_buffer, 4) == 0x12349ABCu && mmio.pending_os_interrupts() == 0x800u,
+          "SI port 2 completes with no response, leaves the buffer intact, and asserts SDK IRQ 20");
     check(mmio.write(si_control, 4, 0xC0000000u) && mmio.read(si_control, 4) == 0x60000000u &&
               mmio.read(pi_cause, 4) == 0x10000u && mmio.read(si_status, 4) == 0x800u,
           "acknowledging SI completion leaves the no-response status latched");
+    check(mmio.pending_os_interrupts() == 0, "acknowledging SI completion withdraws SDK IRQ 20");
     check(mmio.write(si_control, 4, 0x00010301u) && mmio.read(si_control, 4) == 0xA0010300u &&
               mmio.read(si_status, 4) == 0x08000800u && mmio.read(pi_cause, 4) == 0x10000u,
           "SI completion stays pending while masked and tracks the two ports separately");

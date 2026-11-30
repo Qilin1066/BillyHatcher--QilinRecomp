@@ -6,7 +6,7 @@ The supported input for development is the USA disc, `GEZE8P`, revision 0. Use a
 
 ## Current status
 
-The USA executable has 15,605 discovered PowerPC functions. The boot build lifts 15,557 functions directly, wraps one lifted function, replaces seven with native functions, and reports 40 stubs. Booted from the USA disc image, the Windows native probe starts the game’s worker threads, decodes GX setup, and completes its first 640 × 480 framebuffer copy through Vulkan. Video interrupts wake the guest from its initial thread wait. With a local Western font, the probe also passes the IPL font read and reaches its five-second limit in a later game loop. The extracted DOL reaches an unsupported Expansion Interface (EXI) transfer. The framebuffer is offscreen and the game is not yet playable.
+The USA executable has 15,605 discovered PowerPC functions. The boot build lifts 15,557 functions directly, wraps one lifted function, replaces seven with native functions, and reports 40 stubs. Booted from the USA disc image, the Windows native probe starts the game’s worker threads, decodes GX setup, and completes its first 640 × 480 framebuffer copy through Vulkan. Video interrupts wake the guest from its initial thread wait. With a local Western font, the probe passes the IPL font read, completes the startup disc requests, and reaches the game's first GX quad draw. The boot decoder stops at that command. The extracted DOL reaches an unsupported Expansion Interface (EXI) transfer. The framebuffer is offscreen and the game is not yet playable.
 
 ## Build and test
 
