@@ -1,12 +1,16 @@
 #include "boot_vulkan.hpp"
 
 #include <algorithm>
+#include <cstddef>
+#include <cstring>
 #include <format>
 #include <stdexcept>
 #include <vector>
 
 namespace qilin {
 namespace {
+#include "../shaders/boot_quad_vert.inc"
+#include "../shaders/boot_quad_frag.inc"
 constexpr VkExtent3D efb_size{640, 528, 1};
 constexpr VkFormat color_format = VK_FORMAT_R8G8B8A8_UNORM;
 
@@ -23,12 +27,15 @@ struct ImageAccess {
 ImageAccess access_for(VkImageLayout layout) {
     switch (layout) {
     case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:
-        return {VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT};
+        return {VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT};
     case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL:
         return {VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
                 VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT};
     case VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL:
         return {VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT};
+    case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:
+        return {VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT};
     case VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL:
         return {VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT};
     default: return {};
@@ -39,6 +46,13 @@ ImageAccess access_for(VkImageLayout layout) {
 BootVulkan::~BootVulkan() {
     if (device_) {
         if (pool_) vkDestroyCommandPool(device_, pool_, nullptr);
+        for (auto pipeline : quad_pipelines_) vkDestroyPipeline(device_, pipeline, nullptr);
+        vkDestroyPipelineLayout(device_, quad_layout_, nullptr);
+        vkDestroyDescriptorPool(device_, descriptors_, nullptr);
+        vkDestroyDescriptorSetLayout(device_, texture_layout_, nullptr);
+        vkDestroySampler(device_, sampler_, nullptr);
+        destroy_upload();
+        for (const auto& texture : textures_) destroy_image(texture.image);
         destroy_image(xfb_);
         destroy_image(depth_);
         destroy_image(color_);
@@ -117,10 +131,10 @@ void BootVulkan::init() {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool_,
         .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
     require(vkAllocateCommandBuffers(device_, &allocation, &command_), "vkAllocateCommandBuffers");
-    create_image(color_, color_format, VK_IMAGE_ASPECT_COLOR_BIT,
+    create_image(color_, efb_size, color_format, VK_IMAGE_ASPECT_COLOR_BIT,
                  VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
-    create_image(depth_, VK_FORMAT_D32_SFLOAT, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
-    create_image(xfb_, color_format, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+    create_image(depth_, efb_size, VK_FORMAT_D32_SFLOAT, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
+    create_image(xfb_, efb_size, color_format, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
 }
 
 uint32_t BootVulkan::memory_type(uint32_t bits, VkMemoryPropertyFlags required) const {
@@ -129,9 +143,9 @@ uint32_t BootVulkan::memory_type(uint32_t bits, VkMemoryPropertyFlags required) 
     throw std::runtime_error("No suitable Vulkan memory type");
 }
 
-void BootVulkan::create_image(Image& target, VkFormat format, VkImageAspectFlags aspect, VkImageUsageFlags usage) {
+void BootVulkan::create_image(Image& target, VkExtent3D extent, VkFormat format, VkImageAspectFlags aspect, VkImageUsageFlags usage) {
     const VkImageCreateInfo info{.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-        .imageType = VK_IMAGE_TYPE_2D, .format = format, .extent = efb_size, .mipLevels = 1, .arrayLayers = 1,
+        .imageType = VK_IMAGE_TYPE_2D, .format = format, .extent = extent, .mipLevels = 1, .arrayLayers = 1,
         .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = usage};
     require(vkCreateImage(device_, &info, nullptr, &target.image), "vkCreateImage");
     VkMemoryRequirements requirements{};
@@ -141,7 +155,7 @@ void BootVulkan::create_image(Image& target, VkFormat format, VkImageAspectFlags
     require(vkAllocateMemory(device_, &alloc, nullptr, &target.memory), "vkAllocateMemory (image)");
     require(vkBindImageMemory(device_, target.image, target.memory, 0), "vkBindImageMemory");
     target.aspect = aspect;
-    if (usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) {
+    if (usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT)) {
         const VkImageViewCreateInfo view{.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
             .image = target.image, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = format,
             .subresourceRange = {aspect, 0, 1, 0, 1}};
@@ -228,11 +242,7 @@ const char* BootVulkan::copy(const BootGx::EfbCopy& copy, size_t mem1_size) {
     const VkClearValue depth{.depthStencil = {float(copy.clear_z & 0xFFFFFFu) / 16777216.f, 0}};
     if (!device_) init();
     begin();
-    if (color_.layout == VK_IMAGE_LAYOUT_UNDEFINED) {
-        const VkClearValue black{.color = {{0.f, 0.f, 0.f, 1.f}}};
-        const VkClearValue far_depth{.depthStencil = {1.f, 0}};
-        render_clear({{0, 0}, {efb_size.width, efb_size.height}}, &black, &far_depth);
-    }
+    initialize_efb();
 
     transition(color_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     transition(xfb_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -248,6 +258,222 @@ const char* BootVulkan::copy(const BootGx::EfbCopy& copy, size_t mem1_size) {
     xfb_width_ = copy.width;
     xfb_height_ = copy.height;
     return nullptr;
+}
+
+
+void BootVulkan::initialize_efb() {
+    if (color_.layout != VK_IMAGE_LAYOUT_UNDEFINED) return;
+    const VkClearValue black{.color = {{0.f, 0.f, 0.f, 1.f}}};
+    const VkClearValue far_depth{.depthStencil = {1.f, 0}};
+    render_clear({{0, 0}, {efb_size.width, efb_size.height}}, &black, &far_depth);
+}
+
+void BootVulkan::create_quad_pipeline() {
+    const VkDescriptorSetLayoutBinding binding{.binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                               .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT};
+    const VkDescriptorSetLayoutCreateInfo layout{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+        .bindingCount = 1, .pBindings = &binding};
+    require(vkCreateDescriptorSetLayout(device_, &layout, nullptr, &texture_layout_), "vkCreateDescriptorSetLayout");
+    const VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1};
+    const VkDescriptorPoolCreateInfo pool{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+        .maxSets = 1, .poolSizeCount = 1, .pPoolSizes = &size};
+    require(vkCreateDescriptorPool(device_, &pool, nullptr, &descriptors_), "vkCreateDescriptorPool");
+    const VkDescriptorSetAllocateInfo set{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+        .descriptorPool = descriptors_, .descriptorSetCount = 1, .pSetLayouts = &texture_layout_};
+    require(vkAllocateDescriptorSets(device_, &set, &texture_set_), "vkAllocateDescriptorSets");
+    const VkSamplerCreateInfo sampler{.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+        .magFilter = VK_FILTER_LINEAR, .minFilter = VK_FILTER_LINEAR,
+        .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+        .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE};
+    require(vkCreateSampler(device_, &sampler, nullptr, &sampler_), "vkCreateSampler");
+    const VkPushConstantRange alpha_test{VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(uint32_t)};
+    const VkPipelineLayoutCreateInfo pipeline_layout{.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+        .setLayoutCount = 1, .pSetLayouts = &texture_layout_, .pushConstantRangeCount = 1, .pPushConstantRanges = &alpha_test};
+    require(vkCreatePipelineLayout(device_, &pipeline_layout, nullptr, &quad_layout_), "vkCreatePipelineLayout");
+
+    struct Modules {
+        VkDevice device;
+        VkShaderModule vertex = VK_NULL_HANDLE, fragment = VK_NULL_HANDLE;
+        ~Modules() {
+            vkDestroyShaderModule(device, vertex, nullptr);
+            vkDestroyShaderModule(device, fragment, nullptr);
+        }
+    } modules{device_};
+    const VkShaderModuleCreateInfo vs{.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+        .codeSize = sizeof kBootQuadVertex, .pCode = kBootQuadVertex};
+    const VkShaderModuleCreateInfo fs{.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+        .codeSize = sizeof kBootQuadFragment, .pCode = kBootQuadFragment};
+    require(vkCreateShaderModule(device_, &vs, nullptr, &modules.vertex), "vkCreateShaderModule (vertex)");
+    require(vkCreateShaderModule(device_, &fs, nullptr, &modules.fragment), "vkCreateShaderModule (fragment)");
+    const VkPipelineShaderStageCreateInfo stages[]{
+        {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT,
+         .module = modules.vertex, .pName = "main"},
+        {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
+         .module = modules.fragment, .pName = "main"},
+    };
+    const VkVertexInputBindingDescription vertex_binding{0, sizeof(BootQuad::Vertex), VK_VERTEX_INPUT_RATE_VERTEX};
+    const VkVertexInputAttributeDescription attributes[]{
+        {0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(BootQuad::Vertex, position)},
+        {1, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(BootQuad::Vertex, texture)},
+        {2, 0, VK_FORMAT_R8G8B8A8_UNORM, offsetof(BootQuad::Vertex, color)},
+        {3, 0, VK_FORMAT_R8G8B8A8_UNORM, offsetof(BootQuad::Vertex, secondary)},
+    };
+    const VkPipelineVertexInputStateCreateInfo vertices{.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+        .vertexBindingDescriptionCount = 1, .pVertexBindingDescriptions = &vertex_binding,
+        .vertexAttributeDescriptionCount = 4, .pVertexAttributeDescriptions = attributes};
+    const VkPipelineInputAssemblyStateCreateInfo topology{.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+        .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
+    const VkPipelineViewportStateCreateInfo viewport{.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+        .viewportCount = 1, .scissorCount = 1};
+    VkPipelineRasterizationStateCreateInfo raster{.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+        .polygonMode = VK_POLYGON_MODE_FILL, .cullMode = VK_CULL_MODE_NONE,
+        .frontFace = VK_FRONT_FACE_CLOCKWISE, .lineWidth = 1.f};
+    const VkPipelineMultisampleStateCreateInfo multisample{.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+        .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT};
+    const VkPipelineColorBlendAttachmentState blend{.blendEnable = VK_TRUE,
+        .srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA, .dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+        .colorBlendOp = VK_BLEND_OP_ADD, .srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE, .dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO,
+        .alphaBlendOp = VK_BLEND_OP_ADD, .colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT};
+    const VkPipelineColorBlendStateCreateInfo color_blend{.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+        .attachmentCount = 1, .pAttachments = &blend};
+    const VkDynamicState states[]{VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    const VkPipelineDynamicStateCreateInfo dynamic{.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+        .dynamicStateCount = 2, .pDynamicStates = states};
+    const VkPipelineRenderingCreateInfo rendering{.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+        .colorAttachmentCount = 1, .pColorAttachmentFormats = &color_format};
+    const VkGraphicsPipelineCreateInfo pipeline{.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+        .pNext = &rendering, .stageCount = 2, .pStages = stages, .pVertexInputState = &vertices, .pInputAssemblyState = &topology,
+        .pViewportState = &viewport, .pRasterizationState = &raster, .pMultisampleState = &multisample,
+        .pColorBlendState = &color_blend, .pDynamicState = &dynamic, .layout = quad_layout_};
+    require(vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &pipeline, nullptr, &quad_pipelines_[0]), "vkCreateGraphicsPipelines");
+    raster.cullMode = VK_CULL_MODE_FRONT_BIT;
+    require(vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &pipeline, nullptr, &quad_pipelines_[1]), "vkCreateGraphicsPipelines (front cull)");
+}
+
+void BootVulkan::destroy_upload() {
+    if (upload_data_) vkUnmapMemory(device_, upload_memory_);
+    vkDestroyBuffer(device_, upload_, nullptr);
+    vkFreeMemory(device_, upload_memory_, nullptr);
+    upload_ = VK_NULL_HANDLE;
+    upload_memory_ = VK_NULL_HANDLE;
+    upload_data_ = nullptr;
+    upload_capacity_ = 0;
+}
+
+BootVulkan::Texture& BootVulkan::choose_texture(const BootQuad& quad) {
+    for (auto& entry : textures_) {
+        if (entry.extent.width == quad.width && entry.extent.height == quad.height &&
+            entry.cmpr == quad.cmpr && std::ranges::equal(entry.source, quad.texture)) {
+            entry.last_used = ++draw_serial_;
+            return entry;
+        }
+    }
+    auto& entry = *std::ranges::min_element(textures_, {}, &Texture::last_used);
+    if (entry.extent.width != quad.width || entry.extent.height != quad.height) {
+        destroy_image(entry.image);
+        entry.image = {};
+        create_image(entry.image, {quad.width, quad.height, 1}, color_format, VK_IMAGE_ASPECT_COLOR_BIT,
+                     VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+        entry.extent = {quad.width, quad.height};
+    }
+    entry.cmpr = quad.cmpr;
+    // Leave a miss distinguishable until the GPU upload has completed.
+    entry.source.clear();
+    entry.last_used = ++draw_serial_;
+    return entry;
+}
+
+void BootVulkan::ensure_upload(VkDeviceSize bytes) {
+    if (bytes <= upload_capacity_) return;
+    destroy_upload();
+    const VkBufferCreateInfo buffer{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = bytes,
+        .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT};
+    require(vkCreateBuffer(device_, &buffer, nullptr, &upload_), "vkCreateBuffer (draw upload)");
+    VkMemoryRequirements memory{};
+    vkGetBufferMemoryRequirements(device_, upload_, &memory);
+    const VkMemoryAllocateInfo alloc{.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = memory.size,
+        .memoryTypeIndex = memory_type(memory.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)};
+    require(vkAllocateMemory(device_, &alloc, nullptr, &upload_memory_), "vkAllocateMemory (draw upload)");
+    require(vkBindBufferMemory(device_, upload_, upload_memory_, 0), "vkBindBufferMemory (draw upload)");
+    void* mapped = nullptr;
+    require(vkMapMemory(device_, upload_memory_, 0, bytes, 0, &mapped), "vkMapMemory (draw upload)");
+    upload_data_ = static_cast<uint8_t*>(mapped);
+    upload_capacity_ = bytes;
+}
+
+void BootVulkan::draw(const BootQuad& quad) {
+    const auto left = std::clamp(quad.left, 0, int32_t(efb_size.width));
+    const auto top = std::clamp(quad.top, 0, int32_t(efb_size.height));
+    const auto right = std::clamp(quad.right, 0, int32_t(efb_size.width));
+    const auto bottom = std::clamp(quad.bottom, 0, int32_t(efb_size.height));
+    if (left >= right || top >= bottom) return;
+    if (!quad.width || !quad.height || quad.width > 1024 || quad.height > 1024 ||
+        quad.vertices.empty() || quad.vertices.size() > UINT16_MAX || quad.vertices.size() % 4)
+        throw std::runtime_error("Invalid clipped quad batch");
+    const auto rgba_bytes = std::size_t{quad.width} * quad.height * 4;
+    if (quad.texture.size() != (quad.cmpr ? cmpr_size(quad.width, quad.height) : rgba_bytes))
+        throw std::runtime_error("Invalid quad texture");
+    if (!device_) init();
+    if (!quad_pipelines_[0]) create_quad_pipeline();
+    auto& texture = choose_texture(quad);
+    const bool upload_texture = texture.source.empty();
+
+    const auto count = static_cast<uint32_t>(quad.vertices.size());
+    const auto index_count = count / 4u * 6u;
+    const VkDeviceSize vertex_offset = upload_texture ? rgba_bytes : 0;
+    const VkDeviceSize index_offset = vertex_offset + count * sizeof(BootQuad::Vertex);
+    ensure_upload(index_offset + index_count * sizeof(uint16_t));
+    if (upload_texture) {
+        if (quad.cmpr) {
+            const auto rgba = decode_cmpr(quad.texture, quad.width, quad.height);
+            std::memcpy(upload_data_, rgba.data(), rgba.size());
+        } else {
+            std::memcpy(upload_data_, quad.texture.data(), quad.texture.size());
+        }
+    }
+    const VkDescriptorImageInfo image{sampler_, texture.image.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    const VkWriteDescriptorSet write{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = texture_set_,
+        .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &image};
+    vkUpdateDescriptorSets(device_, 1, &write, 0, nullptr);
+    std::memcpy(upload_data_ + vertex_offset, quad.vertices.data(), count * sizeof(BootQuad::Vertex));
+    for (uint32_t i = 0; i < count; i += 4) {
+        const auto base = static_cast<uint16_t>(i);
+        const uint16_t indices[]{base, uint16_t(base + 1), uint16_t(base + 2),
+                                 base, uint16_t(base + 2), uint16_t(base + 3)};
+        std::memcpy(upload_data_ + index_offset + i / 4 * sizeof indices, indices, sizeof indices);
+    }
+
+    begin();
+    initialize_efb();
+    if (upload_texture) {
+        transition(texture.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        const VkBufferImageCopy upload{.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                                       .imageExtent = {quad.width, quad.height, 1}};
+        vkCmdCopyBufferToImage(command_, upload_, texture.image.image, texture.image.layout, 1, &upload);
+        transition(texture.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    }
+    transition(color_, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    const VkRenderingAttachmentInfo attachment{.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+        .imageView = color_.view, .imageLayout = color_.layout,
+        .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
+    const VkRenderingInfo rendering{.sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+        .renderArea = {{0, 0}, {efb_size.width, efb_size.height}}, .layerCount = 1, .colorAttachmentCount = 1,
+        .pColorAttachments = &attachment};
+    vkCmdBeginRendering(command_, &rendering);
+    const VkViewport viewport{0.f, 0.f, float(efb_size.width), float(efb_size.height), 0.f, 1.f};
+    const VkRect2D scissor{{left, top}, {uint32_t(right - left), uint32_t(bottom - top)}};
+    vkCmdSetViewport(command_, 0, 1, &viewport);
+    vkCmdSetScissor(command_, 0, 1, &scissor);
+    vkCmdBindPipeline(command_, VK_PIPELINE_BIND_POINT_GRAPHICS, quad_pipelines_[quad.cull_front]);
+    vkCmdPushConstants(command_, quad_layout_, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(quad.alpha_reference), &quad.alpha_reference);
+    vkCmdBindDescriptorSets(command_, VK_PIPELINE_BIND_POINT_GRAPHICS, quad_layout_, 0, 1, &texture_set_, 0, nullptr);
+    vkCmdBindVertexBuffers(command_, 0, 1, &upload_, &vertex_offset);
+    vkCmdBindIndexBuffer(command_, upload_, index_offset, VK_INDEX_TYPE_UINT16);
+    vkCmdDrawIndexed(command_, index_count, 1, 0, 0, 0);
+    vkCmdEndRendering(command_);
+    submit();
+    if (upload_texture) texture.source.assign(quad.texture.begin(), quad.texture.end());
 }
 
 std::array<uint8_t, 4> BootVulkan::read_xfb_pixel(uint32_t x, uint32_t y) {

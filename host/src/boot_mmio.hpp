@@ -75,6 +75,8 @@ class BootMmio {
 
     static constexpr uint32_t kResetButtonReleased = 1u << 16;
     static constexpr uint32_t kVideoInterrupt = 1u << 8;
+    static constexpr uint32_t kPeTokenInterrupt = 1u << 9;
+    static constexpr uint32_t kPeFinishInterrupt = 1u << 10;
     static constexpr uint32_t kAiStreaming = 1u;
     static constexpr uint32_t kAiStreamRate = 1u << 1;
     static constexpr uint32_t kAiInterruptEnable = 1u << 2;
@@ -254,6 +256,8 @@ public:
             if (dsp_pending & (1u << 5)) pending |= 0x80000000u >> 6;
             if (dsp_pending & (1u << 7)) pending |= 0x80000000u >> 7;
         }
+        if (active & kPeTokenInterrupt) pending |= 0x80000000u >> 18;
+        if (active & kPeFinishInterrupt) pending |= 0x80000000u >> 19;
         if (active & kSiInterrupt) pending |= 0x80000000u >> 20;
         if (active & kDiInterrupt) pending |= 0x80000000u >> 21;
         if (active & kVideoInterrupt) pending |= 0x80000000u >> 24;
@@ -398,7 +402,9 @@ public:
             pi_cause_ &= ~(value & ~kResetButtonReleased);
             return true;
         }
-        return gx_.write(address, size, value, mem1);
+        if (!gx_.write(address, size, value, mem1)) return false;
+        pi_cause_ = (pi_cause_ & ~(kPeTokenInterrupt | kPeFinishInterrupt)) | (uint32_t{gx_.pe_interrupts()} << 9);
+        return true;
     }
 };
 

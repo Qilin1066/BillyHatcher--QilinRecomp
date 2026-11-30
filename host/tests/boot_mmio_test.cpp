@@ -145,6 +145,33 @@ int main() {
               !mmio.write(exi0 + 0xC, 4, 1u),
           "a transfer cannot cross the Western font window or advance its cursor on failure");
 
+    constexpr uint32_t pe_control = 0xCC00100Au, pe_token = 0xCC00100Eu, gx_pipe = 0xCC008000u;
+    qilin::BootMmio pe;
+    check(pe.write(0xCC003010u, 4, 32u) && pe.write(0xCC000002u, 2, 0x11u) &&
+              pe.write(pi_mask, 4, 0x600u) && pe.write(pe_control, 2, 2u),
+          "enable only draw completion at the Pixel Engine");
+    auto bp_burst = [&](uint32_t word) {
+        if (!pe.write(gx_pipe, 4, word, mem1)) return false;
+        for (unsigned i = 1; i < 8; ++i)
+            if (!pe.write(gx_pipe, 4, 0, mem1)) return false;
+        return true;
+    };
+    check(bp_burst(0x61470012u) && pe.read(pe_token, 2) == 0x1200u && !pe.pending_os_interrupts(),
+          "an ordinary GX token updates its ID without an interrupt");
+    check(bp_burst(0x61480034u) && pe.read(pe_token, 2) == 0x3400u &&
+              pe.read(pe_control, 2) == 6u && !pe.pending_os_interrupts(),
+          "a masked PE token interrupt latches pending status");
+    check(bp_burst(0x61450000u) && !pe.pending_os_interrupts(), "an invalid draw-completion value raises no interrupt");
+    // The low byte of the BP value is the fifth FIFO byte.
+    check(pe.write(gx_pipe, 4, 0x61450000u, mem1) && pe.write(gx_pipe, 4, 0x02000000u, mem1),
+          "queue GX draw completion value 2");
+    for (unsigned i = 2; i < 8; ++i) check(pe.write(gx_pipe, 4, 0, mem1), "flush draw completion");
+    check(pe.read(pe_control, 2) == 14u && pe.pending_os_interrupts() == 0x1000u,
+          "GX draw completion raises SDK IRQ 19");
+    check(pe.write(pe_control, 2, 0xBu) && pe.pending_os_interrupts() == 0x2000u &&
+              pe.write(pe_control, 2, 7u) && !pe.pending_os_interrupts(),
+          "PE acknowledges token and finish separately and maps token to SDK IRQ 18");
+
     constexpr uint32_t di_config = 0xCC006024u;
     check(mmio.read(di_config, 4) == 1u && !mmio.read(di_config, 2) && !mmio.write(di_config, 4, 0u),
           "DI configuration is a read-only retail boot word");

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "boot_gx.hpp"
+#include "boot_quad.hpp"
 
 #include <volk.h>
 
@@ -23,12 +23,37 @@ class BootVulkan {
     VkCommandBuffer command_ = VK_NULL_HANDLE;
     VkPhysicalDeviceProperties properties_{};
     VkPhysicalDeviceMemoryProperties memory_{};
+    struct Texture {
+        Image image;
+        VkExtent2D extent{};
+        std::vector<uint8_t> source;
+        uint64_t last_used = 0;
+        bool cmpr = false;
+    };
+
     Image color_, depth_, xfb_;
+    std::array<Texture, 4> textures_;
+    uint64_t draw_serial_ = 0;
+    VkSampler sampler_ = VK_NULL_HANDLE;
+    VkDescriptorSetLayout texture_layout_ = VK_NULL_HANDLE;
+    VkDescriptorPool descriptors_ = VK_NULL_HANDLE;
+    VkDescriptorSet texture_set_ = VK_NULL_HANDLE;
+    VkPipelineLayout quad_layout_ = VK_NULL_HANDLE;
+    std::array<VkPipeline, 2> quad_pipelines_{};
+    VkBuffer upload_ = VK_NULL_HANDLE;
+    VkDeviceMemory upload_memory_ = VK_NULL_HANDLE;
+    VkDeviceSize upload_capacity_ = 0;
+    uint8_t* upload_data_ = nullptr;
     uint32_t xfb_width_ = 0, xfb_height_ = 0;
 
     void init();
     uint32_t memory_type(uint32_t bits, VkMemoryPropertyFlags required) const;
-    void create_image(Image&, VkFormat, VkImageAspectFlags, VkImageUsageFlags);
+    void create_image(Image&, VkExtent3D, VkFormat, VkImageAspectFlags, VkImageUsageFlags);
+    void create_quad_pipeline();
+    Texture& choose_texture(const BootQuad&);
+    void ensure_upload(VkDeviceSize);
+    void destroy_upload();
+    void initialize_efb();
     void destroy_image(const Image&);
     void transition(Image&, VkImageLayout);
     void begin();
@@ -42,6 +67,7 @@ public:
     ~BootVulkan();
 
     const char* copy(const BootGx::EfbCopy&, size_t mem1_size);
+    void draw(const BootQuad&);
     std::array<uint8_t, 4> read_xfb_pixel(uint32_t x, uint32_t y);
     const VkPhysicalDeviceProperties& properties() const { return properties_; }
 };
