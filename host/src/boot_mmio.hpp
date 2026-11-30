@@ -84,7 +84,7 @@ class BootMmio {
 
     BootVideo video_;
     BootGx gx_;
-    uint32_t pi_cause_ = kResetButtonReleased | kVideoInterrupt;
+    uint32_t pi_cause_ = kResetButtonReleased;
     uint32_t pi_mask_ = 0;
     uint16_t mi_mask_ = 0;
     uint16_t mi_protection_ = 0;
@@ -118,7 +118,9 @@ class BootMmio {
         data[3] = static_cast<uint8_t>(inverse);
         return data;
     }();
-    std::optional<uint32_t> sram_cursor_;
+    std::optional<uint32_t> ipl_cursor_;
+    std::span<const uint8_t> western_font_;
+    static constexpr uint32_t kWesternFontBase = 0x1FCF00u;
     uint32_t si_poll_ = 492u << 16;
     uint32_t si_control_ = 0;
     uint32_t si_status_ = 0;
@@ -163,28 +165,47 @@ class BootMmio {
                               (channel < 2 ? kExiExternalEnable : 0u) | (channel == 0 ? kExiRomDisable : 0u);
         const auto flags = kExiInterruptFlags | kExiExternalFlag;
         auto& status = exi_[channel].status;
-        if (channel == 0 && ((status ^ value) & kExiChipSelect)) sram_cursor_.reset();
+        if (channel == 0 && ((status ^ value) & kExiChipSelect)) ipl_cursor_.reset();
         status = (value & writable) | (status & flags & ~value);
         update_exi_interrupt();
     }
 
-    bool transfer_ipl_sram(ExiChannel& exi, uint32_t value, std::span<uint8_t> mem1) {
+    bool transfer_ipl(ExiChannel& exi, uint32_t value, std::span<uint8_t> mem1) {
         const auto direction = value & kExiDirection;
-        if (!(value & kExiDma)) {
-            const auto address = (exi.data & ~kExiIplWriteFlag) >> 6;
-            if (sram_cursor_ || direction != kExiWrite || ((value & 0x30u) != 0x30u) ||
-                (exi.data & kExiIplWriteFlag) || address - kExiIplSettingsBase >= kSram.size()) return false;
-            sram_cursor_ = address - kExiIplSettingsBase;
+        const bool dma = value & kExiDma;
+        const auto immediate_length = ((value >> 4) & 3u) + 1u;
+        if (!ipl_cursor_) {
+            if (dma || direction != kExiWrite || immediate_length != 4u || (exi.data & kExiIplWriteFlag)) return false;
+            const auto address = exi.data >> 6;
+            const bool settings = address - kExiIplSettingsBase < kSram.size();
+            const bool font = !western_font_.empty() && address - kWesternFontBase < kWesternFontCapacity;
+            if (!settings && !font) return false;
+            ipl_cursor_ = address;
             return true;
         }
 
-        if (!sram_cursor_ || direction != 0) return false;
-        const auto length = exi.dma_length;
-        if (length == 0 || (length % kExiDmaAlignment) || (exi.dma_address % kExiDmaAlignment) ||
-            length > kSram.size() - *sram_cursor_ || exi.dma_address > mem1.size() ||
-            length > mem1.size() - exi.dma_address) return false;
-        std::copy_n(kSram.begin() + *sram_cursor_, length, mem1.data() + exi.dma_address);
-        *sram_cursor_ += length;
+        if (direction != 0) return false;
+        const auto address = *ipl_cursor_;
+        const bool font = address < kExiIplSettingsBase;
+        const auto bytes = font ? western_font_ : std::span<const uint8_t>{kSram};
+        const auto offset = address - (font ? kWesternFontBase : kExiIplSettingsBase);
+        const auto capacity = font ? kWesternFontCapacity : kSram.size();
+        const auto length = dma ? exi.dma_length : immediate_length;
+        if (!length || offset > capacity || length > capacity - offset) return false;
+        const auto data_length = offset < bytes.size() ? std::min<std::size_t>(length, bytes.size() - offset) : 0u;
+
+        if (dma) {
+            if ((length % kExiDmaAlignment) || (exi.dma_address % kExiDmaAlignment) ||
+                exi.dma_address > mem1.size() || length > mem1.size() - exi.dma_address) return false;
+            auto* out = mem1.data() + exi.dma_address;
+            if (data_length) std::copy_n(bytes.begin() + offset, data_length, out);
+            std::fill_n(out + data_length, length - data_length, uint8_t{0});
+        } else {
+            exi.data = 0;
+            for (unsigned i = 0; i < data_length; ++i)
+                exi.data |= uint32_t{bytes[offset + i]} << (24u - 8u * i);
+        }
+        *ipl_cursor_ += length;
         return true;
     }
 
@@ -194,7 +215,7 @@ class BootMmio {
             const auto selected = exi.status & kExiChipSelect;
             const auto direction = value & kExiDirection;
             if (channel == 0 && selected == kExiIplSelect) {
-                if (!transfer_ipl_sram(exi, value, mem1)) return false;
+                if (!transfer_ipl(exi, value, mem1)) return false;
             } else {
                 if ((value & kExiDma) || !std::has_single_bit(selected) || direction > kExiWrite) return false;
                 // Unpopulated slots return zero on an immediate read and discard writes.
@@ -213,7 +234,12 @@ public:
     }
     BootGx& gx() { return gx_; }
 
+    static constexpr uint32_t kWesternFontCapacity = 0x200000u - kWesternFontBase;
+    void set_western_font(std::span<const uint8_t> font) { western_font_ = font; }
+
     void tick(uint64_t now) {
+        video_.advance(now);
+        pi_cause_ = (pi_cause_ & ~kVideoInterrupt) | (video_.interrupt_pending() ? kVideoInterrupt : 0u);
         dsp_.advance_audio(now, (ai_control_ & kAiDmaRate) ? 32'000u : 48'000u);
         pi_cause_ = (pi_cause_ & ~kDspInterrupt) | (dsp_.interrupt_pending() ? kDspInterrupt : 0u);
     }
@@ -229,6 +255,7 @@ public:
             if (dsp_pending & (1u << 7)) pending |= 0x80000000u >> 7;
         }
         if (active & kDiInterrupt) pending |= 0x80000000u >> 21;
+        if (active & kVideoInterrupt) pending |= 0x80000000u >> 24;
         return pending;
     }
 
