@@ -384,6 +384,9 @@ bool step(State& s, const ppc::Insn& in, uint32_t pc) {
         return true;
     }
     case Op::dcbz: { const uint32_t ea = ea_x & ~31u; for (unsigned k = 0; k < 32; k += 4) store(s, ea + k, 0, 4); return true; }
+    case Op::dcbi:
+        s.trapped = (s.msr & 0x4000u) != 0;
+        return true;
     case Op::dcbf: case Op::dcbst: case Op::dcbt: case Op::dcbtst: case Op::icbi:
     case Op::sync: case Op::isync: case Op::eieio: return true;
     // Condition register.

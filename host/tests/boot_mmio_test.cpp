@@ -1,5 +1,6 @@
 #include "boot_mmio.hpp"
 
+#include <array>
 #include <cstdio>
 
 namespace {
@@ -65,10 +66,25 @@ int main() {
               mmio.read(pi_cause, 4) == 0x10010u, "empty-slot completion clears start and raises the enabled interrupt");
     check(mmio.write(exi0, 4, 0x20Cu) && mmio.read(pi_cause, 4) == 0x10000u &&
               mmio.write(exi0 + 0xC, 4, 0x31u) && mmio.read(exi0 + 0x10, 4) == 0u, "empty-slot reads return zero");
-    check(!mmio.read(exi0 + 4, 4) && !mmio.write(exi0 + 0xC, 4, 3u) && mmio.read(exi0 + 0xC, 4) == 0x30u,
-          "DMA stays unhandled and leaves the channel idle");
+    check(!mmio.write(exi0 + 0xC, 4, 3u) && mmio.read(exi0 + 0xC, 4) == 0x30u,
+          "empty-slot DMA stays unhandled and leaves the channel idle");
     check(mmio.write(exi0, 4, 0x100u) && !mmio.write(exi0 + 0xC, 4, 1u),
-          "the IPL device is not treated as an empty slot");
+          "the IPL device rejects an immediate read without a command");
+    std::array<uint8_t, 128> mem1;
+    mem1.fill(0xA5u);
+    check(mmio.write(exi0 + 0x10, 4, 0xA0000100u) && !mmio.write(exi0 + 0xC, 4, 0x35u) &&
+              mmio.write(exi0 + 0x10, 4, 0x20000100u) && mmio.write(exi0 + 0xC, 4, 0x35u),
+          "the IPL accepts the SRAM read command and rejects writes");
+    check(mmio.write(exi0 + 8, 4, 64u) && mmio.write(exi0 + 4, 4, 96u) &&
+              !mmio.write(exi0 + 0xC, 4, 3u, mem1) && mem1[96] == 0xA5u,
+          "an out-of-range SRAM transfer leaves MEM1 untouched");
+    check(mmio.write(exi0 + 4, 4, 32u) && mmio.read(exi0 + 4, 4) == 32u &&
+              mmio.write(exi0 + 0xC, 4, 3u, mem1) && mmio.read(exi0 + 0xC, 4) == 2u &&
+              mem1[31] == 0xA5u && mem1[32] == 0 && mem1[33] == 4 && mem1[34] == 0xFFu &&
+              mem1[35] == 0xF8u && mem1[51] == 4 && mem1[95] == 0 && mem1[96] == 0xA5u,
+          "SRAM DMA copies the settings and checksums and completes within the requested MEM1 range");
+    check(mmio.write(exi0, 4, 0u) && mmio.write(exi0, 4, 0x100u) &&
+              !mmio.write(exi0 + 0xC, 4, 3u, mem1), "reselecting the IPL clears the previous command");
     constexpr uint32_t di_config = 0xCC006024u;
     check(mmio.read(di_config, 4) == 1u && !mmio.read(di_config, 2) && !mmio.write(di_config, 4, 0u),
           "DI configuration is a read-only retail boot word");
