@@ -105,6 +105,34 @@ std::expected<Dol, std::string> Dol::parse(std::span<const uint8_t> file) {
     return dol;
 }
 
+std::expected<void, std::string> Dol::add_analysis_sections(
+    std::span<const DolSection> extra, std::span<const uint8_t> file) {
+    auto merged = sections;
+    auto high = image_end();
+    for (const auto& section : extra) {
+        if (!section.size) continue;
+        if (section.address < base_ || uint64_t{section.address} + section.size > uint64_t{kMem1Base} + kMem1Size ||
+            (section.offset && uint64_t{section.offset} + section.size > file.size()) ||
+            (section.text && (!section.offset || section.address % 4 || section.size % 4)))
+            return fail("invalid module section at " + hex32(section.address));
+        if (bss_size && section.address < bss_address + bss_size && bss_address < section.end())
+            return fail("module section overlaps the main DOL BSS");
+        merged.push_back(section);
+        high = std::max(high, section.end());
+    }
+    std::ranges::sort(merged, {}, &DolSection::address);
+    for (std::size_t i = 1; i < merged.size(); ++i)
+        if (merged[i].address < merged[i - 1].end())
+            return fail("overlapping analysis sections at " + hex32(merged[i].address));
+
+    image_.resize(high - base_);
+    for (const auto& section : extra)
+        if (section.offset && section.size)
+            std::copy_n(file.begin() + section.offset, section.size, image_.begin() + (section.address - base_));
+    sections = std::move(merged);
+    return {};
+}
+
 uint8_t Dol::u8(uint32_t a) const {
     if (!mapped(a)) throw DolError("read outside the DOL image at " + hex32(a));
     return image_[a - base_];

@@ -886,9 +886,11 @@ void Cfg::validate() {
     }
 }
 
-void Cfg::run() {
+void Cfg::run(std::span<const uint32_t> extra_entries) {
     if (text_.empty()) return;
     add_start(dol_.entry, Origin::Entry);
+    for (const auto entry : extra_entries)
+        if (entry && in_text(entry)) add_start(entry, Origin::Entry);
     for (uint32_t a = text_lo_; a < text_hi_; a += 4) {
         const Insn in = decoded_[(a - text_lo_) / 4];
         if ((in.op != Op::b && in.op != Op::bc) || !in.lk()) continue;

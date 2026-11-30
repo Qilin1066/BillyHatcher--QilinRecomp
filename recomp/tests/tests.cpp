@@ -14,6 +14,7 @@
 #include "decoder.hpp"
 #include "dol.hpp"
 #include "lift.hpp"
+#include "rel.hpp"
 #include "idle.hpp"
 #include "qilin/rt/cpu.hpp"
 #include "sha256.hpp"
@@ -86,6 +87,61 @@ struct SyntheticDol {
         put_be32(bytes, 0x90 + 4 * slot, size);
     }
 };
+
+void test_rel() {
+    constexpr uint32_t base = 0x80008000u, bss = 0x80018000u, external = 0x80003104u;
+    std::vector<uint8_t> bytes(0xD0);
+    put_be32(bytes, 0x00, 1);
+    put_be32(bytes, 0x0C, 3);
+    put_be32(bytes, 0x10, 0x4C);
+    put_be32(bytes, 0x1C, 3);
+    put_be32(bytes, 0x20, 0x20);
+    put_be32(bytes, 0x28, 0x80);
+    put_be32(bytes, 0x2C, 16);
+    bytes[0x30] = 1; // prolog at section 1, offset 0
+    put_be32(bytes, 0x40, 8);
+    put_be32(bytes, 0x44, 32);
+    put_be32(bytes, 0x54, 0x71); // executable section at file offset 0x70
+    put_be32(bytes, 0x58, 16);
+    put_be32(bytes, 0x60, 32);   // BSS section size, with no file offset
+    put_be32(bytes, 0x70, 0x3C600000); // lis r3,0
+    put_be32(bytes, 0x74, 0x38630000); // addi r3,r3,0
+    put_be32(bytes, 0x7C, 0x48000001); // bl with a relocation
+    put_be32(bytes, 0x80, 1);
+    put_be32(bytes, 0x84, 0x90);
+    put_be32(bytes, 0x8C, 0xB8);
+    const auto record = [&](std::size_t at, uint16_t delta, uint8_t type, uint8_t section, uint32_t addend = 0) {
+        put_be32(bytes, at, (uint32_t{delta} << 16) | (uint32_t{type} << 8) | section);
+        put_be32(bytes, at + 4, addend);
+    };
+    record(0x90, 0, 202, 1);
+    record(0x98, 2, 6, 2, 8); // signed low-half carry
+    record(0xA0, 4, 4, 2, 8);
+    record(0xA8, 2, 1, 2, 8);
+    record(0xB0, 0, 203, 0);
+    record(0xB8, 0, 202, 1);
+    record(0xC0, 12, 10, 0, external);
+    record(0xC8, 0, 203, 0);
+
+    const auto linked = RelImage::link(bytes, base, bss);
+    CHECK(linked && linked->entries[0] == base + 0x70 && linked->sections[2].address == bss);
+    if (linked) {
+        CHECK(read_be32(linked->file.data() + 0x70) == 0x3C608002);
+        CHECK(read_be32(linked->file.data() + 0x74) == 0x38638008);
+        CHECK(read_be32(linked->file.data() + 0x78) == bss + 8);
+        CHECK(read_be32(linked->file.data() + 0x7C) == (0x48000001u | ((external - base - 0x7Cu) & 0x03FFFFFCu)));
+        auto dol = Dol::parse(SyntheticDol{}.bytes);
+        CHECK(dol && dol->add_analysis_sections(linked->sections, linked->file));
+        CHECK(dol->u32(base + 0x78) == bss + 8 && dol->u32(bss) == 0);
+        CHECK(!dol->add_analysis_sections(linked->sections, linked->file));
+    }
+    CHECK(!RelImage::link(std::span{bytes}.first(0xC8), base, bss)); // missing end marker
+    CHECK(!RelImage::link(bytes, base, base + 0x80)); // BSS overlaps module file
+    record(0xC0, 16, 10, 0, external);
+    CHECK(!RelImage::link(bytes, base, bss)); // patch beyond the last instruction
+    record(0xC0, 12, 10, 0, 0x90000000u);
+    CHECK(!RelImage::link(bytes, base, bss)); // branch destination out of reach
+}
 
 void test_dol() {
     SyntheticDol s;
@@ -606,12 +662,14 @@ void test_lift() {
     const Lifted fl = lift(fp);
     CHECK(fl.ok && fl.code.contains("f1 = fp::flush(fp::add(f1, f2));"));
     CHECK(fl.code.contains("fp::single(fp::mul(f4, fp::round25(f2)))") && fl.code.contains("p3 = t;"));
-    // Outside the slice: the reason, and where.
+    // A locked-cache line clear uses the same backing memory as dcbz.
     LiftInput ps;
     ps.start = 0x80003000;
     ps.insns = {{0x80003000, ppc::decode(0x100327ECu)}, {0x80003004, ppc::decode(0x4E800020u)}};  // dcbz_l r3,r4; blr
-    const Lifted no = lift(ps);
-    CHECK(!no.ok && no.why == "locked cache (dcbz_l)" && no.why_at == 0x80003000);
+    const Lifted zero_locked = lift(ps);
+    CHECK(zero_locked.ok && zero_locked.code.contains("zero_block(m, "));
+    CHECK(zero_locked.code.contains("c.hid2 & 0x10000000u") && zero_locked.code.contains("c.hid0 & 0x4000u") &&
+          zero_locked.code.contains("locked-cache zero requires enabled locked and data caches"));
     // Paired singles: both halves from the old values, then written.
     LiftInput pa;
     pa.start = 0x80003000;
@@ -1169,6 +1227,7 @@ void test_poll_loops() {
 int main() {
     test_sha256();
     test_dol();
+    test_rel();
     test_decoder();
     test_cfg();
     test_cfg_switches();
