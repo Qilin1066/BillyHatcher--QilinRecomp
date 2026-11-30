@@ -6,7 +6,7 @@ The supported input for development is the USA disc, `GEZE8P`, revision 0. Use a
 
 ## Current status
 
-The USA executable has 15,605 discovered PowerPC functions. The boot build lifts 15,557 functions directly, wraps one lifted function, replaces seven with native functions, and reports 40 stubs. Booted from the USA disc image, the Windows native probe starts the game’s worker threads, decodes GX setup, and reaches the first 640 × 480 embedded-to-external framebuffer copy. The extracted DOL reaches an unsupported Expansion Interface (EXI) transfer. The host probe submits a Vulkan 1.3 dynamic-rendering pass. The game-specific runtime and GX renderer are still ahead, so this is a developer build without a playable game.
+The USA executable has 15,605 discovered PowerPC functions. The boot build lifts 15,557 functions directly, wraps one lifted function, replaces seven with native functions, and reports 40 stubs. Booted from the USA disc image, the Windows native probe starts the game’s worker threads, decodes GX setup, and completes its first 640 × 480 framebuffer copy through Vulkan. The probe subsequently reaches its five-second limit in a guest thread wait. The extracted DOL reaches an unsupported Expansion Interface (EXI) transfer. The framebuffer is offscreen and the game is not yet playable.
 
 ## Build and test
 
@@ -18,7 +18,7 @@ cmake --build build --config Release --parallel
 ctest --test-dir build -C Release --output-on-failure
 ```
 
-Run `qilin-vulkan` with a Vulkan 1.3 driver to check device creation and command submission. On macOS this requires a Vulkan loader and MoltenVK. Tests run without a game disc or Vulkan device.
+Run `qilin-vulkan` with a Vulkan 1.3 driver to exercise the boot renderer's offscreen copy, rectangular clear, and pixel readback. On macOS this requires a Vulkan loader and MoltenVK. Tests run without a game disc or Vulkan device.
 
 ## Analyze a disc and lift its code
 

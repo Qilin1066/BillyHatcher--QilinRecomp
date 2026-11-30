@@ -1,6 +1,9 @@
 // Start the lifted entry point and report the first missing hardware operation.
 #include "boot_mmio.hpp"
 #include "boot_threads.hpp"
+#ifdef QILIN_BOOT_VULKAN
+#include "boot_vulkan.hpp"
+#endif
 #include "command_line.hpp"
 #include "dol.hpp"
 #include "functions.hpp"
@@ -99,14 +102,15 @@ void write_boot_mmio(qilin::rt::Cpu& cpu, uint32_t address, uint32_t value, unsi
                              unsigned(task->entry), unsigned(task->data_length));
         return;
     }
-    if (const auto& copy = boot_mmio.gx().framebuffer_copy())
-        qilin::rt::log("GX EFB copy: %ux%u at %u,%u to %s %08X, stride %u bytes, clear %u",
-                       copy->width, copy->height, copy->x, copy->y, copy->to_xfb ? "XFB" : "texture",
-                       copy->destination, copy->stride, unsigned(copy->clear));
-    if (const auto* stop = boot_mmio.gx().stop())
+    if (const auto* stop = boot_mmio.gx().stop()) {
+        if (const auto& copy = boot_mmio.gx().framebuffer_copy(); stop->opcode == 0x61 && stop->reg == 0x52 && copy)
+            qilin::rt::log("GX EFB copy: %ux%u at %u,%u to %s %08X, stride %u, control %06X, scale %03X, format %u",
+                           copy->width, copy->height, copy->x, copy->y, copy->to_xfb ? "XFB" : "texture",
+                           copy->destination, copy->stride, copy->control, copy->y_scale, copy->pixel_format);
         qilin::rt::fatal(&cpu, "GX FIFO at byte %llu, opcode %02X, register %02X: %s",
                          static_cast<unsigned long long>(stop->stream_offset), unsigned(stop->opcode),
                          unsigned(stop->reg), stop->reason);
+    }
     qilin::rt::fatal(&cpu, "store of %u bytes (%08X) to hardware register %08X: not handled", size, value, address);
 }
 
@@ -236,6 +240,20 @@ int boot(const char* input) {
     boot_mmio.set_dsp_programs({dsp::g_programs, dsp::g_program_count}, [](void*, const char* error) {
         rt::fatal(nullptr, "DSP: %s", error);
     });
+#ifdef QILIN_BOOT_VULKAN
+    BootVulkan graphics;
+    boot_mmio.gx().set_copy_backend(&graphics, [](void* context, const BootGx::EfbCopy& copy, std::span<uint8_t> mem1) -> const char* {
+        try {
+            if (const auto* error = static_cast<BootVulkan*>(context)->copy(copy, mem1.size())) return error;
+            rt::log("GX Vulkan copy: %ux%u to XFB %08X, stride %u bytes, clear %u",
+                    copy.width, copy.height, copy.destination, copy.stride, unsigned(copy.clear));
+            return nullptr;
+        } catch (const std::exception& error) {
+            rt::log("%s", error.what());
+            return "Vulkan submission failed";
+        }
+    });
+#endif
     rt::set_mmio(read_boot_mmio, write_boot_mmio);
     rt::set_idle(dispatch_boot_interrupt);
     rt::set_poll(check_deadline);

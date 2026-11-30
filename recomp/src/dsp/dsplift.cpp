@@ -860,7 +860,8 @@ struct Known {
     uint32_t hash;
     const char* name;
     uint32_t dol_address, bytes;
-    uint16_t command_table, command_count;
+    struct CommandTable { uint16_t start, count; };
+    std::vector<CommandTable> command_tables;
     std::vector<uint16_t> roots;  // additional targets of computed jumps
 };
 uint32_t ector_hash(const std::vector<uint8_t>& data) {
@@ -873,8 +874,8 @@ uint32_t ector_hash(const std::vector<uint8_t>& data) {
 }
 std::vector<Known> known() {
     // Billy Hatcher USA revision 0. This signature identifies the image in the local DOL.
-    // The indirect dispatcher reads its 20 destinations from instruction memory.
-    return {{0xE2136399u, "billyhatcher-usa", 0x8026E900u, 0x1EC0u, 0x0C8B, 20, {}}};
+    // The normal and secondary mailbox dispatchers read destinations from IRAM.
+    return {{0xE2136399u, "billyhatcher-usa", 0x8026E900u, 0x1EC0u, {{0x0C8B, 20}, {0x0EF3, 4}}, {}}};
 }
 
 std::string lift_one(const std::vector<uint16_t>& words, const std::vector<uint16_t>& extra_roots, const std::string& where,
@@ -981,11 +982,13 @@ int main(int raw_argc, char** raw_argv) {
             char fn[32];
             std::snprintf(fn, sizeof fn, "run_%08x", k.hash);
             std::string summary;
-            const auto table_end = std::size_t{k.command_table} + k.command_count;
-            if (table_end > words.size())
-                fail(std::string(k.name) + ": command table outside the DSP image");
             auto roots = k.roots;
-            roots.insert(roots.end(), words.begin() + k.command_table, words.begin() + table_end);
+            for (const auto& command_table : k.command_tables) {
+                const auto table_end = std::size_t{command_table.start} + command_table.count;
+                if (table_end > words.size())
+                    fail(std::string(k.name) + ": command table outside the DSP image");
+                roots.insert(roots.end(), words.begin() + command_table.start, words.begin() + table_end);
+            }
             out << lift_one(words, roots, k.name, fn, &summary) << "\n";
             char row[160];
             std::snprintf(row, sizeof row, "    {0x%08Xu, %u, %s, \"%s\"},\n", k.hash, k.bytes, fn, k.name);

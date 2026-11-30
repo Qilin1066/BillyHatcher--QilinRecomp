@@ -16,6 +16,7 @@ public:
         uint32_t x, y, width, height;
         uint32_t destination, stride;
         bool to_xfb, clear;
+        uint32_t control, y_scale, pixel_format, blend, depth_mode, clear_ar, clear_gb, clear_z;
     };
 
     struct Stop {
@@ -25,7 +26,11 @@ public:
         const char* reason = nullptr;
     };
 
+    using CopyBackend = const char* (*)(void*, const EfbCopy&, std::span<uint8_t>);
+
 private:
+    CopyBackend copy_backend_ = nullptr;
+    void* copy_context_ = nullptr;
     static constexpr uint32_t kAddressMask = 0x03FFFFE0u;
     static constexpr uint32_t kWrapped = 0x04000000u;
     static constexpr uint16_t kFifoLink = 1u << 4;
@@ -62,7 +67,7 @@ private:
         return false;
     }
 
-    bool consume_byte(uint8_t byte) {
+    bool consume_byte(uint8_t byte, std::span<uint8_t> mem1) {
         command_[command_size_++] = byte;
         unsigned size;
         switch (command_[0]) {
@@ -99,8 +104,11 @@ private:
                     copy_ = EfbCopy{source & coordinate_mask, (source >> 10) & coordinate_mask,
                                     (dimensions & coordinate_mask) + 1u, ((dimensions >> 10) & coordinate_mask) + 1u,
                                     (bp_[0x4B] & 0x1FFFFFu) << 5, (bp_[0x4D] & coordinate_mask) << 5,
-                                    (next & (1u << 14)) != 0, (next & (1u << 11)) != 0};
-                    return fail("EFB copy needs a graphics backend", reg);
+                                    (next & (1u << 14)) != 0, (next & (1u << 11)) != 0,
+                                    next, bp_[0x4E], bp_[0x43] & 7u, bp_[0x41], bp_[0x40],
+                                    bp_[0x4F], bp_[0x50], bp_[0x51]};
+                    if (!copy_backend_) return fail("EFB copy needs a graphics backend", reg);
+                    if (const char* error = copy_backend_(copy_context_, *copy_, mem1)) return fail(error, reg);
                 }
                 if (reg == 0x45 || reg == 0x47 || reg == 0x48)
                     return fail("pixel-engine synchronization needs a graphics backend", reg);
@@ -135,7 +143,7 @@ private:
         cp_io_[0x34 / 2] = cp_io_[0x38 / 2] = static_cast<uint16_t>(next);
         cp_io_[0x36 / 2] = cp_io_[0x3A / 2] = static_cast<uint16_t>(next >> 16);
         for (const auto byte : gather_)
-            if (!consume_byte(byte)) return false;
+            if (!consume_byte(byte, mem1)) return false;
         return true;
     }
 
@@ -165,6 +173,11 @@ public:
             }
         }
         return std::nullopt;
+    }
+
+    void set_copy_backend(void* context, CopyBackend backend) {
+        copy_context_ = context;
+        copy_backend_ = backend;
     }
 
     void reset_gather() { gathered_ = 0; }
