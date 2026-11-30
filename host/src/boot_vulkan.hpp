@@ -62,6 +62,7 @@ class BootVulkan {
     void transition(Image&, VkImageLayout);
     void begin();
     void submit();
+    void make_transfer_host_visible();
     void render_clear(VkRect2D, const VkClearValue* color, const VkClearValue* depth);
 
 public:
@@ -70,7 +71,7 @@ public:
     BootVulkan& operator=(const BootVulkan&) = delete;
     ~BootVulkan();
 
-    const char* copy(const BootGx::EfbCopy&, size_t mem1_size);
+    const char* copy(const BootGx::EfbCopy&, std::span<uint8_t> mem1);
     void draw(const BootQuad&);
     std::array<uint8_t, 4> read_xfb_pixel(uint32_t x, uint32_t y);
     const VkPhysicalDeviceProperties& properties() const { return properties_; }

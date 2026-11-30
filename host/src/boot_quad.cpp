@@ -27,7 +27,7 @@ float transform(const BootGx& gx, unsigned column, const std::array<float, 4>& p
            xf_float(gx, column + 2) * p[2] + xf_float(gx, column + 3) * p[3];
 }
 
-// The startup scenery uses one spotlight on RGB with a clamped diffuse term.
+// The startup scenery uses one light on RGB with a clamped diffuse term.
 using Vec3 = std::array<float, 3>;
 
 float dot3(const Vec3& a, const Vec3& b) {
@@ -45,7 +45,7 @@ Vec3 read_xyz(const uint8_t* bytes, bool fixed, float scale) {
             float(std::bit_cast<int16_t>(be16(bytes + 4))) * scale};
 }
 
-float spot_diffuse(const BootGx& gx, unsigned normal_index, const Vec3& source, const Vec3& position) {
+float diffuse_light(const BootGx& gx, unsigned normal_index, const Vec3& source, const Vec3& position, bool spot) {
     const auto normal_row = [&](unsigned row) {
         return xf_vec3(gx, 0x400u + ((normal_index + row) & 31u) * 3u);
     };
@@ -55,9 +55,11 @@ float spot_diffuse(const BootGx& gx, unsigned normal_index, const Vec3& source, 
     const float distance_squared = dot3(direction, direction);
     const float distance = std::sqrt(distance_squared);
     const float normal_length = std::sqrt(dot3(transformed, transformed));
-    if (!(distance > 0.f && normal_length > 0.f)) return 0.f;
+    if (!std::isfinite(normal_length) || normal_length == 0.f || !std::isfinite(distance)) return 0.f;
+    if (distance == 0.f) return spot ? 0.f : 1.f;
     for (auto& component : direction) component /= distance;
     const float facing = std::clamp(dot3(direction, transformed) / normal_length, 0.f, 1.f);
+    if (!spot) return facing;
     const float angle = std::max(0.f, dot3(direction, xf_vec3(gx, 0x60D)));
     const float cone = std::max(0.f, dot3(xf_vec3(gx, 0x604), {1.f, angle, angle * angle}));
     const float falloff = dot3(xf_vec3(gx, 0x607), {1.f, distance, distance_squared});
@@ -67,10 +69,14 @@ float spot_diffuse(const BootGx& gx, unsigned normal_index, const Vec3& source, 
 
 } // namespace
 
-std::size_t cmpr_size(uint32_t width, uint32_t height, uint32_t levels) {
+std::size_t texture_size(BootTexture::Format format, uint32_t width, uint32_t height, uint32_t levels) {
+    using Format = BootTexture::Format;
+    if (format == Format::rgba8) return std::size_t{width} * height * 4;
+
+    const unsigned tile = format == Format::rgb5a3 ? 4u : 8u;
     std::size_t bytes = 0;
     for (uint32_t level = 0; level < levels; ++level) {
-        bytes += std::size_t{(width + 7) / 8} * ((height + 7) / 8) * 32;
+        bytes += std::size_t{(width + tile - 1) / tile} * ((height + tile - 1) / tile) * 32;
         width = std::max(1u, width / 2);
         height = std::max(1u, height / 2);
     }
@@ -126,6 +132,30 @@ std::vector<uint8_t> decode_i4(std::span<const uint8_t> bytes, uint32_t width, u
     return rgba;
 }
 
+std::vector<uint8_t> decode_rgb5a3(std::span<const uint8_t> bytes, uint32_t width, uint32_t height) {
+    std::vector<uint8_t> rgba(std::size_t{width} * height * 4);
+    const auto row_tiles = (width + 3u) / 4u;
+    for (uint32_t y = 0; y < height; ++y) {
+        for (uint32_t x = 0; x < width; ++x) {
+            const auto tile = ((y / 4) * row_tiles + x / 4) * 32;
+            const auto value = be16(bytes.data() + tile + 2 * ((y % 4) * 4 + x % 4));
+            auto* pixel = rgba.data() + (std::size_t{y} * width + x) * 4;
+            if (value & 0x8000u) {
+                for (unsigned c = 0; c < 3; ++c) {
+                    const auto v = (value >> (10 - 5 * c)) & 31u;
+                    pixel[c] = static_cast<uint8_t>((v << 3) | (v >> 2));
+                }
+                pixel[3] = 255;
+            } else {
+                for (unsigned c = 0; c < 3; ++c) pixel[c] = static_cast<uint8_t>(((value >> (8 - 4 * c)) & 15u) * 17u);
+                const auto alpha = (value >> 12) & 7u;
+                pixel[3] = static_cast<uint8_t>((alpha << 5) | (alpha << 2) | (alpha >> 1));
+            }
+        }
+    }
+    return rgba;
+}
+
 namespace {
 std::expected<BootTexture, const char*> texture_at(const BootGx& gx, std::span<const uint8_t> mem1, unsigned map) {
     const auto unit = (map & 3u) + (map >= 4u ? 0x20u : 0u);
@@ -141,16 +171,19 @@ std::expected<BootTexture, const char*> texture_at(const BootGx& gx, std::span<c
     if (wrap_s == 3 || wrap_t == 3 || (!mipmapped && (filter != 0x90u || mode1 != 0u)))
         return std::unexpected("GX draw requires an unsupported texture sampler");
     const auto format = image >> 20;
-    if (format != 14 && format != 0)
-        return std::unexpected("GX draw requires an unsupported texture format");
-    result.format = format == 14 ? BootTexture::Format::cmpr : BootTexture::Format::i4;
+    using Format = BootTexture::Format;
+    switch (format) {
+    case 0: result.format = Format::i4; break;
+    case 5: result.format = Format::rgb5a3; break;
+    case 14: result.format = Format::cmpr; break;
+    default: return std::unexpected("GX draw requires an unsupported texture format");
+    }
     result.wrap_s = static_cast<BootTexture::Wrap>(wrap_s);
     result.wrap_t = static_cast<BootTexture::Wrap>(wrap_t);
     if (mipmapped)
         result.mip_levels = std::min(1u + (mode1 >> 12), uint32_t(std::bit_width(std::max(result.width, result.height))));
     const auto address = (gx.bp_state(static_cast<uint8_t>(0x94 + unit)) & 0x1FFFFFu) << 5;
-    // I4 and CMPR both store 32 bytes per 8 by 8 tile at each level.
-    const auto bytes = cmpr_size(result.width, result.height, result.mip_levels);
+    const auto bytes = texture_size(result.format, result.width, result.height, result.mip_levels);
     if (address > mem1.size() || bytes > mem1.size() - address)
         return std::unexpected("GX draw texture is outside MEM1");
     result.bytes = mem1.subspan(address, bytes);
@@ -172,21 +205,23 @@ std::expected<BootQuad, const char*> decode_boot_quads(
     constexpr uint32_t float_xyz_rgba8_rgba8_float_st = 0x01354009u;
     const auto vcd = gx.cp_state(0x50);
     const bool two_colors = vcd == 0xA200u;
-    const bool packed_material = indexed && vcd == 0x1400u;
-    const bool material_only = (strip && vcd == 0x600u) || packed_material;
-    const bool normal_indexed = indexed && (packed_material || vcd == 0x5400u || vcd == 0x7E00u);
+    const bool normal_material = indexed && vcd == 0x1400u;
+    const bool fixed_xyz = normal_material && (vat & 15u) == 7u;
+    const bool material_only = (strip && vcd == 0x600u) || normal_material;
+    const bool normal_indexed = indexed && (normal_material || vcd == 0x5400u || vcd == 0x7E00u);
     constexpr uint32_t indexed_vat_fields = 0x7FE1E00Fu;
     constexpr uint32_t float_xyz_rgba8_s16_st = 0x50E16009u;
-    const bool byte_indices = packed_material || vcd == 0x5400u || vcd == 0x4400u;
+    const bool byte_indices = normal_material || vcd == 0x5400u || vcd == 0x4400u;
     const unsigned index_size = byte_indices ? 1u : 2u;
     const auto texcoord_mode = gx.cp_state(0x60);
-    const bool index_layout = packed_material ?
-        ((texcoord_mode == 2u || texcoord_mode == 3u) && draw.stride == texcoord_mode + 1u && (vat & 0x1E00u) == 0x0C00u) :
+    const bool index_layout = normal_material ?
+        ((texcoord_mode == 2u || texcoord_mode == 3u) && draw.stride == texcoord_mode + 1u &&
+         (vat & 0x1E00u) == (fixed_xyz ? 0x0C00u : 0x1000u)) :
         texcoord_mode == index_size + 1u &&
         (normal_indexed ? draw.stride == 4u * index_size && (vat & 0x1E00u) == 0x1000u :
          triangles ? vcd == 0x4400u && draw.stride == 3u :
          (material_only || vcd == 0x6600u) && draw.stride == (material_only ? 4u : 6u));
-    const auto expected_indexed_vat = packed_material ? 0x50E16007u : float_xyz_rgba8_s16_st;
+    const auto expected_indexed_vat = fixed_xyz ? 0x50E16007u : float_xyz_rgba8_s16_st;
     const bool supported_layout = indexed ?
         (index_layout && (vat & indexed_vat_fields) == (expected_indexed_vat & indexed_vat_fields)) :
         ((two_colors || vcd == 0x2200u) && gx.cp_state(0x60) == 1u &&
@@ -203,6 +238,8 @@ std::expected<BootQuad, const char*> decode_boot_quads(
     const bool alpha_always = (alpha & 0xFFFF00u) == 0x3F0000u;
     const auto order = gx.bp_state(0x28);
     const bool projected = strip && (gen_mode & ~0xC000u) == 0x412u;
+    const bool texture_alpha_compare = two_colors && (gen_mode & ~0xC000u) == 0x21u &&
+        (order & 0x3FFu) == 0x40u && color_combine == 0x08FFF2u && alpha_combine == 0x3B98F0u;
     if (indexed) {
         const bool valid_stages = projected ?
             ((order >> 12) & ~7u) == 0x3C8u && gx.bp_state(0xC2) == 0x080F8Fu && gx.bp_state(0xC3) == 0x08FF80u :
@@ -211,10 +248,9 @@ std::expected<BootQuad, const char*> decode_boot_quads(
             !textured || (!alpha_always && (alpha & 0xFFFF00u) != 0x3C0000u))
             return std::unexpected("GX indexed draw requires an unsupported TEV program");
     } else if (two_colors) {
-        if (gx.bp_state(0) != 0x421u || gx.bp_state(0x28) != 0x080040u ||
-            !textured ||
-            gx.bp_state(0xC2) != 0x08FAC0u || gx.bp_state(0xC3) != 0x08FF80u ||
-            (alpha & 0xFFFF00u) != 0x3C0000u)
+        const bool add_secondary = gen_mode == 0x421u && order == 0x080040u && textured &&
+            gx.bp_state(0xC2) == 0x08FAC0u && gx.bp_state(0xC3) == 0x08FF80u;
+        if ((!texture_alpha_compare && !add_secondary) || (alpha & 0xFFFF00u) != 0x3C0000u)
             return std::unexpected("GX textured quad requires an unsupported TEV program");
     } else if (gx.bp_state(0) != 0x4011u || (gx.bp_state(0x28) & 0x3FFu) != 0x40u ||
                (!textured && (color_combine != 0x08FFFAu || alpha_combine != 0x08FFD0u)) ||
@@ -229,10 +265,12 @@ std::expected<BootQuad, const char*> decode_boot_quads(
     const bool early_depth = normal_indexed && z_mode == 0x13u && blend == 0x4BCu && pe == 0x41u;
     const bool additive = triangles && !normal_indexed && z_mode == 0x13u && blend == 0x43Du && pe == 1u && !alpha_always;
     const bool strict_blend = normal_indexed && z_mode == 0x13u && blend == 0x4BDu && pe == 1u && !alpha_always;
-    const bool supported_pixel = early_depth || additive || strict_blend || (strip ?
+    const bool read_only_blend = strip && z_mode == 0x07u && blend == 0x4ADu && pe == 0x41u && alpha_always;
+    const bool strict_read_only = normal_material && z_mode == 0x03u && blend == 0x4BDu && pe == 1u && !alpha_always;
+    const bool supported_pixel = early_depth || additive || strict_blend || read_only_blend || strict_read_only || (strip ?
         (z_mode == 0x17u &&
          (alpha_always ? blend == 0x4BCu && pe == 0x41u : blend == 0x4BDu && pe == 1u)) :
-        (!indexed && z_mode == 0xFu && blend == 0x4BDu && pe <= 1u));
+        (!indexed && z_mode == (texture_alpha_compare ? 0x06u : 0x0Fu) && blend == 0x4BDu && pe <= 1u));
     if (!supported_pixel || (!rgba6 && destination_alpha != 0u) ||
         (rgba6 && (destination_alpha & ~255u) != 0x100u))
         return std::unexpected("GX draw requires unsupported EFB, depth or blend state");
@@ -244,8 +282,9 @@ std::expected<BootQuad, const char*> decode_boot_quads(
         gx.xf_state(0x1026) > 1u)
         return std::unexpected("GX quad requires unsupported XF state");
     const auto color_control = gx.xf_state(0x100E), alpha_control = gx.xf_state(0x1010);
-    const bool spotlight = normal_indexed && (color_control & ~1u) == 0x706u && (alpha_control & 2u) == 0u;
-    if (((color_control | alpha_control) & 2u) && !spotlight)
+    const auto light_mode = color_control & ~1u;
+    const bool lighting = normal_indexed && (light_mode == 0x706u || light_mode == 0x506u) && (alpha_control & 2u) == 0u;
+    if (((color_control | alpha_control) & 2u) && !lighting)
         return std::unexpected("GX draw requires an unsupported lighting mode");
     const auto color_source = color_control & 1u, alpha_source = alpha_control & 1u;
     if ((!indexed && (color_source != 1u || alpha_source != 1u)) ||
@@ -257,19 +296,29 @@ std::expected<BootQuad, const char*> decode_boot_quads(
     BootQuad result;
     using Cull = BootQuad::Cull;
     constexpr std::array indexed_cull{Cull::none, Cull::back, Cull::front, Cull::both};
-    result.cull = indexed ? indexed_cull[(gen_mode >> 14) & 3u] : (two_colors ? Cull::none : Cull::front);
+    result.cull = (indexed || texture_alpha_compare) ? indexed_cull[(gen_mode >> 14) & 3u] : (two_colors ? Cull::none : Cull::front);
     using Primitive = BootQuad::Primitive;
     result.primitive = strip ? Primitive::strip : triangles ? Primitive::triangles : Primitive::quads;
     result.depth_test = indexed;
+    result.depth_write = (z_mode & 0x10u) != 0;
     result.early_depth = early_depth;
-    result.depth_less = z_mode == 0x13u;
+    result.depth_less = (z_mode & 0x0Eu) == 2u;
     result.blend = (blend & 1u) != 0;
     result.additive = additive;
     result.alpha_reference = alpha_always ? 256u : alpha & 255u;
+    if (texture_alpha_compare) {
+        constexpr std::array fractions{255u, 223u, 191u, 159u, 128u, 96u, 64u, 32u};
+        const auto selector = (gx.bp_state(0xF6u) >> 9) & 31u;
+        if (selector >= 8u && selector < 16u)
+            return std::unexpected("GX alpha combiner selects a reserved constant");
+        result.texture_alpha_reference = selector < 8u ? fractions[selector] :
+            gx.tev_component(selector & 3u, (selector - 16u) >> 2, true) & 255u;
+        result.texture_alpha_pass = gx.tev_component(1, 3, false) & 255u;
+    }
     result.rgba6 = rgba6;
-    if (rgba6) result.destination_alpha = destination_alpha & 255u;
+    if (rgba6 && (blend & 0x10u)) result.destination_alpha = destination_alpha & 255u;
     const auto fog = gx.bp_state(0xF1);
-    if (indexed && (fog >> 21) != 0) {
+    if ((indexed || texture_alpha_compare) && (fog >> 21) != 0) {
         if ((fog >> 21) != 2 || (gx.bp_state(0xE8) & 0x400u))
             return std::unexpected("GX indexed draw requires an unsupported fog mode");
         result.fog_a = std::bit_cast<float>((gx.bp_state(0xEE) & 0xFFFFFu) << 12);
@@ -281,7 +330,7 @@ std::expected<BootQuad, const char*> decode_boot_quads(
         if (!std::isfinite(result.fog_a) || !std::isfinite(result.fog_c))
             return std::unexpected("GX fog contains non-finite coefficients");
     }
-    if (textured) {
+    if (textured || texture_alpha_compare) {
         auto texture = texture_at(gx, mem1, 0);
         if (!texture) return std::unexpected(texture.error());
         result.texture = *texture;
@@ -336,7 +385,7 @@ std::expected<BootQuad, const char*> decode_boot_quads(
     const auto x_origin = xf_float(gx, 0x101D) - float(x_bias) + center;
     const auto y_origin = xf_float(gx, 0x101E) - float(y_bias) + center;
 
-    const unsigned xyz_bytes = packed_material ? 6u : 12u;
+    const unsigned xyz_bytes = fixed_xyz ? 6u : 12u;
     const float position_scale = 1.f / float(1u << ((vat >> 4) & 31u));
     constexpr float normal_scale = 1.f / 16384.f;
     result.vertices.reserve(draw.count);
@@ -348,15 +397,15 @@ std::expected<BootQuad, const char*> decode_boot_quads(
             return indexed_attribute(gx, mem1, array, byte_index ? uint16_t(*field) : be16(field), size);
         };
         const auto* xyz = indexed ? attribute(0, 0, xyz_bytes) : raw;
-        const auto* normal = spotlight ? attribute(1, 1, xyz_bytes) : nullptr;
+        const auto* normal = lighting ? attribute(1, 1, xyz_bytes) : nullptr;
         const unsigned color_slot = normal_indexed ? 2u : 1u;
         const auto* rgba = indexed ? nullptr : raw + 12;
         if (indexed && (color_source || alpha_source)) rgba = attribute(2, color_slot, 4);
         const unsigned texcoord_slot = material_only ? (normal_indexed ? 2u : 1u) : color_slot + 1u;
         const auto* texcoord = indexed ? attribute(4, texcoord_slot, 4) : raw + (two_colors ? 20 : 16);
-        if (!xyz || (spotlight && !normal) || (!rgba && (color_source || alpha_source)) || !texcoord)
+        if (!xyz || (lighting && !normal) || (!rgba && (color_source || alpha_source)) || !texcoord)
             return std::unexpected("GX indexed vertex attribute is outside MEM1");
-        const auto object = read_xyz(xyz, packed_material, position_scale);
+        const auto object = read_xyz(xyz, fixed_xyz, position_scale);
         const std::array position{object[0], object[1], object[2], 1.f};
         const auto x = transform(gx, pm, position), y = transform(gx, pm + 4, position), z = transform(gx, pm + 8, position);
         const auto w = perspective ? -z : 1.f;
@@ -388,9 +437,9 @@ std::expected<BootQuad, const char*> decode_boot_quads(
         }
         for (unsigned c = 0; c < 4; ++c)
             vertex.color[c] = (c == 3 ? alpha_source : color_source) ? rgba[c] : uint8_t(material >> (24 - 8 * c));
-        if (spotlight) {
-            const auto direction = read_xyz(normal, packed_material, normal_scale);
-            const float diffuse = spot_diffuse(gx, normal_index, direction, {x, y, z});
+        if (lighting) {
+            const auto direction = read_xyz(normal, fixed_xyz, normal_scale);
+            const float diffuse = diffuse_light(gx, normal_index, direction, {x, y, z}, light_mode == 0x706u);
             for (unsigned c = 0; c < 3; ++c) {
                 const unsigned shift = 24 - 8 * c;
                 const int contribution = static_cast<int>(std::round(diffuse * uint8_t(light_color >> shift)));
@@ -398,7 +447,7 @@ std::expected<BootQuad, const char*> decode_boot_quads(
                 vertex.color[c] = static_cast<uint8_t>((vertex.color[c] * (illumination + (illumination >> 7))) >> 8);
             }
         }
-        if (two_colors) std::copy_n(raw + 16, 4, vertex.secondary.begin());
+        if (two_colors && !texture_alpha_compare) std::copy_n(raw + 16, 4, vertex.secondary.begin());
         result.vertices.push_back(vertex);
     }
     if (result.invalid_projected_texture) result.projected_texture = {};

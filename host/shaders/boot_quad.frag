@@ -20,6 +20,8 @@ layout(push_constant) uniform PixelState {
     float fog_a;
     float fog_c;
     uint projected_texture;
+    uint texture_alpha_reference;
+    uint texture_alpha_pass;
 } state;
 
 vec2 projected_uv(vec3 stq) {
@@ -30,6 +32,10 @@ void main() {
     ivec4 t = ivec4(round(texture(tex[0], projected_uv(texcoord)) * 255.0));
     ivec4 a = ivec4(round(color0 * 255.0));
     ivec4 prev = (t * (a + (a >> 7)) + 128) >> 8;
+    if (state.texture_alpha_reference < 256u) {
+        int compared = uint(t.a) > state.texture_alpha_reference ? int(state.texture_alpha_pass) : 0;
+        prev = ivec4(t.rgb, compared);
+    }
     if (state.alpha_reference < 256u && uint(prev.a) <= state.alpha_reference) discard;
     if (state.alpha_write < 256u) {
         uint alpha6 = state.alpha_write >> 2;

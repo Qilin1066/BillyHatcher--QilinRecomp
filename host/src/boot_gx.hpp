@@ -19,6 +19,7 @@ public:
         uint32_t destination, stride;
         bool to_xfb, clear;
         uint32_t control, y_scale, pixel_format, blend, depth_mode, clear_ar, clear_gb, clear_z;
+        uint32_t filter_low = 0, filter_high = 0;
     };
 
     struct Draw {
@@ -63,6 +64,7 @@ private:
     unsigned gathered_ = 0;
 
     std::array<uint32_t, 256> cp_{}, bp_{};
+    std::array<std::array<uint32_t, 8>, 2> tev_{};
     std::array<uint32_t, 0x1058> xf_{};
     uint32_t bp_mask_ = 0xFFFFFFu;
     // The longest supported command is a direct XF write of 16 words.
@@ -203,7 +205,7 @@ private:
                                     (bp_[0x4B] & 0x1FFFFFu) << 5, (bp_[0x4D] & coordinate_mask) << 5,
                                     (next & (1u << 14)) != 0, (next & (1u << 11)) != 0,
                                     next, bp_[0x4E], bp_[0x43] & 7u, bp_[0x41], bp_[0x40],
-                                    bp_[0x4F], bp_[0x50], bp_[0x51]};
+                                    bp_[0x4F], bp_[0x50], bp_[0x51], bp_[0x53], bp_[0x54]};
                     if (!copy_backend_) return fail("EFB copy needs a graphics backend", reg);
                     if (const char* error = copy_backend_(copy_context_, *copy_, mem1)) return fail(error, reg);
                 }
@@ -214,6 +216,8 @@ private:
                     pe_io_[0x0E / 2] = static_cast<uint16_t>(next);
                     if (reg == 0x48) pe_events_ |= 4u;
                 }
+                if (reg >= 0xE0 && reg <= 0xE7)
+                    tev_[next >> 23][reg - 0xE0] = next;
                 bp_[reg] = next;
                 bp_mask_ = 0xFFFFFFu;
             }
@@ -256,6 +260,11 @@ public:
     const std::optional<Draw>& draw() const { return draw_; }
     uint32_t cp_state(uint8_t reg) const { return cp_[reg]; }
     uint32_t bp_state(uint8_t reg) const { return bp_[reg]; }
+    uint32_t tev_component(unsigned reg, unsigned component, bool konst) const {
+        constexpr std::array word{0u, 1u, 1u, 0u};
+        constexpr std::array shift{0u, 12u, 0u, 12u};
+        return (tev_[konst][reg * 2 + word[component]] >> shift[component]) & 0x7FFu;
+    }
     uint32_t xf_state(unsigned reg) const { return xf_[reg]; }
     uint16_t pe_interrupts() const { return static_cast<uint16_t>((pe_events_ >> 2) & pe_io_[0x0A / 2]); }
     bool is_pipe(uint32_t address) const { return (address & ~31u) == 0xCC008000u; }
