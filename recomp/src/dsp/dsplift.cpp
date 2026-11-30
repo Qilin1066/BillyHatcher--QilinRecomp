@@ -599,6 +599,18 @@ struct Lifter {
         return false;
     }
 
+    static bool may_read_sample(const Insn& in) {
+        if (in.ext.starts_with("l") || in.ext.starts_with("sl")) return true;
+        if (in.name == "lr") return in.f['m'] == 0xFFDD;
+        if (in.name == "lrs") return in.f['m'] == 0xDD;
+        return is(in, {"lrr", "lrrd", "lrri", "lrrn"});
+    }
+
+    static bool may_take_sample_exception(const Insn& in) {
+        return may_read_sample(in) || may_enable_interrupt(in) ||
+            (in.name == "sbset" && in.f['i'] == 3);
+    }
+
     // ---- reaching the code ----
 
     const Insn& at(uint16_t a) {
@@ -651,14 +663,20 @@ struct Lifter {
             } else if (n == "loop" || n == "loopi") {
                 const Insn body = at(static_cast<uint16_t>(after));
                 if (transfers(body)) bad(in, "repeats a transfer of control: not handled");
-                looped.insert(body.addr);
-                next(after + body.size);
+                if (may_take_sample_exception(body)) {
+                    leader(after);
+                    loop_ends[static_cast<uint16_t>(after + body.size - 1)].push_back(static_cast<uint16_t>(after));
+                    leader(after + body.size);
+                } else {
+                    looped.insert(body.addr);
+                    next(after + body.size);
+                }
             } else if (n == "bloop" || n == "bloopi") {
                 leader(after);
                 loop_ends[static_cast<uint16_t>(in.f['a'])].push_back(static_cast<uint16_t>(after));
                 leader(in.f['a'] + 1u);
             } else {
-                if (may_enable_interrupt(in)) leader(after);
+                if (may_take_sample_exception(in)) leader(after);
                 else next(after);
             }
         }
@@ -676,7 +694,10 @@ struct Lifter {
     // instruction whose flags nobody wants is lifted without them. Where control leaves by a
     // computed address (returns, JR, an interrupt), everything any entry point wants is wanted.
 
-    bool loop_unit(const Insn& in) const { return in.name == "loop" || in.name == "loopi"; }
+    static bool single_loop(const Insn& in) { return in.name == "loop" || in.name == "loopi"; }
+    bool loop_unit(const Insn& in) const {
+        return single_loop(in) && !may_take_sample_exception(decode(words, static_cast<uint16_t>(in.addr + in.size)));
+    }
     unsigned unit_size(const Insn& in) const { return loop_unit(in) ? in.size + decode(words, static_cast<uint16_t>(in.addr + in.size)).size : in.size; }
     uint8_t in_at(unsigned a) const {
         auto it = live_in.find(static_cast<uint16_t>(a));
@@ -714,9 +735,11 @@ struct Lifter {
                     const Insn body = decode(words, static_cast<uint16_t>(a + in.size));
                     uses |= flag_uses(body);
                     defs = 0;  // it may run no times
+                } else if (single_loop(in)) {
+                    out |= in_at(after + decode(words, static_cast<uint16_t>(after)).size);
                 } else if (n == "bloop" || n == "bloopi") {
                     out |= in_at(in.f['a'] + 1u);
-                } else if (may_enable_interrupt(in)) {
+                } else if (may_take_sample_exception(in)) {
                     out |= anywhere;
                 }
                 if (falls) out |= in_at(after);
@@ -763,7 +786,8 @@ struct Lifter {
 
     std::string emit_function(const std::string& fn) {
         liveness();
-        const std::string interrupt = "if (s.int_due(r.sr)) { r.sr = s.take_int(r.sr, s.pc); s.pc = 0x000E; }";
+        const std::string interrupt = "if (s.int_due(r.sr)) { r.sr = s.take_int(r.sr, s.pc); s.pc = 0x000E; } "
+                                      "else if (s.sample_exception_due(r.sr)) { r.sr = s.take_sample_exception(r.sr, s.pc); s.pc = 0x000A; }";
         std::ostringstream o;
         o << "void " << fn << "(Core& s) {\n    Regs r = s.r;\n";
         o << "dispatch:\n    switch (s.pc) {\n";
@@ -810,12 +834,20 @@ struct Lifter {
             } else if (n == "loop" || n == "loopi") {
                 const Insn inner = decode(words, static_cast<uint16_t>(after));
                 const std::string count = n == "loop" ? rread(in, in.f['r'], true) : num(in.f['i']);
-                body = "for (unsigned n_ = " + count + "; n_; --n_) { " + plain(inner, live) + " }";
-                last = after + inner.size - 1;
-                unit_end = after + inner.size;
-                // If the repeated instruction is also lifted on its own, it follows here: step over it.
-                if (code.contains(static_cast<uint16_t>(after))) body += " " + go(unit_end);
-                if (code.contains(static_cast<uint16_t>(after))) falls = false;
+                if (may_take_sample_exception(inner)) {
+                    const unsigned end = after + inner.size - 1;
+                    body = "{ const uint16_t n_ = " + count + "; if (n_ == 0) " + go(end + 1) +
+                           " s.loop_begin(0x" + hex4(after) + ", 0x" + hex4(end) + ", n_); }";
+                } else {
+                    body = "for (unsigned n_ = " + count + "; n_; --n_) { " + plain(inner, live) + " }";
+                    last = after + inner.size - 1;
+                    unit_end = after + inner.size;
+                    // This instruction can have its own entry, which the unrolled loop skips.
+                    if (code.contains(static_cast<uint16_t>(after))) {
+                        body += " " + go(unit_end);
+                        falls = false;
+                    }
+                }
             } else if (n == "bloop" || n == "bloopi") {
                 const unsigned end = in.f['a'];
                 const bool constant = n == "bloopi";
@@ -833,6 +865,11 @@ struct Lifter {
             }
             o << label(a) << ": ;\n";
             o << "    /* " << hex4(a) << " " << n << (in.ext.empty() ? "" : "'" + in.ext) << " */ " << body << "\n";
+            if (may_take_sample_exception(in)) {
+                o << "    if (s.sample_exception_due(r.sr)) { r.sr = s.take_sample_exception(r.sr, "
+                     "s.sample_exception_resume(0x" << hex4(last) << ", 0x" << hex4(unit_end) <<
+                     ")); " << go(0x000A) << " }\n";
+            }
             if (tails.contains(static_cast<uint16_t>(a))) o << "T_" << hex4(a) << ": ;\n";
             o << loop_check(last);
             // Onward: to the next instruction lifted, which must be the one that follows.
@@ -860,8 +897,8 @@ struct Known {
     uint32_t hash;
     const char* name;
     uint32_t dol_address, bytes;
-    struct CommandTable { uint16_t start, count; };
-    std::vector<CommandTable> command_tables;
+    struct DispatchTable { uint16_t start, count; };
+    std::vector<DispatchTable> dispatch_tables;
     std::vector<uint16_t> roots;  // additional targets of computed jumps
 };
 uint32_t ector_hash(const std::vector<uint8_t>& data) {
@@ -874,8 +911,9 @@ uint32_t ector_hash(const std::vector<uint8_t>& data) {
 }
 std::vector<Known> known() {
     // Billy Hatcher USA revision 0. This signature identifies the image in the local DOL.
-    // The normal and secondary mailbox dispatchers read destinations from IRAM.
-    return {{0xE2136399u, "billyhatcher-usa", 0x8026E900u, 0x1EC0u, {{0x0C8B, 20}, {0x0EF3, 4}}, {}}};
+    // IRAM tables for mailbox commands, voice mixing, and voice decoding.
+    return {{0xE2136399u, "billyhatcher-usa", 0x8026E900u, 0x1EC0u,
+             {{0x0C8B, 20}, {0x0EF3, 4}, {0x0C9F, 112}, {0x0D0F, 3}}, {}}};
 }
 
 std::string lift_one(const std::vector<uint16_t>& words, const std::vector<uint16_t>& extra_roots, const std::string& where,
@@ -983,11 +1021,11 @@ int main(int raw_argc, char** raw_argv) {
             std::snprintf(fn, sizeof fn, "run_%08x", k.hash);
             std::string summary;
             auto roots = k.roots;
-            for (const auto& command_table : k.command_tables) {
-                const auto table_end = std::size_t{command_table.start} + command_table.count;
+            for (const auto& dispatch_table : k.dispatch_tables) {
+                const auto table_end = std::size_t{dispatch_table.start} + dispatch_table.count;
                 if (table_end > words.size())
-                    fail(std::string(k.name) + ": command table outside the DSP image");
-                roots.insert(roots.end(), words.begin() + command_table.start, words.begin() + table_end);
+                    fail(std::string(k.name) + ": dispatch table outside the DSP image");
+                roots.insert(roots.end(), words.begin() + dispatch_table.start, words.begin() + table_end);
             }
             out << lift_one(words, roots, k.name, fn, &summary) << "\n";
             char row[160];

@@ -179,6 +179,34 @@ void arithmetic() {
     c.hw_write(0xFFD8, 0x8000), c.hw_write(0xFFD9, 0x0040);
     c.hw_write(0xFFD3, 0xBEEF);
     CHECK(aram[0x80] == 0xBE && aram[0x81] == 0xEF);
+    c.hw_write(0xFFD1, 0);
+    c.hw_write(0xFFDA, 0x12);
+    c.hw_write(0xFFDB, 100);
+    c.hw_write(0xFFDC, 20);
+    c.hw_write(0xFFA2, 2048);
+    c.hw_write(0xFFA3, uint16_t(-1024));
+    c.acc_current = 15;
+    c.acc_end = 0x100;
+    aram[7] = 0x0D;
+    aram[8] = 0x21;
+    aram[9] = 0x70;
+    CHECK_EQ(c.hw_read(0xFFDD), 78);
+    CHECK_EQ(c.acc_current, 18);
+    CHECK_EQ(c.hw_read(0xFFDA), 0x21);
+    CHECK_EQ(c.hw_read(0xFFDD), 14);
+    CHECK_EQ(c.hw_read(0xFFDC), 78);
+
+    c.hw_write(0xFFD1, 0x1A);
+    c.hw_write(0xFFDE, 1);
+    c.acc_start = 7;
+    c.acc_current = c.acc_end = 0x08;
+    CHECK_EQ(c.hw_read(0xFFDD), 0x1234);
+    CHECK(c.sample_exception_due(kIE) && !c.sample_exception_due(0));
+    CHECK_EQ(c.acc_current, 7);
+    CHECK_EQ(c.hw_read(0xFFDD), 0);
+    c.hw_write(0xFFDC, 0);
+    CHECK(!c.acc_samples_stopped && c.sample_exception_due(kIE));
+
     c.dram[0x0100] = 1, c.dram[0x0120] = 2, c.dram[0x0500] = 3;
     CHECK_EQ(c.rd_second(0x0100, 0x0120), 1);
     CHECK_EQ(c.rd_second(0x0100, 0x0500), 3);
@@ -299,12 +327,103 @@ void register_moves() {
     CHECK_EQ(c.r.product_word(3), 0);
 }
 
+void rom_mixer() {
+    using namespace qilin::dsp;
+    Core c;
+    c.r.ar0 = 0x100;
+    c.r.ar1 = 0x200;
+    c.r.ar2 = 0x300;
+    c.r.ar3 = 0x300;
+    c.r.sr = kAM;
+    c.dram[0x200] = 0x4000;
+    for (unsigned i = 0; i < 32; ++i) {
+        c.dram[0x100 + i] = 100;
+        c.dram[0x301 + i * 2] = 7;
+    }
+    c.push(0, 0x0040);
+    CHECK(c.run_rom_mixer(0x81F9));
+    CHECK_EQ(c.pc, 0x0040);
+    CHECK_EQ(c.r.axl0, 25);
+    CHECK_EQ(c.r.axh1, 0x340);
+    for (unsigned i = 0; i < 32; ++i) CHECK_EQ(c.dram[0x301 + i * 2], 32);
+
+    // The ramp updates the starting gain and uses its own work area.
+    c.r.ar0 = 0x100;
+    c.r.ar1 = 0x200;
+    c.r.ar2 = 0x300;
+    c.r.ar3 = 0x400;
+    c.dram[0x200] = 0;
+    c.dram[0x201] = 8;
+    for (unsigned i = 0; i < 32; ++i) c.dram[0x100 + i] = 0x4000;
+    c.push(0, 0x0041);
+    CHECK(c.run_rom_mixer(0x845D));
+    CHECK_EQ(c.pc, 0x0041);
+    CHECK_EQ(c.r.axl0, 62);
+    CHECK_EQ(c.dram[0x200], 256);
+    CHECK_EQ(c.r.ar3, 0x400);
+    for (unsigned i = 0; i < 32; ++i) CHECK_EQ(c.dram[0x301 + i * 2], 32 + i * 2);
+
+    for (const bool ramp : {false, true}) {
+        Core pair;
+        pair.r.ar0 = 0x100;
+        pair.r.ix0 = 0x180;
+        pair.r.ar1 = 0x200;
+        pair.r.ar2 = 0x300;
+        pair.r.ar3 = ramp ? 0x500 : 0x300;
+        pair.r.ix1 = 0x400;
+        pair.r.sr = kAM;
+        pair.dram[0x200] = 256;
+        pair.dram[0x201] = 4;
+        pair.dram[0x202] = 512;
+        pair.dram[0x203] = 8;
+        for (unsigned i = 0; i < 32; ++i) {
+            pair.dram[0x100 + i] = 16384;
+            pair.dram[0x180 + i] = uint16_t(-8192);
+        }
+        pair.push(0, 0x0042);
+        CHECK(pair.run_rom_mixer(ramp ? 0x8282 : 0x80E7));
+        CHECK_EQ(pair.pc, 0x0042);
+        CHECK_EQ(pair.r.axl0, ramp ? 95 : 64);
+        CHECK_EQ(pair.r.axh1, uint16_t(ramp ? -95 : -64));
+        for (unsigned i = 0; i < 32; ++i) {
+            const auto gain = uint16_t(64 + (ramp ? i : 0));
+            CHECK_EQ(pair.dram[0x301 + i * 2], gain);
+            CHECK_EQ(pair.dram[0x401 + i * 2], uint16_t(-gain));
+        }
+    }
+}
+
+void sample_loop() {
+    Core c;
+    c.aram = g_aram.data();
+    c.boot(qilin::dsp::g_programs, 0x012d);
+    c.halted = false;
+    c.hw_write(0xFFD1, 0x1A);
+    c.hw_write(0xFFDE, 1);
+    c.acc_start = 0x20;
+    c.acc_end = c.acc_current = 0x22;
+    g_aram[0x40] = 0x80;
+    g_aram[0x41] = 0x00;
+    g_aram[0x42] = 0x23;
+    g_aram[0x43] = 0x45;
+    g_aram[0x44] = 0x12;
+    g_aram[0x45] = 0x34;
+    c.run();
+    CHECK(c.halted && !c.acc_sample_exception);
+    CHECK_EQ(c.dram[0x60], 0x2345);
+    CHECK_EQ(c.dram[0x61], 1);
+    CHECK_EQ(c.acc_current, 0x22);
+    CHECK(c.sp[0] == 0 && c.sp[1] == 0 && c.sp[2] == 0 && c.sp[3] == 0);
+}
+
 }  // namespace
 
 int main() {
     arithmetic();
     program();
     register_moves();
+    sample_loop();
+    rom_mixer();
     if (g_failed) {
         std::printf("%d checks failed\n", g_failed);
         return 1;

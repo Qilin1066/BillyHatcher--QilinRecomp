@@ -154,6 +154,14 @@ void write_boot_mmio(qilin::rt::Cpu& cpu, uint32_t address, uint32_t value, unsi
                            gx.cp_state(0x80 + vat), gx.cp_state(0x90 + vat));
             qilin::rt::log("GX pixel state: Z %06X, blend %06X, destination alpha %06X, PE %06X",
                            gx.bp_state(0x40), gx.bp_state(0x41), gx.bp_state(0x42), gx.bp_state(0x43));
+            qilin::rt::log("GX TEV: gen %06X order %06X alpha test %06X stage 0 %06X %06X stage 1 %06X %06X fog %06X",
+                           gx.bp_state(0), gx.bp_state(0x28), gx.bp_state(0xF3), gx.bp_state(0xC0),
+                           gx.bp_state(0xC1), gx.bp_state(0xC2), gx.bp_state(0xC3), gx.bp_state(0xF1));
+            qilin::rt::log("GX texture 0: mode %06X %06X image %06X address %06X",
+                           gx.bp_state(0x80), gx.bp_state(0x84), gx.bp_state(0x88), gx.bp_state(0x94));
+            qilin::rt::log("GX XF: channels %08X color %08X alpha %08X texgen %08X %08X %08X projection %08X",
+                           gx.xf_state(0x1009), gx.xf_state(0x100E), gx.xf_state(0x1010),
+                           gx.xf_state(0x103F), gx.xf_state(0x1040), gx.xf_state(0x1050), gx.xf_state(0x1026));
         }
         if (stop->list_address)
             qilin::rt::log("GX display list %08X at byte %u", *stop->list_address, stop->list_offset);
@@ -331,6 +339,7 @@ int boot(const char* input, const char* western_font_path = nullptr) {
     cpu.hid0 = 0x0011C464u;
     cpu.hid2 = 0xE0000000u;
     boot_mmio.set_dsp_programs({dsp::g_programs, dsp::g_program_count}, [](void*, const char* error) {
+        rt::log("Boot graphics: %u draws, %u XFB copies", gx_draws, xfb_copies);
         rt::fatal(nullptr, "DSP: %s", error);
     });
 #ifdef QILIN_BOOT_VULKAN
