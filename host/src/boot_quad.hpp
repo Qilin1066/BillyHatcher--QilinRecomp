@@ -24,10 +24,14 @@ struct BootQuad {
     };
     std::vector<Vertex> vertices;
     BootTexture texture, projected_texture;
-    bool triangle_strip = false;
+    enum class Primitive { quads, triangles, strip };
+    Primitive primitive = Primitive::quads;
     bool invalid_projected_texture = false;
     bool depth_test = false;
+    bool early_depth = false;
+    bool depth_less = false;
     bool blend = true;
+    bool additive = false;
     enum class Cull { none, front, back, both };
     Cull cull = Cull::none;
     uint32_t alpha_reference = 0;

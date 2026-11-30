@@ -33,6 +33,7 @@ class BootVulkan {
     };
 
     Image color_, depth_, xfb_;
+    VkFormat depth_format_ = VK_FORMAT_UNDEFINED;
     std::array<Texture, 4> textures_;
     uint64_t draw_serial_ = 0;
     std::array<VkSampler, 18> samplers_{};
@@ -40,7 +41,7 @@ class BootVulkan {
     VkDescriptorPool descriptors_ = VK_NULL_HANDLE;
     VkDescriptorSet texture_set_ = VK_NULL_HANDLE;
     VkPipelineLayout quad_layout_ = VK_NULL_HANDLE;
-    enum Pipeline { blended, alpha_only, opaque_depth, blended_depth, alpha_depth, pipeline_count };
+    enum Pipeline { blended, alpha_only, opaque_depth, opaque_early_depth, blended_depth, alpha_depth, blended_mark, additive_mark, alpha_marked, pipeline_count };
     std::array<VkPipeline, pipeline_count> quad_pipelines_{};
     VkBuffer upload_ = VK_NULL_HANDLE;
     VkDeviceMemory upload_memory_ = VK_NULL_HANDLE;

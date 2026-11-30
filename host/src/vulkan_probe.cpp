@@ -5,7 +5,7 @@
 #include <stdexcept>
 
 namespace {
-void check_projected_strip_decoder() {
+void check_indexed_draw_decoder() {
     qilin::BootGx gx;
     std::array<uint8_t, 1024> mem{};
     std::vector<uint8_t> fifo;
@@ -86,12 +86,75 @@ void check_projected_strip_decoder() {
     const auto invalid = qilin::decode_boot_quads(gx, draw, packet, mem);
     if (!invalid || !invalid->invalid_projected_texture || !invalid->projected_texture.bytes.empty())
         throw std::runtime_error("Invalid projected matrix did not preserve the base draw");
+
+    cp(0x50, 0x5400);
+    cp(0x60, 2);
+    cp(0xA1, 0x200);
+    cp(0xA2, 0x1A0);
+    cp(0xB0, 32);
+    cp(0xB1, 16);
+    cp(0xB2, 8);
+    cp(0xB4, 4);
+    bp(0, 0x11);
+    bp(0x40, 0x13);
+    bp(0xF3, 0x3C00BF);
+    xf(0x100E, 0x707);
+    xf(0x1010, 1);
+    xf(0x103F, 1);
+    xf(0x1040, 0x280);
+    for (auto reg : {0x400, 0x404, 0x408, 0x604, 0x607, 0x60F})
+        xf(static_cast<uint16_t>(reg), 0x3F800000);
+    xf(0x603, 0x808080FF);
+    xf(0x60A, 0x3E800000);
+    xf(0x60B, 0x3F000000);
+    xf(0x60C, 0x3F000000);
+    submit();
+
+    std::ranges::copy(position, mem.begin() + 0x120);
+    mem[0x248] = 0x3F;
+    mem[0x249] = 0x80;
+    std::ranges::copy(std::array<uint8_t, 4>{200, 100, 50, 210}, mem.begin() + 0x1B8);
+    mem[0x195] = 128;
+    mem[0x197] = 64;
+    constexpr std::array<uint8_t, 12> lit_packet{1, 4, 3, 5, 1, 4, 3, 5, 1, 4, 3, 5};
+    const auto check_lit = [&](qilin::BootGx::Draw lit_draw, std::span<const uint8_t> vertex_bytes) {
+        const auto lit = qilin::decode_boot_quads(gx, lit_draw, vertex_bytes, mem);
+        if (!lit || !lit->early_depth || lit->blend || lit->additive ||
+            lit->vertices[0].color != std::array<uint8_t, 4>{100, 50, 25, 210} ||
+            lit->vertices[0].texture != std::array{0.5f, 0.25f, 1.f})
+            throw std::runtime_error("Indexed position, normal, color, UV or spotlight decode was incorrect");
+    };
+    check_lit({3, 4, 0x90}, lit_packet);
+    check_lit({3, 4, 0x98}, lit_packet);
+
+    cp(0x50, 0x7E00);
+    cp(0x60, 3);
+    submit();
+    std::array<uint8_t, 24> wide_packet{};
+    for (std::size_t i = 0; i < lit_packet.size(); ++i) wide_packet[2 * i + 1] = lit_packet[i];
+    check_lit({3, 8, 0x98}, wide_packet);
+
+    cp(0x50, 0x1400);
+    cp(0x60, 2);
+    cp(0x70, 0x50F76C87);
+    xf(0x100C, 0xC86432D2);
+    xf(0x100E, 0x706);
+    xf(0x1010, 0);
+    submit();
+    std::ranges::copy(std::array<uint8_t, 6>{0, 64, 0, 128, 255, 128}, mem.begin() + 0x120);
+    std::ranges::copy(std::array<uint8_t, 6>{0, 0, 0, 0, 64, 0}, mem.begin() + 0x240);
+    constexpr std::array<uint8_t, 9> packed_packet{1, 4, 5, 1, 4, 5, 1, 4, 5};
+    check_lit({3, 3, 0x98}, packed_packet);
+    cp(0x60, 3);
+    submit();
+    constexpr std::array<uint8_t, 12> mixed_packet{1, 4, 0, 5, 1, 4, 0, 5, 1, 4, 0, 5};
+    check_lit({3, 4, 0x98}, mixed_packet);
 }
 } // namespace
 
 int main() {
     try {
-        check_projected_strip_decoder();
+        check_indexed_draw_decoder();
         constexpr std::array<uint8_t, 32> cmpr_tile{
             0xF8, 0, 0, 0x1F, 0x1B, 0, 0, 0,
             0x07, 0xE0, 0, 0, 0, 0, 0, 0,
@@ -196,7 +259,8 @@ int main() {
         copy.clear_z = 0xFFFFFFu;
         if (const auto* error = host.copy(copy, 1024 * 1024)) throw std::runtime_error(error);
         copy.clear = false;
-        draw.triangle_strip = draw.depth_test = true;
+        draw.primitive = qilin::BootQuad::Primitive::strip;
+        draw.depth_test = true;
         draw.blend = false;
         draw.alpha_reference = 256;
         draw.destination_alpha = 16;
@@ -288,8 +352,77 @@ int main() {
             host.read_xfb_pixel(480, 264) != std::array<uint8_t, 4>{0, 0, 0, 16})
             throw std::runtime_error("Projected I4 texture did not darken the expected half of the strip");
 
+        copy.clear = true;
+        copy.clear_ar = copy.clear_gb = 0;
+        if (const auto* error = host.copy(copy, 1024 * 1024)) throw std::runtime_error(error);
+        copy.clear = false;
+        draw.projected_texture = {};
+        draw.primitive = qilin::BootQuad::Primitive::triangles;
+        draw.blend = draw.additive = draw.depth_less = true;
+        draw.rgba6 = false;
+        draw.alpha_reference = 120;
+        draw.destination_alpha = 64;
+        const auto strip = draw.vertices;
+        draw.vertices = {strip[0], strip[1], strip[2], strip[2], strip[1], strip[3]};
+        for (auto& vertex : draw.vertices) vertex.position[2] = 0.25f;
+        texel = {64, 0, 0, 128};
+        host.draw(draw);
+
+        draw.destination_alpha = 192;
+        texel = {0, 0, 64, 128};
+        host.draw(draw);
+        if (const auto* error = host.copy(copy, 1024 * 1024)) throw std::runtime_error(error);
+        if (host.read_xfb_pixel(160, 220) != std::array<uint8_t, 4>{32, 0, 0, 65})
+            throw std::runtime_error("Equal-depth additive triangles changed RGB or destination alpha");
+
+        for (auto& vertex : draw.vertices) vertex.position[2] = 0.0625f;
+        texel = {0, 0, 64, 80};
+        host.draw(draw);
+        if (const auto* error = host.copy(copy, 1024 * 1024)) throw std::runtime_error(error);
+        if (host.read_xfb_pixel(160, 220) != std::array<uint8_t, 4>{32, 0, 0, 65})
+            throw std::runtime_error("Alpha-rejected additive triangles changed RGB or destination alpha");
+
+        for (auto& vertex : draw.vertices) vertex.position[2] = 0.125f;
+        draw.destination_alpha = 128;
+        texel = {0, 64, 0, 128};
+        host.draw(draw);
+        if (const auto* error = host.copy(copy, 1024 * 1024)) throw std::runtime_error(error);
+        if (host.read_xfb_pixel(160, 220) != std::array<uint8_t, 4>{32, 32, 0, 130})
+            throw std::runtime_error("Passing additive triangles did not retain RGB and update destination alpha");
+
+        draw.additive = draw.blend = false;
+        draw.early_depth = true;
+        draw.destination_alpha = 192;
+        for (auto& vertex : draw.vertices) vertex.position[2] = 0.0625f;
+        texel = {0, 0, 64, 80};
+        host.draw(draw);
+        for (auto& vertex : draw.vertices) vertex.position[2] = 0.09375f;
+        texel = {0, 0, 64, 128};
+        host.draw(draw);
+        if (const auto* error = host.copy(copy, 1024 * 1024)) throw std::runtime_error(error);
+        if (host.read_xfb_pixel(160, 220) != std::array<uint8_t, 4>{32, 32, 0, 130})
+            throw std::runtime_error("Early depth did not retain depth from the alpha-rejected fragment");
+
+        for (auto& vertex : draw.vertices) vertex.position[2] = 0.03125f;
+        host.draw(draw);
+        if (const auto* error = host.copy(copy, 1024 * 1024)) throw std::runtime_error(error);
+        if (host.read_xfb_pixel(160, 220) != std::array<uint8_t, 4>{0, 0, 64, 195})
+            throw std::runtime_error("Passing early-depth draw did not replace RGB and destination alpha");
+
+        draw.early_depth = false;
+        draw.blend = true;
+        draw.destination_alpha = 64;
+        for (auto& vertex : draw.vertices) vertex.position[2] = 0.015625f;
+        texel = {64, 0, 0, 128};
+        host.draw(draw);
+        draw.destination_alpha = 128;
+        host.draw(draw);
+        if (const auto* error = host.copy(copy, 1024 * 1024)) throw std::runtime_error(error);
+        if (host.read_xfb_pixel(160, 220) != std::array<uint8_t, 4>{32, 0, 32, 65})
+            throw std::runtime_error("Strict-less source-alpha blending or destination alpha was incorrect");
+
         const auto& props = host.properties();
-        std::println("Vulkan {}.{}.{} on {}: RGBA6, triangle strip depth and fog, CMPR mips, projected I4, and XFB readback passed.",
+        std::println("Vulkan {}.{}.{} on {}: RGBA6, triangle strip depth and fog, CMPR mips, projected I4, additive triangles, early depth, and XFB readback passed.",
             VK_API_VERSION_MAJOR(props.apiVersion), VK_API_VERSION_MINOR(props.apiVersion),
             VK_API_VERSION_PATCH(props.apiVersion), props.deviceName);
         return 0;
