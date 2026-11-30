@@ -109,6 +109,37 @@ int main() {
     check(draw_count == 1 && with_draw.bp_state(0x25) == 0x7Fu,
           "a draw is submitted once and its opcode-like vertices never become commands");
 
+    const auto submit_list = [&](qilin::BootGx& decoder, uint8_t size) {
+        if (!decoder.write(pi + 0x10, 4, 32u, mem) || !decoder.write(cp + 2, 2, 0x11u, mem)) return false;
+        const std::array<uint8_t, 32> burst{0x40, 0x80, 0, 0, 96, 0, 0, 0, size,
+                                            0x61, 0x25, 0, 0, 7};
+        for (const auto byte : burst)
+            if (!decoder.write(pipe, 1, byte, mem)) return false;
+        return true;
+    };
+    const auto list = std::span(mem).subspan(96);
+    const std::array<uint8_t, 32> list_bp{0x61, 0xFE, 0, 0, 0xFF, 0x61, 0x24, 1, 2, 3};
+    std::ranges::copy(list_bp, list.begin());
+    qilin::BootGx list_ok;
+    check(submit_list(list_ok, 32) && list_ok.bp_state(0x24) == 3u && list_ok.bp_state(0x25) == 7u,
+          "GX calls a MEM1 list and resumes the FIFO with its state changes");
+
+    list[31] = 0x08;
+    qilin::BootGx list_short;
+    check(!submit_list(list_short, 32) && list_short.stop() && list_short.stop()->stream_offset == 0 &&
+              list_short.stop()->list_address == 96u && list_short.stop()->list_offset == 31u &&
+              list_short.bp_state(0x25) == 0,
+          "an incomplete list command reports both locations and cannot consume FIFO bytes");
+
+    list[10] = 0x40;
+    qilin::BootGx list_nested;
+    check(!submit_list(list_nested, 32) && list_nested.stop() && list_nested.stop()->list_address == 96u &&
+              list_nested.stop()->opcode == 0x40 && list_nested.stop()->list_offset == 10u,
+          "nested GX list calls are rejected");
+    qilin::BootGx list_oob;
+    check(!submit_list(list_oob, 64) && list_oob.stop() && !list_oob.stop()->list_address,
+          "the display-list byte count must fit in MEM1");
+
     qilin::BootGx invalid;
     check(invalid.write(pi + 0x10, 4, 128u, mem), "an invalid FIFO can be programmed");
     for (unsigned i = 0; i < 7; ++i) check(invalid.write(pipe, 4, 0u, mem), "buffer writes before validating the burst");

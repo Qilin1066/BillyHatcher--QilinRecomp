@@ -38,6 +38,7 @@ qilin::BootMmio boot_mmio;
 bool dispatching_boot_interrupt = false;
 unsigned disc_reads = 0;
 unsigned gx_draws = 0, xfb_copies = 0;
+bool gx_logged_rgba6 = false;
 std::array<unsigned, 32> interrupt_count{};
 std::atomic<bool> boot_deadline_expired{false};
 qilin::BootThreads* boot_threads = nullptr;
@@ -154,6 +155,8 @@ void write_boot_mmio(qilin::rt::Cpu& cpu, uint32_t address, uint32_t value, unsi
             qilin::rt::log("GX pixel state: Z %06X, blend %06X, destination alpha %06X, PE %06X",
                            gx.bp_state(0x40), gx.bp_state(0x41), gx.bp_state(0x42), gx.bp_state(0x43));
         }
+        if (stop->list_address)
+            qilin::rt::log("GX display list %08X at byte %u", *stop->list_address, stop->list_offset);
         qilin::rt::log("Boot graphics: %u draws, %u XFB copies", gx_draws, xfb_copies);
         qilin::rt::fatal(&cpu, "GX FIFO at byte %llu, opcode %02X, register %02X: %s",
                          static_cast<unsigned long long>(stop->stream_offset), unsigned(stop->opcode),
@@ -341,6 +344,11 @@ int boot(const char* input, const char* western_font_path = nullptr) {
             if (++gx_draws == 1)
                 rt::log("GX Vulkan draw: %u vertices using a %ux%u CMPR texture",
                         unsigned(draw.count), quad->width, quad->height);
+            if (quad->rgba6 && !gx_logged_rgba6) {
+                gx_logged_rgba6 = true;
+                rt::log("GX Vulkan RGBA6: draw %u after %u XFB copies, destination alpha %02X",
+                        gx_draws, xfb_copies, quad->destination_alpha);
+            }
             return nullptr;
         } catch (const std::exception& error) {
             rt::log("%s", error.what());

@@ -6,7 +6,7 @@ The supported input for development is the USA disc, `GEZE8P`, revision 0. Use a
 
 ## Current status
 
-The USA main DOL and movie module have 16,374 discovered PowerPC functions together. The boot build lifts 16,325 functions directly, wraps two, replaces seven with native functions, and reports 40 stubs. With a local Western font, the Windows boot probe renders the startup quads offscreen through Vulkan, verifies and runs the native movie module, and reaches a draw that requires RGBA6 framebuffer rendering with constant destination alpha. The extracted DOL reaches an unsupported Expansion Interface (EXI) transfer. The framebuffer is offscreen and the game is not yet playable.
+The USA main DOL and movie module have 16,374 discovered PowerPC functions together. The boot build lifts 16,327 functions directly, wraps two, replaces seven with native functions, and reports 38 stubs. With a local Western font, the Windows boot probe verifies and runs the native movie module and renders the startup quads offscreen through Vulkan, including RGBA6 draws with constant destination alpha. The probe reaches the first indexed triangle strip in a GX display list after 4,413 draw submissions and 787 framebuffer copies. The extracted DOL reaches an unsupported Expansion Interface (EXI) transfer. The framebuffer is offscreen and the game is not yet playable.
 
 ## Build and test
 

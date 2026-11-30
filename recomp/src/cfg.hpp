@@ -8,7 +8,8 @@
 // pointers (vtables, callbacks), tail calls, switch tables, CodeWarrior's
 // register save/restore routines (one routine, many entry points, each
 // falling through into the next) and the `bl` to the next instruction that
-// hand-written SDK code uses to read the program counter.
+// hand-written SDK code uses to read the program counter. Adjacent assembly
+// entries can also share a backward straight-line return block.
 //
 // Pipeline:
 //   1. Decode every word of the text sections. Seed function starts with the
@@ -62,7 +63,7 @@ struct Function {
     uint32_t bound = 0;                // next known start (or section end) when explored
     uint32_t end = 0;                  // one past the highest reachable instruction
     Origin origin = Origin::Call;
-    std::vector<uint32_t> insns;       // reachable instruction addresses, sorted
+    std::vector<uint32_t> insns;       // entry first, then any shared backward return block
     std::set<uint32_t> leaders;        // basic-block starts
     std::set<uint32_t> calls;          // direct call targets (bl)
     std::set<uint32_t> tails;          // tail-call targets (b, or bc, to another function)
@@ -154,6 +155,7 @@ private:
     void seed_data_pointers();
     void seed_gaps();
     void validate();
+    void recover_shared_returns();
     std::vector<bool> owned_words() const;
 
     const Dol& dol_;

@@ -31,6 +31,8 @@ public:
         uint8_t opcode = 0;
         uint8_t reg = 0;
         const char* reason = nullptr;
+        std::optional<uint32_t> list_address;
+        uint32_t list_offset = 0;
     };
 
     using CopyBackend = const char* (*)(void*, const EfbCopy&, std::span<uint8_t>);
@@ -67,6 +69,8 @@ private:
     std::array<uint8_t, 5 + 16 * 4> command_{};
     unsigned command_size_ = 0;
     uint64_t decoded_ = 0;
+    std::optional<uint32_t> list_address_;
+    uint32_t list_decoded_ = 0;
     Stop stop_;
     std::optional<EfbCopy> copy_;
     std::optional<Draw> draw_;
@@ -78,7 +82,7 @@ private:
     }
 
     bool fail(const char* reason, uint8_t reg = 0) {
-        stop_ = {decoded_, command_[0], reg, reason};
+        stop_ = {decoded_, command_[0], reg, reason, list_address_, list_decoded_};
         return false;
     }
 
@@ -107,10 +111,33 @@ private:
         return stride;
     }
 
+    void finish_command(std::size_t size) {
+        if (list_address_) list_decoded_ += static_cast<uint32_t>(size);
+        else decoded_ += size;
+        command_size_ = 0;
+    }
+
+    bool call_list(std::span<uint8_t> mem1) {
+        if (list_address_) return fail("GX display list calls another display list");
+        const auto address = be32(command_.data() + 1) & kAddressMask;
+        const auto size = be32(command_.data() + 5) & ~(kBurst - 1u);
+        if (address > mem1.size() || size > mem1.size() - address)
+            return fail("GX display list range is outside MEM1");
+
+        command_size_ = 0;
+        list_address_ = address;
+        for (const auto byte : mem1.subspan(address, size))
+            if (!consume_byte(byte, mem1)) return false;
+        if (command_size_ || draw_bytes_) return fail("GX display list ends inside a command");
+        list_address_.reset();
+        list_decoded_ = 0;
+        finish_command(9);
+        return true;
+    }
+
     bool finish_draw(std::span<const uint8_t> mem1) {
         if (const char* error = draw_backend_(draw_context_, *this, *draw_, vertex_bytes_, mem1)) return fail(error);
-        decoded_ += 3 + draw_bytes_;
-        command_size_ = 0;
+        finish_command(3 + draw_bytes_);
         draw_bytes_ = 0;
         return true;
     }
@@ -127,8 +154,7 @@ private:
             const auto stride = static_cast<uint16_t>(vertex_stride(command_[0] & 7u));
             draw_ = Draw{count, stride, command_[0]};
             if (!count) {
-                decoded_ += 3;
-                command_size_ = 0;
+                finish_command(3);
                 return true;
             }
             if (!stride) return fail("GX draw has an empty vertex format");
@@ -158,6 +184,8 @@ private:
                     xf_[addr + i] = be32(command_.data() + 5 + 4 * i);
             break;
         }
+        case 0x40:
+            return command_size_ < 9 || call_list(mem1);
         case 0x61: {
             size = 5;
             if (command_size_ < size) return true;
@@ -194,10 +222,7 @@ private:
         default:
             return fail("GX operation is outside the boot decoder");
         }
-        if (command_size_ == size) {
-            decoded_ += size;
-            command_size_ = 0;
-        }
+        if (command_size_ == size) finish_command(size);
         return true;
     }
 
@@ -205,7 +230,7 @@ private:
         const auto address = fifo_write_ & kAddressMask;
         if (fifo_base_ > fifo_end_ || address < fifo_base_ || address > fifo_end_ ||
             fifo_end_ > mem1.size() || mem1.size() - fifo_end_ < kBurst) {
-            stop_ = {decoded_, 0, 0, "GX FIFO range is outside MEM1"};
+            stop_ = {decoded_, 0, 0, "GX FIFO range is outside MEM1", std::nullopt, 0};
             return false;
         }
         std::copy(gather_.begin(), gather_.end(), mem1.begin() + address);

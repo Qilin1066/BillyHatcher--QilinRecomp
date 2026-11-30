@@ -857,6 +857,37 @@ void Cfg::seed_gaps() {
     }
 }
 
+// Adjacent assembly helpers can prepare different registers and then share a
+// straight-line return block. The later entry must reach that block with its
+// own register values, so emit the block as part of both native functions.
+void Cfg::recover_shared_returns() {
+    if (funcs_.empty()) return;
+    for (auto it = std::next(funcs_.begin()); it != funcs_.end(); ++it) {
+        auto& f = it->second;
+        const auto& prev = std::prev(it)->second;
+        if (f.escapes.size() != 1 || !prev.bad.empty() || !f.bad.empty() || !strong(f.origin)) continue;
+        const uint32_t from = f.escapes.front();
+        const Insn jump = insn(from);
+        if (jump.op != Op::b || jump.lk() || jump.aa() || from + 4 != f.end) continue;
+        const uint32_t target = jump.branch_target(from);
+        if (target <= prev.start || target >= prev.end) continue;
+        const auto first = std::ranges::find(prev.insns, target);
+        if (first == prev.insns.end()) continue;
+        uint32_t address = target;
+        for (auto word = first; word != prev.insns.end() && *word == address; ++word, address += 4) {
+            const Insn op = insn(address);
+            if (op.op == Op::bclr && !op.lk() && branch_always(op.rd())) {
+                f.insns.insert(f.insns.end(), first, std::next(word));
+                f.leaders.insert(target);
+                f.escapes.clear();
+                break;
+            }
+            if (op.op == Op::b || op.op == Op::bc || op.op == Op::bclr || op.op == Op::bcctr ||
+                op.op == Op::tw || op.op == Op::twi || op.op == Op::sc || is_terminator(op)) break;
+        }
+    }
+}
+
 void Cfg::validate() {
     for (;;) {
         std::vector<uint32_t> drop;
@@ -871,6 +902,7 @@ void Cfg::validate() {
         while (explore_all()) {
         }
     }
+    recover_shared_returns();
     suspects_.clear();
     for (const auto& [start, f] : funcs_) {
         for (uint32_t a : f.bad)
