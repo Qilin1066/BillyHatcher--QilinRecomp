@@ -149,6 +149,47 @@ void check_indexed_draw_decoder() {
     submit();
     constexpr std::array<uint8_t, 12> mixed_packet{1, 4, 0, 5, 1, 4, 0, 5, 1, 4, 0, 5};
     check_lit({3, 4, 0x98}, mixed_packet);
+
+    cp(0x60, 2);
+    cp(0x70, 0x50F77009);
+    bp(0x40, 3);
+    bp(0x41, 0x4BD);
+    bp(0x43, 1);
+    bp(0x88, 0x500000);
+    xf(0x100E, 0x506);
+    xf(0x604, 0);
+    submit();
+    std::ranges::copy(position, mem.begin() + 0x120);
+    std::fill_n(mem.begin() + 0x240, 12, 0);
+    mem[0x248] = 0x3F;
+    mem[0x249] = 0x80;
+    const auto directional = qilin::decode_boot_quads(gx, {3, 3, 0x90}, packed_packet, mem);
+    if (!directional || !directional->depth_less || directional->depth_write ||
+        !directional->blend || directional->destination_alpha != 16 ||
+        directional->texture.format != qilin::BootTexture::Format::rgb5a3 ||
+        directional->vertices[0].color != std::array<uint8_t, 4>{100, 50, 25, 210})
+        throw std::runtime_error("Directional material light, RGB5A3 or read-only depth was decoded incorrectly");
+
+    cp(0x50, 0xA200);
+    cp(0x60, 1);
+    cp(0x74, 0x41377009);
+    bp(0, 0x4021);
+    bp(0x40, 6);
+    bp(0xC0, 0x08FFF2);
+    bp(0xC1, 0x3B98F0);
+    bp(0xE2, 128u << 12);
+    bp(0xE2, 0x800000u);
+    bp(0xE5, 0x800000u | (64u << 12));
+    bp(0xE5, 0);
+    bp(0xF6, 22u << 9);
+    xf(0x1009, 2);
+    for (auto reg : {0x100E, 0x100F, 0x1010, 0x1011}) xf(static_cast<uint16_t>(reg), 1);
+    submit();
+    const std::array<uint8_t, 112> direct_packet{};
+    const auto compared = qilin::decode_boot_quads(gx, {4, 28, 0x84}, direct_packet, mem);
+    if (!compared || compared->texture_alpha_reference != 64 || compared->texture_alpha_pass != 128 ||
+        compared->cull != qilin::BootQuad::Cull::back)
+        throw std::runtime_error("Texture alpha compare was decoded incorrectly across TEV banks");
 }
 } // namespace
 
@@ -170,12 +211,31 @@ int main() {
             cmpr_pixel(0, 4) != std::array<uint8_t, 4>{127, 0, 127, 0})
             throw std::runtime_error("CMPR tile order, interpolation, or transparent color was incorrect");
 
+        constexpr auto rgb5a3_format = qilin::BootTexture::Format::rgb5a3;
+        std::array<uint8_t, 128> rgb5a3_tiles{};
+        rgb5a3_tiles[0] = 0xA8;
+        rgb5a3_tiles[32] = 0x4F;
+        rgb5a3_tiles[33] = 0x08;
+        rgb5a3_tiles[96] = 0x80;
+        rgb5a3_tiles[97] = 0x1F;
+        const auto import = qilin::decode_rgb5a3(rgb5a3_tiles, 5, 5);
+        const auto pixel_5a3 = [&](std::size_t x, std::size_t y) {
+            const auto at = 4 * (y * 5 + x);
+            return std::array{import[at], import[at + 1], import[at + 2], import[at + 3]};
+        };
+        if (qilin::texture_size(rgb5a3_format, 5, 5, 3) != 192 ||
+            pixel_5a3(0, 0) != std::array<uint8_t, 4>{82, 0, 0, 255} ||
+            pixel_5a3(4, 0) != std::array<uint8_t, 4>{255, 0, 136, 146} ||
+            pixel_5a3(4, 4) != std::array<uint8_t, 4>{0, 0, 255, 255})
+            throw std::runtime_error("RGB5A3 tile packing, opacity or mip sizing was incorrect");
+
         qilin::BootVulkan host;
+        std::vector<uint8_t> mem1(1024 * 1024);
         qilin::BootGx::EfbCopy copy{.x = 3, .y = 2, .width = 8, .height = 4, .destination = 32, .stride = 32,
             .to_xfb = true, .clear = true, .control = 0x4800, .y_scale = 256, .pixel_format = 0,
             .blend = 8, .depth_mode = 16, .clear_ar = 0xFF11, .clear_gb = 0x7FCD, .clear_z = 0x345678};
         const auto expect_copy = [&] {
-            if (const auto* error = host.copy(copy, 4096)) throw std::runtime_error(error);
+            if (const auto* error = host.copy(copy, std::span{mem1}.first(4096))) throw std::runtime_error(error);
         };
         expect_copy();
         if (host.read_xfb_pixel(0, 0) != std::array<uint8_t, 4>{0, 0, 0, 255})
@@ -213,7 +273,7 @@ int main() {
         copy.width = 640;
         copy.height = 528;
         copy.stride = 1280;
-        if (const auto* error = host.copy(copy, 1024 * 1024)) throw std::runtime_error(error);
+        if (const auto* error = host.copy(copy, mem1)) throw std::runtime_error(error);
         if (host.read_xfb_pixel(320, 264) != std::array<uint8_t, 4>{88, 70, 33, 255} ||
             host.read_xfb_pixel(1, 1) != std::array<uint8_t, 4>{0, 0, 0, 255})
             throw std::runtime_error("Textured quad, alpha test, culling or scissor did not match expected pixels");
@@ -224,7 +284,7 @@ int main() {
         copy.blend = 24;
         copy.clear_ar = 0xA103;
         copy.clear_gb = 0x070B;
-        if (const auto* error = host.copy(copy, 1024 * 1024)) throw std::runtime_error(error);
+        if (const auto* error = host.copy(copy, mem1)) throw std::runtime_error(error);
         copy.clear = false;
         draw.cull = qilin::BootQuad::Cull::none;
         draw.rgba6 = true;
@@ -239,7 +299,7 @@ int main() {
         draw.destination_alpha = 240;
         draw.alpha_reference = 128;
         host.draw(draw);
-        if (const auto* error = host.copy(copy, 1024 * 1024)) throw std::runtime_error(error);
+        if (const auto* error = host.copy(copy, mem1)) throw std::runtime_error(error);
         const auto blended = host.read_xfb_pixel(320, 264);
         if (blended[0] < 125 || blended[0] > 128 || blended[1] != 2 || blended[2] != 4 || blended[3] != 16 ||
             host.read_xfb_pixel(1, 1) != std::array<uint8_t, 4>{0, 4, 8, 162})
@@ -249,7 +309,7 @@ int main() {
         draw.destination_alpha = 252;
         texel = {2, 2, 2, 255};
         host.draw(draw);
-        if (const auto* error = host.copy(copy, 1024 * 1024)) throw std::runtime_error(error);
+        if (const auto* error = host.copy(copy, mem1)) throw std::runtime_error(error);
         constexpr std::array<uint8_t, 4> low{0, 0, 0, 255}, high{4, 4, 4, 255};
         if (host.read_xfb_pixel(320, 264) != low || host.read_xfb_pixel(321, 264) != high ||
             host.read_xfb_pixel(320, 265) != high || host.read_xfb_pixel(321, 265) != low)
@@ -257,7 +317,7 @@ int main() {
 
         copy.clear = true;
         copy.clear_z = 0xFFFFFFu;
-        if (const auto* error = host.copy(copy, 1024 * 1024)) throw std::runtime_error(error);
+        if (const auto* error = host.copy(copy, mem1)) throw std::runtime_error(error);
         copy.clear = false;
         draw.primitive = qilin::BootQuad::Primitive::strip;
         draw.depth_test = true;
@@ -279,7 +339,7 @@ int main() {
         draw.cull = qilin::BootQuad::Cull::none;
         for (auto& vertex : draw.vertices) vertex.position[2] = 0.75f;
         host.draw(draw);
-        if (const auto* error = host.copy(copy, 1024 * 1024)) throw std::runtime_error(error);
+        if (const auto* error = host.copy(copy, mem1)) throw std::runtime_error(error);
         const auto fogged_a = host.read_xfb_pixel(160, 220);
         const auto fogged_b = host.read_xfb_pixel(480, 300);
         if (fogged_a != std::array<uint8_t, 4>{190, 0, 60, 16} || fogged_b != fogged_a)
@@ -299,7 +359,7 @@ int main() {
             vertex.texture = {vertex.position[0] * 1024.f, vertex.position[1] * 1024.f, 1.f};
         }
         host.draw(draw);
-        if (const auto* error = host.copy(copy, 1024 * 1024)) throw std::runtime_error(error);
+        if (const auto* error = host.copy(copy, mem1)) throw std::runtime_error(error);
         if (host.read_xfb_pixel(320, 264) != std::array<uint8_t, 4>{0, 0, 255, 16})
             throw std::runtime_error("CMPR mip selection did not use the uploaded last level");
 
@@ -320,7 +380,7 @@ int main() {
         texel = {0, 255, 0, 128};
         for (auto& vertex : draw.vertices) vertex.position[2] = 0.09375f;
         host.draw(draw);
-        if (const auto* error = host.copy(copy, 1024 * 1024)) throw std::runtime_error(error);
+        if (const auto* error = host.copy(copy, mem1)) throw std::runtime_error(error);
         const auto blend = host.read_xfb_pixel(320, 264);
         if (blend[0] != 128 || blend[1] != 0 || blend[2] < 126 || blend[2] > 128 || blend[3] != 81)
             throw std::runtime_error("Blended strip's late alpha test or depth-tested alpha replay was incorrect");
@@ -347,14 +407,14 @@ int main() {
             vertex.projected_texture = {1.f + vertex.position[0], 1.f, 2.f};
         }
         host.draw(draw);
-        if (const auto* error = host.copy(copy, 1024 * 1024)) throw std::runtime_error(error);
+        if (const auto* error = host.copy(copy, mem1)) throw std::runtime_error(error);
         if (host.read_xfb_pixel(160, 264) != std::array<uint8_t, 4>{255, 0, 0, 16} ||
             host.read_xfb_pixel(480, 264) != std::array<uint8_t, 4>{0, 0, 0, 16})
             throw std::runtime_error("Projected I4 texture did not darken the expected half of the strip");
 
         copy.clear = true;
         copy.clear_ar = copy.clear_gb = 0;
-        if (const auto* error = host.copy(copy, 1024 * 1024)) throw std::runtime_error(error);
+        if (const auto* error = host.copy(copy, mem1)) throw std::runtime_error(error);
         copy.clear = false;
         draw.projected_texture = {};
         draw.primitive = qilin::BootQuad::Primitive::triangles;
@@ -371,14 +431,14 @@ int main() {
         draw.destination_alpha = 192;
         texel = {0, 0, 64, 128};
         host.draw(draw);
-        if (const auto* error = host.copy(copy, 1024 * 1024)) throw std::runtime_error(error);
+        if (const auto* error = host.copy(copy, mem1)) throw std::runtime_error(error);
         if (host.read_xfb_pixel(160, 220) != std::array<uint8_t, 4>{32, 0, 0, 65})
             throw std::runtime_error("Equal-depth additive triangles changed RGB or destination alpha");
 
         for (auto& vertex : draw.vertices) vertex.position[2] = 0.0625f;
         texel = {0, 0, 64, 80};
         host.draw(draw);
-        if (const auto* error = host.copy(copy, 1024 * 1024)) throw std::runtime_error(error);
+        if (const auto* error = host.copy(copy, mem1)) throw std::runtime_error(error);
         if (host.read_xfb_pixel(160, 220) != std::array<uint8_t, 4>{32, 0, 0, 65})
             throw std::runtime_error("Alpha-rejected additive triangles changed RGB or destination alpha");
 
@@ -386,7 +446,7 @@ int main() {
         draw.destination_alpha = 128;
         texel = {0, 64, 0, 128};
         host.draw(draw);
-        if (const auto* error = host.copy(copy, 1024 * 1024)) throw std::runtime_error(error);
+        if (const auto* error = host.copy(copy, mem1)) throw std::runtime_error(error);
         if (host.read_xfb_pixel(160, 220) != std::array<uint8_t, 4>{32, 32, 0, 130})
             throw std::runtime_error("Passing additive triangles did not retain RGB and update destination alpha");
 
@@ -399,13 +459,13 @@ int main() {
         for (auto& vertex : draw.vertices) vertex.position[2] = 0.09375f;
         texel = {0, 0, 64, 128};
         host.draw(draw);
-        if (const auto* error = host.copy(copy, 1024 * 1024)) throw std::runtime_error(error);
+        if (const auto* error = host.copy(copy, mem1)) throw std::runtime_error(error);
         if (host.read_xfb_pixel(160, 220) != std::array<uint8_t, 4>{32, 32, 0, 130})
             throw std::runtime_error("Early depth did not retain depth from the alpha-rejected fragment");
 
         for (auto& vertex : draw.vertices) vertex.position[2] = 0.03125f;
         host.draw(draw);
-        if (const auto* error = host.copy(copy, 1024 * 1024)) throw std::runtime_error(error);
+        if (const auto* error = host.copy(copy, mem1)) throw std::runtime_error(error);
         if (host.read_xfb_pixel(160, 220) != std::array<uint8_t, 4>{0, 0, 64, 195})
             throw std::runtime_error("Passing early-depth draw did not replace RGB and destination alpha");
 
@@ -417,12 +477,113 @@ int main() {
         host.draw(draw);
         draw.destination_alpha = 128;
         host.draw(draw);
-        if (const auto* error = host.copy(copy, 1024 * 1024)) throw std::runtime_error(error);
+        if (const auto* error = host.copy(copy, mem1)) throw std::runtime_error(error);
         if (host.read_xfb_pixel(160, 220) != std::array<uint8_t, 4>{32, 0, 32, 65})
             throw std::runtime_error("Strict-less source-alpha blending or destination alpha was incorrect");
 
+        draw.primitive = qilin::BootQuad::Primitive::strip;
+        draw.vertices = strip;
+        draw.depth_less = draw.depth_write = false;
+        draw.destination_alpha = 256;
+        draw.alpha_reference = 256;
+        for (auto& vertex : draw.vertices) vertex.position[2] = 0.0078125f;
+        texel = {0, 64, 0, 128};
+        host.draw(draw);
+        for (auto& vertex : draw.vertices) vertex.position[2] = 0.01171875f;
+        texel = {64, 0, 0, 128};
+        host.draw(draw);
+        for (auto& vertex : draw.vertices) vertex.position[2] = 0.0625f;
+        texel = {0, 0, 255, 255};
+        host.draw(draw);
+        if (const auto* error = host.copy(copy, mem1)) throw std::runtime_error(error);
+        if (host.read_xfb_pixel(160, 220) != std::array<uint8_t, 4>{40, 16, 8, 65})
+            throw std::runtime_error("RGB-only blended strips failed to preserve depth or destination alpha");
+
+        draw.depth_less = true;
+        draw.destination_alpha = 128;
+        draw.alpha_reference = 120;
+        std::array<uint8_t, 32> rgb5a3{};
+        for (std::size_t i = 0; i < rgb5a3.size(); i += 2) rgb5a3[i] = 0xA8;
+        draw.texture = {.bytes = rgb5a3, .format = qilin::BootTexture::Format::rgb5a3, .width = 4, .height = 4};
+        for (auto& vertex : draw.vertices) vertex.position[2] = 0.015625f;
+        host.draw(draw);
+        if (const auto* error = host.copy(copy, mem1)) throw std::runtime_error(error);
+        if (host.read_xfb_pixel(160, 220) != std::array<uint8_t, 4>{40, 16, 8, 65})
+            throw std::runtime_error("Strict read-only depth admitted an equal-depth RGB5A3 draw");
+        for (auto& vertex : draw.vertices) vertex.position[2] = 0.01171875f;
+        host.draw(draw);
+        if (const auto* error = host.copy(copy, mem1)) throw std::runtime_error(error);
+        if (host.read_xfb_pixel(160, 220) != std::array<uint8_t, 4>{82, 0, 0, 130})
+            throw std::runtime_error("RGB5A3 blend or constant alpha upload did not reach the framebuffer");
+
+        copy.x = 3;
+        copy.y = 2;
+        copy.width = 8;
+        copy.height = 4;
+        copy.destination = 32;
+        copy.stride = 32;
+        copy.control = 0x4800;
+        copy.clear = true;
+        copy.clear_ar = 0x80FC;
+        copy.clear_gb = 0;
+        if (const auto* error = host.copy(copy, mem1)) throw std::runtime_error(error);
+        copy.y = 6;
+        copy.clear_ar = 0xFC00;
+        copy.clear_gb = 0xFC00;
+        if (const auto* error = host.copy(copy, mem1)) throw std::runtime_error(error);
+
+        copy.y = 2;
+        copy.height = 8;
+        copy.destination = 128;
+        copy.stride = 96;
+        copy.control = 0x853;
+        copy.to_xfb = false;
+        copy.clear_gb = 0x00FC;
+        copy.filter_low = (16u << 6) | (32u << 12);
+        copy.filter_high = 16u << 6;
+        std::fill_n(mem1.begin() + 128, 160, 0xAA);
+        if (!host.copy(copy, std::span{mem1}.first(287)))
+            throw std::runtime_error("RGB5A3 copy accepted a truncated destination");
+        if (const auto* error = host.copy(copy, mem1)) throw std::runtime_error(error);
+        const auto copy_word = [&](std::size_t at) { return (uint32_t{mem1[at]} << 8) | mem1[at + 1]; };
+        if (copy_word(128) != 0x4F00 || copy_word(160) != 0x4F00 || copy_word(152) != 0x4B30 ||
+            copy_word(192) != 0xAAAA || copy_word(224) != 0x9EE0 || copy_word(248) != 0x83E0)
+            throw std::runtime_error("RGB5A3 copy filter, guest tile order, stride or clear timing was incorrect");
+
+        copy.to_xfb = true;
+        copy.clear = false;
+        copy.control = 0x4000;
+        if (const auto* error = host.copy(copy, mem1)) throw std::runtime_error(error);
+        if (host.read_xfb_pixel(0, 0) != std::array<uint8_t, 4>{0, 0, 255, 255})
+            throw std::runtime_error("RGB5A3 copy did not clear the framebuffer after transfer");
+
+        copy.x = copy.y = 0;
+        copy.width = 640;
+        copy.height = 528;
+        copy.stride = 1280;
+        copy.clear = true;
+        if (const auto* error = host.copy(copy, mem1)) throw std::runtime_error(error);
+        copy.clear = false;
+        draw.depth_test = draw.depth_less = false;
+        draw.alpha_reference = 0;
+        draw.texture_alpha_reference = 128;
+        draw.texture_alpha_pass = 128;
+        draw.destination_alpha = 64;
+        draw.texture = {.bytes = texel, .width = 1, .height = 1};
+        for (auto& vertex : draw.vertices) vertex.color = {0, 0, 0, 0};
+        texel = {64, 0, 0, 128};
+        host.draw(draw);
+        if (const auto* error = host.copy(copy, mem1)) throw std::runtime_error(error);
+        if (host.read_xfb_pixel(160, 220) != std::array<uint8_t, 4>{0, 0, 255, 255})
+            throw std::runtime_error("TEV alpha comparison admitted an equal texture alpha");
+        texel[3] = 255;
+        host.draw(draw);
+        if (const auto* error = host.copy(copy, mem1)) throw std::runtime_error(error);
+        if (host.read_xfb_pixel(160, 220) != std::array<uint8_t, 4>{32, 0, 127, 65})
+            throw std::runtime_error("TEV alpha comparison or direct texture color did not reach the framebuffer");
+
         const auto& props = host.properties();
-        std::println("Vulkan {}.{}.{} on {}: RGBA6, triangle strip depth and fog, CMPR mips, projected I4, additive triangles, early depth, and XFB readback passed.",
+        std::println("Vulkan {}.{}.{} on {}: RGBA6, triangle strip depth and fog, CMPR mips, projected I4, additive triangles, read-only and early depth, RGB5A3 copies, and XFB readback passed.",
             VK_API_VERSION_MAJOR(props.apiVersion), VK_API_VERSION_MINOR(props.apiVersion),
             VK_API_VERSION_PATCH(props.apiVersion), props.deviceName);
         return 0;

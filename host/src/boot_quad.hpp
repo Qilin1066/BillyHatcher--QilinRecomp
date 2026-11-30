@@ -7,7 +7,7 @@
 namespace qilin {
 
 struct BootTexture {
-    enum class Format : uint8_t { rgba8, cmpr, i4 };
+    enum class Format : uint8_t { rgba8, cmpr, i4, rgb5a3 };
     enum class Wrap : uint8_t { clamp, repeat, mirror };
     std::span<const uint8_t> bytes;
     Format format = Format::rgba8;
@@ -28,6 +28,7 @@ struct BootQuad {
     Primitive primitive = Primitive::quads;
     bool invalid_projected_texture = false;
     bool depth_test = false;
+    bool depth_write = true;
     bool early_depth = false;
     bool depth_less = false;
     bool blend = true;
@@ -35,6 +36,8 @@ struct BootQuad {
     enum class Cull { none, front, back, both };
     Cull cull = Cull::none;
     uint32_t alpha_reference = 0;
+    uint32_t texture_alpha_reference = 256;
+    uint32_t texture_alpha_pass = 0;
     uint32_t destination_alpha = 256;  // 256 leaves the EFB alpha untouched.
     bool rgba6 = false;
     uint32_t fog_color = 0, fog_b = 0, fog_shift = 0;
@@ -43,9 +46,10 @@ struct BootQuad {
     int32_t left = 0, top = 0, right = 0, bottom = 0;
 };
 
-std::size_t cmpr_size(uint32_t width, uint32_t height, uint32_t levels = 1);
+std::size_t texture_size(BootTexture::Format format, uint32_t width, uint32_t height, uint32_t levels = 1);
 std::vector<uint8_t> decode_cmpr(std::span<const uint8_t>, uint32_t width, uint32_t height);
 std::vector<uint8_t> decode_i4(std::span<const uint8_t>, uint32_t width, uint32_t height);
+std::vector<uint8_t> decode_rgb5a3(std::span<const uint8_t>, uint32_t width, uint32_t height);
 
 std::expected<BootQuad, const char*> decode_boot_quads(
     const BootGx&, const BootGx::Draw&, std::span<const uint8_t> vertices,
