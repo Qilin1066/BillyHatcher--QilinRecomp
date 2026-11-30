@@ -39,7 +39,7 @@ class BootVulkan {
     VkDescriptorPool descriptors_ = VK_NULL_HANDLE;
     VkDescriptorSet texture_set_ = VK_NULL_HANDLE;
     VkPipelineLayout quad_layout_ = VK_NULL_HANDLE;
-    std::array<VkPipeline, 2> quad_pipelines_{};
+    std::array<VkPipeline, 4> quad_pipelines_{};
     VkBuffer upload_ = VK_NULL_HANDLE;
     VkDeviceMemory upload_memory_ = VK_NULL_HANDLE;
     VkDeviceSize upload_capacity_ = 0;

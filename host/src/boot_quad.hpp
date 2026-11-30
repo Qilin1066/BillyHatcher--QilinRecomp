@@ -17,6 +17,8 @@ struct BootQuad {
     bool cmpr = false;
     bool cull_front = false;
     uint32_t alpha_reference = 0;
+    uint32_t destination_alpha = 256;  // 256 leaves the EFB alpha untouched.
+    bool rgba6 = false;
     uint32_t width = 0, height = 0;
     int32_t left = 0, top = 0, right = 0, bottom = 0;
 };

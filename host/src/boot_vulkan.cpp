@@ -14,6 +14,10 @@ namespace {
 constexpr VkExtent3D efb_size{640, 528, 1};
 constexpr VkFormat color_format = VK_FORMAT_R8G8B8A8_UNORM;
 
+struct PixelState {
+    uint32_t alpha_reference, rgba6, alpha_write;
+};
+
 void require(VkResult result, const char* operation) {
     if (result != VK_SUCCESS)
         throw std::runtime_error(std::format("{} failed with VkResult {}", operation, int(result)));
@@ -236,7 +240,11 @@ const char* BootVulkan::copy(const BootGx::EfbCopy& copy, size_t mem1_size) {
     if (copy.pixel_format == 1u && clear_rgb != clear_alpha)
         return "EFB copy requires a masked color clear";
     const bool clear_z = copy.clear && (copy.depth_mode & 16u);
-    const auto to_float = [](uint32_t value) { return float(value & 255u) / 255.f; };
+    const auto to_float = [rgba6 = copy.pixel_format == 1u](uint32_t value) {
+        value &= 255u;
+        if (rgba6) value = (value & 252u) | (value >> 6);
+        return float(value) / 255.f;
+    };
     const VkClearValue color{.color = {{to_float(copy.clear_ar), to_float(copy.clear_gb >> 8),
                                       to_float(copy.clear_gb), copy.pixel_format == 1u ? to_float(copy.clear_ar >> 8) : 1.f}}};
     const VkClearValue depth{.depthStencil = {float(copy.clear_z & 0xFFFFFFu) / 16777216.f, 0}};
@@ -287,9 +295,9 @@ void BootVulkan::create_quad_pipeline() {
         .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
         .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE};
     require(vkCreateSampler(device_, &sampler, nullptr, &sampler_), "vkCreateSampler");
-    const VkPushConstantRange alpha_test{VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(uint32_t)};
+    const VkPushConstantRange pixel_state{VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(PixelState)};
     const VkPipelineLayoutCreateInfo pipeline_layout{.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-        .setLayoutCount = 1, .pSetLayouts = &texture_layout_, .pushConstantRangeCount = 1, .pPushConstantRanges = &alpha_test};
+        .setLayoutCount = 1, .pSetLayouts = &texture_layout_, .pushConstantRangeCount = 1, .pPushConstantRanges = &pixel_state};
     require(vkCreatePipelineLayout(device_, &pipeline_layout, nullptr, &quad_layout_), "vkCreatePipelineLayout");
 
     struct Modules {
@@ -331,7 +339,7 @@ void BootVulkan::create_quad_pipeline() {
         .frontFace = VK_FRONT_FACE_CLOCKWISE, .lineWidth = 1.f};
     const VkPipelineMultisampleStateCreateInfo multisample{.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
         .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT};
-    const VkPipelineColorBlendAttachmentState blend{.blendEnable = VK_TRUE,
+    VkPipelineColorBlendAttachmentState blend{.blendEnable = VK_TRUE,
         .srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA, .dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
         .colorBlendOp = VK_BLEND_OP_ADD, .srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE, .dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO,
         .alphaBlendOp = VK_BLEND_OP_ADD, .colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT};
@@ -346,9 +354,15 @@ void BootVulkan::create_quad_pipeline() {
         .pNext = &rendering, .stageCount = 2, .pStages = stages, .pVertexInputState = &vertices, .pInputAssemblyState = &topology,
         .pViewportState = &viewport, .pRasterizationState = &raster, .pMultisampleState = &multisample,
         .pColorBlendState = &color_blend, .pDynamicState = &dynamic, .layout = quad_layout_};
-    require(vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &pipeline, nullptr, &quad_pipelines_[0]), "vkCreateGraphicsPipelines");
-    raster.cullMode = VK_CULL_MODE_FRONT_BIT;
-    require(vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &pipeline, nullptr, &quad_pipelines_[1]), "vkCreateGraphicsPipelines (front cull)");
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        for (unsigned cull = 0; cull < 2; ++cull) {
+            raster.cullMode = cull ? VK_CULL_MODE_FRONT_BIT : VK_CULL_MODE_NONE;
+            require(vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &pipeline, nullptr,
+                                              &quad_pipelines_[2 * pass + cull]), "vkCreateGraphicsPipelines");
+        }
+        blend.blendEnable = VK_FALSE;
+        blend.colorWriteMask = VK_COLOR_COMPONENT_A_BIT;
+    }
 }
 
 void BootVulkan::destroy_upload() {
@@ -465,12 +479,21 @@ void BootVulkan::draw(const BootQuad& quad) {
     const VkRect2D scissor{{left, top}, {uint32_t(right - left), uint32_t(bottom - top)}};
     vkCmdSetViewport(command_, 0, 1, &viewport);
     vkCmdSetScissor(command_, 0, 1, &scissor);
+    PixelState state{quad.alpha_reference, quad.rgba6, 256};
     vkCmdBindPipeline(command_, VK_PIPELINE_BIND_POINT_GRAPHICS, quad_pipelines_[quad.cull_front]);
-    vkCmdPushConstants(command_, quad_layout_, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(quad.alpha_reference), &quad.alpha_reference);
+    vkCmdPushConstants(command_, quad_layout_, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(state), &state);
     vkCmdBindDescriptorSets(command_, VK_PIPELINE_BIND_POINT_GRAPHICS, quad_layout_, 0, 1, &texture_set_, 0, nullptr);
     vkCmdBindVertexBuffers(command_, 0, 1, &upload_, &vertex_offset);
     vkCmdBindIndexBuffer(command_, upload_, index_offset, VK_INDEX_TYPE_UINT16);
     vkCmdDrawIndexed(command_, index_count, 1, 0, 0, 0);
+    if (quad.destination_alpha < 256) {
+        // The RGB pass needs the TEV alpha for blending. Replay the same
+        // coverage and alpha test with an alpha-only color mask.
+        state.alpha_write = quad.destination_alpha;
+        vkCmdBindPipeline(command_, VK_PIPELINE_BIND_POINT_GRAPHICS, quad_pipelines_[2 + quad.cull_front]);
+        vkCmdPushConstants(command_, quad_layout_, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(state), &state);
+        vkCmdDrawIndexed(command_, index_count, 1, 0, 0, 0);
+    }
     vkCmdEndRendering(command_);
     submit();
     if (upload_texture) texture.source.assign(quad.texture.begin(), quad.texture.end());

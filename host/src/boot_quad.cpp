@@ -89,9 +89,12 @@ std::expected<BootQuad, const char*> decode_boot_quads(
                (alpha & 0xFFFF00u) != 0x1CFF00u) {
         return std::unexpected("GX single-stage quad requires an unsupported TEV program");
     }
+    const auto pe = gx.bp_state(0x43), destination_alpha = gx.bp_state(0x42);
+    const bool rgba6 = pe == 1u;
     // Logic mode is ignored when blending is enabled.
     if (gx.bp_state(0x40) != 0xFu || (gx.bp_state(0x41) & 0xFFFu) != 0x4BDu ||
-        gx.bp_state(0x42) != 0u || gx.bp_state(0x43) != 0u)
+        (!rgba6 && (pe != 0u || destination_alpha != 0u)) ||
+        (rgba6 && (destination_alpha & ~255u) != 0x100u))
         return std::unexpected("GX quad requires unsupported EFB or blend state");
 
     if ((gx.xf_state(0x1009) & 3u) != (two_colors ? 2u : 1u) || (gx.xf_state(0x103F) & 15u) != 1u ||
@@ -105,6 +108,8 @@ std::expected<BootQuad, const char*> decode_boot_quads(
     BootQuad result;
     result.cull_front = !two_colors;
     result.alpha_reference = alpha & 255u;
+    result.rgba6 = rgba6;
+    if (rgba6) result.destination_alpha = destination_alpha & 255u;
     if (textured) {
         const auto image = gx.bp_state(0x88);
         result.width = (image & 0x3FFu) + 1u;

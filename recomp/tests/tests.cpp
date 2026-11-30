@@ -583,6 +583,28 @@ void test_cfg() {
     CHECK(!cfg2.functions().contains(0x80003260));
     CHECK(cfg2.rejected() == (std::vector<uint32_t>{0x80003260}));
     CHECK(cfg2.coverage()[0].unknown == 2);
+
+    // Two direct-call entries compute independent values before sharing a return block.
+    Program shared;
+    shared.word(0x80003100, Program::b(0x80003100, 0x80003260, true));
+    shared.word(0x80003104, Program::b(0x80003104, 0x8000326C, true));
+    shared.word(0x80003260, Program::li(3, 7));
+    shared.word(0x80003264, 0x38630001);  // addi r3,r3,1
+    shared.word(0x80003268, 0x4E800020);  // blr
+    shared.word(0x8000326C, Program::li(3, 13));
+    shared.word(0x80003270, Program::b(0x80003270, 0x80003264));
+    auto shared_dol = Dol::parse(shared.bytes);
+    CHECK(shared_dol.has_value());
+    if (!shared_dol) return;
+    Cfg shared_cfg(*shared_dol);
+    shared_cfg.run();
+    const auto& second = shared_cfg.functions().at(0x8000326C);
+    CHECK(second.escapes.empty());
+    CHECK(second.insns == (std::vector<uint32_t>{0x8000326C, 0x80003270, 0x80003264, 0x80003268}));
+    CHECK(!shared_cfg.functions().contains(0x80003264));
+    const auto compiled = lift(lift_input(shared_cfg, second));
+    CHECK(compiled.ok && compiled.code.contains("goto L_80003264;") &&
+          compiled.code.contains("r3 = r3 + 1u;") && !compiled.code.contains("hooks->poll"));
 }
 
 // Switches found in Mario Kart: Double Dash!!: each case adds one function at 0x80003260,

@@ -836,7 +836,7 @@ private:
     // Any other backward branch: a safe point when the runtime says one is due (cpu.hpp, g_poll_due).
     // The registers stay in the locals; the stack pointer goes back first if the function has it.
     std::string back_to(uint32_t pc, uint32_t target) {
-        if (target > pc) return std::format("goto L_{:08X};", target);
+        if (target > pc || target < f_.start) return std::format("goto L_{:08X};", target);
         // (The call sits at the function's end, out of the loop's way: one block per back edge.)
         polls_ += std::format("P_{:08X}: @SP@c.hooks->poll(c); goto L_{:08X};\n", pc, target);
         return std::format("{{ if (poll_due()) [[unlikely]] goto P_{:08X}; goto L_{:08X}; }}", pc, target);

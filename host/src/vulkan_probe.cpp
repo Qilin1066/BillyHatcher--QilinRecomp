@@ -69,8 +69,45 @@ int main() {
             host.read_xfb_pixel(1, 1) != std::array<uint8_t, 4>{0, 0, 0, 255})
             throw std::runtime_error("Textured quad, alpha test, culling or scissor did not match expected pixels");
 
+        // RGBA6 stores a constant six-bit alpha, while RGB blends with TEV alpha.
+        copy.pixel_format = 1;
+        copy.clear = true;
+        copy.blend = 24;
+        copy.clear_ar = 0xA103;
+        copy.clear_gb = 0x070B;
+        if (const auto* error = host.copy(copy, 1024 * 1024)) throw std::runtime_error(error);
+        copy.clear = false;
+        draw.cull_front = false;
+        draw.rgba6 = true;
+        draw.destination_alpha = 16;
+        draw.alpha_reference = 100;
+        texel = {255, 0, 0, 128};
+        for (auto& vertex : draw.vertices) {
+            vertex.color = {255, 255, 255, 255};
+            vertex.secondary = {};
+        }
+        host.draw(draw);
+        draw.destination_alpha = 240;
+        draw.alpha_reference = 128;
+        host.draw(draw);
+        if (const auto* error = host.copy(copy, 1024 * 1024)) throw std::runtime_error(error);
+        const auto blended = host.read_xfb_pixel(320, 264);
+        if (blended[0] < 125 || blended[0] > 128 || blended[1] != 2 || blended[2] != 4 || blended[3] != 16 ||
+            host.read_xfb_pixel(1, 1) != std::array<uint8_t, 4>{0, 4, 8, 162})
+            throw std::runtime_error("RGBA6 clear, source-alpha blending or constant destination alpha was incorrect");
+
+        draw.alpha_reference = 0;
+        draw.destination_alpha = 252;
+        texel = {2, 2, 2, 255};
+        host.draw(draw);
+        if (const auto* error = host.copy(copy, 1024 * 1024)) throw std::runtime_error(error);
+        constexpr std::array<uint8_t, 4> low{0, 0, 0, 255}, high{4, 4, 4, 255};
+        if (host.read_xfb_pixel(320, 264) != low || host.read_xfb_pixel(321, 264) != high ||
+            host.read_xfb_pixel(320, 265) != high || host.read_xfb_pixel(321, 265) != low)
+            throw std::runtime_error("RGBA6 dither pattern did not match the expected pixels");
+
         const auto& props = host.properties();
-        std::println("Vulkan {}.{}.{} on {}: textured draw, EFB copy, rectangular clear and XFB readback passed.",
+        std::println("Vulkan {}.{}.{} on {}: textured draw, RGBA6 destination alpha and dither, EFB copy, and XFB readback passed.",
             VK_API_VERSION_MAJOR(props.apiVersion), VK_API_VERSION_MINOR(props.apiVersion),
             VK_API_VERSION_PATCH(props.apiVersion), props.deviceName);
         return 0;
