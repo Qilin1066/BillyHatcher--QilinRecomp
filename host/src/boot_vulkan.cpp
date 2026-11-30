@@ -11,9 +11,9 @@ namespace qilin {
 namespace {
 #include "../shaders/boot_quad_vert.inc"
 #include "../shaders/boot_quad_frag.inc"
+#include "../shaders/boot_quad_frag_early.inc"
 constexpr VkExtent3D efb_size{640, 528, 1};
 constexpr VkFormat color_format = VK_FORMAT_R8G8B8A8_UNORM;
-constexpr VkFormat depth_format = VK_FORMAT_D32_SFLOAT;
 
 struct PixelState {
     uint32_t alpha_reference, rgba6, alpha_write, alpha_only;
@@ -141,7 +141,17 @@ void BootVulkan::init() {
     require(vkAllocateCommandBuffers(device_, &allocation, &command_), "vkAllocateCommandBuffers");
     create_image(color_, efb_size, color_format, VK_IMAGE_ASPECT_COLOR_BIT,
                  VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
-    create_image(depth_, efb_size, depth_format, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
+    for (auto format : {VK_FORMAT_D32_SFLOAT_S8_UINT, VK_FORMAT_D24_UNORM_S8_UINT}) {
+        VkFormatProperties supported{};
+        vkGetPhysicalDeviceFormatProperties(selected, format, &supported);
+        if (supported.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) {
+            depth_format_ = format;
+            break;
+        }
+    }
+    if (depth_format_ == VK_FORMAT_UNDEFINED) throw std::runtime_error("No Vulkan depth and stencil attachment format");
+    create_image(depth_, efb_size, depth_format_, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
+                 VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
     create_image(xfb_, efb_size, color_format, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
 }
 
@@ -301,10 +311,11 @@ void BootVulkan::create_quad_pipeline() {
 
     struct Modules {
         VkDevice device;
-        VkShaderModule vertex = VK_NULL_HANDLE, fragment = VK_NULL_HANDLE;
+        VkShaderModule vertex = VK_NULL_HANDLE, fragment = VK_NULL_HANDLE, fragment_early = VK_NULL_HANDLE;
         ~Modules() {
             vkDestroyShaderModule(device, vertex, nullptr);
             vkDestroyShaderModule(device, fragment, nullptr);
+            vkDestroyShaderModule(device, fragment_early, nullptr);
         }
     } modules{device_};
     const VkShaderModuleCreateInfo vs{.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
@@ -313,7 +324,10 @@ void BootVulkan::create_quad_pipeline() {
         .codeSize = sizeof kBootQuadFragment, .pCode = kBootQuadFragment};
     require(vkCreateShaderModule(device_, &vs, nullptr, &modules.vertex), "vkCreateShaderModule (vertex)");
     require(vkCreateShaderModule(device_, &fs, nullptr, &modules.fragment), "vkCreateShaderModule (fragment)");
-    const VkPipelineShaderStageCreateInfo stages[]{
+    const VkShaderModuleCreateInfo fs_early{.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+        .codeSize = sizeof kBootQuadFragmentEarly, .pCode = kBootQuadFragmentEarly};
+    require(vkCreateShaderModule(device_, &fs_early, nullptr, &modules.fragment_early), "vkCreateShaderModule (early depth)");
+    VkPipelineShaderStageCreateInfo stages[]{
         {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT,
          .module = modules.vertex, .pName = "main"},
         {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
@@ -350,7 +364,8 @@ void BootVulkan::create_quad_pipeline() {
         .dynamicStateCount = 3, .pDynamicStates = states};
     VkPipelineDepthStencilStateCreateInfo depth{.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
     const VkPipelineRenderingCreateInfo rendering{.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
-        .colorAttachmentCount = 1, .pColorAttachmentFormats = &color_format, .depthAttachmentFormat = depth_format};
+        .colorAttachmentCount = 1, .pColorAttachmentFormats = &color_format,
+        .depthAttachmentFormat = depth_format_, .stencilAttachmentFormat = depth_format_};
     const VkGraphicsPipelineCreateInfo pipeline{.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
         .pNext = &rendering, .stageCount = 2, .pStages = stages, .pVertexInputState = &vertices, .pInputAssemblyState = &topology,
         .pViewportState = &viewport, .pRasterizationState = &raster, .pMultisampleState = &multisample,
@@ -368,6 +383,11 @@ void BootVulkan::create_quad_pipeline() {
     depth.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
     blend.colorWriteMask |= rgb_mask;
     create(opaque_depth, "vkCreateGraphicsPipelines (opaque depth)");
+    depth.depthCompareOp = VK_COMPARE_OP_LESS;
+    stages[1].module = modules.fragment_early;
+    create(opaque_early_depth, "vkCreateGraphicsPipelines (opaque early depth)");
+    stages[1].module = modules.fragment;
+    depth.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
     blend.blendEnable = VK_TRUE;
     blend.colorWriteMask = rgb_mask;
     create(blended_depth, "vkCreateGraphicsPipelines (RGB blend and depth)");
@@ -375,6 +395,25 @@ void BootVulkan::create_quad_pipeline() {
     blend.blendEnable = VK_FALSE;
     blend.colorWriteMask = VK_COLOR_COMPONENT_A_BIT;
     create(alpha_depth, "vkCreateGraphicsPipelines (alpha only and depth)");
+
+    // Preserve the exact coverage of the strict-less depth and late alpha tests
+    // so that replay cannot mark pixels rejected on equal depth.
+    depth.depthWriteEnable = VK_TRUE;
+    depth.depthCompareOp = VK_COMPARE_OP_LESS;
+    depth.stencilTestEnable = VK_TRUE;
+    depth.front = depth.back = {VK_STENCIL_OP_KEEP, VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_KEEP,
+                               VK_COMPARE_OP_ALWAYS, 1u, 1u, 1u};
+    blend.blendEnable = VK_TRUE;
+    blend.colorWriteMask = rgb_mask;
+    create(blended_mark, "vkCreateGraphicsPipelines (RGB blend with coverage)");
+    blend.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+    create(additive_mark, "vkCreateGraphicsPipelines (additive with coverage)");
+    depth.depthTestEnable = depth.depthWriteEnable = VK_FALSE;
+    depth.front = depth.back = {VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP,
+                               VK_COMPARE_OP_EQUAL, 1u, 0u, 1u};
+    blend.blendEnable = VK_FALSE;
+    blend.colorWriteMask = VK_COLOR_COMPONENT_A_BIT;
+    create(alpha_marked, "vkCreateGraphicsPipelines (alpha from coverage)");
 }
 
 void BootVulkan::destroy_upload() {
@@ -451,8 +490,11 @@ void BootVulkan::draw(const BootQuad& quad) {
     const auto right = std::clamp(quad.right, 0, int32_t(efb_size.width));
     const auto bottom = std::clamp(quad.bottom, 0, int32_t(efb_size.height));
     if (left >= right || top >= bottom) return;
-    if (quad.vertices.size() > UINT16_MAX ||
-        (quad.triangle_strip ? quad.vertices.size() < 3 : (quad.vertices.empty() || quad.vertices.size() % 4)))
+    using Primitive = BootQuad::Primitive;
+    const bool strip = quad.primitive == Primitive::strip;
+    const bool triangles = quad.primitive == Primitive::triangles;
+    const auto count = static_cast<uint32_t>(quad.vertices.size());
+    if (quad.vertices.size() > UINT16_MAX || (strip ? count < 3 : (!count || count % (triangles ? 3u : 4u))))
         throw std::runtime_error("Invalid clipped GX batch");
 
     using Format = BootTexture::Format;
@@ -500,8 +542,7 @@ void BootVulkan::draw(const BootQuad& quad) {
     }
     if (!projected) images[1] = images[0];
 
-    const auto count = static_cast<uint32_t>(quad.vertices.size());
-    const auto index_count = quad.triangle_strip ? (count - 2) * 3 : count / 4u * 6u;
+    const auto index_count = triangles ? 0u : strip ? (count - 2) * 3u : count / 4u * 6u;
     const VkDeviceSize index_offset = vertex_offset + count * sizeof(BootQuad::Vertex);
     ensure_upload(index_offset + index_count * sizeof(uint16_t));
     for (const auto& entry : bound) {
@@ -525,13 +566,13 @@ void BootVulkan::draw(const BootQuad& quad) {
         .descriptorCount = 2, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = images.data()};
     vkUpdateDescriptorSets(device_, 1, &write, 0, nullptr);
     std::memcpy(upload_data_ + vertex_offset, quad.vertices.data(), count * sizeof(BootQuad::Vertex));
-    if (quad.triangle_strip) {
+    if (strip) {
         for (uint32_t i = 0; i < count - 2; ++i) {
             const auto parity = i & 1u;
             const uint16_t indices[]{uint16_t(i + parity), uint16_t(i + 1u - parity), uint16_t(i + 2u)};
             std::memcpy(upload_data_ + index_offset + i * sizeof indices, indices, sizeof indices);
         }
-    } else {
+    } else if (!triangles) {
         for (uint32_t i = 0; i < count; i += 4) {
             const auto base = static_cast<uint16_t>(i);
             const uint16_t indices[]{base, uint16_t(base + 1), uint16_t(base + 2),
@@ -557,12 +598,17 @@ void BootVulkan::draw(const BootQuad& quad) {
     const VkRenderingAttachmentInfo attachment{.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
         .imageView = color_.view, .imageLayout = color_.layout,
         .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
+    const bool marked_blend = quad.blend && quad.depth_less;
+    const VkRenderingAttachmentInfo stencil{.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+        .imageView = depth_.view, .imageLayout = depth_.layout,
+        .loadOp = marked_blend ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+        .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE, .clearValue = {.depthStencil = {0.f, 0}}};
+    const VkRect2D scissor{{left, top}, {uint32_t(right - left), uint32_t(bottom - top)}};
     const VkRenderingInfo rendering{.sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
-        .renderArea = {{0, 0}, {efb_size.width, efb_size.height}}, .layerCount = 1, .colorAttachmentCount = 1,
-        .pColorAttachments = &attachment, .pDepthAttachment = &depth};
+        .renderArea = scissor, .layerCount = 1, .colorAttachmentCount = 1,
+        .pColorAttachments = &attachment, .pDepthAttachment = &depth, .pStencilAttachment = &stencil};
     vkCmdBeginRendering(command_, &rendering);
     const VkViewport viewport{0.f, 0.f, float(efb_size.width), float(efb_size.height), 0.f, 1.f};
-    const VkRect2D scissor{{left, top}, {uint32_t(right - left), uint32_t(bottom - top)}};
     vkCmdSetViewport(command_, 0, 1, &viewport);
     vkCmdSetScissor(command_, 0, 1, &scissor);
     PixelState state{quad.alpha_reference, quad.rgba6, quad.blend ? 256u : quad.destination_alpha, 0,
@@ -570,22 +616,31 @@ void BootVulkan::draw(const BootQuad& quad) {
     constexpr VkCullModeFlags cull_modes[]{VK_CULL_MODE_NONE, VK_CULL_MODE_FRONT_BIT, VK_CULL_MODE_BACK_BIT,
                                            VK_CULL_MODE_FRONT_AND_BACK};
     vkCmdSetCullMode(command_, cull_modes[static_cast<unsigned>(quad.cull)]);
-    const auto pipeline = quad.depth_test ? (quad.blend ? blended_depth : opaque_depth) : blended;
+    auto pipeline = blended;
+    if (quad.depth_test)
+        pipeline = quad.blend ? blended_depth : opaque_depth;
+    if (quad.early_depth) pipeline = opaque_early_depth;
+    if (marked_blend) pipeline = quad.additive ? additive_mark : blended_mark;
     vkCmdBindPipeline(command_, VK_PIPELINE_BIND_POINT_GRAPHICS, quad_pipelines_[pipeline]);
     vkCmdPushConstants(command_, quad_layout_, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(state), &state);
     vkCmdBindDescriptorSets(command_, VK_PIPELINE_BIND_POINT_GRAPHICS, quad_layout_, 0, 1, &texture_set_, 0, nullptr);
     vkCmdBindVertexBuffers(command_, 0, 1, &upload_, &vertex_offset);
-    vkCmdBindIndexBuffer(command_, upload_, index_offset, VK_INDEX_TYPE_UINT16);
-    vkCmdDrawIndexed(command_, index_count, 1, 0, 0, 0);
+    if (!triangles) vkCmdBindIndexBuffer(command_, upload_, index_offset, VK_INDEX_TYPE_UINT16);
+    const auto draw = [&] {
+        if (triangles) vkCmdDraw(command_, count, 1, 0, 0);
+        else vkCmdDrawIndexed(command_, index_count, 1, 0, 0, 0);
+    };
+    draw();
     if (quad.blend && quad.destination_alpha < 256) {
         // The RGB pass needs the TEV alpha for blending. Replay the same
-        // coverage and alpha test with an alpha-only color mask. With LEQUAL,
-        // the final depth still admits the closest passing fragment on replay.
+        // coverage and alpha test with an alpha-only color mask. Strict-less
+        // draws use the stencil coverage recorded during the RGB pass.
         state.alpha_write = quad.destination_alpha;
         state.alpha_only = 1;
-        vkCmdBindPipeline(command_, VK_PIPELINE_BIND_POINT_GRAPHICS, quad_pipelines_[quad.depth_test ? alpha_depth : alpha_only]);
+        const auto alpha_pipeline = marked_blend ? alpha_marked : quad.depth_test ? alpha_depth : alpha_only;
+        vkCmdBindPipeline(command_, VK_PIPELINE_BIND_POINT_GRAPHICS, quad_pipelines_[alpha_pipeline]);
         vkCmdPushConstants(command_, quad_layout_, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(state), &state);
-        vkCmdDrawIndexed(command_, index_count, 1, 0, 0, 0);
+        draw();
     }
     vkCmdEndRendering(command_);
     submit();

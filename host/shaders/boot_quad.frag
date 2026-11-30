@@ -1,4 +1,7 @@
 #version 450
+#ifdef QILIN_EARLY_DEPTH
+layout(early_fragment_tests) in;
+#endif
 layout(set = 0, binding = 0) uniform sampler2D tex[2];
 layout(location = 0) in vec3 texcoord;
 layout(location = 1) in vec4 color0;
