@@ -331,11 +331,12 @@ struct Lifter {
             case 0x10: case 0x11: return "ach(" + ac(n - 0x10) + ")";
             case 0x12: return "r.config";
             case 0x13: return "r.sr";
+            case 0x14: case 0x15: case 0x16: case 0x17: return "r.product_word(" + num(n - 0x14) + ")";
             case 0x18: case 0x19: return axl(n - 0x18);
             case 0x1A: case 0x1B: return axh(n - 0x1A);
             case 0x1C: case 0x1D: return "acl(" + ac(n - 0x1C) + ")";
             case 0x1E: case 0x1F: return (saturate ? "acm_sat(r.sr, " : "acm(") + ac(n - 0x1E) + ")";
-            default: bad(in, "reads register " + num(n) + " (a part of the product): not handled");
+            default: bad(in, "reads register " + num(n) + ": not handled");
         }
     }
     std::string rwrite(const Insn& in, int n, const std::string& v) const {
@@ -348,11 +349,12 @@ struct Lifter {
             case 0x10: case 0x11: return ac(n - 0x10) + " = set_ach(" + ac(n - 0x10) + ", " + u + ");";
             case 0x12: return "r.config = " + u + " & 0xFF;";
             case 0x13: return "r.sr = " + u + " & ~0x0100;";
+            case 0x14: case 0x15: case 0x16: case 0x17: return "r.set_product_word(" + num(n - 0x14) + ", " + u + ");";
             case 0x18: case 0x19: return axl(n - 0x18) + " = " + u + ";";
             case 0x1A: case 0x1B: return axh(n - 0x1A) + " = " + u + ";";
             case 0x1C: case 0x1D: return ac(n - 0x1C) + " = set_acl(" + ac(n - 0x1C) + ", " + u + ");";
             case 0x1E: case 0x1F: return ac(n - 0x1E) + " = set_acm(r.sr, " + ac(n - 0x1E) + ", " + u + ");";
-            default: bad(in, "writes register " + num(n) + " (a part of the product): not handled");
+            default: bad(in, "writes register " + num(n) + ": not handled");
         }
     }
 
@@ -522,17 +524,17 @@ struct Lifter {
         else if (n == "addr") m = A + " = add(" + F + A + ", " + s16(rread(in, 0x18 + f['s'], false)) + ");";
         else if (n == "addax") m = A + " = add(" + F + A + ", ax(" + axh(f['s']) + ", " + axl(f['s']) + "));";
         else if (n == "add") m = A + " = add(" + F + A + ", " + other + ");";
-        else if (n == "addp") m = A + " = add(" + F + A + ", r.prod);";
+        else if (n == "addp") m = A + " = add(" + F + A + ", r.product());";
         else if (n == "subr") m = A + " = sub(" + F + A + ", " + s16(rread(in, 0x18 + f['s'], false)) + ");";
         else if (n == "subax") m = A + " = sub(" + F + A + ", ax(" + axh(f['s']) + ", " + axl(f['s']) + "));";
         else if (n == "sub") m = A + " = sub(" + F + A + ", " + other + ");";
-        else if (n == "subp") m = A + " = sub(" + F + A + ", r.prod);";
+        else if (n == "subp") m = A + " = sub(" + F + A + ", r.product());";
         else if (n == "movr") m = A + " = mov(" + F + s16(rread(in, 0x18 + f['s'], false)) + ");";
         else if (n == "movax") m = A + " = mov(" + F + "ax(" + axh(f['s']) + ", " + axl(f['s']) + "));";
         else if (n == "mov") m = A + " = mov(" + F + other + ");";
-        else if (n == "movp") m = A + " = mov(" + F + "r.prod);";
-        else if (n == "movnp") m = A + " = mov(" + F + "-r.prod);";
-        else if (n == "movpz") m = A + " = mov(" + F + "round_low(r.prod));";
+        else if (n == "movp") m = A + " = mov(" + F + "r.product());";
+        else if (n == "movnp") m = A + " = mov(" + F + "-r.product());";
+        else if (n == "movpz") m = A + " = mov(" + F + "round_low(r.product()));";
         else if (n == "addaxl") m = A + " = add(" + F + A + ", int64_t(" + axl(f['s']) + "));";
         else if (n == "incm") m = A + " = add(" + F + A + ", 0x10000);";
         else if (n == "inc") m = A + " = add(" + F + A + ", 1);";
@@ -544,8 +546,8 @@ struct Lifter {
         else if (n == "tst") m = flags ? "tst(r.sr, " + A + ");" : "";
         else if (n == "cmp") m = compare("r.ac0", "r.ac1");
         else if (n == "cmpaxh") m = compare(ac(f['s']), s16(axh(f['r'])));
-        else if (n == "clrp") m = "r.prod = 0;";
-        else if (n == "tstprod") m = flags ? "tst(r.sr, r.prod);" : "";
+        else if (n == "clrp") m = "r.clear_product();";
+        else if (n == "tstprod") m = flags ? "tst(r.sr, r.product());" : "";
         else if (n == "tstaxh") m = flags ? "flags16(r.sr, " + axh(f['r']) + ", false);" : "";
         else if (n == "m2") m = "r.sr &= ~0x2000;";
         else if (n == "m0") m = "r.sr |= 0x2000;";
@@ -558,8 +560,8 @@ struct Lifter {
         else if (n == "lsr16") m = A + " = lsr(" + F + A + ", 16);";
         else if (n == "clrl") m = A + " = mov(" + F + "round_low(" + A + "));";
         else if (n == "addpaxz") {
-            const std::string sum = "sx40(round_low(r.prod) + " + s16(axh(f['s'])) + ")";
-            if (flags) m = "{ const int64_t r_ = " + sum + "; flags64(r.sr, r_, static_cast<uint64_t>(r.prod) > static_cast<uint64_t>(r_)); " + A + " = r_; }";
+            const std::string sum = "sx40(round_low(r.product()) + " + s16(axh(f['s'])) + ")";
+            if (flags) m = "{ const int64_t r_ = " + sum + "; flags64(r.sr, r_, static_cast<uint64_t>(r.product()) > static_cast<uint64_t>(r_)); " + A + " = r_; }";
             else m = A + " = " + sum + ";";
         } else {
             // The multiplier's family: what is multiplied, and what happens to the old product.
@@ -574,12 +576,12 @@ struct Lifter {
             else if (n == "mulaxh") product = "mul(r.sr, r.axh0, r.axh0)";
             else if (n.starts_with("mul") || n == "madd" || n == "msub") product = "mul(r.sr, " + axl(f['s']) + ", " + axh(f['s']) + ")";
             else bad(in, "instruction not handled");
-            if (n.starts_with("madd")) m = "r.prod = sx40(r.prod + " + product + ");";
-            else if (n.starts_with("msub")) m = "r.prod = sx40(r.prod - " + product + ");";
-            else if (n.ends_with("mvz")) m = "{ const int64_t p_ = round_low(r.prod); r.prod = sx40(" + product + "); " + A + " = mov(" + F + "p_); }";
-            else if (n.ends_with("mv")) m = "{ const int64_t p_ = r.prod; r.prod = sx40(" + product + "); " + A + " = mov(" + F + "p_); }";
-            else if (n.ends_with("ac")) m = "{ const int64_t p_ = " + A + " + r.prod; r.prod = sx40(" + product + "); " + A + " = mov(" + F + "p_); }";
-            else m = "r.prod = sx40(" + product + ");";
+            if (n.starts_with("madd")) m = "r.set_product(r.product() + " + product + ");";
+            else if (n.starts_with("msub")) m = "r.set_product(r.product() - " + product + ");";
+            else if (n.ends_with("mvz")) m = "{ const int64_t p_ = round_low(r.product()); r.set_product(" + product + "); " + A + " = mov(" + F + "p_); }";
+            else if (n.ends_with("mv")) m = "{ const int64_t p_ = r.product(); r.set_product(" + product + "); " + A + " = mov(" + F + "p_); }";
+            else if (n.ends_with("ac")) m = "{ const int64_t p_ = " + A + " + r.product(); r.set_product(" + product + "); " + A + " = mov(" + F + "p_); }";
+            else m = "r.set_product(" + product + ");";
         }
         std::string pre, post;
         extension(in, pre, post);
@@ -858,7 +860,8 @@ struct Known {
     uint32_t hash;
     const char* name;
     uint32_t dol_address, bytes;
-    std::vector<uint16_t> roots;  // targets of computed jumps
+    uint16_t command_table, command_count;
+    std::vector<uint16_t> roots;  // additional targets of computed jumps
 };
 uint32_t ector_hash(const std::vector<uint8_t>& data) {
     uint32_t h = 0;
@@ -870,7 +873,8 @@ uint32_t ector_hash(const std::vector<uint8_t>& data) {
 }
 std::vector<Known> known() {
     // Billy Hatcher USA revision 0. This signature identifies the image in the local DOL.
-    return {{0xE2136399u, "billyhatcher-usa", 0x8026E900u, 0x1EC0u, {}}};
+    // The indirect dispatcher reads its 20 destinations from instruction memory.
+    return {{0xE2136399u, "billyhatcher-usa", 0x8026E900u, 0x1EC0u, 0x0C8B, 20, {}}};
 }
 
 std::string lift_one(const std::vector<uint16_t>& words, const std::vector<uint16_t>& extra_roots, const std::string& where,
@@ -977,7 +981,12 @@ int main(int raw_argc, char** raw_argv) {
             char fn[32];
             std::snprintf(fn, sizeof fn, "run_%08x", k.hash);
             std::string summary;
-            out << lift_one(words, k.roots, k.name, fn, &summary) << "\n";
+            const auto table_end = std::size_t{k.command_table} + k.command_count;
+            if (table_end > words.size())
+                fail(std::string(k.name) + ": command table outside the DSP image");
+            auto roots = k.roots;
+            roots.insert(roots.end(), words.begin() + k.command_table, words.begin() + table_end);
+            out << lift_one(words, roots, k.name, fn, &summary) << "\n";
             char row[160];
             std::snprintf(row, sizeof row, "    {0x%08Xu, %u, %s, \"%s\"},\n", k.hash, k.bytes, fn, k.name);
             table += row;
