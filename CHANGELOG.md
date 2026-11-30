@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- Bring up GX register setup, write gathering, and FIFO decoding. The USA disc now requests its first 640 × 480 framebuffer copy.
 - Preserve lifted stacks across the SDK’s boot thread handoffs. Lift all 20 DSP dispatch entries and model DSP product registers. The USA disc now reaches GX command-processor setup.
 - Advance the USA boot probe through cache synchronization, audio hardware startup, MEM1 configuration, DVD inquiry, and into the game’s video and audio initialization. Port the DSP recompiler and compile the first audio program from the local USA executable.
 - Lift supervisor-mode data-cache invalidation and supply boot settings through a bounded EXI SRAM read. The USA disc image now reaches a PowerPC system call.

@@ -148,6 +148,11 @@ if(BUILD_TESTING)
     set_source_files_properties("${dsp_synth}" PROPERTIES COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/w,-w>")
     add_test(NAME qilin_dsp_test COMMAND qilin_dsp_test)
 
+    add_executable(qilin_boot_gx_test host/tests/boot_gx_test.cpp)
+    target_include_directories(qilin_boot_gx_test PRIVATE host/src)
+    target_link_libraries(qilin_boot_gx_test PRIVATE qilin_warnings)
+    add_test(NAME qilin_boot_gx_test COMMAND qilin_boot_gx_test)
+
     add_executable(qilin_boot_handoff_test host/tests/boot_handoff_test.cpp)
     target_include_directories(qilin_boot_handoff_test PRIVATE host/src)
     target_link_libraries(qilin_boot_handoff_test PRIVATE qilin_warnings Threads::Threads)

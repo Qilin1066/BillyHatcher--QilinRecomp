@@ -1,0 +1,71 @@
+#include "boot_gx.hpp"
+
+#include <array>
+#include <cstdio>
+
+namespace {
+int failures = 0;
+void check(bool ok, const char* reason) {
+    if (ok) return;
+    std::fprintf(stderr, "FAIL: %s\n", reason);
+    ++failures;
+}
+}
+
+int main() {
+    constexpr uint32_t pi = 0xCC003000u, cp = 0xCC000000u, pe = 0xCC001000u, pipe = 0xCC008000u;
+    qilin::BootGx gx;
+    std::array<uint8_t, 128> mem{};
+    auto write = [&](uint32_t addr, unsigned count, uint32_t value) { return gx.write(addr, count, value, mem); };
+
+    check(gx.read(cp, 2) == 0xCu && !gx.read(cp + 1, 2), "CP boots idle and rejects misaligned halfwords");
+    check(write(cp + 0x20, 2, 0xFFFFu) && gx.read(cp + 0x20, 2) == 0xFFE0u &&
+              write(cp + 0x22, 2, 0xFFFFu) && gx.read(cp + 0x22, 2) == 0x03FFu, "CP FIFO pointer fields mask alignment and width");
+    check(write(pe + 0xA, 2, 0xFu) && gx.read(pe + 0xA, 2) == 3u, "PE control retains interrupt enables");
+    check(write(pi + 0xC, 4, 32u) && write(pi + 0x10, 4, 64u) && write(pi + 0x14, 4, 32u),
+          "PI FIFO points into synthetic MEM1");
+    check(write(pipe, 4, 0xDEADBEEFu), "partial write-gather stores are accepted");
+    gx.reset_gather();
+    for (unsigned i = 0; i < 8; ++i) check(write(pipe, 4, 0x10123456u), "unlinked FIFO burst writes to MEM1");
+    check(gx.read(pi + 0x14, 4) == 64u && mem[32] == 0x10u && mem[35] == 0x56u && gx.cp_state(0x50) == 0u,
+          "unlinked bursts preserve big-endian data and bypass command decoding");
+
+    check(write(cp + 2, 2, 0x11u), "link and enable the command processor");
+    for (unsigned i = 0; i < 7; ++i) check(write(pipe, 4, 0u), "pad the first burst");
+    check(write(pipe, 4, 0x00085012u) && gx.cp_state(0x50) == 0u &&
+              gx.read(pi + 0x14, 4) == 0x04000020u && gx.read(cp + 0x38, 2) == 32u,
+          "wrapping the FIFO preserves an incomplete CP command");
+    constexpr std::array<uint8_t, 32> second{
+        0x34, 0x56, 0x78,
+        0x10, 0, 1, 0x10, 0, 0xAA, 0xBB, 0xCC, 0xDD, 0x11, 0x22, 0x33, 0x44,
+        0x61, 0x25, 0xA1, 0xB2, 0xC3,
+        0x61, 0xFE, 0, 0xFF, 0,
+        0x61, 0x25, 0xF0, 0xE1, 0xD2, 0,
+    };
+    for (const auto byte : second) check(write(pipe, 1, byte), "decode a setup burst without rendering");
+    check(gx.cp_state(0x50) == 0x12345678u && gx.xf_state(0x1000) == 0xAABBCCDDu &&
+              gx.xf_state(0x1001) == 0x11223344u && gx.bp_state(0x25) == 0xA1E1C3u,
+          "CP, XF, and BP registers retain setup writes across bursts");
+    constexpr std::array<uint8_t, 32> setup_copy{
+        0x61, 0x49, 0, 0x08, 0x03, // x=3, y=2.
+        0x61, 0x4A, 0, 0x7C, 0x3F, // 64 x 32.
+        0x61, 0x4B, 0, 0, 0x10,
+        0x61, 0x4D, 0, 0, 0x04,
+    };
+    for (const auto byte : setup_copy) check(write(pipe, 1, byte), "configure the framebuffer copy");
+    check(write(pipe, 4, 0x61520048u), "begin an EFB copy command");
+    for (unsigned i = 0; i < 6; ++i) check(write(pipe, 4, 0u), "buffer the rest of the burst");
+    check(!write(pipe, 4, 0u) && gx.stop() && gx.stop()->opcode == 0x61 && gx.stop()->reg == 0x52 &&
+              gx.stop()->stream_offset == 96u, "renderer-dependent commands stop with their FIFO location");
+
+    const auto& copy = gx.framebuffer_copy();
+    check(copy && copy->x == 3u && copy->y == 2u && copy->width == 64u && copy->height == 32u &&
+              copy->destination == 512u && copy->stride == 128u && copy->to_xfb && copy->clear,
+          "EFB copy captures the geometry, destination, flags, and byte stride");
+
+    qilin::BootGx invalid;
+    check(invalid.write(pi + 0x10, 4, 128u, mem), "an invalid FIFO can be programmed");
+    for (unsigned i = 0; i < 7; ++i) check(invalid.write(pipe, 4, 0u, mem), "buffer writes before validating the burst");
+    check(!invalid.write(pipe, 4, 0u, mem) && invalid.stop(), "out-of-range FIFO bursts are rejected");
+    return failures != 0;
+}

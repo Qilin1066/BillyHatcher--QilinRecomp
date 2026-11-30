@@ -16,6 +16,8 @@ The DSP lifter, core, and synthetic DSP tests were adapted from Mario Kart's [DS
 
 The boot thread handoff follows Mario Kart’s [cooperative host thread model](https://github.com/Qilin1066/MarioKartDD--QilinRecomp/blob/2722d51152526613d8e1dbef08ed3cda5daff1e2/mkdd/src/threads.cpp). The Billy Hatcher adapter uses its own SDK’s guest thread selection and context layout.
 
+GX FIFO register behavior, write gathering, and the startup command decoder follow Mario Kart’s [GPU front end](https://github.com/Qilin1066/MarioKartDD--QilinRecomp/blob/2722d51152526613d8e1dbef08ed3cda5daff1e2/mkdd/src/gpu.cpp). The EFB copy fields were cross-checked against Dolphin’s [BP register decoder](https://github.com/dolphin-emu/dolphin/blob/master/Source/Core/VideoCommon/BPStructs.cpp).
+
 ## Third-party material
 
 - The PowerPC floating-point estimate tables and code in `runtime/include/qilin/rt/cpu.hpp` adapt hardware measurements and formulas from Dolphin's [FloatUtils.cpp](https://github.com/dolphin-emu/dolphin/blob/master/Source/Core/Common/FloatUtils.cpp). Copyright 2018 Dolphin Emulator Project, GPL-2.0-or-later.

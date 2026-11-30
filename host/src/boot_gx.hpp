@@ -1,0 +1,205 @@
+#pragma once
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <optional>
+#include <span>
+
+namespace qilin {
+
+// Synchronous GX front end for the boot probe. The probe can consume setup
+// commands and stops when a command needs a backend to execute it.
+class BootGx {
+public:
+    struct EfbCopy {
+        uint32_t x, y, width, height;
+        uint32_t destination, stride;
+        bool to_xfb, clear;
+    };
+
+    struct Stop {
+        uint64_t stream_offset = 0;
+        uint8_t opcode = 0;
+        uint8_t reg = 0;
+        const char* reason = nullptr;
+    };
+
+private:
+    static constexpr uint32_t kAddressMask = 0x03FFFFE0u;
+    static constexpr uint32_t kWrapped = 0x04000000u;
+    static constexpr uint16_t kFifoLink = 1u << 4;
+    static constexpr uint32_t kPiBase = 0xCC00300Cu;
+    static constexpr uint32_t kPiEnd = 0xCC003010u;
+    static constexpr uint32_t kPiWrite = 0xCC003014u;
+    static constexpr uint32_t kPiReset = 0xCC003018u;
+    static constexpr uint32_t kPeBase = 0xCC001000u;
+    static constexpr uint32_t kCpBase = 0xCC000000u;
+    static constexpr unsigned kBurst = 32;
+
+    std::array<uint16_t, 32> cp_io_{};
+    std::array<uint16_t, 8> pe_io_{};
+    uint32_t fifo_base_ = 0, fifo_end_ = 0, fifo_write_ = 0;
+    std::array<uint8_t, kBurst> gather_{};
+    unsigned gathered_ = 0;
+
+    std::array<uint32_t, 256> cp_{}, bp_{};
+    std::array<uint32_t, 0x1058> xf_{};
+    uint32_t bp_mask_ = 0xFFFFFFu;
+    // The longest supported command is a direct XF write of 16 words.
+    std::array<uint8_t, 5 + 16 * 4> command_{};
+    unsigned command_size_ = 0;
+    uint64_t decoded_ = 0;
+    Stop stop_;
+    std::optional<EfbCopy> copy_;
+
+    static uint32_t be32(const uint8_t* p) {
+        return (uint32_t{p[0]} << 24) | (uint32_t{p[1]} << 16) | (uint32_t{p[2]} << 8) | p[3];
+    }
+
+    bool fail(const char* reason, uint8_t reg = 0) {
+        stop_ = {decoded_, command_[0], reg, reason};
+        return false;
+    }
+
+    bool consume_byte(uint8_t byte) {
+        command_[command_size_++] = byte;
+        unsigned size;
+        switch (command_[0]) {
+        case 0x00: case 0x48:
+            size = 1;
+            break;
+        case 0x08:
+            size = 6;
+            if (command_size_ == size) cp_[command_[1]] = be32(command_.data() + 2);
+            break;
+        case 0x10: {
+            if (command_size_ < 5) return true;
+            const auto header = be32(command_.data() + 1);
+            const auto count = ((header >> 16) & 15u) + 1u;
+            const auto addr = header & 0xFFFFu;
+            size = 5 + count * 4;
+            if (command_size_ == size)
+                for (unsigned i = 0; i < count && addr + i < xf_.size(); ++i)
+                    xf_[addr + i] = be32(command_.data() + 5 + 4 * i);
+            break;
+        }
+        case 0x61: {
+            size = 5;
+            if (command_size_ < size) return true;
+            const auto reg = command_[1];
+            const auto value = be32(command_.data() + 1) & 0xFFFFFFu;
+            if (reg == 0xFE) bp_mask_ = value;
+            else {
+                const auto next = (bp_[reg] & ~bp_mask_) | (value & bp_mask_);
+                if (reg == 0x52) {
+                    constexpr uint32_t coordinate_mask = 0x3FFu;
+                    const auto source = bp_[0x49];
+                    const auto dimensions = bp_[0x4A];
+                    copy_ = EfbCopy{source & coordinate_mask, (source >> 10) & coordinate_mask,
+                                    (dimensions & coordinate_mask) + 1u, ((dimensions >> 10) & coordinate_mask) + 1u,
+                                    (bp_[0x4B] & 0x1FFFFFu) << 5, (bp_[0x4D] & coordinate_mask) << 5,
+                                    (next & (1u << 14)) != 0, (next & (1u << 11)) != 0};
+                    return fail("EFB copy needs a graphics backend", reg);
+                }
+                if (reg == 0x45 || reg == 0x47 || reg == 0x48)
+                    return fail("pixel-engine synchronization needs a graphics backend", reg);
+                bp_[reg] = next;
+                bp_mask_ = 0xFFFFFFu;
+            }
+            break;
+        }
+        default:
+            return fail("GX operation is outside the boot decoder");
+        }
+        if (command_size_ == size) {
+            decoded_ += size;
+            command_size_ = 0;
+        }
+        return true;
+    }
+
+    bool submit(std::span<uint8_t> mem1) {
+        const auto address = fifo_write_ & kAddressMask;
+        if (fifo_base_ > fifo_end_ || address < fifo_base_ || address > fifo_end_ ||
+            fifo_end_ > mem1.size() || mem1.size() - fifo_end_ < kBurst) {
+            stop_ = {decoded_, 0, 0, "GX FIFO range is outside MEM1"};
+            return false;
+        }
+        std::copy(gather_.begin(), gather_.end(), mem1.begin() + address);
+        fifo_write_ = address == fifo_end_ ? fifo_base_ | kWrapped : (address + kBurst) | (fifo_write_ & kWrapped);
+        gathered_ = 0;
+        if (!(cp_io_[1] & kFifoLink)) return true;
+
+        const auto next = fifo_write_ & kAddressMask;
+        cp_io_[0x34 / 2] = cp_io_[0x38 / 2] = static_cast<uint16_t>(next);
+        cp_io_[0x36 / 2] = cp_io_[0x3A / 2] = static_cast<uint16_t>(next >> 16);
+        for (const auto byte : gather_)
+            if (!consume_byte(byte)) return false;
+        return true;
+    }
+
+    static bool cp_register(uint32_t offset) {
+        return (offset & 1u) == 0 && (offset <= 6 || (offset >= 0x20 && offset <= 0x3E));
+    }
+
+public:
+    const Stop* stop() const { return stop_.reason ? &stop_ : nullptr; }
+    const std::optional<EfbCopy>& framebuffer_copy() const { return copy_; }
+    uint32_t cp_state(uint8_t reg) const { return cp_[reg]; }
+    uint32_t bp_state(uint8_t reg) const { return bp_[reg]; }
+    uint32_t xf_state(unsigned reg) const { return xf_[reg]; }
+    bool is_pipe(uint32_t address) const { return (address & ~31u) == 0xCC008000u; }
+
+    std::optional<uint32_t> read(uint32_t address, unsigned size) const {
+        const auto cp = address - kCpBase;
+        const auto pe = address - kPeBase;
+        if (size == 2 && cp_register(cp)) return cp == 0 ? 0xCu : cp_io_[cp / 2];
+        if (size == 2 && pe < pe_io_.size() * 2 && !(pe & 1u)) return pe_io_[pe / 2];
+        if (size == 4) {
+            switch (address) {
+            case kPiBase: return fifo_base_;
+            case kPiEnd: return fifo_end_;
+            case kPiWrite: return fifo_write_;
+            default: break;
+            }
+        }
+        return std::nullopt;
+    }
+
+    void reset_gather() { gathered_ = 0; }
+
+    bool write(uint32_t address, unsigned size, uint32_t value, std::span<uint8_t> mem1) {
+        if (stop()) return false;
+        const auto cp = address - kCpBase;
+        const auto pe = address - kPeBase;
+        if (size == 2 && cp != 0 && cp_register(cp)) {
+            if (cp >= 0x20) value &= (cp & 2u) ? 0x03FFu : 0xFFE0u;
+            cp_io_[cp / 2] = static_cast<uint16_t>(value);
+            return true;
+        }
+        if (size == 2 && pe < pe_io_.size() * 2 && !(pe & 1u) && pe != 0x0E) {
+            pe_io_[pe / 2] = static_cast<uint16_t>(pe == 0x0A ? value & 3u : value);
+            return true;
+        }
+        if (size == 4) {
+            switch (address) {
+            case kPiBase: fifo_base_ = value & kAddressMask; return true;
+            case kPiEnd: fifo_end_ = value & kAddressMask; return true;
+            case kPiWrite: fifo_write_ = value & (kAddressMask | kWrapped); return true;
+            case kPiReset:
+                if (value & 1u) command_size_ = 0;
+                return true;
+            default: break;
+            }
+        }
+        if (!is_pipe(address) || (size != 1 && size != 2 && size != 4)) return false;
+        for (unsigned i = size; i > 0; --i) {
+            gather_[gathered_++] = static_cast<uint8_t>(value >> (8 * (i - 1)));
+            if (gathered_ == kBurst && !submit(mem1)) return false;
+        }
+        return true;
+    }
+};
+
+} // namespace qilin

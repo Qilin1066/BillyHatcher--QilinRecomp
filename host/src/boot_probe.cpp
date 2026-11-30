@@ -54,8 +54,16 @@ void configure_boot_memory(qilin::rt::Cpu& cpu) {
     cpu.r[3] = cpu.lr;
 }
 
+void set_write_gather_address(qilin::rt::Cpu& cpu) {
+    constexpr uint32_t gx_pipe_physical = 0x0C008000u;
+    if ((cpu.msr & qilin::rt::Cpu::kProblemState) || cpu.r[3] != gx_pipe_physical)
+        qilin::rt::fatal(&cpu, "unsupported write-gather address %08X", cpu.r[3]);
+    boot_mmio.gx().reset_gather();
+}
+
 constexpr qilin::rt::Provided kBootReplacements[] = {
     {0x801D1CD8u, "PPCSync", cache_sync},
+    {0x801D1D7Cu, "PPCMtwpar", set_write_gather_address},
     {0x801D39CCu, "DCFlushRange", cache_sync},
     {0x801D39FCu, "DCStoreRange", cache_sync},
     {0x801D3ADCu, "LCEnable", enable_locked_cache},
@@ -91,6 +99,14 @@ void write_boot_mmio(qilin::rt::Cpu& cpu, uint32_t address, uint32_t value, unsi
                              unsigned(task->entry), unsigned(task->data_length));
         return;
     }
+    if (const auto& copy = boot_mmio.gx().framebuffer_copy())
+        qilin::rt::log("GX EFB copy: %ux%u at %u,%u to %s %08X, stride %u bytes, clear %u",
+                       copy->width, copy->height, copy->x, copy->y, copy->to_xfb ? "XFB" : "texture",
+                       copy->destination, copy->stride, unsigned(copy->clear));
+    if (const auto* stop = boot_mmio.gx().stop())
+        qilin::rt::fatal(&cpu, "GX FIFO at byte %llu, opcode %02X, register %02X: %s",
+                         static_cast<unsigned long long>(stop->stream_offset), unsigned(stop->opcode),
+                         unsigned(stop->reg), stop->reason);
     qilin::rt::fatal(&cpu, "store of %u bytes (%08X) to hardware register %08X: not handled", size, value, address);
 }
 

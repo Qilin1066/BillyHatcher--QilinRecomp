@@ -2,6 +2,7 @@
 
 #include "boot_disc.hpp"
 #include "boot_dsp.hpp"
+#include "boot_gx.hpp"
 #include "boot_video.hpp"
 
 #include <algorithm>
@@ -82,6 +83,7 @@ class BootMmio {
     static constexpr uint32_t kAiSettings = kAiStreamRate | kAiInterruptEnable | kAiInterruptTimingValid | kAiDmaRate;
 
     BootVideo video_;
+    BootGx gx_;
     uint32_t pi_cause_ = kResetButtonReleased | kVideoInterrupt;
     uint32_t pi_mask_ = 0;
     uint16_t mi_mask_ = 0;
@@ -209,6 +211,8 @@ public:
     void set_dsp_programs(std::span<const dsp::Program> programs, void (*fatal)(void*, const char*)) {
         dsp_.set_programs(programs, fatal);
     }
+    BootGx& gx() { return gx_; }
+
     void tick(uint64_t now) {
         dsp_.advance_audio(now, (ai_control_ & kAiDmaRate) ? 32'000u : 48'000u);
         pi_cause_ = (pi_cause_ & ~kDspInterrupt) | (dsp_.interrupt_pending() ? kDspInterrupt : 0u);
@@ -275,7 +279,7 @@ public:
             if (size == 4 && address == reg) return value;
             if (size == 2 && (address & 1u) == 0) return (value >> ((address & 2u) ? 0 : 16)) & 0xFFFFu;
         }
-        return std::nullopt;
+        return gx_.read(address, size);
     }
 
     bool write(uint32_t address, unsigned size, uint32_t value, std::span<uint8_t> mem1 = {}) {
@@ -366,7 +370,7 @@ public:
             pi_cause_ &= ~(value & ~kResetButtonReleased);
             return true;
         }
-        return false;
+        return gx_.write(address, size, value, mem1);
     }
 };
 

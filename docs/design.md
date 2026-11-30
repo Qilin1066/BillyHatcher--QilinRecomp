@@ -39,7 +39,9 @@ ARAM DMA copies between MEM1 and a 16 MiB ARAM buffer. The DSP provides its boot
 
 The drive inquiry and disc reads use the Disc Interface registers and positional reads from the user's disc. The probe completes DMA synchronously and records completion and error flags. The guest SDK continues to choose runnable threads. The boot wrapper gives each selected guest thread a host stack and runs only one at a time. It handles initial thread launch and resume from the SDK’s `SelectThread` save point. Other context restores, including switches from exception handlers, are pending.
 
-The DSP lifter discovers 20 command entry points from the verified local image and models the four addressable multiplier product registers. The boot probe uses the existing guest locked-cache mapping for the SDK’s enable routine. On Windows, the USA disc now enters game initialization and reaches the GX command-processor control write at `0xCC000002`. Host audio output and Vulkan submission from guest graphics commands are pending.
+The DSP lifter discovers 20 command entry points from the verified local image and models the four addressable multiplier product registers. The boot probe uses the existing guest locked-cache mapping for the SDK’s enable routine. The GX front end implements the startup command-processor, pixel-engine, and Processor Interface FIFO registers. Write-gather stores produce 32-byte bursts in guest RAM. Linked bursts decode GX setup instructions, including CP, XF, and masked BP writes. The probe stops before executing commands that require the graphics backend.
+
+The USA disc reaches an embedded-to-external framebuffer copy at GX FIFO byte 2127. It requests a 640 × 480 source rectangle, a 1,280-byte stride, and an EFB clear after the copy. Host audio output and Vulkan submission from guest graphics commands are pending.
 
 When booting from an image, the probe uses Mario Kart's boot-memory layout to place the disc header, BI2, and FST in guest memory. The 40.5 MHz time base uses Mario Kart's monotonic guest clock and the host's startup date. The DOL-only path remains available for comparison.
 
