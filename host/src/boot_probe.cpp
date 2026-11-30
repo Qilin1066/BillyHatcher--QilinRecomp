@@ -10,6 +10,8 @@
 #include "path.hpp"
 #include "qilin/disc/disc.hpp"
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <chrono>
@@ -31,6 +33,9 @@
 namespace {
 qilin::BootMmio boot_mmio;
 bool dispatching_boot_interrupt = false;
+unsigned disc_reads = 0;
+std::array<unsigned, 32> interrupt_count{};
+std::atomic<bool> boot_deadline_expired{false};
 qilin::BootThreads* boot_threads = nullptr;
 void check_deadline(qilin::rt::Cpu& cpu);
 
@@ -82,8 +87,12 @@ constexpr qilin::rt::Provided kBootReplacements[] = {
 bool read_disc(const void* context, uint64_t offset, std::span<uint8_t> out) {
     const auto& disc = *static_cast<const qilin::disc::Disc*>(context);
     const auto result = disc.read(offset, out);
-    if (!result) std::println(stderr, "{}", result.error());
-    return result.has_value();
+    if (!result) {
+        std::println(stderr, "{}", result.error());
+        return false;
+    }
+    ++disc_reads;
+    return true;
 }
 
 void advance_boot_mmio(uint32_t address) {
@@ -131,47 +140,65 @@ void write_boot_mmio(qilin::rt::Cpu& cpu, uint32_t address, uint32_t value, unsi
 }
 
 void check_deadline(qilin::rt::Cpu& cpu) {
-    if (qilin::rt::g_poll_due.load(std::memory_order_relaxed))
+    if (boot_deadline_expired.load(std::memory_order_relaxed)) {
+        qilin::rt::log("Boot I/O: %u disc reads, %u SI IRQs, %u DI IRQs, %u VI IRQs, pending OS IRQs %08X",
+                       disc_reads, interrupt_count[20], interrupt_count[21], interrupt_count[24],
+                       boot_mmio.pending_os_interrupts());
         qilin::rt::fatal(&cpu, "boot probe reached its time limit");
+    }
 }
 
-// IRQ delivery at an idle boundary, where the lifter has written back the
-// interrupted registers. The SDK's own handler acknowledges the device.
+// Deliver SDK device callbacks at an idle point or a polled loop back edge.
+// The handler gets a separate CPU snapshot and a guest stack below the
+// interrupted stack pointer. Its register writes stay in the snapshot.
 void dispatch_boot_interrupt(qilin::rt::Cpu& cpu) {
     using namespace qilin;
     constexpr uint32_t external_interrupt_enable = 1u << 15;
     constexpr uint32_t user_mask = 0x800000C4u;
     constexpr uint32_t os_mask = 0x800000C8u;
     constexpr uint32_t current_context = 0x800000D4u;
+    constexpr uint32_t disable_scheduler = 0x801D8798u;
+    constexpr uint32_t enable_scheduler = 0x801D87D8u;
     constexpr uint32_t interrupt_table = 0x80003040u;
 
     check_deadline(cpu);
     boot_mmio.tick(rt::time_base());
     if (dispatching_boot_interrupt || !(cpu.msr & external_interrupt_enable)) return;
-    const auto pending = boot_mmio.pending_os_interrupts();
-    if (!pending) return;
-    const auto available = pending & ~(rt::peek32(user_mask) | rt::peek32(os_mask));
-    if (!available) return;
+    uint32_t delivered = 0;
+    // Allow each source once per check, even if a level is already raised
+    // again, so a busy device cannot hold off the other pending callbacks.
+    const auto interrupt_stack = (cpu.r[1] - 0x100u) & ~15u;
+    for (;;) {
+        const auto pending = boot_mmio.pending_os_interrupts() & ~delivered;
+        if (!pending) break;
+        const auto available = pending & ~(rt::peek32(user_mask) | rt::peek32(os_mask));
+        if (!available) break;
 
-    const auto number = static_cast<unsigned>(std::countl_zero(available));
-    const auto handler = rt::peek32(interrupt_table + number * 4);
-    if (!handler) rt::fatal(&cpu, "boot interrupt %u has no guest handler", number);
-    if (cpu.r[1] < kMem1Base + 0x100u || cpu.r[1] > kMem1Base + kMem1Size)
-        rt::fatal(&cpu, "no MEM1 stack for boot interrupt %u", number);
+        const auto number = static_cast<unsigned>(std::countl_zero(available));
+        delivered |= 0x80000000u >> number;
+        const auto handler = rt::peek32(interrupt_table + number * 4);
+        ++interrupt_count[number];
+        if (!handler) rt::fatal(&cpu, "boot interrupt %u has no guest handler", number);
+        if (cpu.r[1] < kMem1Base + 0x100u || cpu.r[1] > kMem1Base + kMem1Size)
+            rt::fatal(&cpu, "no MEM1 stack for boot interrupt %u", number);
 
-    auto irq = cpu;
-    irq.msr &= ~external_interrupt_enable;
-    irq.r[1] = (cpu.r[1] - 0x100u) & ~15u;
-    rt::poke32(irq.r[1], cpu.r[1]);
-    irq.r[3] = number;
-    irq.r[4] = rt::peek32(current_context);
-    irq.lr = 0;
-    dispatching_boot_interrupt = true;
-    rt::call(irq, handler);
-    dispatching_boot_interrupt = false;
-    // The timer is hardware state and can be rearmed by the handler.
-    cpu.dec_value = irq.dec_value;
-    cpu.dec_written_at = irq.dec_written_at;
+        auto irq = cpu;
+        irq.msr &= ~external_interrupt_enable;
+        irq.r[1] = interrupt_stack;
+        rt::poke32(irq.r[1], cpu.r[1]);
+        irq.lr = 0;
+        dispatching_boot_interrupt = true;
+        rt::call(irq, disable_scheduler);
+        irq.r[3] = number;
+        irq.r[4] = rt::peek32(current_context);
+        rt::call(irq, handler);
+        rt::call(irq, enable_scheduler);
+        dispatching_boot_interrupt = false;
+        // The timer is hardware state and can be rearmed by the handler.
+        cpu.dec_value = irq.dec_value;
+        cpu.dec_written_at = irq.dec_written_at;
+    }
+    if (delivered) boot_threads->reschedule_after_interrupt(cpu, interrupt_stack);
 }
 
 // Adapted from Mario Kart QilinRecomp's GameCube boot code. The disc reader
@@ -288,17 +315,31 @@ int boot(const char* input, const char* western_font_path = nullptr) {
 #endif
     rt::set_mmio(read_boot_mmio, write_boot_mmio);
     rt::set_idle(dispatch_boot_interrupt);
-    rt::set_poll(check_deadline);
+    rt::set_poll([](rt::Cpu& cpu) {
+        rt::g_poll_due.store(false, std::memory_order_relaxed);
+        dispatch_boot_interrupt(cpu);
+    });
     std::println("{}: entering lifted code at {:08X}.", build->disc_id, dol->entry);
     std::fflush(stdout);
     std::jthread deadline([](std::stop_token stop) {
         std::condition_variable_any wake;
         std::mutex mutex;
         std::unique_lock lock(mutex);
-        wake.wait_for(lock, stop, std::chrono::seconds(5), [] { return false; });
-        if (!stop.stop_requested()) {
+        using namespace std::chrono;
+        const auto deadline = steady_clock::now() + seconds(5);
+        // This thread only publishes requests. The active guest thread owns
+        // the device models and delivers callbacks at a safe point.
+        while (!stop.stop_requested()) {
+            wake.wait_until(lock, stop, std::min(deadline, steady_clock::now() + milliseconds(2)),
+                            [] { return false; });
+            if (stop.stop_requested()) return;
+            if (steady_clock::now() >= deadline) {
+                boot_deadline_expired.store(true, std::memory_order_relaxed);
+                boot_mmio.request_dsp_stop();
+                rt::g_poll_due.store(true, std::memory_order_relaxed);
+                return;
+            }
             rt::g_poll_due.store(true, std::memory_order_relaxed);
-            boot_mmio.request_dsp_stop();
         }
     });
     rt::call(cpu, dol->entry);

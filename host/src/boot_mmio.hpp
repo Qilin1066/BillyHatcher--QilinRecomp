@@ -254,6 +254,7 @@ public:
             if (dsp_pending & (1u << 5)) pending |= 0x80000000u >> 6;
             if (dsp_pending & (1u << 7)) pending |= 0x80000000u >> 7;
         }
+        if (active & kSiInterrupt) pending |= 0x80000000u >> 20;
         if (active & kDiInterrupt) pending |= 0x80000000u >> 21;
         if (active & kVideoInterrupt) pending |= 0x80000000u >> 24;
         return pending;
