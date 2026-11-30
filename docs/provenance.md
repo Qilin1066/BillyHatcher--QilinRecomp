@@ -18,6 +18,8 @@ The boot thread handoff follows Mario Kart’s [cooperative host thread model](h
 
 GX FIFO register behavior, write gathering, and the startup command decoder follow Mario Kart’s [GPU front end](https://github.com/Qilin1066/MarioKartDD--QilinRecomp/blob/2722d51152526613d8e1dbef08ed3cda5daff1e2/mkdd/src/gpu.cpp). The EFB copy fields were cross-checked against Dolphin’s [BP register decoder](https://github.com/dolphin-emu/dolphin/blob/master/Source/Core/VideoCommon/BPStructs.cpp).
 
+The offscreen Vulkan boot renderer follows the copy-before-clear order in Mario Kart's [renderer](https://github.com/Qilin1066/MarioKartDD--QilinRecomp/blob/2722d51152526613d8e1dbef08ed3cda5daff1e2/mkdd/src/renderer.cpp) and the clear registers decoded by its [recorder](https://github.com/Qilin1066/MarioKartDD--QilinRecomp/blob/2722d51152526613d8e1dbef08ed3cda5daff1e2/mkdd/src/recorder.cpp). Vulkan barriers and readback follow the [Khronos synchronization examples](https://docs.vulkan.org/guide/latest/synchronization_examples.html).
+
 ## Third-party material
 
 - The PowerPC floating-point estimate tables and code in `runtime/include/qilin/rt/cpu.hpp` adapt hardware measurements and formulas from Dolphin's [FloatUtils.cpp](https://github.com/dolphin-emu/dolphin/blob/master/Source/Core/Common/FloatUtils.cpp). Copyright 2018 Dolphin Emulator Project, GPL-2.0-or-later.

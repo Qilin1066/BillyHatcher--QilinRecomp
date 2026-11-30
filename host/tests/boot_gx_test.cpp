@@ -63,6 +63,28 @@ int main() {
               copy->destination == 512u && copy->stride == 128u && copy->to_xfb && copy->clear,
           "EFB copy captures the geometry, destination, flags, and byte stride");
 
+    qilin::BootGx with_backend;
+    unsigned copy_count = 0;
+    with_backend.set_copy_backend(&copy_count, [](void* context, const qilin::BootGx::EfbCopy& request,
+                                                std::span<uint8_t> ram) -> const char* {
+        ++*static_cast<unsigned*>(context);
+        if (!request.to_xfb || request.destination != 512u || ram.size() != 128u)
+            return "incorrect copy arguments";
+        return nullptr;
+    });
+    check(with_backend.write(pi + 0x10, 4, 32u, mem) && with_backend.write(cp + 2, 2, 0x11u, mem),
+          "configure the FIFO for the copy backend");
+    for (const auto byte : setup_copy)
+        check(with_backend.write(pipe, 1, byte, mem), "configure a rendered framebuffer copy");
+    constexpr std::array<uint8_t, 32> rendered_copy{
+        0x61, 0x52, 0, 0x48, 0,
+        0x61, 0x25, 0xAB, 0xCD, 0xEF,
+    };
+    for (const auto byte : rendered_copy)
+        check(with_backend.write(pipe, 1, byte, mem), "decode commands after a successful EFB copy");
+    check(copy_count == 1 && with_backend.bp_state(0x52) == 0x4800u && with_backend.bp_state(0x25) == 0xABCDEFu,
+          "successful copy commits the BP write and consumes the rest of the burst");
+
     qilin::BootGx invalid;
     check(invalid.write(pi + 0x10, 4, 128u, mem), "an invalid FIFO can be programmed");
     for (unsigned i = 0; i < 7; ++i) check(invalid.write(pipe, 4, 0u, mem), "buffer writes before validating the burst");
