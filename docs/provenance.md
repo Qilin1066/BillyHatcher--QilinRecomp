@@ -6,6 +6,8 @@ The disc boot-memory layout was adapted from Mario Kart's [boot.cpp](https://git
 
 The boot probe's DSP interrupt enables and startup state follow Mario Kart's [DSP model](https://github.com/Qilin1066/MarioKartDD--QilinRecomp/blob/2722d51152526613d8e1dbef08ed3cda5daff1e2/mkdd/src/dsp.cpp). Register widths, addresses, and control bits were cross-checked against Dolphin's [Processor Interface](https://github.com/dolphin-emu/dolphin/blob/master/Source/Core/Core/HW/ProcessorInterface.cpp), [Memory Interface](https://github.com/dolphin-emu/dolphin/blob/master/Source/Core/Core/HW/MemoryInterface.cpp), and [Audio Interface](https://github.com/dolphin-emu/dolphin/blob/master/Source/Core/Core/HW/AudioInterface.cpp) hardware models.
 
+EXI register layouts and empty-slot behavior were cross-checked against Dolphin's [EXI channel](https://github.com/dolphin-emu/dolphin/blob/master/Source/Core/Core/HW/EXI/EXI_Channel.cpp) and [device](https://github.com/dolphin-emu/dolphin/blob/master/Source/Core/Core/HW/EXI/EXI_Device.cpp) models. The Disc Interface boot configuration follows the [DVD interface register model](https://github.com/dolphin-emu/dolphin/blob/master/Source/Core/Core/HW/DVD/DVDInterface.cpp).
+
 ## Third-party material
 
 - The PowerPC floating-point estimate tables and code in `runtime/include/qilin/rt/cpu.hpp` adapt hardware measurements and formulas from Dolphin's [FloatUtils.cpp](https://github.com/dolphin-emu/dolphin/blob/master/Source/Core/Common/FloatUtils.cpp). Copyright 2018 Dolphin Emulator Project, GPL-2.0-or-later.

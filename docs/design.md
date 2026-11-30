@@ -27,7 +27,9 @@ The native probe starts with GameCube post-bootstrap MSR, HID0, and HID2 values.
 
 The L2 register model treats invalidate as complete immediately because the runtime uses coherent host memory. The supervisor performance-monitor registers support the startup reset of MMCR0, MMCR1, and PMC1 through PMC4. The guest can freeze and seed the counters. Active event counting and counter interrupts are unsupported, and unsupported control writes trap with a diagnostic.
 
-The boot probe implements the Processor Interface cause and mask, the Memory Interface interrupt mask, DSP interrupt enables and flags, and the Audio Interface's stopped control state. These registers preserve the guest's startup settings. Device interrupt scheduling, DSP execution, and streaming audio are still pending. Both Windows boot paths reach the EXI channel 0 status read at `0xCC006800`.
+The boot probe implements the Processor Interface cause and mask, the Memory Interface interrupt mask, DSP interrupt enables and flags, and the Audio Interface's stopped control state. These registers preserve the guest's startup settings. Device interrupt scheduling, DSP execution, and streaming audio are still pending.
+
+The EXI model preserves status, control, and immediate data independently for all three channels. It completes immediate reads and writes to empty slots and reports transfer completion through the Processor Interface when enabled. IPL device transfers and EXI DMA are pending. The Disc Interface exposes its read-only retail boot configuration. On Windows, the USA disc image reaches the Video Interface clock read at `0xCC00206C`. DOL-only startup diverges and stops at an unsupported EXI transfer through `0xCC00680C`.
 
 When booting from an image, the probe uses Mario Kart's boot-memory layout to place the disc header, BI2, and FST in guest memory. The 40.5 MHz time base uses Mario Kart's monotonic guest clock and the host's startup date. The DOL-only path remains available for comparison.
 
