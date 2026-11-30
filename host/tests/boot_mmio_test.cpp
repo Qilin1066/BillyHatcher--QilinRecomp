@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdio>
+#include <vector>
 
 namespace {
 int failures = 0;
@@ -32,12 +33,51 @@ int main() {
     check(mmio.read(mi_mask, 2) == 0u, "MI mask starts clear");
     check(mmio.write(mi_mask, 2, 0x13u) && mmio.read(mi_mask, 2) == 0x13u, "MI mask keeps halfword writes");
     check(!mmio.read(mi_mask, 4) && !mmio.write(mi_mask, 4, 0u), "MI mask requires a halfword");
+    check(mmio.write(0xCC004020u, 2, 0u) && mmio.read(0xCC004020u, 2) == 0u &&
+              mmio.write(0xCC004010u, 2, 0xFFu) && mmio.read(0xCC004010u, 2) == 0xFFu &&
+              !mmio.write(0xCC004010u, 2, 0u), "MI accepts the unprotected configuration reached at startup");
 
     check(mmio.read(dsp_control, 2) == 0x804u, "DSP starts halted in ROM");
     check(mmio.write(dsp_control, 2, 0x9FCu) && mmio.read(dsp_control, 2) == 0x954u,
           "DSP retains interrupt enables and acknowledges flags");
-    check(!mmio.write(dsp_control, 2, 0x800u) && !mmio.write(dsp_control, 2, 0x805u) &&
-              mmio.read(dsp_control, 2) == 0x954u, "DSP start and reset writes leave the probe state untouched");
+    check(!mmio.write(dsp_control, 2, 0x801u) && !mmio.write(dsp_control, 2, 4u) &&
+              mmio.read(dsp_control, 2) == 0x954u, "DSP rejects reset while running and an early bootstrap selection");
+    check(mmio.write(dsp_control, 2, 0x805u) && mmio.read(dsp_control, 2) == 0x804u,
+          "the DSP reset bit clears on completion");
+    constexpr uint32_t aram_info = 0xCC005012u, aram_mode = 0xCC005016u;
+    constexpr uint32_t aram_main = 0xCC005020u, aram_address = 0xCC005024u, aram_count = 0xCC005028u;
+    check(mmio.write(aram_info, 2, 67u) && mmio.read(aram_info, 2) == 67u &&
+              mmio.read(aram_mode, 2) == 1u, "ARAM configuration reports ready");
+    std::array<uint8_t, 128> aram_mem1{};
+    for (std::size_t i = 0; i < 64; ++i) aram_mem1[i] = static_cast<uint8_t>(i + 1);
+    check(mmio.write(dsp_control, 2, 0x844u) && mmio.write(aram_main, 4, 0u) &&
+              mmio.write(aram_address, 4, 0x00FFFFE0u) && mmio.write(aram_count, 4, 64u, aram_mem1) &&
+              mmio.read(aram_main, 4) == 64u && mmio.read(aram_address, 4) == 0x01000020u &&
+              mmio.read(aram_count, 4) == 0u && mmio.read(pi_cause, 4) == 0x10040u,
+          "ARAM write wraps the installed memory, updates registers, and signals completion");
+    check(mmio.write(dsp_control, 2, 0x864u) && mmio.read(pi_cause, 4) == 0x10000u,
+          "acknowledging ARAM completion drops the DSP interrupt");
+    check(mmio.write(aram_main + 2, 2, 128u) && !mmio.write(aram_count, 4, 0x80000040u, aram_mem1) &&
+              mmio.read(aram_main, 4) == 128u && mmio.read(aram_count, 4) == 0u,
+          "a failed ARAM transfer preserves its address and count registers");
+    check(mmio.write(aram_main, 4, 64u) && mmio.write(aram_address, 4, 0x00FFFFE0u) &&
+              mmio.write(aram_count, 2, 0x8000u) && mmio.write(aram_count + 2, 2, 64u, aram_mem1) &&
+              std::equal(aram_mem1.begin(), aram_mem1.begin() + 64, aram_mem1.begin() + 64),
+          "ARAM read returns the same bytes through the split count registers");
+    check(mmio.write(dsp_control, 2, 0x824u), "clear ARAM completion before startup handshake");
+
+    std::vector<uint8_t> dsp_boot_mem1(0x01000020u);
+    for (unsigned upload = 0; upload < 2; ++upload) {
+        check(mmio.write(aram_main, 4, 0x01000000u) && mmio.write(aram_address, 4, 0u) &&
+                  mmio.write(aram_count, 4, 32u, dsp_boot_mem1), "DSP bootstrap transfers fit in MEM1");
+    }
+    constexpr uint32_t dsp_mail = 0xCC005004u;
+    check(mmio.write(dsp_control, 2, 0x24u) && mmio.read(dsp_mail, 2) == 0u &&
+              mmio.write(dsp_control, 2, 0u) && mmio.read(dsp_mail, 2) == 0x8054u &&
+              mmio.read(dsp_mail + 2, 2) == 0x4348u && mmio.read(dsp_mail, 2) == 0u,
+          "DSP bootstrap responds once after leaving halt and mailbox reads consume it");
+    check(mmio.write(dsp_control, 2, 0u) && mmio.read(dsp_mail, 2) == 0u,
+          "repeated DSP control writes do not deliver another bootstrap response");
 
     check(mmio.read(ai_control, 4) == 0x42u, "AI starts stopped with its default rates");
     check(mmio.write(ai_control, 4, 0x7Eu) && mmio.read(ai_control, 4) == 0x56u,
@@ -92,7 +132,22 @@ int main() {
     constexpr uint32_t vi_clock = 0xCC00206Cu;
     check(mmio.read(vi_clock, 2) == 1u, "VI starts with the NTSC 54 MHz clock selected");
     check(mmio.write(vi_clock, 2, 0xFFFEu) && mmio.read(vi_clock, 2) == 0u &&
-              !mmio.read(vi_clock, 4) && !mmio.write(vi_clock, 4, 1u), "VI clock keeps its select bit on halfword writes");
+              mmio.read(vi_clock, 4) == 0u && !mmio.write(vi_clock, 4, 1u), "VI clock keeps its select bit on halfword writes");
+
+    constexpr uint32_t vi = 0xCC002000u;
+    check(mmio.read(vi, 4) == 0x00060001u && !mmio.read(vi + 0x2C, 2),
+          "VI starts in NTSC and leaves live beam timing unhandled");
+    check(mmio.write(vi + 0x1C, 2, 0x9123u) && mmio.write(vi + 0x1E, 2, 0x4567u) &&
+              mmio.read(vi + 0x1C, 4) == 0x81234567u, "VI framebuffer readback reflects page-offset reset");
+    check(mmio.write(vi + 0x30, 2, 0x9107u) && mmio.read(pi_cause, 4) == 0x10100u &&
+              mmio.write(vi + 2, 2, 3u) && mmio.read(vi + 2, 2) == 1u &&
+              mmio.read(vi + 0x30, 4) == 0u && mmio.read(pi_cause, 4) == 0x10000u,
+          "VI reset clears the interrupt state and its PI line");
+    check(mmio.write(ai_control + 4, 4, 0xFFFF1234u) && mmio.read(ai_control + 4, 4) == 0x1234u &&
+              mmio.write(ai_control + 8, 4, 42u) && mmio.read(ai_control + 8, 4) == 42u &&
+              mmio.write(ai_control + 0x0C, 4, 123u) && mmio.write(ai_control, 4, 0x62u) &&
+              mmio.read(ai_control + 8, 4) == 0u && mmio.read(ai_control + 0x0C, 4) == 123u,
+          "AI retains stereo volume and the comparator and resets the idle sample counter");
 
     constexpr uint32_t si_poll = 0xCC006430u, si_control = 0xCC006434u, si_status = 0xCC006438u;
     constexpr uint32_t si_buffer = 0xCC006480u;
@@ -116,5 +171,86 @@ int main() {
           "SI completion stays pending while masked and tracks the two ports separately");
     check(mmio.write(si_status, 4, 0x800u) && mmio.read(si_status, 4) == 0x08000000u &&
               !mmio.write(si_control, 2, 0u), "SI status acknowledges only the requested errors");
+
+    constexpr uint32_t di = 0xCC006000u;
+    check(mmio.read(0xCC003024u, 4) == 0u && !mmio.write(0xCC003024u, 4, 1u),
+          "PI exposes a read-only cold-boot reset code");
+    std::array<uint8_t, 128> disc_data;
+    for (std::size_t i = 0; i < disc_data.size(); ++i) disc_data[i] = static_cast<uint8_t>(i + 3);
+    std::array<uint8_t, 128> disc_mem1{};
+    check(mmio.read(di + 4, 4) == 1u, "without a disc the drive cover reads open");
+    mmio.set_disc_reader(&disc_data, [](const void* context, uint64_t offset, std::span<uint8_t> out) {
+        const auto& bytes = *static_cast<const std::array<uint8_t, 128>*>(context);
+        if (offset > bytes.size() || out.size() > bytes.size() - offset) return false;
+        std::copy_n(bytes.begin() + offset, out.size(), out.begin());
+        return true;
+    });
+    check(mmio.read(di + 4, 4) == 0u && mmio.write(di, 4, 0x2Au), "a mounted disc closes the cover");
+    const auto disc_dma = [&](uint32_t command, uint32_t word_offset, uint32_t disc_length, uint32_t address) {
+        return mmio.write(di + 8, 4, command) && mmio.write(di + 0x0C, 4, word_offset) &&
+               mmio.write(di + 0x10, 4, disc_length) && mmio.write(di + 0x14, 4, address) &&
+               mmio.write(di + 0x18, 4, 32u) && mmio.write(di + 0x1C, 4, 3u, disc_mem1);
+    };
+    check(disc_dma(0x12000000u, 0u, 32u, 0x80000020u) &&
+              disc_mem1[35] == 2 && disc_mem1[36] == 0x20u && disc_mem1[43] == 0u &&
+              mmio.read(di + 0x14, 4) == 64u && mmio.read(di + 0x18, 4) == 0u &&
+              mmio.read(di + 0x1C, 4) == 2u && mmio.read(pi_cause, 4) == 0x10004u,
+          "DI inquiry writes its reply, ends DMA, and asserts PI when enabled");
+    check(mmio.write(di, 4, 0x3Au) && mmio.read(pi_cause, 4) == 0x10000u,
+          "acknowledging the DI completion drops its interrupt");
+    check(disc_dma(0xA8000040u, 99u, 0, 0u) &&
+              std::equal(disc_mem1.begin(), disc_mem1.begin() + 32, disc_data.begin()),
+          "read-disc-ID always copies the first 32 bytes");
+    check(disc_dma(0xA8000000u, 16u, 32u, 64u) &&
+              std::equal(disc_mem1.begin() + 64, disc_mem1.begin() + 96, disc_data.begin() + 64),
+          "sector DMA converts the source word offset to bytes");
+    check(mmio.write(di, 4, 0x3Au) && !disc_dma(0xA8000000u, 16u, 32u, 128u) &&
+              mmio.read(di, 4) == 0x2Au && disc_mem1[127] == 0u,
+          "a DMA destination outside MEM1 stops without reporting completion");
+    check(disc_dma(0xA8000000u, 32u, 32u, 96u) && mmio.read(di, 4) == 0x2Eu &&
+              mmio.read(di + 0x18, 4) == 32u && disc_mem1[96] == 0u,
+          "an out-of-range disc read sets the drive error and leaves DMA pending length intact");
+    check(mmio.write(di, 4, 0x2Eu) && mmio.write(di + 8, 4, 0xE0000000u) &&
+              mmio.write(di + 0x1C, 4, 1u) && mmio.read(di + 0x20, 4) == 0x031100u &&
+              mmio.write(di + 0x1C, 4, 1u) && mmio.read(di + 0x20, 4) == 0u, "request error returns and clears the read error");
+
+    qilin::BootMmio rom_mmio;
+    std::array<uint8_t, 4> dsp_image{1, 2, 3, 4};
+    const qilin::dsp::Program synthetic{qilin::dsp::ector_hash(dsp_image.data(), dsp_image.size()), 4u,
+        [](qilin::dsp::Core& core) {
+            core.dsp_mail = (uint32_t{core.iram[core.pc]} << 16) | 0xABCDu | 0x80000000u;
+            core.halted = true;
+        }, "synthetic"};
+    rom_mmio.set_dsp_programs({&synthetic, 1}, nullptr);
+    check(rom_mmio.write(dsp_control, 2, 0x800u) && rom_mmio.read(dsp_mail, 2) == 0x8071u &&
+              rom_mmio.read(dsp_mail + 2, 2) == 0xFEEDu && rom_mmio.read(dsp_mail, 2) == 0u,
+          "releasing halt publishes the DSP ROM greeting");
+    const auto send_rom_mail = [&](uint32_t mail) {
+        return rom_mmio.write(dsp_mail - 4, 2, mail >> 16, dsp_image) &&
+               rom_mmio.write(dsp_mail - 2, 2, mail & 0xFFFFu, dsp_image);
+    };
+    check(send_rom_mail(0x80F3A001u) && send_rom_mail(0x80000000u) &&
+              send_rom_mail(0x80F3A002u) && send_rom_mail(4u) &&
+              send_rom_mail(0x80F3D001u) && send_rom_mail(1u) && !rom_mmio.boot_dsp_task() &&
+              rom_mmio.read(dsp_mail, 2) == 0x8304u && rom_mmio.read(dsp_mail + 2, 2) == 0xABCDu,
+          "the ROM launches the matching DSP program with big-endian IRAM and the requested entry");
+
+    qilin::BootMmio audio;
+    std::array<uint8_t, 128> audio_mem1{};
+    constexpr uint32_t audio_source = 0xCC005030u, audio_control = 0xCC005036u, audio_left = 0xCC00503Au;
+    audio.tick(1000u);
+    check(audio.write(pi_mask, 4, 0x40u) && audio.write(dsp_control, 2, 0x814u) &&
+              audio.write(audio_source + 2, 2, 32u) && audio.write(audio_control, 2, 0x8002u, audio_mem1) &&
+              audio.read(audio_left, 2) == 1u && audio.pending_os_interrupts() == (0x80000000u >> 5),
+          "audio DMA starts a valid two-block transfer and asks the guest for the next buffer");
+    check(audio.write(dsp_control, 2, 0x81Cu) && audio.pending_os_interrupts() == 0u,
+          "the guest can acknowledge the first audio DMA interrupt");
+    audio.tick(21'249u);
+    check(audio.read(audio_left, 2) == 0u && audio.pending_os_interrupts() == 0u,
+          "audio DMA does not complete before both blocks have elapsed");
+    audio.tick(21'250u);
+    check(audio.read(audio_left, 2) == 1u && audio.pending_os_interrupts() == (0x80000000u >> 5) &&
+              !audio.write(audio_control, 2, 0x8000u, audio_mem1),
+          "DMA completion reloads the buffer and raises an interrupt at the configured sample rate");
     return failures != 0;
 }

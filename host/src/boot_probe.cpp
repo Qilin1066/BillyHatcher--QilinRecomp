@@ -6,6 +6,8 @@
 #include "path.hpp"
 #include "qilin/disc/disc.hpp"
 
+#include <atomic>
+#include <bit>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -20,21 +22,104 @@
 
 namespace {
 qilin::BootMmio boot_mmio;
+bool dispatching_boot_interrupt = false;
+void check_deadline(qilin::rt::Cpu& cpu);
+
+void cache_sync(qilin::rt::Cpu&) {
+    // Mario Kart replaces the same SDK cache routines on coherent guest RAM.
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+}
+
+void configure_boot_memory(qilin::rt::Cpu& cpu) {
+    constexpr uint32_t configure_24_mib = 0x801D6B3Cu;
+    constexpr uint32_t translation_enabled = 0x30u;
+    // This trampoline temporarily disables translation to install the cached
+    // 24 MiB mapping that the runtime already provides, then returns via SRR0.
+    if (cpu.r[3] != configure_24_mib || (cpu.msr & qilin::rt::Cpu::kProblemState))
+        qilin::rt::fatal(&cpu, "unsupported boot memory configuration target %08X", cpu.r[3]);
+    cpu.msr |= translation_enabled;
+    cpu.r[3] = cpu.lr;
+}
+
+constexpr qilin::rt::Provided kBootReplacements[] = {
+    {0x801D1CD8u, "PPCSync", cache_sync},
+    {0x801D39CCu, "DCFlushRange", cache_sync},
+    {0x801D39FCu, "DCStoreRange", cache_sync},
+    {0x801D6C3Cu, "ConfigureBootMemory", configure_boot_memory},
+};
+
+bool read_disc(const void* context, uint64_t offset, std::span<uint8_t> out) {
+    const auto& disc = *static_cast<const qilin::disc::Disc*>(context);
+    const auto result = disc.read(offset, out);
+    if (!result) std::println(stderr, "{}", result.error());
+    return result.has_value();
+}
 
 uint32_t read_boot_mmio(qilin::rt::Cpu& cpu, uint32_t address, unsigned size) {
-    if (const auto value = boot_mmio.read(address, size)) return *value;
+    if (address - 0xCC005000u < 0x100u) boot_mmio.tick(qilin::rt::time_base());
+    if (const auto value = boot_mmio.read(address, size)) {
+        check_deadline(cpu);
+        return *value;
+    }
     qilin::rt::fatal(&cpu, "load of %u bytes from hardware register %08X: not handled", size, address);
 }
 
 void write_boot_mmio(qilin::rt::Cpu& cpu, uint32_t address, uint32_t value, unsigned size) {
+    if (address - 0xCC005000u < 0x100u) boot_mmio.tick(qilin::rt::time_base());
     const std::span mem1{qilin::rt::guest_ptr(qilin::kMem1Base), qilin::kMem1Size};
-    if (boot_mmio.write(address, size, value, mem1)) return;
+    if (boot_mmio.write(address, size, value, mem1)) {
+        check_deadline(cpu);
+        if (const auto* task = boot_mmio.boot_dsp_task())
+            qilin::rt::fatal(&cpu, "DSP task at %08X, %u bytes, load %04X, entry %04X, data %u bytes: no lifted DSP program",
+                             task->source, unsigned(task->length), unsigned(task->load_address),
+                             unsigned(task->entry), unsigned(task->data_length));
+        return;
+    }
     qilin::rt::fatal(&cpu, "store of %u bytes (%08X) to hardware register %08X: not handled", size, value, address);
 }
 
 void check_deadline(qilin::rt::Cpu& cpu) {
     if (qilin::rt::g_poll_due.load(std::memory_order_relaxed))
         qilin::rt::fatal(&cpu, "boot probe reached its time limit");
+}
+
+// IRQ delivery at an idle boundary, where the lifter has written back the
+// interrupted registers. The SDK's own handler acknowledges the device.
+void dispatch_boot_interrupt(qilin::rt::Cpu& cpu) {
+    using namespace qilin;
+    constexpr uint32_t external_interrupt_enable = 1u << 15;
+    constexpr uint32_t user_mask = 0x800000C4u;
+    constexpr uint32_t os_mask = 0x800000C8u;
+    constexpr uint32_t current_context = 0x800000D4u;
+    constexpr uint32_t interrupt_table = 0x80003040u;
+
+    check_deadline(cpu);
+    boot_mmio.tick(rt::time_base());
+    if (dispatching_boot_interrupt || !(cpu.msr & external_interrupt_enable)) return;
+    const auto pending = boot_mmio.pending_os_interrupts();
+    if (!pending) return;
+    const auto available = pending & ~(rt::peek32(user_mask) | rt::peek32(os_mask));
+    if (!available) return;
+
+    const auto number = static_cast<unsigned>(std::countl_zero(available));
+    const auto handler = rt::peek32(interrupt_table + number * 4);
+    if (!handler) rt::fatal(&cpu, "boot interrupt %u has no guest handler", number);
+    if (cpu.r[1] < kMem1Base + 0x100u || cpu.r[1] > kMem1Base + kMem1Size)
+        rt::fatal(&cpu, "no MEM1 stack for boot interrupt %u", number);
+
+    auto irq = cpu;
+    irq.msr &= ~external_interrupt_enable;
+    irq.r[1] = (cpu.r[1] - 0x100u) & ~15u;
+    rt::poke32(irq.r[1], cpu.r[1]);
+    irq.r[3] = number;
+    irq.r[4] = rt::peek32(current_context);
+    irq.lr = 0;
+    dispatching_boot_interrupt = true;
+    rt::call(irq, handler);
+    dispatching_boot_interrupt = false;
+    // The timer is hardware state and can be rearmed by the handler.
+    cpu.dec_value = irq.dec_value;
+    cpu.dec_written_at = irq.dec_written_at;
 }
 
 // Adapted from Mario Kart QilinRecomp's GameCube boot code. The disc reader
@@ -103,15 +188,22 @@ int boot(const char* input) {
         {gen::kReplaced, gen::kReplacedCount},
         {gen::kWrapped, gen::kWrappedCount}};
     rt::init(program);
+    rt::provide(kBootReplacements);
     std::memcpy(rt::guest_ptr(dol->base()), dol->image().data(), dol->image().size());
-    if (image) write_disc_boot_info(*image, dol->image_end());
+    if (image) {
+        write_disc_boot_info(*image, dol->image_end());
+        boot_mmio.set_disc_reader(&*image, read_disc);
+    }
     auto cpu = rt::new_cpu();
     // Initial architectural settings for a GameCube boot that enters at the DOL.
     cpu.msr = 0x00002032u;
     cpu.hid0 = 0x0011C464u;
     cpu.hid2 = 0xE0000000u;
+    boot_mmio.set_dsp_programs({dsp::g_programs, dsp::g_program_count}, [](void*, const char* error) {
+        rt::fatal(nullptr, "DSP: %s", error);
+    });
     rt::set_mmio(read_boot_mmio, write_boot_mmio);
-    rt::set_idle(check_deadline);
+    rt::set_idle(dispatch_boot_interrupt);
     rt::set_poll(check_deadline);
     std::println("{}: entering lifted code at {:08X}.", build->disc_id, dol->entry);
     std::fflush(stdout);
@@ -120,7 +212,10 @@ int boot(const char* input) {
         std::mutex mutex;
         std::unique_lock lock(mutex);
         wake.wait_for(lock, stop, std::chrono::seconds(5), [] { return false; });
-        if (!stop.stop_requested()) rt::g_poll_due.store(true, std::memory_order_relaxed);
+        if (!stop.stop_requested()) {
+            rt::g_poll_due.store(true, std::memory_order_relaxed);
+            boot_mmio.request_dsp_stop();
+        }
     });
     rt::call(cpu, dol->entry);
     std::println("The lifted entry point returned.");

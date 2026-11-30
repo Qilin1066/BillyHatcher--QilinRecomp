@@ -57,6 +57,13 @@ add_executable(qilin recomp/src/main.cpp)
 target_compile_definitions(qilin PRIVATE QILIN_VERSION="${PROJECT_VERSION}")
 target_link_libraries(qilin PRIVATE qilin_core qilin_identify qilin_warnings)
 
+add_executable(qilin-dsp recomp/src/dsp/dsplift.cpp)
+target_link_libraries(qilin-dsp PRIVATE qilin_dol qilin_warnings)
+
+add_library(qilin_dsp_core STATIC host/src/dsp_core.cpp)
+target_include_directories(qilin_dsp_core PUBLIC host/src)
+target_link_libraries(qilin_dsp_core PRIVATE qilin_warnings)
+
 add_executable(qilin_disc_tool disc/src/main.cpp)
 set_target_properties(qilin_disc_tool PROPERTIES OUTPUT_NAME qilin-disc)
 target_link_libraries(qilin_disc_tool PRIVATE qilin_disc qilin_dol qilin_warnings)
@@ -83,16 +90,21 @@ if(QILIN_DISC_IMAGE)
         endif()
     endforeach()
     set(lift_stamp "${lifted_dir}/complete.stamp")
+    set(lift_plan "${CMAKE_CURRENT_SOURCE_DIR}/host/billyhatcher-usa-boot.plan.tsv")
     add_custom_command(OUTPUT "${lift_stamp}"
         BYPRODUCTS "${lifted_dir}/functions.hpp" "${lifted_dir}/unlifted.txt" ${lifted_sources}
-        COMMAND qilin lift "${disc_dol}" -o "${lifted_dir}" --files 32
+        COMMAND qilin lift "${disc_dol}" -o "${lifted_dir}" --files 32 --plan "${lift_plan}"
         COMMAND "${CMAKE_COMMAND}" -E touch "${lift_stamp}"
-        DEPENDS qilin "${disc_dol}" VERBATIM)
+        DEPENDS qilin "${disc_dol}" "${lift_plan}" VERBATIM)
     add_custom_target(billyhatcher_lift DEPENDS "${lift_stamp}")
-    add_executable(billyhatcher_boot_probe EXCLUDE_FROM_ALL host/src/boot_probe.cpp ${lifted_sources})
+    set(dsp_source "${lifted_dir}/dsp_ucode.cpp")
+    add_custom_command(OUTPUT "${dsp_source}"
+        COMMAND qilin-dsp lift "${disc_dol}" -o "${dsp_source}"
+        DEPENDS qilin-dsp "${disc_dol}" VERBATIM)
+    add_executable(billyhatcher_boot_probe EXCLUDE_FROM_ALL host/src/boot_probe.cpp ${lifted_sources} "${dsp_source}")
     add_dependencies(billyhatcher_boot_probe billyhatcher_lift)
     target_include_directories(billyhatcher_boot_probe PRIVATE "${lifted_dir}")
-    target_link_libraries(billyhatcher_boot_probe PRIVATE qilin_disc qilin_dol qilin_rt Threads::Threads)
+    target_link_libraries(billyhatcher_boot_probe PRIVATE qilin_disc qilin_dol qilin_rt qilin_dsp_core Threads::Threads)
     if(MSVC)
         target_compile_options(billyhatcher_boot_probe PRIVATE /bigobj /fp:precise /utf-8)
         target_link_options(billyhatcher_boot_probe PRIVATE /STACK:8388608)
@@ -126,9 +138,19 @@ if(QILIN_VULKAN)
 endif()
 
 if(BUILD_TESTING)
+    set(dsp_synth "${CMAKE_CURRENT_BINARY_DIR}/dsp_test/dsp_synth.cpp")
+    set(dsp_fixture "${CMAKE_CURRENT_SOURCE_DIR}/host/tests/dsp_synth.txt")
+    add_custom_command(OUTPUT "${dsp_synth}"
+        COMMAND qilin-dsp lift --words "${dsp_fixture}" --roots 00e8,00ea,011b -o "${dsp_synth}"
+        DEPENDS qilin-dsp "${dsp_fixture}" VERBATIM)
+    add_executable(qilin_dsp_test host/tests/dsp_test.cpp "${dsp_synth}")
+    target_link_libraries(qilin_dsp_test PRIVATE qilin_dsp_core qilin_warnings)
+    set_source_files_properties("${dsp_synth}" PROPERTIES COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/w,-w>")
+    add_test(NAME qilin_dsp_test COMMAND qilin_dsp_test)
+
     add_executable(qilin_boot_mmio_test host/tests/boot_mmio_test.cpp)
     target_include_directories(qilin_boot_mmio_test PRIVATE host/src)
-    target_link_libraries(qilin_boot_mmio_test PRIVATE qilin_warnings)
+    target_link_libraries(qilin_boot_mmio_test PRIVATE qilin_dsp_core qilin_warnings)
     add_test(NAME qilin_boot_mmio_test COMMAND qilin_boot_mmio_test)
 
     add_executable(qilin_guest_clock_test runtime/tests/guest_clock_test.cpp)

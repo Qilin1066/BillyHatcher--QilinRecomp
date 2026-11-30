@@ -456,6 +456,15 @@ bool step(State& s, const ppc::Insn& in, uint32_t pc) {
             r[D] = n == 268 ? static_cast<uint32_t>(s.time_base) : static_cast<uint32_t>(s.time_base >> 32);
             return true;
         }
+        if (n == 22) {
+            if (s.msr & 0x4000u) s.trapped = true;
+            else if (in.op == Op::mfspr) r[D] = static_cast<uint32_t>(s.dec_written_at + s.dec_value - s.time_base);
+            else {
+                s.dec_value = r[D];
+                s.dec_written_at = s.time_base;
+            }
+            return true;
+        }
         if (n == 920 || n == 1008 || n == 1017) {
             if (s.msr & 0x4000u) s.trapped = true;
             else if (in.op == Op::mfspr) r[D] = n == 920 ? s.hid2 : n == 1008 ? s.hid0 : s.l2cr;

@@ -119,6 +119,15 @@ struct Cpu {
     uint32_t msr = 0, hid0 = 0, hid2 = 0, l2cr = 0;
     // Startup can clear or freeze the counters. No performance events are generated.
     static constexpr uint32_t kPerformanceFreeze = 0x80000000u;
+    uint32_t dec_value = 0xFFFFFFFFu;
+    uint64_t dec_written_at = 0;
+    uint32_t read_decrementer() const {
+        return dec_value - static_cast<uint32_t>(hooks->time_base() - dec_written_at);
+    }
+    void write_decrementer(uint32_t value) {
+        dec_written_at = hooks->time_base();
+        dec_value = value;
+    }
     uint32_t mmcr0 = 0;
     uint32_t pmc[4] = {};
     void set_l2cr(uint32_t value) { l2cr = value & ~1u; } // L2IP is read-only.
