@@ -20,6 +20,8 @@ GX FIFO register behavior, write gathering, and the startup command decoder foll
 
 The offscreen Vulkan boot renderer follows the copy-before-clear order in Mario Kart's [renderer](https://github.com/Qilin1066/MarioKartDD--QilinRecomp/blob/2722d51152526613d8e1dbef08ed3cda5daff1e2/mkdd/src/renderer.cpp) and the clear registers decoded by its [recorder](https://github.com/Qilin1066/MarioKartDD--QilinRecomp/blob/2722d51152526613d8e1dbef08ed3cda5daff1e2/mkdd/src/recorder.cpp). Vulkan barriers and readback follow the [Khronos synchronization examples](https://docs.vulkan.org/guide/latest/synchronization_examples.html).
 
+VI timing and display interrupt register fields were checked against Dolphin's [Video Interface implementation](https://github.com/dolphin-emu/dolphin/blob/master/Source/Core/Core/HW/VideoInterface.cpp) and [register definitions](https://github.com/dolphin-emu/dolphin/blob/master/Source/Core/Core/HW/VideoInterface.h). The IPL font window follows Dolphin's [EXI IPL device](https://github.com/dolphin-emu/dolphin/blob/master/Source/Core/Core/HW/EXI/EXI_DeviceIPL.cpp). The local compatibility test used Dolphin's [Droid Sans Western replacement font](https://github.com/dolphin-emu/dolphin/blob/master/Data/Sys/GC/font_western.bin) under [Apache-2.0](https://github.com/dolphin-emu/dolphin/blob/master/Data/Sys/GC/font-licenses.txt).
+
 ## Third-party material
 
 - The PowerPC floating-point estimate tables and code in `runtime/include/qilin/rt/cpu.hpp` adapt hardware measurements and formulas from Dolphin's [FloatUtils.cpp](https://github.com/dolphin-emu/dolphin/blob/master/Source/Core/Common/FloatUtils.cpp). Copyright 2018 Dolphin Emulator Project, GPL-2.0-or-later.

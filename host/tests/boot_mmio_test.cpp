@@ -21,7 +21,7 @@ int main() {
     constexpr uint32_t dsp_control = 0xCC00500Au;
     constexpr uint32_t ai_control = 0xCC006C00u;
 
-    check(mmio.read(pi_cause, 4) == 0x10100u, "PI starts with VI pending and reset released");
+    check(mmio.read(pi_cause, 4) == 0x10000u, "PI starts with reset released");
     check(mmio.write(pi_cause, 4, 0x10100u) && mmio.read(pi_cause, 4) == 0x10000u,
           "PI cause acknowledge clears VI and preserves reset-button state");
     check(mmio.read(pi_mask, 4) == 0u, "PI starts masked");
@@ -125,6 +125,26 @@ int main() {
           "SRAM DMA copies the settings and checksums and completes within the requested MEM1 range");
     check(mmio.write(exi0, 4, 0u) && mmio.write(exi0, 4, 0x100u) &&
               !mmio.write(exi0 + 0xC, 4, 3u, mem1), "reselecting the IPL clears the previous command");
+    constexpr uint32_t western_font_command = 0x07F3C000u;
+    check(mmio.write(exi0 + 0x10, 4, western_font_command) && !mmio.write(exi0 + 0xC, 4, 0x35u),
+          "a missing Western font leaves the EXI command unhandled");
+    constexpr std::array<uint8_t, 6> font_bytes{'Y', 'a', 'y', '0', 0x3C, 0x7E};
+    mmio.set_western_font(font_bytes);
+    check(mmio.write(exi0 + 0xC, 4, 0x35u) && mmio.write(exi0 + 0xC, 4, 0x31u) &&
+              mmio.read(exi0 + 0x10, 4) == 0x59617930u,
+          "the IPL font command supports big-endian immediate reads");
+    mem1.fill(0xA5u);
+    check(mmio.write(exi0 + 4, 4, 64u) && mmio.write(exi0 + 8, 4, 32u) &&
+              mmio.write(exi0 + 0xC, 4, 3u, mem1) &&
+              mem1[63] == 0xA5u && mem1[64] == 0x3C && mem1[65] == 0x7E && mem1[66] == 0 &&
+              mem1[95] == 0 && mem1[96] == 0xA5u,
+          "IPL font DMA continues at the previous cursor and zero-fills the unused ROM bytes");
+    check(mmio.write(exi0, 4, 0u) && mmio.write(exi0, 4, 0x100u) &&
+              mmio.write(exi0 + 0x10, 4, 0x07FFFFC0u) && mmio.write(exi0 + 0xC, 4, 0x35u) &&
+              !mmio.write(exi0 + 0xC, 4, 3u, mem1) && mmio.write(exi0 + 0xC, 4, 1u) &&
+              !mmio.write(exi0 + 0xC, 4, 1u),
+          "a transfer cannot cross the Western font window or advance its cursor on failure");
+
     constexpr uint32_t di_config = 0xCC006024u;
     check(mmio.read(di_config, 4) == 1u && !mmio.read(di_config, 2) && !mmio.write(di_config, 4, 0u),
           "DI configuration is a read-only retail boot word");
@@ -135,14 +155,36 @@ int main() {
               mmio.read(vi_clock, 4) == 0u && !mmio.write(vi_clock, 4, 1u), "VI clock keeps its select bit on halfword writes");
 
     constexpr uint32_t vi = 0xCC002000u;
-    check(mmio.read(vi, 4) == 0x00060001u && !mmio.read(vi + 0x2C, 2),
-          "VI starts in NTSC and leaves live beam timing unhandled");
+    check(mmio.read(vi, 4) == 0x00060001u && mmio.read(vi + 0x2C, 4) == 0x00010001u &&
+              !mmio.write(vi + 0x2C, 2, 1u), "VI starts in NTSC with a read-only beam position");
     check(mmio.write(vi + 0x1C, 2, 0x9123u) && mmio.write(vi + 0x1E, 2, 0x4567u) &&
               mmio.read(vi + 0x1C, 4) == 0x81234567u, "VI framebuffer readback reflects page-offset reset");
     check(mmio.write(vi + 0x30, 2, 0x9107u) && mmio.read(pi_cause, 4) == 0x10100u &&
               mmio.write(vi + 2, 2, 3u) && mmio.read(vi + 2, 2) == 1u &&
               mmio.read(vi + 0x30, 4) == 0u && mmio.read(pi_cause, 4) == 0x10000u,
           "VI reset clears the interrupt state and its PI line");
+    qilin::BootMmio timed_vi;
+    check(timed_vi.write(vi + 0x06, 2, 4u) && timed_vi.write(vi + 0x30, 2, 2u) &&
+              timed_vi.write(vi + 0x32, 2, 5u) && timed_vi.write(pi_mask, 4, 0x100u),
+          "configure a display compare at line 2, horizontal sample 5");
+    timed_vi.tick(100u);
+    timed_vi.tick(117u);
+    check(timed_vi.read(vi + 0x2C, 4) == 0x00020004u && timed_vi.read(vi + 0x30, 2) == 2u,
+          "the beam approaches the comparator without raising it early");
+    timed_vi.tick(118u);
+    check(timed_vi.read(vi + 0x2C, 4) == 0x00020005u && timed_vi.read(vi + 0x30, 2) == 0x8002u &&
+              timed_vi.pending_os_interrupts() == 0,
+          "crossing a masked VI comparator latches status without asserting PI");
+    check(timed_vi.write(vi + 0x30, 2, 0x9002u) && timed_vi.pending_os_interrupts() == 0x80u &&
+              timed_vi.write(vi + 0x30, 2, 0x1002u) && timed_vi.pending_os_interrupts() == 0,
+          "enabling and acknowledging a VI comparator updates guest IRQ 24");
+    timed_vi.tick(118u + 6300u);
+    check(timed_vi.read(vi + 0x2C, 4) == 0x00020005u && timed_vi.pending_os_interrupts() == 0x80u,
+          "jumping a complete frame preserves beam phase and reasserts the comparator");
+    check(timed_vi.write(vi + 2, 2, 2u), "disable and reset VI");
+    timed_vi.tick(12800u);
+    check(timed_vi.read(vi + 0x2C, 4) == 0x00010001u && timed_vi.pending_os_interrupts() == 0,
+          "a disabled VI leaves the beam parked and its compare interrupts cleared");
     check(mmio.write(ai_control + 4, 4, 0xFFFF1234u) && mmio.read(ai_control + 4, 4) == 0x1234u &&
               mmio.write(ai_control + 8, 4, 42u) && mmio.read(ai_control + 8, 4) == 42u &&
               mmio.write(ai_control + 0x0C, 4, 123u) && mmio.write(ai_control, 4, 0x62u) &&

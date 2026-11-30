@@ -6,8 +6,7 @@
 
 namespace qilin {
 
-// Video timing and framebuffer register state for the boot probe. Scanout
-// and progression of the beam require the video runtime.
+// Headless video beam, framebuffer registers and display interrupt comparators.
 class BootVideo {
     static constexpr uint32_t kControl = 0x02u;
     static constexpr uint32_t kBeamVertical = 0x2Cu;
@@ -17,7 +16,8 @@ class BootVideo {
     static constexpr uint32_t kClock = 0x6Cu;
     static constexpr uint32_t kDtvStatus = 0x6Eu;
     static constexpr uint32_t kFramebufferWidth = 0x70u;
-    static constexpr uint16_t kReset = 2u;
+    static constexpr uint16_t kEnabled = 1u, kReset = 2u;
+    static constexpr uint16_t kInterruptPending = 0x8000u;
     static constexpr uint16_t kInterruptEnabledAndPending = 0x9000u;
 
     std::array<uint16_t, kFramebufferWidth / 2 + 1> registers_ = [] {
@@ -42,16 +42,62 @@ class BootVideo {
         return regs;
     }();
 
+    std::optional<uint64_t> last_tick_;
+    uint32_t phase_ = 0; // Half time-base ticks, to represent the 54 MHz mode exactly.
+
+    uint32_t samples_per_half_line() const { return registers_[0x06 / 2] & 0x3FFu; }
+    uint32_t ticks_per_sample() const { return registers_[kClock / 2] & 1u ? 3u : 6u; }
+
+    uint32_t half_lines_per_frame() const {
+        const auto vertical = registers_[0];
+        const auto common = 3u * (vertical & 0xFu) + 2u * ((vertical >> 4) & 0x3FFu);
+        return 2u * common + (registers_[0x0C / 2] & 0x3FFu) + (registers_[0x0E / 2] & 0x3FFu) +
+               (registers_[0x10 / 2] & 0x3FFu) + (registers_[0x12 / 2] & 0x3FFu);
+    }
+
     static bool available(uint32_t offset) {
-        return offset <= kFramebufferWidth && (offset & 1u) == 0 &&
-               offset != kBeamVertical && offset != kBeamHorizontal;
+        return offset <= kFramebufferWidth && (offset & 1u) == 0;
+    }
+
+    uint16_t read_halfword(uint32_t offset) const {
+        if (offset != kBeamVertical && offset != kBeamHorizontal) return registers_[offset / 2];
+        const auto samples_per_line = samples_per_half_line() * 2u;
+        if (!samples_per_line) return 1u;
+        const auto sample = phase_ / ticks_per_sample();
+        return static_cast<uint16_t>(1u + (offset == kBeamVertical ? sample / samples_per_line : sample % samples_per_line));
     }
 
 public:
+    void advance(uint64_t now) {
+        const auto before = last_tick_.value_or(now);
+        last_tick_ = now;
+        if (now <= before || !(registers_[kControl / 2] & kEnabled)) return;
+        const auto sample_ticks = ticks_per_sample();
+        const auto half_line = samples_per_half_line();
+        const auto frame = sample_ticks * half_line * half_lines_per_frame();
+        if (!frame) return;
+
+        const auto elapsed = now - before;
+        const auto step = static_cast<uint32_t>(elapsed <= frame / 2u ? elapsed * 2u : 2u * (elapsed % frame) % frame);
+        if (phase_ >= frame) phase_ %= frame;
+        for (auto irq = kFirstInterrupt; irq <= kLastInterrupt; irq += 4) {
+            auto& high = registers_[irq / 2];
+            const auto vertical = high & 0x7FFu;
+            const auto horizontal = registers_[irq / 2 + 1] & 0x7FFu;
+            if ((high & kInterruptPending) || !vertical || !horizontal || horizontal > 2u * half_line) continue;
+            const auto target = sample_ticks * ((vertical - 1u) * 2u * half_line + horizontal - 1u);
+            if (target >= frame) continue;
+            const auto distance = target > phase_ ? target - phase_ : frame - phase_ + target;
+            if (elapsed >= (distance + 1u) / 2u) high |= kInterruptPending;
+        }
+        phase_ += step;
+        if (phase_ >= frame) phase_ -= frame;
+    }
+
     std::optional<uint32_t> read(uint32_t offset, unsigned size) const {
-        if (size == 2 && available(offset)) return registers_[offset / 2];
-        if (size == 4 && (offset & 3u) == 0 && available(offset) && available(offset + 2))
-            return (uint32_t{registers_[offset / 2]} << 16) | registers_[offset / 2 + 1];
+        if (size == 2 && available(offset)) return read_halfword(offset);
+        if (size == 4 && (offset & 3u) == 0 && offset < kFramebufferWidth)
+            return (uint32_t{read_halfword(offset)} << 16) | read_halfword(offset + 2);
         return std::nullopt;
     }
 
@@ -62,11 +108,13 @@ public:
     }
 
     bool write(uint32_t offset, unsigned size, uint32_t value) {
-        if (size != 2 || !available(offset) || offset == kDtvStatus) return false;
+        if (size != 2 || !available(offset) || offset == kDtvStatus ||
+            offset == kBeamVertical || offset == kBeamHorizontal) return false;
         auto word = static_cast<uint16_t>(value);
         if (offset == kControl) {
             word &= 0x03FFu & ~kReset;
             if (value & kReset) {
+                phase_ = 0;
                 for (auto irq = kFirstInterrupt; irq <= kLastInterrupt; irq += 4) {
                     registers_[irq / 2] = 0;
                     registers_[irq / 2 + 1] = 0;

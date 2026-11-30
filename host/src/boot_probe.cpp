@@ -17,12 +17,16 @@
 #include <cstdio>
 #include <cstring>
 #include <exception>
+#include <fstream>
 #include <mutex>
 #include <optional>
 #include <print>
 #include <span>
+#include <stdexcept>
+#include <string_view>
 #include <thread>
 #include <utility>
+#include <vector>
 
 namespace {
 qilin::BootMmio boot_mmio;
@@ -82,8 +86,13 @@ bool read_disc(const void* context, uint64_t offset, std::span<uint8_t> out) {
     return result.has_value();
 }
 
+void advance_boot_mmio(uint32_t address) {
+    if (address - 0xCC002000u < 0x2000u || address - 0xCC005000u < 0x100u)
+        boot_mmio.tick(qilin::rt::time_base());
+}
+
 uint32_t read_boot_mmio(qilin::rt::Cpu& cpu, uint32_t address, unsigned size) {
-    if (address - 0xCC005000u < 0x100u) boot_mmio.tick(qilin::rt::time_base());
+    advance_boot_mmio(address);
     if (const auto value = boot_mmio.read(address, size)) {
         check_deadline(cpu);
         return *value;
@@ -92,7 +101,7 @@ uint32_t read_boot_mmio(qilin::rt::Cpu& cpu, uint32_t address, unsigned size) {
 }
 
 void write_boot_mmio(qilin::rt::Cpu& cpu, uint32_t address, uint32_t value, unsigned size) {
-    if (address - 0xCC005000u < 0x100u) boot_mmio.tick(qilin::rt::time_base());
+    advance_boot_mmio(address);
     const std::span mem1{qilin::rt::guest_ptr(qilin::kMem1Base), qilin::kMem1Size};
     if (boot_mmio.write(address, size, value, mem1)) {
         check_deadline(cpu);
@@ -110,6 +119,13 @@ void write_boot_mmio(qilin::rt::Cpu& cpu, uint32_t address, uint32_t value, unsi
         qilin::rt::fatal(&cpu, "GX FIFO at byte %llu, opcode %02X, register %02X: %s",
                          static_cast<unsigned long long>(stop->stream_offset), unsigned(stop->opcode),
                          unsigned(stop->reg), stop->reason);
+    }
+    if (address == 0xCC00680Cu) {
+        const auto status = *boot_mmio.read(0xCC006800u, 4);
+        const auto data = *boot_mmio.read(0xCC006810u, 4);
+        qilin::rt::log("EXI channel 0 rejected a transfer: status %08X, data %08X", status, data);
+        if (value == 0x35u && (status & 0x380u) == 0x100u && data == 0x07F3C000u)
+            qilin::rt::log("This IPL Western font read needs --western-font <font_western.bin>");
     }
     qilin::rt::fatal(&cpu, "store of %u bytes (%08X) to hardware register %08X: not handled", size, value, address);
 }
@@ -196,9 +212,25 @@ void write_disc_boot_info(const qilin::disc::Disc& disc, uint32_t image_end) {
     rt::poke32(0x800000FCu, 486000000u);
 }
 
-int boot(const char* input) {
+std::vector<uint8_t> read_western_font(const std::filesystem::path& path) {
+    std::ifstream input(path, std::ios::binary | std::ios::ate);
+    if (!input) throw std::runtime_error("Could not open the IPL Western font");
+    const std::streamoff length = input.tellg();
+    if (length < 16 || length > qilin::BootMmio::kWesternFontCapacity)
+        throw std::runtime_error("IPL Western font must be a Yay0 file within the 12,544-byte font window");
+    std::vector<uint8_t> bytes(static_cast<std::size_t>(length));
+    input.seekg(0);
+    if (!input.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size())) ||
+        std::memcmp(bytes.data(), "Yay0", 4) != 0)
+        throw std::runtime_error("Could not read a Yay0 IPL Western font");
+    return bytes;
+}
+
+int boot(const char* input, const char* western_font_path = nullptr) {
     using namespace qilin;
     const auto path = native_path(input);
+    const auto western_font = western_font_path ? read_western_font(native_path(western_font_path)) : std::vector<uint8_t>{};
+    boot_mmio.set_western_font(western_font);
     std::optional<disc::Disc> image;
     if (path.extension() != ".dol" && path.extension() != ".DOL") {
         auto opened = disc::Disc::open(path);
@@ -279,7 +311,9 @@ int main(int argc, char** argv) {
     try {
         const qilin::CommandLine command(argc, argv);
         if (command.count() == 2) return boot(command.values()[1]);
-        std::println(stderr, "usage: billyhatcher_boot_probe <disc image | main.dol>");
+        if (command.count() == 4 && std::string_view{command.values()[2]} == "--western-font")
+            return boot(command.values()[1], command.values()[3]);
+        std::println(stderr, "usage: billyhatcher_boot_probe <disc image | main.dol> [--western-font font_western.bin]");
         return 2;
     } catch (const std::exception& e) {
         std::println(stderr, "{}", e.what());
