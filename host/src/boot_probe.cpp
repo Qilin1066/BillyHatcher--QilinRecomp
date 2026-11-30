@@ -39,6 +39,7 @@ bool dispatching_boot_interrupt = false;
 unsigned disc_reads = 0;
 unsigned gx_draws = 0, xfb_copies = 0;
 bool gx_logged_rgba6 = false;
+unsigned gx_projected = 0, gx_invalid_projection = 0;
 std::array<unsigned, 32> interrupt_count{};
 std::atomic<bool> boot_deadline_expired{false};
 qilin::BootThreads* boot_threads = nullptr;
@@ -159,13 +160,23 @@ void write_boot_mmio(qilin::rt::Cpu& cpu, uint32_t address, uint32_t value, unsi
                            gx.bp_state(0xC1), gx.bp_state(0xC2), gx.bp_state(0xC3), gx.bp_state(0xF1));
             qilin::rt::log("GX texture 0: mode %06X %06X image %06X address %06X",
                            gx.bp_state(0x80), gx.bp_state(0x84), gx.bp_state(0x88), gx.bp_state(0x94));
+            const auto order1 = gx.bp_state(0x28) >> 12;
+            if ((gx.bp_state(0) & 0x3C00u) && (order1 & 0x40u)) {
+                const auto map1 = order1 & 7u;
+                const auto unit1 = (map1 & 3u) + (map1 >= 4u ? 0x20u : 0u);
+                qilin::rt::log("GX texture %u: mode %06X %06X image %06X address %06X, coord1 XF %08X %08X, CP matrix %08X",
+                               map1, gx.bp_state(static_cast<uint8_t>(0x80 + unit1)), gx.bp_state(static_cast<uint8_t>(0x84 + unit1)),
+                               gx.bp_state(static_cast<uint8_t>(0x88 + unit1)), gx.bp_state(static_cast<uint8_t>(0x94 + unit1)),
+                               gx.xf_state(0x1041), gx.xf_state(0x1051), gx.cp_state(0x30));
+            }
             qilin::rt::log("GX XF: channels %08X color %08X alpha %08X texgen %08X %08X %08X projection %08X",
                            gx.xf_state(0x1009), gx.xf_state(0x100E), gx.xf_state(0x1010),
                            gx.xf_state(0x103F), gx.xf_state(0x1040), gx.xf_state(0x1050), gx.xf_state(0x1026));
         }
         if (stop->list_address)
             qilin::rt::log("GX display list %08X at byte %u", *stop->list_address, stop->list_offset);
-        qilin::rt::log("Boot graphics: %u draws, %u XFB copies", gx_draws, xfb_copies);
+        qilin::rt::log("Boot graphics: %u draws, %u XFB copies, %u projected draws, %u invalid projections",
+                       gx_draws, xfb_copies, gx_projected, gx_invalid_projection);
         qilin::rt::fatal(&cpu, "GX FIFO at byte %llu, opcode %02X, register %02X: %s",
                          static_cast<unsigned long long>(stop->stream_offset), unsigned(stop->opcode),
                          unsigned(stop->reg), stop->reason);
@@ -185,7 +196,8 @@ void check_deadline(qilin::rt::Cpu& cpu) {
         qilin::rt::log("Boot I/O: %u disc reads, %u SI IRQs, %u DI IRQs, %u VI IRQs, pending OS IRQs %08X",
                        disc_reads, interrupt_count[20], interrupt_count[21], interrupt_count[24],
                        boot_mmio.pending_os_interrupts());
-        qilin::rt::log("Boot graphics: %u draws, %u XFB copies", gx_draws, xfb_copies);
+        qilin::rt::log("Boot graphics: %u draws, %u XFB copies, %u projected draws, %u invalid projections",
+                       gx_draws, xfb_copies, gx_projected, gx_invalid_projection);
         qilin::rt::fatal(&cpu, "boot probe reached its time limit");
     }
 }
@@ -352,7 +364,10 @@ int boot(const char* input, const char* western_font_path = nullptr) {
             static_cast<BootVulkan*>(context)->draw(*quad);
             if (++gx_draws == 1)
                 rt::log("GX Vulkan draw: %u vertices using a %ux%u CMPR texture",
-                        unsigned(draw.count), quad->width, quad->height);
+                        unsigned(draw.count), quad->texture.width, quad->texture.height);
+            if (!quad->projected_texture.bytes.empty()) ++gx_projected;
+            if (quad->invalid_projected_texture && ++gx_invalid_projection == 1)
+                rt::log("GX draw %u: skipped projected stage with non-finite guest coordinates", gx_draws);
             if (quad->rgba6 && !gx_logged_rgba6) {
                 gx_logged_rgba6 = true;
                 rt::log("GX Vulkan RGBA6: draw %u after %u XFB copies, destination alpha %02X",

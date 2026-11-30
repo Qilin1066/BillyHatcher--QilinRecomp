@@ -1,8 +1,9 @@
 #version 450
-layout(set = 0, binding = 0) uniform sampler2D tex;
+layout(set = 0, binding = 0) uniform sampler2D tex[2];
 layout(location = 0) in vec3 texcoord;
 layout(location = 1) in vec4 color0;
 layout(location = 2) in vec4 color1;
+layout(location = 3) in vec3 projected_texcoord;
 layout(location = 0) out vec4 pixel;
 layout(push_constant) uniform PixelState {
     uint alpha_reference;
@@ -15,11 +16,15 @@ layout(push_constant) uniform PixelState {
     uint perspective_fog;
     float fog_a;
     float fog_c;
+    uint projected_texture;
 } state;
 
+vec2 projected_uv(vec3 stq) {
+    return stq.z == 0.0 ? clamp(stq.xy * 0.5, -1.0, 1.0) : stq.xy / stq.z;
+}
+
 void main() {
-    vec2 uv = texcoord.z == 0.0 ? clamp(texcoord.xy * 0.5, -1.0, 1.0) : texcoord.xy / texcoord.z;
-    ivec4 t = ivec4(round(texture(tex, uv) * 255.0));
+    ivec4 t = ivec4(round(texture(tex[0], projected_uv(texcoord)) * 255.0));
     ivec4 a = ivec4(round(color0 * 255.0));
     ivec4 prev = (t * (a + (a >> 7)) + 128) >> 8;
     if (state.alpha_reference < 256u && uint(prev.a) <= state.alpha_reference) discard;
@@ -32,6 +37,10 @@ void main() {
         }
     }
     prev.rgb = min(prev.rgb + ivec3(round(color1.rgb * 255.0)), ivec3(255));
+    if (state.projected_texture != 0u) {
+        ivec3 mask = ivec3(round(texture(tex[1], projected_uv(projected_texcoord)).rgb * 255.0));
+        prev.rgb = (prev.rgb * (256 - mask - (mask >> 7)) + 128) >> 8;
+    }
     if (state.rgba6 != 0u) {
         ivec2 p = ivec2(gl_FragCoord.xy) & 1;
         int dither = (p.x ^ p.y) * 2 + p.y;

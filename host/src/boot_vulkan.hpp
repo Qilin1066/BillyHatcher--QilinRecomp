@@ -29,7 +29,7 @@ class BootVulkan {
         VkExtent2D extent{};
         std::vector<uint8_t> source;
         uint64_t last_used = 0;
-        bool cmpr = false;
+        BootTexture::Format format = BootTexture::Format::rgba8;
     };
 
     Image color_, depth_, xfb_;
@@ -52,8 +52,8 @@ class BootVulkan {
     uint32_t memory_type(uint32_t bits, VkMemoryPropertyFlags required) const;
     void create_image(Image&, VkExtent3D, VkFormat, VkImageAspectFlags, VkImageUsageFlags, uint32_t levels = 1);
     void create_quad_pipeline();
-    Texture& choose_texture(const BootQuad&);
-    VkSampler choose_sampler(const BootQuad&);
+    Texture& choose_texture(const BootTexture&);
+    VkSampler choose_sampler(const BootTexture&);
     void ensure_upload(VkDeviceSize);
     void destroy_upload();
     void initialize_efb();
