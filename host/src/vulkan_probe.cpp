@@ -877,6 +877,20 @@ int main(int argc, char** argv) {
         if (host.read_xfb_pixel(160, 220) != std::array<uint8_t, 4>{33, 66, 99, 65})
             throw std::runtime_error("Persistent render pass was not completed before the framebuffer copy");
 
+        const auto repeated_updates = host.descriptor_updates();
+        std::array<uint8_t, 4> second_texel{66, 99, 33, 255};
+        for (unsigned i = 0; i < 12; ++i) {
+            draw.texture.bytes = second_texel;
+            host.draw(draw);
+            draw.texture.bytes = texel;
+            host.draw(draw);
+        }
+        if (host.descriptor_updates() != repeated_updates + 2)
+            throw std::runtime_error("Alternating cached textures should use two descriptor sets");
+        if (const auto* error = host.copy(copy, mem1)) throw std::runtime_error(error);
+        if (host.read_xfb_pixel(160, 220) != std::array<uint8_t, 4>{33, 66, 99, 65})
+            throw std::runtime_error("Reusing an older descriptor set sampled the wrong texture");
+
         auto next_xfb = copy;
         next_xfb.destination += 0x100000;
         texel = {111, 112, 113, 255};

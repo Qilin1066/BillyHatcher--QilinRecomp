@@ -935,16 +935,26 @@ void BootVulkan::draw(const BootQuad& quad) {
     const auto same_binding = [](const VkDescriptorImageInfo& a, const VkDescriptorImageInfo& b) {
         return a.imageView == b.imageView && a.sampler == b.sampler;
     };
-    if (!batch_texture_sets_ || !std::ranges::equal(images, last_textures_, same_binding)) {
+    auto binding = batch_texture_sets_;
+    const auto oldest = batch_texture_sets_ - std::min(binding_history, batch_texture_sets_);
+    for (auto candidate = batch_texture_sets_; candidate > oldest; --candidate) {
+        const auto index = candidate - 1;
+        if (std::ranges::equal(images, recent_bindings_[index % binding_history], same_binding)) {
+            binding = index;
+            break;
+        }
+    }
+    const auto texture_set = texture_sets_[binding];
+    if (binding == batch_texture_sets_) {
         // A set already referenced by this command buffer cannot be rewritten.
         const VkWriteDescriptorSet write{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-            .dstSet = texture_sets_[batch_texture_sets_++], .descriptorCount = texture_slots,
+            .dstSet = texture_set, .descriptorCount = texture_slots,
             .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = images.data()};
         vkUpdateDescriptorSets(device_, 1, &write, 0, nullptr);
-        last_textures_ = images;
+        recent_bindings_[binding % binding_history] = images;
+        ++batch_texture_sets_;
         ++descriptor_updates_;
     }
-    const auto texture_set = texture_sets_[batch_texture_sets_ - 1];
     std::memcpy(upload_data_ + vertex_offset, quad.vertices.data(), count * sizeof(BootQuad::Vertex));
     if (strip) {
         for (uint32_t i = 0; i < count - 2; ++i) {
