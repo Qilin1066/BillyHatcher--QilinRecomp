@@ -65,8 +65,11 @@ struct RecorderStats {
     std::atomic<uint64_t> images_made{0};             // images created since boot (the rest are reused)
 };
 RecorderStats& recorder_stats();
-// The game's thread is in JFWDisplay::endRender (vi.cpp): the frame ends at the draw done
-// it issues, with the copy to the frame buffer the next pass will make (BILLY_EARLY_END=0: not).
+// The game's thread has ended its drawing ahead of its copy to the frame buffer: the frame ends at
+// the draw done it issues, with the copy the next pass will make foretold (BILLY_EARLY_END=0: not).
+// Mario Kart's JFWDisplay::endRender asked for it (its copy came a pass later, in beginRender).
+// Billy Hatcher has no such gap and doesn't call it: its frame end (80214E2C) copies to the frame
+// buffer and then waits with GXDrawDone, so the recorder's frame ends at that copy as drawing does.
 // `vfilter`: the copy filter the next copy will use, its three weights (above, the line,
 // below) a byte each from the lowest; -1 if unknown (the one set now is foretold).
 void request_frame_end(int vfilter = -1);
