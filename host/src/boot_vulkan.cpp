@@ -45,11 +45,11 @@ ImageAccess access_for(VkImageLayout layout) {
         return {VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
                 VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT};
     case VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL:
-        return {VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT};
+        return {VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT};
     case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:
         return {VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT};
     case VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL:
-        return {VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT};
+        return {VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT};
     default: return {};
     }
 }
@@ -57,6 +57,11 @@ ImageAccess access_for(VkImageLayout layout) {
 
 BootVulkan::~BootVulkan() {
     if (device_) {
+        if (swapchain_) {
+            vkDeviceWaitIdle(device_);
+            vkDestroySwapchainKHR(device_, swapchain_, nullptr);
+        }
+        vkDestroyFence(device_, acquire_fence_, nullptr);
         if (pool_) vkDestroyCommandPool(device_, pool_, nullptr);
         for (auto pipeline : quad_pipelines_) vkDestroyPipeline(device_, pipeline, nullptr);
         vkDestroyPipelineLayout(device_, quad_layout_, nullptr);
@@ -71,6 +76,7 @@ BootVulkan::~BootVulkan() {
         destroy_image(color_);
         vkDestroyDevice(device_, nullptr);
     }
+    if (surface_) vkDestroySurfaceKHR(instance_, surface_, nullptr);
     if (instance_) vkDestroyInstance(instance_, nullptr);
 }
 
@@ -82,14 +88,19 @@ void BootVulkan::init() {
     const VkApplicationInfo application{.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
         .pApplicationName = "Billy Hatcher QilinRecomp", .apiVersion = VK_API_VERSION_1_3};
     VkInstanceCreateInfo create{.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &application};
+    std::array<const char*, 3> instance_extensions{};
+    if (output_.create_surface) {
+        instance_extensions[create.enabledExtensionCount++] = VK_KHR_SURFACE_EXTENSION_NAME;
+        instance_extensions[create.enabledExtensionCount++] = output_.extension;
+    }
 #ifdef __APPLE__
-    const char* portability = VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME;
     create.flags = VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
-    create.enabledExtensionCount = 1;
-    create.ppEnabledExtensionNames = &portability;
+    instance_extensions[create.enabledExtensionCount++] = VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME;
 #endif
+    create.ppEnabledExtensionNames = instance_extensions.data();
     require(vkCreateInstance(&create, nullptr, &instance_), "vkCreateInstance");
     volkLoadInstance(instance_);
+    if (output_.create_surface) surface_ = output_.create_surface(output_.context, instance_);
     uint32_t count = 0;
     require(vkEnumeratePhysicalDevices(instance_, &count, nullptr), "vkEnumeratePhysicalDevices");
     std::vector<VkPhysicalDevice> devices(count);
@@ -105,12 +116,29 @@ void BootVulkan::init() {
         VkPhysicalDeviceFeatures2 features{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &supported};
         vkGetPhysicalDeviceFeatures2(physical, &features);
         if (!supported.dynamicRendering || !supported.synchronization2) continue;
+        if (surface_) {
+            uint32_t extensions = 0;
+            require(vkEnumerateDeviceExtensionProperties(physical, nullptr, &extensions, nullptr),
+                    "vkEnumerateDeviceExtensionProperties");
+            std::vector<VkExtensionProperties> advertised(extensions);
+            require(vkEnumerateDeviceExtensionProperties(physical, nullptr, &extensions, advertised.data()),
+                    "vkEnumerateDeviceExtensionProperties");
+            if (!std::ranges::any_of(advertised, [](const VkExtensionProperties& entry) {
+                    return std::string_view{entry.extensionName} == VK_KHR_SWAPCHAIN_EXTENSION_NAME;
+                })) continue;
+        }
         uint32_t families = 0;
         vkGetPhysicalDeviceQueueFamilyProperties(physical, &families, nullptr);
         std::vector<VkQueueFamilyProperties> queues(families);
         vkGetPhysicalDeviceQueueFamilyProperties(physical, &families, queues.data());
         for (family = 0; family < families; ++family) {
             if (!queues[family].queueCount || !(queues[family].queueFlags & VK_QUEUE_GRAPHICS_BIT)) continue;
+            if (surface_) {
+                VkBool32 present = VK_FALSE;
+                require(vkGetPhysicalDeviceSurfaceSupportKHR(physical, family, surface_, &present),
+                        "vkGetPhysicalDeviceSurfaceSupportKHR");
+                if (!present) continue;
+            }
             selected = physical;
             break;
         }
@@ -119,6 +147,7 @@ void BootVulkan::init() {
     if (!selected)
         throw std::runtime_error("No Vulkan 1.3 graphics queue with dynamic rendering and synchronization2");
 
+    physical_ = selected;
     vkGetPhysicalDeviceMemoryProperties(selected, &memory_);
     const float priority = 1.f;
     const VkDeviceQueueCreateInfo queue{.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
@@ -129,14 +158,19 @@ void BootVulkan::init() {
     enabled.dynamicRendering = VK_TRUE;
     VkDeviceCreateInfo device{.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
         .pNext = &enabled, .queueCreateInfoCount = 1, .pQueueCreateInfos = &queue};
+    std::array<const char*, 2> device_extensions{};
+    if (surface_) device_extensions[device.enabledExtensionCount++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
 #ifdef __APPLE__
-    const char* subset = "VK_KHR_portability_subset";
-    device.enabledExtensionCount = 1;
-    device.ppEnabledExtensionNames = &subset;
+    device_extensions[device.enabledExtensionCount++] = "VK_KHR_portability_subset";
 #endif
+    device.ppEnabledExtensionNames = device_extensions.data();
     require(vkCreateDevice(selected, &device, nullptr, &device_), "vkCreateDevice");
     volkLoadDevice(device_);
     vkGetDeviceQueue(device_, family, 0, &queue_);
+    if (surface_) {
+        const VkFenceCreateInfo fence{.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        require(vkCreateFence(device_, &fence, nullptr, &acquire_fence_), "vkCreateFence (swapchain acquire)");
+    }
     const VkCommandPoolCreateInfo pool{
         .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .queueFamilyIndex = family};
     require(vkCreateCommandPool(device_, &pool, nullptr, &pool_), "vkCreateCommandPool");
@@ -159,6 +193,119 @@ void BootVulkan::init() {
     create_image(depth_, efb_size, depth_format_, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
                  VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
     create_image(xfb_, efb_size, color_format, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+}
+
+bool BootVulkan::update_swapchain() {
+    const auto client = output_.extent(output_.context);
+    if (!client.width || !client.height) return false;
+    if (swapchain_ && swapchain_extent_.width && swapchain_client_.width == client.width &&
+        swapchain_client_.height == client.height) return true;
+    VkSurfaceCapabilitiesKHR caps{};
+    const auto surface_result = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical_, surface_, &caps);
+    if (surface_result == VK_ERROR_OUT_OF_DATE_KHR) return false;
+    require(surface_result, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR");
+    const auto extent = caps.currentExtent.width == UINT32_MAX ?
+        VkExtent2D{std::clamp(client.width, caps.minImageExtent.width, caps.maxImageExtent.width),
+                   std::clamp(client.height, caps.minImageExtent.height, caps.maxImageExtent.height)} : caps.currentExtent;
+    if (!extent.width || !extent.height) return false;
+    swapchain_client_ = client;
+    if (swapchain_ && swapchain_extent_.width == extent.width && swapchain_extent_.height == extent.height) return true;
+    if (!(caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT))
+        throw std::runtime_error("Vulkan surface images cannot receive framebuffer blits");
+
+    uint32_t count = 0;
+    require(vkGetPhysicalDeviceSurfaceFormatsKHR(physical_, surface_, &count, nullptr),
+            "vkGetPhysicalDeviceSurfaceFormatsKHR");
+    std::vector<VkSurfaceFormatKHR> formats(count);
+    require(vkGetPhysicalDeviceSurfaceFormatsKHR(physical_, surface_, &count, formats.data()),
+            "vkGetPhysicalDeviceSurfaceFormatsKHR");
+    VkSurfaceFormatKHR format{};
+    for (auto candidate : formats) {
+        if (candidate.format == VK_FORMAT_UNDEFINED) candidate.format = VK_FORMAT_B8G8R8A8_UNORM;
+        if (candidate.colorSpace != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR ||
+            (candidate.format != VK_FORMAT_B8G8R8A8_UNORM && candidate.format != color_format)) continue;
+        VkFormatProperties supported{};
+        vkGetPhysicalDeviceFormatProperties(physical_, candidate.format, &supported);
+        if (supported.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT) {
+            format = candidate;
+            break;
+        }
+    }
+    if (format.format == VK_FORMAT_UNDEFINED)
+        throw std::runtime_error("No compatible 8-bit Vulkan surface format");
+
+    uint32_t image_count = caps.minImageCount + 1;
+    if (caps.maxImageCount) image_count = std::min(image_count, caps.maxImageCount);
+    const auto alpha = static_cast<VkCompositeAlphaFlagBitsKHR>(1u << std::countr_zero(caps.supportedCompositeAlpha));
+    const VkSwapchainCreateInfoKHR info{.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
+        .surface = surface_, .minImageCount = image_count, .imageFormat = format.format,
+        .imageColorSpace = format.colorSpace, .imageExtent = extent, .imageArrayLayers = 1,
+        .imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT, .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        .preTransform = caps.currentTransform, .compositeAlpha = alpha, .presentMode = VK_PRESENT_MODE_FIFO_KHR,
+        .clipped = VK_TRUE, .oldSwapchain = swapchain_};
+    VkSwapchainKHR replacement = VK_NULL_HANDLE;
+    if (swapchain_) require(vkQueueWaitIdle(queue_), "vkQueueWaitIdle (recreate swapchain)");
+    const auto created = vkCreateSwapchainKHR(device_, &info, nullptr, &replacement);
+    if (swapchain_) vkDestroySwapchainKHR(device_, swapchain_, nullptr);
+    swapchain_ = replacement;
+    swapchain_extent_ = {};
+    swapchain_images_.clear();
+    if (created == VK_ERROR_OUT_OF_DATE_KHR) return false;
+    require(created, "vkCreateSwapchainKHR");
+    require(vkGetSwapchainImagesKHR(device_, swapchain_, &count, nullptr), "vkGetSwapchainImagesKHR");
+    std::vector<VkImage> images(count);
+    require(vkGetSwapchainImagesKHR(device_, swapchain_, &count, images.data()), "vkGetSwapchainImagesKHR");
+    for (auto image : images) swapchain_images_.push_back({.image = image, .aspect = VK_IMAGE_ASPECT_COLOR_BIT});
+    swapchain_extent_ = extent;
+    return true;
+}
+
+std::optional<uint32_t> BootVulkan::acquire_window_image() {
+    if (!surface_ || !update_swapchain()) return std::nullopt;
+    uint32_t index = 0;
+    require(vkResetFences(device_, 1, &acquire_fence_), "vkResetFences (swapchain acquire)");
+    const auto result = vkAcquireNextImageKHR(device_, swapchain_, 100000000, VK_NULL_HANDLE, acquire_fence_, &index);
+    if (result == VK_TIMEOUT || result == VK_NOT_READY) return std::nullopt;
+    if (result == VK_ERROR_OUT_OF_DATE_KHR) {
+        swapchain_extent_ = {};
+        return std::nullopt;
+    }
+    if (result != VK_SUBOPTIMAL_KHR) require(result, "vkAcquireNextImageKHR");
+    require(vkWaitForFences(device_, 1, &acquire_fence_, VK_TRUE, UINT64_MAX), "vkWaitForFences (swapchain acquire)");
+    return index;
+}
+
+void BootVulkan::blit_window_frame(uint32_t index, uint32_t width, uint32_t height) {
+    auto& output = swapchain_images_[index];
+    transition(xfb_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    transition(output, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    const auto target_width = swapchain_extent_.width;
+    const auto target_height = swapchain_extent_.height;
+    const auto scale = std::min(float(target_width) / width, float(target_height) / height);
+    const int32_t present_width = std::max(1, int32_t(width * scale));
+    const int32_t present_height = std::max(1, int32_t(height * scale));
+    const int32_t x = (int32_t(target_width) - present_width) / 2;
+    const int32_t y = (int32_t(target_height) - present_height) / 2;
+    if (x || y || uint32_t(present_width) != target_width || uint32_t(present_height) != target_height) {
+        const VkClearColorValue black{{0.f, 0.f, 0.f, 1.f}};
+        const VkImageSubresourceRange layers{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdClearColorImage(command_, output.image, output.layout, &black, 1, &layers);
+        transition(output, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    }
+    constexpr VkImageSubresourceLayers layers{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    const VkImageBlit blit{.srcSubresource = layers, .srcOffsets = {{}, {int32_t(width), int32_t(height), 1}},
+        .dstSubresource = layers, .dstOffsets = {{x, y, 0}, {x + present_width, y + present_height, 1}}};
+    vkCmdBlitImage(command_, xfb_.image, xfb_.layout, output.image, output.layout, 1, &blit, VK_FILTER_NEAREST);
+    transition(output, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+}
+
+void BootVulkan::present_window_frame(uint32_t index) {
+    const VkPresentInfoKHR present{.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+        .swapchainCount = 1, .pSwapchains = &swapchain_, .pImageIndices = &index};
+    const auto result = vkQueuePresentKHR(queue_, &present);
+    if (result == VK_SUBOPTIMAL_KHR || result == VK_ERROR_OUT_OF_DATE_KHR) swapchain_extent_ = {};
+    else require(result, "vkQueuePresentKHR");
+    if (result != VK_ERROR_OUT_OF_DATE_KHR) ++presented_frames_;
 }
 
 uint32_t BootVulkan::memory_type(uint32_t bits, VkMemoryPropertyFlags required) const {
@@ -218,8 +365,15 @@ void BootVulkan::begin() {
     recording_ = true;
 }
 
+void BootVulkan::end_draws() {
+    if (!drawing_) return;
+    vkCmdEndRendering(command_);
+    drawing_ = false;
+}
+
 void BootVulkan::submit() {
     if (!recording_) return;
+    end_draws();
     require(vkEndCommandBuffer(command_), "vkEndCommandBuffer");
     const VkCommandBufferSubmitInfo command{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
         .commandBuffer = command_, .deviceMask = 1};
@@ -245,6 +399,7 @@ void BootVulkan::make_transfer_host_visible() {
 }
 
 void BootVulkan::render_clear(VkRect2D area, const VkClearValue* color, const VkClearValue* depth) {
+    end_draws();
     if (color) transition(color_, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     if (depth) transition(depth_, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
     VkRenderingAttachmentInfo color_info{.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
@@ -297,9 +452,11 @@ const char* BootVulkan::copy(const BootGx::EfbCopy& copy, std::span<uint8_t> mem
     const unsigned first_sample = (copy.control & 1u) || copy.y == 0 ? copy.y : copy.y - 1;
     const unsigned last_sample = (copy.control & 2u) ? last_row : std::min(last_row + 1, efb_size.height - 1);
     const unsigned sample_height = last_sample - first_sample + 1;
+    const auto window_image = copy.to_xfb ? acquire_window_image() : std::nullopt;
     const auto readback = copy.to_xfb ? 0 : reserve_upload(VkDeviceSize{copy.width} * sample_height * 4);
     begin();
     initialize_efb();
+    end_draws();
 
     transition(color_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     constexpr VkImageSubresourceLayers color_subresource{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
@@ -318,7 +475,9 @@ const char* BootVulkan::copy(const BootGx::EfbCopy& copy, std::span<uint8_t> mem
         render_clear({{int32_t(copy.x), int32_t(copy.y)}, {copy.width, copy.height}},
                      clear_rgb ? &color : nullptr, clear_z ? &depth : nullptr);
     }
+    if (window_image) blit_window_frame(*window_image, copy.width, copy.height);
     submit();
+    if (window_image) present_window_frame(*window_image);
     if (copy.to_xfb) {
         xfb_width_ = copy.width;
         xfb_height_ = copy.height;
@@ -361,6 +520,29 @@ void BootVulkan::initialize_efb() {
     const VkClearValue black{.color = {{0.f, 0.f, 0.f, 1.f}}};
     const VkClearValue far_depth{.depthStencil = {1.f, 0}};
     render_clear({{0, 0}, {efb_size.width, efb_size.height}}, &black, &far_depth);
+}
+
+void BootVulkan::begin_draws() {
+    if (drawing_) return;
+    transition(color_, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    transition(depth_, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+    const VkRenderingAttachmentInfo depth{.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+        .imageView = depth_.view, .imageLayout = depth_.layout,
+        .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
+    const VkRenderingAttachmentInfo color{.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+        .imageView = color_.view, .imageLayout = color_.layout,
+        .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
+    const VkRenderingAttachmentInfo stencil{.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+        .imageView = depth_.view, .imageLayout = depth_.layout,
+        .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE};
+    const VkRenderingInfo rendering{.sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+        .renderArea = {{0, 0}, {efb_size.width, efb_size.height}}, .layerCount = 1, .colorAttachmentCount = 1,
+        .pColorAttachments = &color, .pDepthAttachment = &depth, .pStencilAttachment = &stencil};
+    vkCmdBeginRendering(command_, &rendering);
+    const VkViewport viewport{0.f, 0.f, float(efb_size.width), float(efb_size.height), 0.f, 1.f};
+    vkCmdSetViewport(command_, 0, 1, &viewport);
+    drawing_ = true;
+    ++draw_passes_;
 }
 
 void BootVulkan::create_quad_pipeline() {
@@ -689,32 +871,21 @@ void BootVulkan::draw(const BootQuad& quad) {
     initialize_efb();
     for (const auto& entry : bound) {
         if (!entry.upload_levels) continue;
+        end_draws();
         auto& image = entry.cached->image;
         transition(image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         vkCmdCopyBufferToImage(command_, upload_, image.image, image.layout, entry.upload_levels, entry.uploads.data());
         transition(image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     }
-    transition(color_, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-    transition(depth_, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
-    const VkRenderingAttachmentInfo depth{.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-        .imageView = depth_.view, .imageLayout = depth_.layout,
-        .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
-    const VkRenderingAttachmentInfo attachment{.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-        .imageView = color_.view, .imageLayout = color_.layout,
-        .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
+    begin_draws();
     const bool marked_blend = quad.blend && quad.depth_less && quad.destination_alpha < 256;
-    const VkRenderingAttachmentInfo stencil{.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-        .imageView = depth_.view, .imageLayout = depth_.layout,
-        .loadOp = marked_blend ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_DONT_CARE,
-        .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE, .clearValue = {.depthStencil = {0.f, 0}}};
     const VkRect2D scissor{{left, top}, {uint32_t(right - left), uint32_t(bottom - top)}};
-    const VkRenderingInfo rendering{.sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
-        .renderArea = scissor, .layerCount = 1, .colorAttachmentCount = 1,
-        .pColorAttachments = &attachment, .pDepthAttachment = &depth, .pStencilAttachment = &stencil};
-    vkCmdBeginRendering(command_, &rendering);
-    const VkViewport viewport{0.f, 0.f, float(efb_size.width), float(efb_size.height), 0.f, 1.f};
-    vkCmdSetViewport(command_, 0, 1, &viewport);
     vkCmdSetScissor(command_, 0, 1, &scissor);
+    if (marked_blend) {
+        const VkClearAttachment stencil{.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT, .clearValue = {.depthStencil = {0.f, 0}}};
+        const VkClearRect area{.rect = scissor, .layerCount = 1};
+        vkCmdClearAttachments(command_, 1, &stencil, 1, &area);
+    }
     PixelState state{quad.alpha_reference, quad.rgba6, quad.blend ? 256u : quad.destination_alpha, 0,
                      quad.fog_color, quad.fog_b, quad.fog_shift, quad.perspective_fog, quad.fog_a, quad.fog_c, projected,
                      quad.texture_alpha_reference, quad.texture_alpha_pass,
@@ -753,7 +924,6 @@ void BootVulkan::draw(const BootQuad& quad) {
         vkCmdPushConstants(command_, quad_layout_, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(state), &state);
         draw();
     }
-    vkCmdEndRendering(command_);
     for (const auto& entry : bound)
         if (entry.upload_levels) entry.cached->source.assign(entry.source->bytes.begin(), entry.source->bytes.end());
     if (++batch_draws_ == batch_draw_limit) submit();
@@ -765,6 +935,7 @@ std::span<const uint8_t> BootVulkan::read_image(Image& image, VkImageAspectFlags
     const auto readback = reserve_upload(bytes);
     begin();
     initialize_efb();
+    end_draws();
     transition(image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     const VkBufferImageCopy region{.bufferOffset = readback, .imageSubresource = {aspect, 0, 0, 1},
         .imageOffset = origin, .imageExtent = extent};

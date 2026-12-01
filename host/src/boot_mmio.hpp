@@ -21,7 +21,7 @@ struct BootPad {
 };
 
 // Register state for interrupt setup in the boot probe. The probe does not
-// schedule asynchronous device interrupts or start the audio stream.
+// schedule asynchronous device interrupts. Optional sinks consume guest PCM and EFB depth.
 class BootMmio {
     using EfbDepthReader = uint32_t (*)(void*, uint32_t x, uint32_t y);
     void* efb_context_ = nullptr;
@@ -330,6 +330,7 @@ public:
     void set_dsp_programs(std::span<const dsp::Program> programs, void (*fatal)(void*, const char*)) {
         dsp_.set_programs(programs, fatal);
     }
+    void set_audio_sink(void* context, BootDsp::AudioSink sink) { dsp_.set_audio_sink(context, sink); }
     BootGx& gx() { return gx_; }
     void set_controller_reader(void* context, ControllerReader reader) {
         controller_context_ = context;

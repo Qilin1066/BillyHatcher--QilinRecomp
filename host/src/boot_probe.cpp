@@ -13,7 +13,11 @@
 #include "path.hpp"
 #include "qilin/disc/disc.hpp"
 #ifdef _WIN32
+#include "boot_audio_win.hpp"
 #include <xinput.h>
+#ifdef QILIN_BOOT_VULKAN
+#include <vulkan/vulkan_win32.h>
+#endif
 #endif
 
 #include <algorithm>
@@ -24,9 +28,11 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <fstream>
+#include <future>
 #include <mutex>
 #include <optional>
 #include <print>
@@ -43,8 +49,13 @@ bool dispatching_boot_interrupt = false;
 unsigned disc_reads = 0;
 unsigned gx_draws = 0, xfb_copies = 0, gx_texture_copies = 0, gx_indirect = 0, gx_depth_reads = 0;
 bool gx_logged_rgba6 = false, gx_logged_nonfinite_write = false;
-uint64_t gx_submissions = 0;
+uint64_t gx_submissions = 0, gx_presented_frames = 0, host_audio_frames = 0;
 unsigned gx_projected = 0, gx_invalid_projection = 0;
+struct BootInput {
+    bool xinput = false;
+    std::optional<unsigned> start_at;
+    bool logged_start = false;
+};
 std::array<unsigned, 32> interrupt_count{};
 std::atomic<bool> boot_deadline_expired{false};
 qilin::BootThreads* boot_threads = nullptr;
@@ -76,6 +87,89 @@ void capture_boot_frame() {
 }
 #endif
 void check_deadline(qilin::rt::Cpu& cpu);
+
+#if defined(_WIN32) && defined(QILIN_BOOT_VULKAN)
+class BootWindow {
+    HWND window_ = nullptr;
+    std::atomic<bool> closed_ = false;
+    std::jthread thread_;
+
+    static LRESULT CALLBACK event(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+        if (message == WM_DESTROY) {
+            PostQuitMessage(0);
+            return 0;
+        }
+        return DefWindowProcW(window, message, wparam, lparam);
+    }
+
+public:
+    BootWindow() {
+        std::promise<HWND> ready;
+        auto handle = ready.get_future();
+        thread_ = std::jthread([this, &ready] {
+            constexpr auto name = L"QilinBillyHatcherVulkan";
+            const auto instance = GetModuleHandleW(nullptr);
+            WNDCLASSW window_class{};
+            window_class.lpfnWndProc = event;
+            window_class.hInstance = instance;
+            window_class.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
+            window_class.lpszClassName = name;
+            if (!RegisterClassW(&window_class)) {
+                ready.set_value(nullptr);
+                return;
+            }
+            constexpr DWORD style = WS_OVERLAPPEDWINDOW;
+            RECT bounds{0, 0, 960, 720};
+            AdjustWindowRect(&bounds, style, FALSE);
+            const auto window = CreateWindowExW(0, name, L"Billy Hatcher QilinRecomp", style, CW_USEDEFAULT, CW_USEDEFAULT,
+                                                bounds.right - bounds.left, bounds.bottom - bounds.top,
+                                                nullptr, nullptr, instance, nullptr);
+            if (window) ShowWindow(window, SW_SHOWNOACTIVATE);
+            ready.set_value(window);
+            if (window) {
+                MSG message{};
+                while (GetMessageW(&message, nullptr, 0, 0) > 0) {
+                    TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                }
+            }
+            closed_.store(true, std::memory_order_release);
+            UnregisterClassW(name, instance);
+        });
+        window_ = handle.get();
+        if (!window_) throw std::runtime_error("Could not create the Windows Vulkan output window");
+    }
+
+    ~BootWindow() {
+        if (!closed()) PostMessageW(window_, WM_CLOSE, 0, 0);
+    }
+    bool closed() const { return closed_.load(std::memory_order_acquire); }
+
+    qilin::BootVulkan::Output output() {
+        return {VK_KHR_WIN32_SURFACE_EXTENSION_NAME, this,
+            [](void* context, VkInstance instance) {
+                const auto& target = *static_cast<BootWindow*>(context);
+                const auto function = reinterpret_cast<PFN_vkCreateWin32SurfaceKHR>(
+                    vkGetInstanceProcAddr(instance, "vkCreateWin32SurfaceKHR"));
+                if (!function) throw std::runtime_error("Vulkan Win32 surface creation is unavailable");
+                const VkWin32SurfaceCreateInfoKHR info{.sType = VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR,
+                    .hinstance = GetModuleHandleW(nullptr), .hwnd = target.window_};
+                VkSurfaceKHR surface = VK_NULL_HANDLE;
+                if (function(instance, &info, nullptr, &surface) != VK_SUCCESS)
+                    throw std::runtime_error("Could not create the Vulkan Win32 surface");
+                return surface;
+            },
+            [](void* context) {
+                const auto& target = *static_cast<BootWindow*>(context);
+                RECT client{};
+                if (target.closed() || !GetClientRect(target.window_, &client)) return VkExtent2D{};
+                return VkExtent2D{uint32_t(client.right - client.left), uint32_t(client.bottom - client.top)};
+            }};
+    }
+};
+
+BootWindow* boot_window = nullptr;
+#endif
 
 #ifdef _WIN32
 std::optional<qilin::BootPad> read_xinput(void*, unsigned port) {
@@ -268,9 +362,9 @@ void write_boot_mmio(qilin::rt::Cpu& cpu, uint32_t address, uint32_t value, unsi
         }
         if (stop->list_address)
             qilin::rt::log("GX display list %08X at byte %u", *stop->list_address, stop->list_offset);
-        qilin::rt::log("Boot graphics: %u draws, %u XFB copies, %u texture copies, %u depth reads, %u indirect draws, %u projected draws, %u invalid projections, %llu Vulkan submissions",
+        qilin::rt::log("Boot graphics: %u draws, %u XFB copies, %u texture copies, %u depth reads, %u indirect draws, %u projected draws, %u invalid projections, %llu Vulkan submissions, %llu presents",
                        gx_draws, xfb_copies, gx_texture_copies, gx_depth_reads, gx_indirect, gx_projected, gx_invalid_projection,
-                       static_cast<unsigned long long>(gx_submissions));
+                       static_cast<unsigned long long>(gx_submissions), static_cast<unsigned long long>(gx_presented_frames));
 #ifdef QILIN_BOOT_VULKAN
         capture_boot_frame();
 #endif
@@ -289,13 +383,19 @@ void write_boot_mmio(qilin::rt::Cpu& cpu, uint32_t address, uint32_t value, unsi
 }
 
 void check_deadline(qilin::rt::Cpu& cpu) {
+#if defined(_WIN32) && defined(QILIN_BOOT_VULKAN)
+    if (boot_window && boot_window->closed()) {
+        capture_boot_frame();
+        std::exit(EXIT_SUCCESS);
+    }
+#endif
     if (boot_deadline_expired.load(std::memory_order_relaxed)) {
-        qilin::rt::log("Boot I/O: %u disc reads, %u SI IRQs, %u DI IRQs, %u VI IRQs, pending OS IRQs %08X",
+        qilin::rt::log("Boot I/O: %u disc reads, %u SI IRQs, %u DI IRQs, %u VI IRQs, pending OS IRQs %08X, %llu host audio frames",
                        disc_reads, interrupt_count[20], interrupt_count[21], interrupt_count[24],
-                       boot_mmio.pending_os_interrupts());
-        qilin::rt::log("Boot graphics: %u draws, %u XFB copies, %u texture copies, %u depth reads, %u indirect draws, %u projected draws, %u invalid projections, %llu Vulkan submissions",
+                       boot_mmio.pending_os_interrupts(), static_cast<unsigned long long>(host_audio_frames));
+        qilin::rt::log("Boot graphics: %u draws, %u XFB copies, %u texture copies, %u depth reads, %u indirect draws, %u projected draws, %u invalid projections, %llu Vulkan submissions, %llu presents",
                        gx_draws, xfb_copies, gx_texture_copies, gx_depth_reads, gx_indirect, gx_projected, gx_invalid_projection,
-                       static_cast<unsigned long long>(gx_submissions));
+                       static_cast<unsigned long long>(gx_submissions), static_cast<unsigned long long>(gx_presented_frames));
 #ifdef QILIN_BOOT_VULKAN
         capture_boot_frame();
 #endif
@@ -408,12 +508,52 @@ std::vector<uint8_t> read_western_font(const std::filesystem::path& path) {
     return bytes;
 }
 
-int boot(const char* input, const char* western_font_path, unsigned seconds_to_run, bool xinput, const char* capture_path) {
-#ifdef _WIN32
-    if (xinput) boot_mmio.set_controller_reader(nullptr, read_xinput);
-#else
-    if (xinput) throw std::runtime_error("XInput controller support requires Windows");
+int boot(const char* input, const char* western_font_path, unsigned seconds_to_run, BootInput controls,
+         const char* capture_path, bool display, bool audio) {
+#if !defined(_WIN32) || !defined(QILIN_BOOT_VULKAN)
+    if (display) throw std::runtime_error("The windowed probe requires Windows and Vulkan");
 #endif
+#ifdef _WIN32
+    controls.xinput = controls.xinput || display;
+    qilin::BootWindowsAudio audio_output;
+    if (audio) {
+        boot_mmio.set_audio_sink(&audio_output, [](void* context, std::span<const uint8_t> guest, uint32_t rate) {
+            auto& output = *static_cast<qilin::BootWindowsAudio*>(context);
+            output.submit(guest, rate);
+            if (output.submitted_frames() && !host_audio_frames)
+                qilin::rt::log("Queued the first guest PCM buffer at %u Hz", rate);
+            if (output.last_error() != MMSYSERR_NOERROR) {
+                static bool logged = false;
+                if (!logged) qilin::rt::log("Windows PCM output error %u", unsigned(output.last_error()));
+                logged = true;
+            }
+            host_audio_frames = output.submitted_frames();
+        });
+    }
+#else
+    if (controls.xinput) throw std::runtime_error("XInput controller support requires Windows");
+    if (audio) throw std::runtime_error("Host audio for the boot probe requires Windows");
+#endif
+    if (controls.xinput || controls.start_at) {
+        boot_mmio.set_controller_reader(&controls, [](void* context, unsigned port) -> std::optional<qilin::BootPad> {
+            auto& source = *static_cast<BootInput*>(context);
+            if (port == 0 && source.start_at) {
+                qilin::BootPad pad;
+                if (xfb_copies >= *source.start_at && xfb_copies - *source.start_at < 2u) {
+                    pad.buttons = 0x1000;
+                    if (!source.logged_start) {
+                        qilin::rt::log("Controller Start pressed at XFB %u", xfb_copies);
+                        source.logged_start = true;
+                    }
+                }
+                return pad;
+            }
+#ifdef _WIN32
+            if (source.xinput) return read_xinput(nullptr, port);
+#endif
+            return std::nullopt;
+        });
+    }
     using namespace qilin;
     const auto path = native_path(input);
     const auto western_font = western_font_path ? read_western_font(native_path(western_font_path)) : std::vector<uint8_t>{};
@@ -461,7 +601,16 @@ int boot(const char* input, const char* western_font_path, unsigned seconds_to_r
         rt::fatal(nullptr, "DSP: %s", error);
     });
 #ifdef QILIN_BOOT_VULKAN
-    BootVulkan graphics;
+    BootVulkan::Output output;
+#ifdef _WIN32
+    std::optional<BootWindow> window;
+    if (display) {
+        window.emplace();
+        boot_window = &*window;
+        output = window->output();
+    }
+#endif
+    BootVulkan graphics(output);
     capture_renderer = &graphics;
     capture_output = capture_path;
     boot_mmio.set_efb_depth_reader(&graphics, [](void* context, uint32_t x, uint32_t y) {
@@ -514,6 +663,9 @@ int boot(const char* input, const char* western_font_path, unsigned seconds_to_r
             auto& renderer = *static_cast<BootVulkan*>(context);
             if (const auto* error = renderer.copy(copy, mem1)) return error;
             gx_submissions = renderer.submissions();
+            if (renderer.presented_frames() && !gx_presented_frames)
+                rt::log("Presented the first XFB through the Vulkan swapchain");
+            gx_presented_frames = renderer.presented_frames();
             if (!copy.to_xfb) {
                 if (++gx_texture_copies <= 2)
                     rt::log("GX Vulkan texture copy: %ux%u to MEM1 %08X after %u draws",
@@ -575,33 +727,41 @@ int main(int argc, char** argv) {
         const qilin::CommandLine command(argc, argv);
         const auto usage = [] {
             std::println(stderr, "usage: billyhatcher_boot_probe <disc image | main.dol> "
-                                 "[--western-font font_western.bin] [--seconds N] [--controller xinput] [--capture-xfb output.ppm]");
+                                 "[--western-font font_western.bin] [--seconds N] "
+                                 "[--controller xinput] [--capture-xfb output.ppm] [--display window] [--audio on] [--press-start-at XFB_COUNT]");
             return 2;
         };
         if (command.count() < 2 || command.count() % 2 != 0) return usage();
         const char* font = nullptr;
         const char* capture_path = nullptr;
         std::optional<unsigned> duration;
-        bool xinput = false;
+        BootInput controls;
+        bool display = false;
+        bool audio = false;
         for (int i = 2; i < command.count(); i += 2) {
             const std::string_view option = command.values()[i];
             const std::string_view value = command.values()[i + 1];
             if (option == "--western-font" && !font && !value.empty()) {
                 font = command.values()[i + 1];
-            } else if (option == "--seconds" && !duration) {
-                unsigned seconds = 0;
-                const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), seconds);
-                if (error != std::errc{} || end != value.data() + value.size() || seconds == 0) return usage();
-                duration = seconds;
+            } else if ((option == "--seconds" && !duration) || (option == "--press-start-at" && !controls.start_at)) {
+                unsigned number = 0;
+                const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), number);
+                if (error != std::errc{} || end != value.data() + value.size() || number == 0) return usage();
+                if (option == "--seconds") duration = number;
+                else controls.start_at = number;
             } else if (option == "--capture-xfb" && !capture_path && !value.empty()) {
                 capture_path = command.values()[i + 1];
-            } else if (option == "--controller" && value == "xinput" && !xinput) {
-                xinput = true;
+            } else if (option == "--controller" && value == "xinput" && !controls.xinput) {
+                controls.xinput = true;
+            } else if (option == "--display" && value == "window" && !display) {
+                display = true;
+            } else if (option == "--audio" && value == "on" && !audio) {
+                audio = true;
             } else {
                 return usage();
             }
         }
-        return boot(command.values()[1], font, duration.value_or(20), xinput, capture_path);
+        return boot(command.values()[1], font, duration.value_or(20), controls, capture_path, display, audio);
     } catch (const std::exception& e) {
         std::println(stderr, "{}", e.what());
         return 1;

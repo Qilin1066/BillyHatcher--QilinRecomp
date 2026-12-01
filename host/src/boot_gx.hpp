@@ -186,6 +186,21 @@ private:
                     xf_[addr + i] = be32(command_.data() + 5 + 4 * i);
             break;
         }
+        case 0x20: case 0x28: case 0x30: case 0x38: {
+            size = 5;
+            if (command_size_ < size) return true;
+            const unsigned array = 12u + (command_[0] - 0x20u) / 8u;
+            const auto field = be32(command_.data() + 1);
+            const auto count = ((field >> 12) & 15u) + 1u;
+            const auto dest = field & 0xFFFu;
+            constexpr uint32_t ram_mask = 0x03FFFFFFu;
+            const auto base = cp_[0xA0 + array] & ram_mask;
+            const auto source = (base + (field >> 16) * (cp_[0xB0 + array] & 255u)) & ram_mask;
+            if (dest + count > 0x1000u || source > mem1.size() || count * 4u > mem1.size() - source)
+                return fail("GX indexed XF transfer exceeds its source or destination");
+            for (unsigned i = 0; i < count; ++i) xf_[dest + i] = be32(mem1.data() + source + 4u * i);
+            break;
+        }
         case 0x40:
             return command_size_ < 9 || call_list(mem1);
         case 0x61: {
