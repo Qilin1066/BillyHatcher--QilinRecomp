@@ -1,6 +1,6 @@
-// billy: the recompiled game.
+// billyhatcher: the recompiled game.
 //
-//   billy [--headless | --offscreen] <the disc: an image (.iso, .gcm, .ciso) or an extracted folder (sys/, files/)>
+//   billyhatcher [--headless | --offscreen] <the disc: an image (.iso, .gcm, .ciso) or an extracted folder (sys/, files/)>
 //
 // The guest runs on threads of its own (threads.cpp); this thread owns the
 // window and the GPU: it handles the window's events, draws the frames the
@@ -334,8 +334,8 @@ int main(int argc, char** argv) {
         else folder = nullptr, i = argc;  // too many: usage
     }
     if (!folder) {
-        std::fprintf(stderr, "usage: billy [--headless | --offscreen] <the disc: an image (.iso, .gcm, .ciso) or an extracted folder (sys/, files/)>\n"
-                             "       billy --bench-record <file.dff> [times] | --render-dff <file.dff> <out.ppm> [loops]\n");
+        std::fprintf(stderr, "usage: billyhatcher [--headless | --offscreen] <the disc: an image (.iso, .gcm, .ciso) or an extracted folder (sys/, files/)>\n"
+                             "       billyhatcher --bench-record <file.dff> [times] | --render-dff <file.dff> <out.ppm> [loops]\n");
         return 2;
     }
     // The log, beside the settings: billy.log for this run, billy.old.log
@@ -355,7 +355,7 @@ int main(int argc, char** argv) {
             rt::set_log_file(f);  // open until the process ends
             rt::set_log_path(log_path.c_str());
         } else {
-            std::fprintf(stderr, "billy: the log %s can't be written: only here\n", log_path.c_str());
+            std::fprintf(stderr, "billyhatcher: the log %s can't be written: only here\n", log_path.c_str());
         }
     }
     rt::init({std::span(qilin::gen::kFunctions, qilin::gen::kFunctionCount),
@@ -379,15 +379,15 @@ int main(int argc, char** argv) {
         std::_Exit(code);
     }
     if (render_dff) {
-        // The read back's size: the largest frame buffer a GameCube has (640x528, PAL's; this game
-        // draws 608x448), so any picture fits at its own size.
+        // The read back's size: the largest frame buffer a GameCube has (640x528, PAL's), so any
+        // picture fits at its own size.
         constexpr uint32_t kReadW = 640, kReadH = 528;
         // A frame captured with BILLY_DFF, replayed through the recorder and drawn by the
         // renderer with no game running: our picture of the very commands Dolphin's FIFO player
         // draws from the same file (tools/check/picture_check.py compares the two), starting as
         // the player starts and looping as it loops (replay_dff).
         qilin::host::Display::Options o;
-        o.title = "Mario Kart: Double Dash!!";
+        o.title = "Billy Hatcher and the Giant Egg";
         o.headless = true;
         o.width = kReadW, o.height = kReadH;
         o.picture.scaling = qilin::host::Scaling::integer;  // a pixel for a pixel
@@ -397,7 +397,7 @@ int main(int argc, char** argv) {
         if (const char* e = std::getenv("BILLY_SCALE")) scale = static_cast<unsigned>(std::clamp(std::atoi(e), 1, 8));
         billy::Renderer renderer(display.gpu(), scale, 1);
         renderer.set_true_color(std::getenv("BILLY_TRUE_COLOR") != nullptr);  // (the console's 18 bits unless asked)
-        // Shown at its own size, a pixel for a pixel (this game's 608x448, in the middle of the
+        // Shown at its own size, a pixel for a pixel (the game's frame buffer, in the middle of the
         // read back), and written so: Dolphin dumps the same pixels at its raw resolution, and the
         // two compare without either being resampled.
         uint32_t shown_w = 0, shown_h = 0;
@@ -434,7 +434,7 @@ int main(int argc, char** argv) {
     // SRAM's language, sound mode and progressive flag; the component cable is the console's hardware (VIGetDTVStatus).
     billy::set_console(settings.language, settings.sound != 0, settings.progressive);
     billy::g_component_cable.store(settings.component_cable, std::memory_order_relaxed);
-    // The picture's shape in races (enhance.hpp); everything else is shown 4:3.
+    // The picture's shape (enhance.hpp: Mario Kart's widening, not yet Billy Hatcher's); 4:3 by default.
     float aspect = 4.0f / 3.0f;
     std::unique_ptr<qilin::host::Display> display;
     std::unique_ptr<billy::Renderer> renderer;
@@ -443,9 +443,9 @@ int main(int argc, char** argv) {
     if (!headless) {
         qilin::host::Gpu::prefer(settings.gpu);
         qilin::host::Display::Options o;
-        o.title = "Mario Kart: Double Dash!!";
+        o.title = "Billy Hatcher and the Giant Egg";
         o.headless = offscreen;
-        if (offscreen) o.width = 1280, o.height = 960;  // what BILLY_DUMP saves: the picture as shown (4:3, the game's 608x448 EFB filling it), 960 lines
+        if (offscreen) o.width = 1280, o.height = 960;  // what BILLY_DUMP saves: the picture as shown (4:3, the game's frame filling it), 960 lines
         o.fullscreen = settings.fullscreen;
         o.monitor = settings.monitor;
         o.picture = billy::picture_of(settings);
@@ -489,7 +489,7 @@ int main(int argc, char** argv) {
         qilin::host::AudioOut::Options ao;
         ao.device = settings.sound_device, ao.output = settings.sound_output;
         audio = std::make_unique<qilin::host::AudioOut>(ao);
-        rt::log("sound: %s, %s", audio->device_name().c_str(), audio->surround() ? "5.1 from the game's Dolby Surround" : "stereo");
+        rt::log("sound: %s, %s", audio->device_name().c_str(), audio->surround() ? "5.1 decoded from Dolby Surround" : "stereo");
         billy::set_audio_sink([](const int16_t* lr, size_t frames, unsigned rate, void* out) {
             static_cast<qilin::host::AudioOut*>(out)->push(lr, frames, rate);
         }, audio.get());
@@ -808,15 +808,16 @@ int main(int argc, char** argv) {
         if (!between) {
             // The game's own rate with the early frame end: a retrace whose newest frame's copy
             // was foretold waits (3 ms at most) for the real copy, whose picture is the one shown;
-            // without it in time, VI's picture (what the console would show).
+            // without it in time, VI's picture (what the console would show). Billy Hatcher never
+            // ends a frame early (recorder.hpp's request_frame_end), so no copy is foretold and each
+            // retrace is shown at once; a line in the log would mean something now does.
             if (vi_new) vi_pending = true, pending_xfb = xfb, pending_w = w, pending_h = h, confirm_by = clock_ns() + 3'000'000;
             if (vi_pending && newest_foretold && clock_ns() < confirm_by) continue;
             if (vi_pending) {
-                static uint64_t waited = 0, late = 0;
-                if (++waited % 3600 == 0 || newest_foretold)
-                    if ((newest_foretold && ++late <= 5) || waited % 3600 == 0)
-                        rt::log("frame end: %llu retraces, %llu without the real copy in time%s", static_cast<unsigned long long>(waited),
-                                static_cast<unsigned long long>(late), newest_foretold ? " (now)" : "");
+                static uint64_t late = 0;
+                if (newest_foretold && ++late <= 5)
+                    rt::log("early frame end: a retrace without the real copy of a foretold frame in time (%llu so far)",
+                            static_cast<unsigned long long>(late));
                 vi_new = true, xfb = pending_xfb, w = pending_w, h = pending_h, vi_pending = false;
             }
         }

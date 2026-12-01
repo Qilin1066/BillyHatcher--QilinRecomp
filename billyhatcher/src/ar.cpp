@@ -118,6 +118,10 @@ const rt::Provided kReplacements[] = {
     {0x801E3BD0u, "ARInit", ARInit},
 };
 
+// Seeded with the rest and not registered for Billy Hatcher: kept, and listed so that GCC and
+// Clang see them used.
+[[maybe_unused]] const rt::Replacement kUnregistered[] = {ARGetSize};
+
 }  // namespace
 
 std::span<const rt::Provided> ar_replacements() { return kReplacements; }

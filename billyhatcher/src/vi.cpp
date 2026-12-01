@@ -253,38 +253,6 @@ void VIGetCurrentLine(Cpu& c) {
 void VIGetTvFormat(Cpu& c) { c.r[3] = 0; }  // VI_NTSC
 void VIGetDTVStatus(Cpu& c) { c.r[3] = g_component_cable.load(std::memory_order_relaxed); }
 
-// JFWDisplay::endRender (8007AE78, the plan's wrap): the pass's drawing ends in it, with
-// a draw done; the recorder ends its frame there (recorder.hpp's request_frame_end).
-void JFWDisplay_endRender(Cpu& c) {
-    // The copy filter the next beginRender will set: GXSetCopyFilter(rmode->aa,
-    // rmode->sample_pattern, GX_TRUE, rmode->vfilter) at 8007AC0C, the render mode being
-    // JUTVideo::sManager's (803CAD40, +4); its seven vertical taps at +0x32.
-    int vfilter = -1;
-    if (const uint32_t video = rt::peek32(0x803CAD40u))
-        if (const uint32_t mode = rt::peek32(video + 4)) {
-            const uint8_t* t = rt::guest_ptr(mode + 0x32);
-            vfilter = (t[0] + t[1]) | ((t[2] + t[3] + t[4]) << 8) | ((t[5] + t[6]) << 16);
-        }
-    gx::request_frame_end(vfilter);
-    rt::wrapped(0x8007AE78u)(c);
-}
-
-// LogoApp::calc (801CFB24, the plan's wrap): progressive scan without the question. At
-// its start-up state the game sets mShowDialog (+0x10) to 1 when a component cable is
-// in and SRAM's progressive flag is on or B is held (801CFBE0 on), and that brings up
-// "display in progressive scan mode?" after the logos. The game's own value 3 (read
-// at 801CFF54: mcDialogApplyOption) applies progressive scan without asking, and with
-// the flag already on goes straight on to the movie. So a 1 that comes from the
-// saved flag alone becomes 3; holding B at start-up still asks (the way to say no).
-// mShowDialog is first read in mcDolbyFadeIn, seconds later; restart() comes back
-// through the start-up state, which this sees again.
-void LogoApp_calc(Cpu& c) {
-    const uint32_t self = c.r[3];
-    rt::wrapped(0x801CFB24u)(c);
-    constexpr uint32_t kShowDialog = 0x10, kPad1Buttons = 0x803B4428u, kButtonB = 0x200;  // gGamePad1P's held buttons (801CFBF4)
-    if (rt::peek32(self + kShowDialog) == 1 && !(rt::peek32(kPad1Buttons) & kButtonB)) rt::poke32(self + kShowDialog, 3);
-}
-
 const rt::Provided kReplacements[] = {
     {0x801DF71Cu, "VISetPostRetraceCallback", VISetPostRetraceCallback},
     {0x801DFA00u, "VIInit", VIInit},
@@ -299,6 +267,9 @@ const rt::Provided kReplacements[] = {
     {0x801E0F98u, "VIGetTvFormat", VIGetTvFormat},
     {0x801E1000u, "VIGetDTVStatus", VIGetDTVStatus},
 };
+
+// Billy Hatcher links none of these: kept, unregistered, for the SDK's other games.
+[[maybe_unused]] const rt::Replacement kUnregistered[] = {VISetPreRetraceCallback, VIGetNextFrameBuffer, VIGetCurrentFrameBuffer};
 
 }  // namespace
 

@@ -5,7 +5,8 @@
 // and a high half of its own. Checked: the addis instructions RelImage::link
 // records; that the lifted code adds qilin::rt::g_rel_delta there and nowhere
 // else, and that this gives what linking at the other placement gives; and that
-// calls into the moved module reach its lifted functions (rt::set_code_alias).
+// calls into the moved module reach its lifted functions (rt::set_code_alias). A second
+// module's switch, whose jump table holds the linked addresses, takes the distance off.
 // No game files.
 #include <cstdint>
 #include <format>
@@ -125,6 +126,86 @@ constexpr uint32_t kDelta[2] = {kActual - kLifted, kActualBss - kLiftedBss};
 void fn_first(rt::Cpu& c) { c.r[3] = 1; }
 void fn_second(rt::Cpu& c) { c.r[3] = 2; }
 
+// A second module (id 8, no BSS): a switch over r3 whose jump table is in the module's data,
+// so it holds the addresses the module is linked at. Text at file 0x80 (0x40 bytes), the
+// table at 0xC0: cases 0, 1 and 2 at text+0x20, +0x28 and +0x38, the default at +0x30.
+std::vector<uint8_t> switch_rel_bytes() {
+    std::vector<uint8_t> b(0x118, 0);
+    put_be32(b, 0x00, 8);
+    put_be32(b, 0x0C, 3);
+    put_be32(b, 0x10, 0x4C);
+    put_be32(b, 0x1C, 3);
+    put_be32(b, 0x28, 0xD0);  // one import: this module
+    put_be32(b, 0x2C, 8);
+    b[0x30] = 1;              // prolog at text+0
+    put_be32(b, 0x40, 32);
+    put_be32(b, 0x44, 32);
+    put_be32(b, 0x4C + 8, kText | 1), put_be32(b, 0x4C + 12, 0x40);
+    put_be32(b, 0x4C + 16, kData), put_be32(b, 0x4C + 20, 0x10);
+    const uint32_t text[16] = {
+        0x28030002u, 0x4181002Cu,  // +00 cmplwi r3,2; bgt the default
+        0x3C800000u, 0x5460103Au,  // +08 lis r4 (the table); slwi r0,r3,2
+        0x38840000u, 0x7C04002Eu,  // +10 addi r4; lwzx r0,r4,r0
+        0x7C0903A6u, 0x4E800420u,  // +18 mtctr r0; bctr
+        0x38600000u, 0x4E800020u,  // +20 li r3,0; blr
+        0x38600001u, 0x4E800020u,  // +28 li r3,1; blr
+        0x3860FFFFu, 0x4E800020u,  // +30 li r3,-1; blr (the default)
+        0x38600002u, 0x4E800020u,  // +38 li r3,2; blr
+    };
+    for (uint32_t i = 0; i < 16; ++i) put_be32(b, kText + 4 * i, text[i]);
+    put_be32(b, 0xD0, 8), put_be32(b, 0xD4, 0xD8);
+    size_t at = 0xD8;
+    const auto record = [&](uint16_t delta, uint8_t type, uint8_t section, uint32_t addend = 0) {
+        put_be32(b, at, (uint32_t{delta} << 16) | (uint32_t{type} << 8) | section);
+        put_be32(b, at + 4, addend);
+        at += 8;
+    };
+    record(0, 202, 1);
+    record(0x0A, 6, 2, 0), record(8, 4, 2, 0);  // the table's address: lis at +08, addi at +10
+    record(0, 202, 2);
+    record(0, 1, 1, 0x20), record(4, 1, 1, 0x28), record(4, 1, 1, 0x38);
+    record(0, 203, 0);
+    return b;
+}
+
+// The switch module lifted at one placement and linked at another: the switch takes the
+// module's distance off the table's address before matching its cases.
+void test_jump_table() {
+    constexpr uint32_t lifted_at = 0x80600000u, actual_at = 0x80734560u, delta = actual_at - lifted_at;
+    const std::vector<uint8_t> rel = switch_rel_bytes();
+    const auto lifted = RelImage::link(rel, lifted_at, 0), actual = RelImage::link(rel, actual_at, 0);
+    CHECK(lifted && actual);
+    if (!lifted || !actual) return;
+    const uint32_t text = lifted_at + kText;
+    std::map<uint32_t, uint8_t> want;
+    want[text + 0x08] = 0;
+    CHECK(lifted->ha_relocations == want);
+    for (const uint32_t c : {0x20u, 0x28u, 0x38u}) {
+        const uint32_t i = c == 0x20u ? 0 : c == 0x28u ? 1 : 2;
+        CHECK(read_be32(lifted->file.data() + kData + 4 * i) == text + c);
+        CHECK(read_be32(actual->file.data() + kData + 4 * i) - delta == text + c);  // what the switch matches
+    }
+    auto dol = Dol::parse(dol_bytes());
+    CHECK(dol && dol->add_analysis_sections(lifted->sections, lifted->file).has_value());
+    if (!dol) return;
+    Cfg cfg(*dol);
+    const uint32_t entry[] = {lifted->entries[0]};
+    cfg.run(entry);
+    CHECK(cfg.functions().contains(text));
+    if (!cfg.functions().contains(text)) return;
+    LiftInput in = lift_input(cfg, cfg.functions().at(text));
+    in.rel_ha = [&](uint32_t pc) { return pc == text + 0x08 ? 0 : -1; };
+    const Lifted plain = lift(in);
+    in.relocatable = true;
+    const Lifted moved = lift(in);
+    const std::string cases = std::format(" case 0x{:08X}u: goto L_{:08X}; case 0x{:08X}u: goto L_{:08X}; case 0x{:08X}u: goto L_{:08X};",
+                                          text + 0x20, text + 0x20, text + 0x28, text + 0x28, text + 0x38, text + 0x38);
+    CHECK(moved.ok && moved.code.contains("switch (ctr - ::qilin::rt::g_rel_delta[0]) {" + cases));
+    CHECK(plain.ok && plain.code.contains("switch (ctr) {" + cases));  // (not marked relocatable: the table as lifted)
+    CHECK(moved.code.contains(std::format(" = 0u + {}u + ::qilin::rt::g_rel_delta[0];", (lifted_at + kData + 0x8000u) & 0xFFFF0000u)));
+    if (failures) std::println(stderr, "{}", moved.code);
+}
+
 }  // namespace
 
 int main() {
@@ -218,6 +299,8 @@ int main() {
     CHECK(call(kAgain + kText + 0x30) == 2 && call(kAgain + kText) == 1);
     rt::set_code_alias(0, 0, 0);
     CHECK(call(text) == 1);
+
+    test_jump_table();
 
     if (failures) {
         std::println(stderr, "{} check(s) failed", failures);
