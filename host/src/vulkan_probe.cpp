@@ -796,6 +796,16 @@ int main() {
             !std::ranges::equal(std::span{screenshot->rgba}.subspan(center, 4), std::array<uint8_t, 4>{79, 80, 81, 65}))
             throw std::runtime_error("Full XFB capture did not preserve the batched frame");
 
+        texel = {33, 66, 99, 255};
+        draw.texture = {.bytes = texel, .width = 1, .height = 1};
+        const auto passes = host.draw_passes();
+        for (unsigned i = 0; i < 24; ++i) host.draw(draw);
+        if (host.draw_passes() != passes + 1)
+            throw std::runtime_error("Consecutive draws with cached textures need only one render pass");
+        if (const auto* error = host.copy(copy, mem1)) throw std::runtime_error(error);
+        if (host.read_xfb_pixel(160, 220) != std::array<uint8_t, 4>{33, 66, 99, 65})
+            throw std::runtime_error("Persistent render pass was not completed before the framebuffer copy");
+
         const auto& props = host.properties();
         std::println("Vulkan {}.{}.{} on {}: RGBA6, triangle strip depth and fog, CMPR mips, projected I4, additive triangles, read-only and early depth, RGB5A3 copies, IA8 indirect texturing, EFB depth, draw batching, and XFB readback passed.",
             VK_API_VERSION_MAJOR(props.apiVersion), VK_API_VERSION_MINOR(props.apiVersion),

@@ -11,9 +11,11 @@
 namespace qilin {
 
 // The DSP interface used by OS audio initialization. DMA is synchronous on the
-// probe's single guest thread. It runs lifted DSP programs without a host audio sink.
+// probe's active guest thread. Audio DMA can send the completed buffers to a host sink.
 class BootDsp {
 public:
+    using AudioSink = void (*)(void*, std::span<const uint8_t>, uint32_t rate);
+
     struct Task {
         uint32_t source = 0;
         uint16_t length = 0;
@@ -58,6 +60,8 @@ private:
     bool rom_task_ready_ = false;
     unsigned bootstrap_uploads_ = 0;
     uint32_t audio_source_ = 0;
+    void* audio_context_ = nullptr;
+    AudioSink audio_sink_ = nullptr;
     uint16_t audio_control_ = 0;
     uint16_t audio_blocks_ = 0;
     uint32_t audio_rate_ = 32'000;
@@ -106,11 +110,17 @@ private:
                uint32_t{blocks} * 32u <= mem1_.size() - audio_source_;
     }
 
+    void submit_audio() const {
+        if (audio_sink_)
+            audio_sink_(audio_context_, mem1_.subspan(audio_source_, std::size_t{audio_blocks_} * 32u), audio_rate_);
+    }
+
     bool write_audio_control(uint16_t value) {
         if ((value & kAudioEnable) && !valid_audio_range(value & kAudioBlockCount)) return false;
         if ((value & kAudioEnable) && !(audio_control_ & kAudioEnable)) {
             audio_blocks_ = value & kAudioBlockCount;
             audio_start_ = now_;
+            submit_audio();
             control_ |= kAudioInterrupt;
         }
         audio_control_ = value;
@@ -237,6 +247,11 @@ public:
         core_.fatal = fatal;
     }
 
+    void set_audio_sink(void* context, AudioSink sink) {
+        audio_context_ = context;
+        audio_sink_ = sink;
+    }
+
     void advance_audio(uint64_t now, uint32_t rate) {
         now_ = now;
         audio_rate_ = rate;
@@ -246,7 +261,7 @@ public:
         audio_start_ += duration;
         audio_blocks_ = audio_control_ & kAudioBlockCount;
         if (!valid_audio_range(audio_blocks_)) core_.die("invalid audio DMA reload at %08X", audio_source_);
-        // The headless probe has no sound sink, but the DMA clock and IRQ still run.
+        submit_audio();
         const auto next_duration = audio_duration();
         audio_start_ = now - ((now - audio_start_) % next_duration);
         control_ |= kAudioInterrupt;

@@ -8,6 +8,15 @@ namespace qilin {
 
 // Offscreen color and depth for the boot probe, with the latest XFB on the GPU.
 class BootVulkan {
+public:
+    struct Output {
+        const char* extension = nullptr;
+        void* context = nullptr;
+        VkSurfaceKHR (*create_surface)(void*, VkInstance) = nullptr;
+        VkExtent2D (*extent)(void*) = nullptr;
+    };
+
+private:
     struct Image {
         VkImage image = VK_NULL_HANDLE;
         VkDeviceMemory memory = VK_NULL_HANDLE;
@@ -17,7 +26,15 @@ class BootVulkan {
         uint32_t levels = 1;
     };
 
+    Output output_;
     VkInstance instance_ = VK_NULL_HANDLE;
+    VkPhysicalDevice physical_ = VK_NULL_HANDLE;
+    VkSurfaceKHR surface_ = VK_NULL_HANDLE;
+    VkSwapchainKHR swapchain_ = VK_NULL_HANDLE;
+    VkFence acquire_fence_ = VK_NULL_HANDLE;
+    VkExtent2D swapchain_extent_{}, swapchain_client_{};
+    std::vector<Image> swapchain_images_;
+    uint64_t presented_frames_ = 0;
     VkDevice device_ = VK_NULL_HANDLE;
     VkQueue queue_ = VK_NULL_HANDLE;
     VkCommandPool pool_ = VK_NULL_HANDLE;
@@ -34,7 +51,7 @@ class BootVulkan {
 
     Image color_, depth_, xfb_;
     VkFormat depth_format_ = VK_FORMAT_UNDEFINED;
-    std::array<Texture, 4> textures_;
+    std::array<Texture, 16> textures_;
     std::vector<Image> retired_textures_;
     uint64_t draw_serial_ = 0;
     std::array<VkSampler, 18> samplers_{};
@@ -43,8 +60,8 @@ class BootVulkan {
     static constexpr uint32_t batch_draw_limit = 64;
     std::array<VkDescriptorSet, batch_draw_limit> texture_sets_{};
     uint32_t batch_draws_ = 0;
-    bool recording_ = false;
-    uint64_t submissions_ = 0;
+    bool recording_ = false, drawing_ = false;
+    uint64_t submissions_ = 0, draw_passes_ = 0;
     VkPipelineLayout quad_layout_ = VK_NULL_HANDLE;
     enum Pipeline { blended, additive_color, alpha_only, opaque_depth, opaque_early_depth, blended_depth, alpha_depth, blended_mark, additive_mark, alpha_marked, pipeline_count };
     std::array<VkPipeline, pipeline_count> quad_pipelines_{};
@@ -55,6 +72,10 @@ class BootVulkan {
     uint32_t xfb_width_ = 0, xfb_height_ = 0;
 
     void init();
+    std::optional<uint32_t> acquire_window_image();
+    bool update_swapchain();
+    void blit_window_frame(uint32_t index, uint32_t width, uint32_t height);
+    void present_window_frame(uint32_t index);
     uint32_t memory_type(uint32_t bits, VkMemoryPropertyFlags required) const;
     void create_image(Image&, VkExtent3D, VkFormat, VkImageAspectFlags, VkImageUsageFlags, uint32_t levels = 1);
     void create_quad_pipeline();
@@ -67,6 +88,8 @@ class BootVulkan {
     void destroy_image(const Image&);
     void transition(Image&, VkImageLayout);
     void begin();
+    void begin_draws();
+    void end_draws();
     void submit();
     void make_transfer_host_visible();
     std::span<const uint8_t> read_image(Image&, VkImageAspectFlags, VkOffset3D, VkExtent3D);
@@ -74,6 +97,7 @@ class BootVulkan {
 
 public:
     BootVulkan() = default;
+    explicit BootVulkan(Output output) : output_(output) {}
     BootVulkan(const BootVulkan&) = delete;
     BootVulkan& operator=(const BootVulkan&) = delete;
     ~BootVulkan();
@@ -87,7 +111,9 @@ public:
     std::optional<Frame> capture_xfb();
     uint32_t read_efb_depth(uint32_t x, uint32_t y);
     std::array<uint8_t, 4> read_xfb_pixel(uint32_t x, uint32_t y);
+    uint64_t draw_passes() const { return draw_passes_; }
     uint64_t submissions() const { return submissions_; }
+    uint64_t presented_frames() const { return presented_frames_; }
     const VkPhysicalDeviceProperties& properties() const { return properties_; }
 };
 

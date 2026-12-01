@@ -63,6 +63,28 @@ int main() {
               copy->destination == 512u && copy->stride == 128u && copy->to_xfb && copy->clear,
           "EFB copy captures the geometry, destination, flags, and byte stride");
 
+    qilin::BootGx indexed_xf;
+    check(indexed_xf.write(pi + 0x10, 4, 32u, mem) && indexed_xf.write(cp + 2, 2, 0x11u, mem),
+          "configure indexed XF FIFO");
+    const std::array<uint8_t, 8> matrix_words{0x11, 0x22, 0x33, 0x44, 0xBE, 0xEF, 0xCA, 0xFE};
+    std::ranges::copy(matrix_words, mem.begin() + 80);
+    for (unsigned op = 0; op < 4; ++op) {
+        const std::array<uint8_t, 32> load{
+            0x08, uint8_t(0xAC + op), 0, 0, 0, 64,
+            0x08, uint8_t(0xBC + op), 0, 0, 0, 8,
+            uint8_t(0x20 + op * 8), 0, 2, 0x10, uint8_t(0x20 + op * 2),
+        };
+        for (auto byte : load) check(indexed_xf.write(pipe, 1, byte, mem), "decode indexed XF load");
+        check(indexed_xf.xf_state(0x20 + op * 2) == 0x11223344u &&
+              indexed_xf.xf_state(0x21 + op * 2) == 0xBEEFCAFEu, "indexed XF loads words using the selected CP base and stride");
+    }
+    constexpr std::array<uint8_t, 32> invalid_xf{0x30, 0, 8, 0x00, 0x20};
+    for (std::size_t i = 0; i + 1 < invalid_xf.size(); ++i)
+        check(indexed_xf.write(pipe, 1, invalid_xf[i], mem), "buffer a truncated indexed XF load");
+    check(!indexed_xf.write(pipe, 1, invalid_xf.back(), mem) && indexed_xf.stop() &&
+          indexed_xf.stop()->opcode == 0x30 && indexed_xf.xf_state(0x20) == 0x11223344u,
+          "indexed XF rejects an out-of-range source without changing the destination");
+
     qilin::BootGx with_backend;
     unsigned copy_count = 0;
     with_backend.set_copy_backend(&copy_count, [](void* context, const qilin::BootGx::EfbCopy& request,

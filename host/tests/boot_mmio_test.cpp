@@ -316,19 +316,39 @@ int main() {
 
     qilin::BootMmio audio;
     std::array<uint8_t, 128> audio_mem1{};
+    audio_mem1[32] = 0x12;
+    audio_mem1[96] = 0x56;
+    struct CapturedAudio {
+        unsigned buffers = 0;
+        std::size_t bytes = 0;
+        uint32_t rate = 0;
+        uint8_t first = 0;
+    } captured;
+    audio.set_audio_sink(&captured, [](void* context, std::span<const uint8_t> samples, uint32_t rate) {
+        auto& result = *static_cast<CapturedAudio*>(context);
+        ++result.buffers;
+        result.bytes = samples.size();
+        result.rate = rate;
+        result.first = samples[0];
+    });
     constexpr uint32_t audio_source = 0xCC005030u, audio_control = 0xCC005036u, audio_left = 0xCC00503Au;
     audio.tick(1000u);
     check(audio.write(pi_mask, 4, 0x40u) && audio.write(dsp_control, 2, 0x814u) &&
               audio.write(audio_source + 2, 2, 32u) && audio.write(audio_control, 2, 0x8002u, audio_mem1) &&
               audio.read(audio_left, 2) == 1u && audio.pending_os_interrupts() == (0x80000000u >> 5),
           "audio DMA starts a valid two-block transfer and asks the guest for the next buffer");
+    check(captured.buffers == 1 && captured.bytes == 64 && captured.rate == 32'000 && captured.first == 0x12,
+          "audio sink receives the programmed source, block length and rate");
     check(audio.write(dsp_control, 2, 0x81Cu) && audio.pending_os_interrupts() == 0u,
           "the guest can acknowledge the first audio DMA interrupt");
     audio.tick(21'249u);
     check(audio.read(audio_left, 2) == 0u && audio.pending_os_interrupts() == 0u,
           "audio DMA does not complete before both blocks have elapsed");
+    check(captured.buffers == 1 && audio.write(audio_source + 2, 2, 96u) &&
+          audio.write(audio_control, 2, 0x8001u, audio_mem1), "latch the next audio source without replaying the live buffer");
     audio.tick(21'250u);
-    check(audio.read(audio_left, 2) == 1u && audio.pending_os_interrupts() == (0x80000000u >> 5) &&
+    check(audio.read(audio_left, 2) == 0u && audio.pending_os_interrupts() == (0x80000000u >> 5) &&
+              captured.buffers == 2 && captured.bytes == 32 && captured.first == 0x56 &&
               !audio.write(audio_control, 2, 0x8000u, audio_mem1),
           "DMA completion reloads the buffer and raises an interrupt at the configured sample rate");
     qilin::BootMmio controller;
