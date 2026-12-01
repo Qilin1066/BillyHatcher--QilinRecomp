@@ -67,7 +67,6 @@ constexpr Named kNamed[] = {
 };
 
 // Guest memory the tests use (MEM1, clear of the addresses the OS fixes).
-constexpr uint32_t kThreadC = 0x80100800u, kStackC = 0x80128000u;
 constexpr uint32_t kThreadA = 0x80100000u, kThreadB = 0x80100400u, kStackA = 0x80110000u, kStackB = 0x80120000u,
                    kStackSize = 0x8000u, kQueue = 0x80130200u, kAlarm = 0x80130400u, kAlarm2 = 0x80130440u,
                    kCalendar = 0x80130600u,
