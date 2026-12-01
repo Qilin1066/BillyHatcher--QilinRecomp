@@ -25,7 +25,6 @@
 #include "later.hpp"
 #include "latency.hpp"
 #include "os.hpp"
-#include "pilot.hpp"
 
 namespace billy {
 namespace rt = qilin::rt;
@@ -131,7 +130,6 @@ void PADRecalibrate(Cpu& c) {  // (mask) -> TRUE: a reset that also takes the st
 }
 void PADRead(Cpu& c) {  // (PADStatus[4]) -> the ports whose controllers can rumble
     watch_guest_values();
-    pilot_frame();
     const uint32_t status = c.r[3];
     uint32_t motor = 0;
     for (uint32_t port = 0; port < kPorts; ++port) {
@@ -144,10 +142,8 @@ void PADRead(Cpu& c) {  // (PADStatus[4]) -> the ports whose controllers can rum
             disable(port);
             write_error(s, kErrNoController);
         } else {
-            if (port == 0 && pilot_pad(p)) latency::probe_apply(p);  // (BILLY_LATENCY's press, through the pilot's)
             if (port == 0) latency::pad_read(p);
             write_status(s, p);
-            if (port == 0) pilot_status(s);
             motor |= bit(port);
         }
     }
@@ -271,6 +267,10 @@ const rt::Provided kReplacements[] = {
     {0x8023C310u, "SIGetTypeAsync", SIGetTypeAsync},
     {0x8023C5B8u, "SIProbe", SIProbe},
 };
+
+// Seeded with the rest and not registered for Billy Hatcher: kept, and listed so that GCC and
+// Clang see them used.
+[[maybe_unused]] const rt::Replacement kUnregistered[] = {PADSetAnalogMode, SIResetSteeringAsync, SIReadSteering, SISetSteeringSamplingCallback, SIControlSteering};
 
 }  // namespace
 

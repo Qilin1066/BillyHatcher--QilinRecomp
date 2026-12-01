@@ -1,10 +1,18 @@
-// The HUD's place on a widened picture (docs/enhancements.md, "The flat
-// squeeze"). The game's cameras are widened and its 608x448 frame is shown
-// stretched; the 3D comes out right, and whatever is drawn flat (orthographic
-// projection: the HUD, J2D) is too wide by the same factor. A flat draw is
-// squeezed across by 1/widening about an anchor, by scaling the first row of
-// its state's projection (x' = x / w + anchor (1 - 1/w) in clip space; w is 1
-// in an orthographic projection), in a copy of the state that only it uses.
+// A frame's shape and the HUD's place on a widened picture. The game's cameras
+// are widened (enhance.cpp) and its 640x480 frame is shown stretched; the 3D
+// comes out right, and whatever is drawn flat (orthographic projection: the
+// HUD, menus, text) is too wide by the same factor. A flat draw is squeezed
+// across by 1/widening about an anchor, by scaling the first row of its
+// state's projection (x' = x / w + anchor (1 - 1/w) in clip space; w is 1 in
+// an orthographic projection), in a copy of the state that only it uses.
+//
+// Which frames are wide: those holding a scene, perspective drawing whose
+// viewports reach across nine tenths of the frame (one camera, or split
+// screen's views side by side), each viewport at least two fifths of the
+// frame both ways (the shadows' 128x128 frustum doesn't count). Any other
+// frame (menus, loading screens, movies, a menu's model in a small window) is
+// shown 4:3, and a camera the perspective setter widened in it is narrowed
+// back the same way, its projection's first row times the widening.
 //
 // What's left alone: draws that fill their view's width (fades, wipes, the
 // screen effects' quads, letterbox bars, backgrounds: nine tenths or more),
@@ -12,14 +20,11 @@
 // area, not the HUD).
 //
 // A view is the draw's viewport cut by its scissor box, so a player's HUD in
-// a half or a quarter of the screen keeps to it. But J2D also scissors every
-// pane to its own box (J2DPane::draw sets the scissor to the pane's clip
-// rectangle, its bounds cut by its parents'), so a small scissor is a clip,
-// not a view: such a draw is measured against the view it lies in (a port:
-// a scissor covering most of its viewport both ways, from any draw of the
-// frame), only its part inside the clip counts, and the clip is squeezed
-// with it. Without that, the item roulette's icon filled its own box, was
-// left stretched, and showed outside its squeezed window.
+// a half or a quarter of the screen keeps to it. A small scissor is a clip,
+// not a view (a 2D layout scissoring a pane to its box): such a draw is
+// measured against the view it lies in (a port: a scissor covering most of
+// its viewport both ways, from any draw of the frame), only its part inside
+// the clip counts, and the clip is squeezed with it.
 //
 // Draws on one line (most of their height shared, no more than 3% of the
 // view's width apart) are one part and move together, so a line of text or
@@ -37,6 +42,7 @@ namespace {
 
 std::atomic<Place> g_place{Place::edges};
 float (*g_widening)() = nullptr;
+void (*g_shown)(uint64_t, float) = nullptr;
 bool (*g_follows)(const gx::Frame&, const gx::Draw&) = nullptr;
 
 constexpr float kFills = 0.9f;     // of the view's width: not a part of the HUD
@@ -98,6 +104,7 @@ void extent(const gx::Frame& f, const gx::Draw& d, const gx::State& s, const V* 
 
 void set_place(Place p) { g_place.store(p, std::memory_order_relaxed); }
 void set_widening_source(float (*source)()) { g_widening = source; }
+void set_shown_sink(void (*sink)(uint64_t, float)) { g_shown = sink; }
 void set_follows_world(bool (*source)(const gx::Frame&, const gx::Draw&)) { g_follows = source; }
 
 bool anchor_of(Place p, float left, float right, float x0, float x1, bool follows_world, float& anchor) {
@@ -120,10 +127,70 @@ bool anchor_of(Place p, float left, float right, float x0, float x1, bool follow
     return true;
 }
 
-void place(gx::Frame& f) {
-    const float w = g_widening ? g_widening() : 1.0f;  // (asked every frame: the source keeps its own time by it)
-    const Place p = g_place.load(std::memory_order_relaxed);
-    if (!(w > 1.001f) || p == Place::stretched) return;
+bool was_widened(float p00, float p11, float width, float height, float widening) {
+    if (!(p00 != 0) || !(height != 0) || !(width != 0)) return false;
+    const float drawn = std::fabs(p11 / p00), port = std::fabs(width / height);  // aspects: the projection's, the viewport's
+    return std::fabs(std::log(drawn / (port * widening))) < std::fabs(std::log(drawn / port));
+}
+
+namespace {
+
+// The frame's size: its copy to the frame buffer's source (else the console's 640x480).
+void frame_size(const gx::Frame& f, float& width, float& height) {
+    width = 640.0f, height = 480.0f;
+    for (const gx::Copy& c : f.copies)
+        if (c.to_xfb && c.src[2] > 0 && c.src[3] > 0) width = float(c.src[2]), height = float(c.src[3]);
+}
+
+// Whether the frame holds a scene: perspective drawing whose viewports, each two fifths of the
+// frame both ways or more, reach across nine tenths of its width.
+bool has_scene(const gx::Frame& f) {
+    float width, height;
+    frame_size(f, width, height);
+    float lo = 1e30f, hi = -1e30f;
+    thread_local gx::State s;
+    uint32_t s_at = ~0u;
+    for (const gx::Draw& d : f.draws) {
+        const float vw = std::fabs(d.viewport[2]), vh = std::fabs(d.viewport[3]);
+        if (vw < 0.4f * width || vh < 0.4f * height) continue;
+        const float x0 = std::min(d.viewport[0], d.viewport[0] + d.viewport[2]);
+        if (x0 >= lo && x0 + vw <= hi) continue;  // (inside what's found: no need to look at its state)
+        if (d.state != s_at) f.states.resolve(d.state, s), s_at = d.state;
+        if (s.projection[3][3] == 1.0f) continue;  // flat
+        lo = std::min(lo, x0), hi = std::max(hi, x0 + vw);
+        if (hi - lo >= 0.9f * width) return true;
+    }
+    return false;
+}
+
+// A frame shown 4:3: each camera the perspective setter widened in it narrowed back (a copy of
+// its state with the projection's first row times the widening).
+void narrow(gx::Frame& f, float w) {
+    struct Made {
+        uint32_t from, to;
+    };
+    thread_local std::vector<Made> made;
+    made.clear();
+    thread_local gx::State s;
+    uint32_t s_at = ~0u;
+    for (gx::Draw& d : f.draws) {
+        const auto same = std::find_if(made.begin(), made.end(), [&](const Made& m) { return m.from == d.state; });
+        if (same != made.end()) {
+            d.state = same->to;
+            continue;
+        }
+        if (d.state != s_at) f.states.resolve(d.state, s), s_at = d.state;
+        if (s.projection[3][3] == 1.0f || !was_widened(s.projection[0][0], s.projection[1][1], d.viewport[2], d.viewport[3], w)) continue;
+        gx::State narrowed = f.states[d.state];
+        for (unsigned c = 0; c < 4; ++c) narrowed.projection[0][c] *= w;
+        const uint32_t to = uint32_t(f.states.size());
+        f.states.push(narrowed);
+        made.push_back({d.state, to});
+        d.state = to;
+    }
+}
+
+void squeeze(gx::Frame& f, float w, Place p) {
 
     // The frame's views: what any draw's scissor bounds when it covers most of its viewport.
     thread_local std::vector<Box> ports;
@@ -252,6 +319,23 @@ void place(gx::Frame& f) {
         made.push_back({d.state, to, anchor});
         d.state = to;
     }
+}
+
+}  // namespace
+
+float place(gx::Frame& f) {
+    const float w = g_widening ? g_widening() : 1.0f;
+    float shown = 1.0f;
+    if (w > 1.001f) {
+        if (has_scene(f)) {
+            shown = w;
+            if (const Place p = g_place.load(std::memory_order_relaxed); p != Place::stretched) squeeze(f, w, p);
+        } else {
+            narrow(f, w);
+        }
+    }
+    if (g_shown) g_shown(f.serial, shown);
+    return shown;
 }
 
 }  // namespace billy::hud

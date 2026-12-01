@@ -555,6 +555,10 @@ const rt::Provided kReplacements[] = {
     {0x801D9AD8u, "OSTicksToCalendarTime", OSTicksToCalendarTime},
 };
 
+// Seeded with the rest and not registered for Billy Hatcher: kept, and listed so that GCC and
+// Clang see them used.
+[[maybe_unused]] const rt::Replacement kUnregistered[] = {OSGetPhysicalMemSize, OSProtectRange, OSGetFontEncode, OSFillFPUContext, DCZeroRange, LCStoreBlocks, LCStoreData};
+
 }  // namespace
 
 void set_console(unsigned language, bool stereo, bool progressive) {

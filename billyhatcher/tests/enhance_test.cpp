@@ -1,0 +1,478 @@
+// The widened picture without the game (enhance.cpp, hud.cpp): the aspect the
+// perspective setter's wrapper passes on, which frames are shown wide, cameras
+// narrowed back in the others, and the HUD's placing on frames recorded through
+// the real recorder from GX register writes. No window, no GPU: the frames are
+// inspected, not drawn.
+#include <bit>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <algorithm>
+#include <initializer_list>
+#include <limits>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "enhance.hpp"
+#include "gx.hpp"
+#include "hud.hpp"
+#include "qilin/rt/system.hpp"
+#include "recorder.hpp"
+
+namespace {
+
+namespace rt = qilin::rt;
+namespace gx = billy::gx;
+namespace hud = billy::hud;
+namespace enhance = billy::enhance;
+
+int g_failures = 0;
+void check(bool ok, const std::string& what) {
+    if (!ok) ++g_failures, std::printf("FAILED: %s\n", what.c_str());
+}
+bool close(float a, float b, float tolerance = 0.02f) { return std::fabs(a - b) <= tolerance; }
+uint32_t f2u(float f) { return std::bit_cast<uint32_t>(f); }
+
+// ---- The HUD, through the recorder ----
+
+// GX's registers as gpu.cpp keeps them, set up as the game's 2D: a viewport and a
+// scissor box in the 640x480 frame, an orthographic projection over a box of
+// the game's 2D coordinates, coloured quads through position matrix 0 (identity).
+struct Gx {
+    uint32_t cp[256] = {}, xf[0x1058] = {}, bp[256] = {};
+    Gx() { bp[0x53] = 0x595000, bp[0x54] = 0x15; }
+    gx::Registers regs() const { return {cp, xf, bp}; }
+    void BP(uint32_t reg, uint32_t v) { bp[reg] = v, gx::bp_written(reg, v, true); }
+    void XF(uint32_t a, uint32_t v) { xf[a] = v, gx::state_changed(); }
+    void XFf(uint32_t a, float v) { XF(a, f2u(v)); }
+    void CP(uint32_t reg, uint32_t v) { cp[reg] = v, gx::state_changed(); }
+
+    void setup() {
+        BP(0x00, 1u << 4);
+        BP(0x59, (342u >> 1) | ((342u >> 1) << 10));
+        for (uint32_t row = 0; row < 3; ++row) XFf(row * 4 + row, 1.0f);
+        CP(0x30, 30u << 6);
+        XF(0x1009, 1), XF(0x100E, 1), XF(0x1010, 1), XF(0x103F, 0);
+        BP(0x28, 0);
+        BP(0xC0, 10u | (15u << 4) | (15u << 8) | (15u << 12) | (1u << 19));
+        BP(0xC1, (5u << 4) | (7u << 7) | (7u << 10) | (7u << 13) | (1u << 19));
+        for (uint32_t s = 0; s < 4; ++s) BP(0xF6 + 2 * s, 0 | (1u << 2)), BP(0xF7 + 2 * s, 2 | (3u << 2));
+        BP(0xF3, (7u << 16) | (7u << 19));
+        BP(0x40, 1u | (3u << 1) | (1u << 4));
+        BP(0x41, 1u << 3);
+        BP(0x43, 0);
+        CP(0x50, (1u << 9) | (1u << 13));  // position and colour, direct
+        CP(0x60, 0);
+        CP(0x70, 1u | (4u << 1) | (5u << 14));  // xyz f32, RGBA8
+        view(0, 0, 640, 480);
+        scissor(0, 0, 640, 480);
+        ortho(0, 640, 0, 480);
+    }
+    void view(float x, float y, float w, float h) {
+        XFf(0x101A, w / 2), XFf(0x101B, -h / 2), XFf(0x101C, 16777215.0f);
+        XFf(0x101D, 342.0f + x + w / 2), XFf(0x101E, 342.0f + y + h / 2), XFf(0x101F, 16777215.0f);
+    }
+    void scissor(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+        BP(0x20, (342u + y) | ((342u + x) << 12));
+        BP(0x21, (342u + y + h - 1) | ((342u + x + w - 1) << 12));
+    }
+    void ortho(float l, float r, float t, float b) {  // C_MTXOrtho, near 0, far 1
+        XFf(0x1020, 2 / (r - l)), XFf(0x1021, -(r + l) / (r - l)), XFf(0x1022, 2 / (t - b)), XFf(0x1023, -(t + b) / (t - b));
+        XFf(0x1024, -1.0f), XFf(0x1025, -1.0f), XF(0x1026, 1);
+    }
+    // A perspective projection of aspect `aspect` (C_MTXPerspective's terms; y scale 1.3).
+    void perspective(float aspect = 1.3f) { XFf(0x1020, 1.3f / aspect), XFf(0x1021, 0.0f), XFf(0x1022, 1.3f), XFf(0x1023, 0.0f), XF(0x1026, 0); }
+    // The 3D scene behind the 2D, as the game's camera draws it: the whole frame, the setter's
+    // 4:3 times the widening. Its own draw, after everything else.
+    void backdrop(float widening) {
+        view(0, 0, 640, 480), scissor(0, 0, 640, 480);
+        perspective(4.0f / 3.0f * widening);
+        quad(-0.2f, -0.2f, 0.2f, 0.2f, true, -1);
+    }
+    // A quad; `own_draw`: as a pane with its own matrix load (else it joins the draw before it).
+    void quad(float x0, float y0, float x1, float y1, bool own_draw = true, float z = 0) {
+        if (own_draw) gx::state_changed();
+        std::vector<uint8_t> data;
+        const float v[4][2] = {{x0, y0}, {x1, y0}, {x1, y1}, {x0, y1}};
+        for (const auto& p : v) {
+            for (float c : {p[0], p[1], z})
+                for (int i = 3; i >= 0; --i) data.push_back(uint8_t(f2u(c) >> (8 * i)));
+            data.insert(data.end(), {255, 255, 255, 255});
+        }
+        gx::record_primitive(regs(), 0x80, data.data(), 4);
+    }
+    // An EFB copy to a texture, as an effect capturing its work area.
+    void copy_texture(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+        BP(0x49, x | (y << 10)), BP(0x4A, (w - 1) | ((h - 1) << 10)), BP(0x4B, 0x00400000u >> 5);
+        const uint32_t cmd = 3u << 3;
+        BP(0x52, cmd);
+        gx::record_copy(regs(), cmd);
+    }
+    // The copy to the XFB that ends the frame; the frame as the renderer would get it.
+    std::unique_ptr<gx::Frame> end() {
+        BP(0x49, 0), BP(0x4A, 639u | (479u << 10)), BP(0x4B, 0x00500000u >> 5), BP(0x4D, 640 / 16), BP(0x4E, 256);
+        const uint32_t cmd = 1u << 14;
+        BP(0x52, cmd);
+        gx::record_copy(regs(), cmd);
+        std::unique_ptr<gx::Frame> f = gx::next_frame(0), more;
+        while ((more = gx::next_frame(0))) f = std::move(more);
+        return f;
+    }
+};
+
+// Where draw `i` of a frame lands across the EFB, in pixels (the test's quads go
+// through the identity matrix, so the projection's first row and the viewport say).
+struct Span {
+    float x0 = 1e30f, x1 = -1e30f;
+};
+Span span_of(const gx::Frame& f, size_t i) {
+    Span s;
+    const gx::Draw& d = f.draws[i];
+    const gx::State st = f.states[d.state];  // (a copy: the frame keeps its states as blocks)
+    const float* row = st.projection[0];
+    const auto one = [&](const float* pos) {
+        const float px = d.viewport[0] + (row[0] * pos[0] + row[3] + 1) * 0.5f * d.viewport[2];
+        s.x0 = std::min(s.x0, px), s.x1 = std::max(s.x1, px);
+    };
+    for (uint32_t k = 0; k < d.index_count; ++k) {
+        const uint32_t v = d.direct ? d.first_index + k : f.indices[d.first_index + k];
+        one(d.pipeline.small_vertices == gx::kLayoutTiny ? f.tiny[v].pos : d.pipeline.small_vertices ? f.small[v].pos : f.vertices[v].pos);
+    }
+    return s;
+}
+
+float g_test_widening = 1.0f;
+
+// One scene recorded twice, unwidened and widened: draw `i` must have gone from
+// its own span to that span squeezed about `anchor` (NaN: left exactly as it was).
+struct Expect {
+    size_t draw;
+    float anchor;
+    const char* what;
+    bool clipped = false;  // its scissor is a pane's clip: squeezed about the same anchor
+};
+template <class Scene>
+void scene(const char* name, hud::Place place, float aspect, Scene&& draw, std::initializer_list<Expect> expects, size_t draws) {  // (draws: the scene's own, without the backdrop)
+    const float w = aspect / (4.0f / 3.0f);
+    hud::set_place(place);
+    Gx g;
+    g_test_widening = 1.0f;
+    g.setup(), draw(g), g.backdrop(1.0f);
+    auto plain = g.end();
+    g_test_widening = w;
+    g.setup(), draw(g), g.backdrop(w);
+    auto wide = g.end();
+    ++draws;
+    const std::string at = std::string(name) + " at " + std::to_string(aspect).substr(0, 4) + ": ";
+    if (!plain || !wide || plain->draws.size() != draws || wide->draws.size() != draws) {
+        check(false, at + "the scene records " + std::to_string(draws) + " draws (got " + std::to_string(wide ? wide->draws.size() : 0) + ")");
+        return;
+    }
+    for (const Expect& e : expects) {
+        const Span o = span_of(*plain, e.draw), n = span_of(*wide, e.draw);
+        if (std::isnan(e.anchor)) {
+            check(n.x0 == o.x0 && n.x1 == o.x1 && wide->draws[e.draw].state == plain->draws[e.draw].state,
+                  at + e.what + " is left as drawn (" + std::to_string(n.x0) + ".." + std::to_string(n.x1) + ")");
+            continue;
+        }
+        const float x0 = e.anchor + (o.x0 - e.anchor) / w, x1 = e.anchor + (o.x1 - e.anchor) / w;
+        check(close(n.x0, x0) && close(n.x1, x1),
+              at + e.what + ": " + std::to_string(o.x0) + ".." + std::to_string(o.x1) + " about " + std::to_string(e.anchor) + " should be " +
+                  std::to_string(x0) + ".." + std::to_string(x1) + ", is " + std::to_string(n.x0) + ".." + std::to_string(n.x1));
+        // What the squeeze is for: shown `w` times as wide, the part has the width it had at 4:3.
+        check(close((n.x1 - n.x0) * w, o.x1 - o.x0, 0.05f), at + e.what + " keeps its 4:3 width on screen");
+        const int32_t* os = plain->draws[e.draw].scissor;
+        const int32_t* ns = wide->draws[e.draw].scissor;
+        if (e.clipped) {
+            const float s0 = e.anchor + (float(os[0]) - e.anchor) / w, s1 = e.anchor + (float(os[0] + os[2]) - e.anchor) / w;
+            check(std::abs(float(ns[0]) - s0) <= 0.5f && std::abs(float(ns[0] + ns[2]) - s1) <= 1.0f && ns[1] == os[1] && ns[3] == os[3],
+                  at + e.what + "'s clip goes with it: " + std::to_string(ns[0]) + "+" + std::to_string(ns[2]) + ", about " + std::to_string(s0) + ".." +
+                      std::to_string(s1));
+        } else {
+            check(std::equal(os, os + 4, ns), at + e.what + "'s scissor (a view) is left as it was");
+        }
+    }
+    gx::recycle_frame(std::move(plain));
+    gx::recycle_frame(std::move(wide));
+}
+
+constexpr float kLeave = std::numeric_limits<float>::quiet_NaN();
+
+void test_hud() {
+    hud::set_widening_source([] { return g_test_widening; });
+    hud::set_follows_world(nullptr);
+    for (const float aspect : {16.0f / 9.0f, 64.0f / 27.0f, 32.0f / 9.0f}) {
+        // One view, the whole screen.
+        const auto one_view = [](Gx& g) {
+            g.quad(20, 20, 120, 60);      // 0: top left
+            g.quad(488, 20, 588, 60);     // 1: top right
+            g.quad(254, 200, 354, 240);   // 2: the middle
+            g.quad(0, 0, 640, 480);       // 3: a fade
+            g.quad(16, 300, 624, 330);    // 4: a bar 95% of the width
+            g.quad(170, 100, 220, 120);   // 5, 6: two pieces of a line; the first alone would go left,
+            g.quad(222, 100, 282, 120);   //       together their centre (226) is in the middle third
+            g.quad(150, 400, 200, 420);   // 7: a piece like the first, on a line of its own
+            g.quad(20, 150, 60, 170);     // 8: two quads in one draw (a text line's glyphs)
+            g.quad(70, 150, 110, 170, false);
+            g.perspective();
+            g.quad(-0.2f, -0.2f, 0.2f, 0.2f, true, -1);  // 9: 3D
+        };
+        scene("one view, edges", hud::Place::edges, aspect, one_view,
+              {{0, 0, "a part at the left"}, {1, 640, "a part at the right"}, {2, 320, "a part in the middle third"},
+               {3, kLeave, "a full-screen fade"}, {4, kLeave, "a bar across the screen"},
+               {5, 320, "the first piece of a line"}, {6, 320, "the second piece of a line"}, {7, 0, "a piece on its own line"},
+               {8, 0, "a draw of two quads"}, {9, kLeave, "a 3D draw"}},
+              10);
+        scene("one view, middle", hud::Place::middle, aspect, one_view,
+              {{0, 320, "a part at the left"}, {1, 320, "a part at the right"}, {2, 320, "a part in the middle"},
+               {3, kLeave, "a full-screen fade"}, {5, 320, "a piece of a line"}, {8, 320, "a draw of two quads"}, {9, kLeave, "a 3D draw"}},
+              10);
+        scene("one view, stretched", hud::Place::stretched, aspect, one_view,
+              {{0, kLeave, "a part at the left"}, {1, kLeave, "a part at the right"}, {2, kLeave, "a part in the middle"}, {5, kLeave, "a line"}},
+              10);
+
+        // Two views, one above the other, each the screen's width: the 2D box is
+        // still the whole screen, cut by a scissor.
+        const auto two_views = [](Gx& g) {
+            g.scissor(0, 0, 640, 239);
+            g.quad(20, 20, 120, 60);     // 0
+            g.quad(500, 180, 590, 210);  // 1
+            g.scissor(0, 241, 640, 239);
+            g.quad(20, 261, 120, 301);   // 2
+            g.quad(500, 400, 590, 430);  // 3
+            g.quad(0, 241, 640, 480);    // 4: the lower view's fade
+        };
+        scene("two views, edges", hud::Place::edges, aspect, two_views,
+              {{0, 0, "the upper view's left part"}, {1, 640, "the upper view's right part"}, {2, 0, "the lower view's left part"},
+               {3, 640, "the lower view's right part"}, {4, kLeave, "a view's fade"}},
+              5);
+        scene("two views, middle", hud::Place::middle, aspect, two_views, {{0, 320, "the upper view's left part"}, {3, 320, "the lower view's right part"}}, 5);
+
+        // Four views by scissor boxes in the whole screen's 2D box.
+        const auto four_scissors = [](Gx& g) {
+            g.scissor(0, 0, 319, 239);
+            g.quad(10, 10, 60, 40);        // 0: top-left view, its left
+            g.quad(240, 10, 290, 40);      // 1: top-left view, its right (by the divider)
+            g.quad(126, 100, 176, 130);    // 2: top-left view, its middle
+            g.scissor(321, 241, 319, 239);
+            g.quad(336, 256, 396, 286);    // 3: bottom-right view, its left (by the divider)
+            g.quad(572, 256, 632, 286);    // 4: bottom-right view, its right
+            g.quad(321, 241, 640, 480);    // 5: that view's fade
+            g.scissor(250, 100, 50, 30);   // 6: a pane in the first quarter, clipped to its own box
+            g.quad(248, 98, 302, 132);
+        };
+        scene("four views by scissor, edges", hud::Place::edges, aspect, four_scissors,
+              {{0, 0, "a quarter's left part"}, {1, 319, "a quarter's right part"}, {2, 159.5f, "a quarter's middle part"},
+               {3, 321, "the last quarter's left part"}, {4, 640, "the last quarter's right part"}, {5, kLeave, "a quarter's fade"},
+               {6, 319, "a clipped pane at a quarter's right", true}},
+              7);
+        scene("four views by scissor, middle", hud::Place::middle, aspect, four_scissors,
+              {{0, 159.5f, "a quarter's left part"}, {1, 159.5f, "a quarter's right part"}, {3, 480.5f, "the last quarter's left part"},
+               {4, 480.5f, "the last quarter's right part"}, {6, 159.5f, "a clipped pane", true}},
+              7);
+
+        // Panes clipped to their own boxes: a window's frame, and an item filling its slot's
+        // scissor. The item is no view of its own: it goes with the frame.
+        const auto item_window = [](Gx& g) {
+            g.quad(60, 20, 200, 80);       // 0: the window's frame (full-screen scissor)
+            g.scissor(70, 28, 60, 44);     // 1: the item, its slot's box as the scissor
+            g.quad(70, 28, 130, 72);
+            g.scissor(140, 28, 50, 44);    // 2: the second slot's item, larger than its box
+            g.quad(130, 20, 200, 80);
+            g.scissor(400, 20, 160, 60);   // 3: a pane at the right, clipped
+            g.quad(400, 20, 560, 80);
+            g.scissor(0, 300, 640, 40);    // 4: a banner pane across the screen
+            g.quad(0, 300, 640, 340);
+            g.scissor(0, 0, 640, 480);
+        };
+        scene("the item window, edges", hud::Place::edges, aspect, item_window,
+              {{0, 0, "the item window's frame"}, {1, 0, "the item in its slot", true}, {2, 0, "an item larger than its slot", true},
+               {3, 640, "a clipped pane at the right", true}, {4, kLeave, "a banner pane across the screen"}},
+              5);
+        scene("the item window, middle", hud::Place::middle, aspect, item_window,
+              {{0, 320, "the item window's frame"}, {1, 320, "the item in its slot", true}}, 5);
+
+        // Four views by viewports, each with a 2D box of its own (640 wide, mapped to 319 pixels).
+        const auto four_viewports = [](Gx& g) {
+            g.view(321, 0, 319, 239), g.scissor(321, 0, 319, 239);
+            g.quad(20, 20, 120, 60);     // 0: at pixels 331..381
+            g.quad(488, 20, 588, 60);    // 1: at pixels 564..614
+            g.quad(0, 0, 640, 480);      // 2
+        };
+        scene("four views by viewport, edges", hud::Place::edges, aspect, four_viewports,
+              {{0, 321, "a quarter's left part"}, {1, 640, "a quarter's right part"}, {2, kLeave, "a quarter's fade"}}, 3);
+        scene("four views by viewport, middle", hud::Place::middle, aspect, four_viewports,
+              {{0, 480.5f, "a quarter's left part"}, {1, 480.5f, "a quarter's right part"}}, 3);
+
+        // An effect's work area: flat draws a texture copy then reads are no HUD.
+        scene("a captured area", hud::Place::edges, aspect,
+              [](Gx& g) {
+                  g.quad(20, 20, 100, 60);  // 0: inside what's copied
+                  g.copy_texture(0, 0, 128, 128);
+                  g.quad(20, 300, 100, 340);  // 1: drawn after, elsewhere
+                  g.quad(20, 20, 100, 60);    // 2: drawn after the copy, in the same place
+              },
+              {{0, kLeave, "a draw a copy reads back"}, {1, 0, "a part drawn after the copy"}, {2, 0, "a part drawn over the copied area later"}}, 3);
+
+        // A mark that follows something in the scene keeps its place and loses only the stretch.
+        hud::set_follows_world([](const gx::Frame&, const gx::Draw& d) { return d.primitive == 777; });
+        scene("a mark over an object", hud::Place::edges, aspect,
+              [](Gx& g) {
+                  gx::set_primitive_serial(777);
+                  g.quad(40, 100, 80, 120);  // 0: in the left third
+                  gx::set_primitive_serial(0);
+                  g.quad(40, 300, 80, 320);  // 1: an ordinary part beside it
+              },
+              {{0, 60, "a mark at the left"}, {1, 0, "a part at the left"}}, 2);
+        scene("a mark over an object, middle", hud::Place::middle, aspect,
+              [](Gx& g) {
+                  gx::set_primitive_serial(777);
+                  g.quad(40, 100, 80, 120);
+                  gx::set_primitive_serial(0);
+              },
+              {{0, 60, "a mark at the left"}}, 1);
+        hud::set_follows_world(nullptr);
+    }
+    // At 4:3 nothing is touched at all.
+    scene("4:3", hud::Place::edges, 4.0f / 3.0f, [](Gx& g) { g.quad(20, 20, 120, 60); }, {{0, kLeave, "a part"}}, 1);
+
+    // The rule on its own.
+    float a = 0;
+    check(hud::anchor_of(hud::Place::edges, 0, 640, 100, 200, false, a) && a == 0, "centre 150 of 640: the left edge");
+    check(hud::anchor_of(hud::Place::edges, 0, 640, 190, 250, false, a) && a == 320, "centre 220: the middle, as the rest of the middle third");
+    check(hud::anchor_of(hud::Place::edges, 0, 640, 190, 250, true, a) && a == 220, "a mark over an object: its own centre");
+    check(hud::anchor_of(hud::Place::edges, 0, 640, 420, 520, false, a) && a == 640, "centre 470: the right edge");
+    check(hud::anchor_of(hud::Place::edges, 0, 640, 80, 306, false, a) && a == 320, "centre 193 but reaching the middle: the middle");
+    check(hud::anchor_of(hud::Place::edges, 0, 640, 334, 560, false, a) && a == 320, "... and from the right");
+    check(!hud::anchor_of(hud::Place::edges, 0, 640, 32, 608, false, a), "576 of 640 wide (90%) fills the view");
+    check(hud::anchor_of(hud::Place::edges, 0, 640, 33, 607, false, a), "574 of 640 doesn't");
+    check(!hud::anchor_of(hud::Place::edges, 0, 640, -200, 800, false, a), "wider than the view fills it");
+    check(!hud::anchor_of(hud::Place::stretched, 0, 640, 100, 200, false, a), "stretched: nothing is placed");
+}
+
+// ---- Which frames are wide, and cameras narrowed back ----
+
+std::vector<std::pair<uint64_t, float>> g_told;  // what the sink was told
+
+void test_frames() {
+    hud::set_place(hud::Place::edges);
+    hud::set_shown_sink([](uint64_t serial, float w) { g_told.emplace_back(serial, w); });
+    const float w = 4.0f / 3.0f;  // 16:9
+    g_test_widening = w;
+    const auto x_scale = [](const gx::Frame& f, size_t i) { return f.states[f.draws[i].state].projection[0][0]; };
+    {
+        // A scene: shown wide (the recorder placed it as it ended), its camera left widened.
+        Gx g;
+        g_told.clear();
+        g.setup(), g.quad(20, 20, 120, 60), g.backdrop(w);
+        auto f = g.end();
+        check(f && !g_told.empty() && g_told.back().first == f->serial && g_told.back().second == w,
+              "a frame with a camera across it is shown wide (the sink hears so, by its serial)");
+        check(f && close(x_scale(*f, 1), 1.3f / (4.0f / 3.0f * w), 1e-5f), "... and its camera stays widened");
+        if (f) gx::recycle_frame(std::move(f));
+    }
+    {
+        // A menu: flat drawing and a model in a small window, its camera widened by the setter;
+        // and a shadow's square frustum in a corner. Shown 4:3, the model narrowed back.
+        Gx g;
+        g_told.clear();
+        g.setup(), g.quad(20, 20, 120, 60);
+        g.view(400, 200, 200, 150), g.scissor(400, 200, 200, 150);
+        g.perspective(200.0f / 150.0f * w), g.quad(-0.2f, -0.2f, 0.2f, 0.2f, true, -1);  // 1
+        g.view(0, 0, 128, 128), g.scissor(0, 0, 128, 128);
+        g.perspective(1.0f), g.quad(-0.2f, -0.2f, 0.2f, 0.2f, true, -1);  // 2
+        auto f = g.end();
+        check(f && f->draws.size() == 3, "the menu records 3 draws");
+        if (f && f->draws.size() == 3) {
+            check(!g_told.empty() && g_told.back().second == 1.0f, "a frame without a scene is shown 4:3");
+            check(close(x_scale(*f, 1), 1.3f / (200.0f / 150.0f), 1e-5f), "a widened camera in it is narrowed back to its viewport's shape");
+            check(close(x_scale(*f, 2), 1.3f, 1e-6f), "the shadow's square frustum is left alone");
+            check(close(span_of(*f, 0).x0, 20) && close(span_of(*f, 0).x1, 120), "flat drawing is left alone");
+        }
+        if (f) gx::recycle_frame(std::move(f));
+    }
+    {
+        // Two views side by side, half the frame each: together a scene.
+        Gx g;
+        g_told.clear();
+        g.setup();
+        g.view(0, 0, 320, 480), g.perspective(320.0f / 480.0f * w), g.quad(-0.2f, -0.2f, 0.2f, 0.2f, true, -1);
+        g.view(320, 0, 320, 480), g.quad(-0.2f, -0.2f, 0.2f, 0.2f, true, -1);
+        auto f = g.end();
+        check(f && !g_told.empty() && g_told.back().second == w, "two views side by side make a scene");
+        if (f) gx::recycle_frame(std::move(f));
+    }
+    {
+        // At 4:3 nothing is decided: shown 4:3, the states as recorded.
+        g_test_widening = 1.0f;
+        Gx g;
+        g_told.clear();
+        g.setup(), g.view(400, 200, 200, 150), g.perspective(2.0f), g.quad(-0.2f, -0.2f, 0.2f, 0.2f, true, -1);
+        auto f = g.end();
+        check(f && !g_told.empty() && g_told.back().second == 1.0f && close(x_scale(*f, 0), 1.3f / 2.0f, 1e-6f), "at 4:3 nothing changes");
+        if (f) gx::recycle_frame(std::move(f));
+    }
+    hud::set_shown_sink(nullptr);
+
+    // The rule that tells a widened camera.
+    check(hud::was_widened(1.3f / (4.0f / 3.0f * w), 1.3f, 640, 480, w), "4:3 times the widening in a 4:3 viewport: widened");
+    check(!hud::was_widened(1.3f / (4.0f / 3.0f), 1.3f, 640, 480, w), "4:3 in a 4:3 viewport: not");
+    check(!hud::was_widened(1.0f, 1.0f, 128, -128, w), "a square frustum in a square viewport: not");
+    check(!hud::was_widened(0.0f, 1.0f, 640, 480, w), "no x scale: not");
+}
+
+// ---- The game's side ----
+
+void test_game_side() {
+    enhance::set_aspect(4.0f / 3.0f, billy::Hud::edges);
+    check(enhance::widened(4.0f / 3.0f) == 4.0f / 3.0f && enhance::widening() == 1.0f, "at 4:3 the setter's aspect is its own");
+    enhance::set_aspect(16.0f / 9.0f, billy::Hud::edges);
+    check(close(enhance::widened(4.0f / 3.0f), 16.0f / 9.0f, 1e-6f), "at 16:9, 4:3 becomes 16:9");
+    check(close(enhance::widened(8.0f / 3.0f), 32.0f / 9.0f, 1e-6f), "and any other aspect widens as much");
+    enhance::set_aspect(64.0f / 27.0f, billy::Hud::edges);
+    check(close(enhance::widening(), 16.0f / 9.0f, 1e-6f), "21:9 is 16/9 times 4:3");
+    enhance::set_aspect(8.0f, billy::Hud::edges);
+    check(enhance::widening() == 3.0f, "wider than 4:1 is held to 4:1");
+    enhance::set_aspect(1.0f, billy::Hud::edges);
+    check(enhance::widening() == 1.0f, "narrower than 4:3 is 4:3");
+    check(enhance::replacements().size() == 1 && enhance::replacements()[0].address == 0x8020CD80u, "the one wrapper: the perspective setter");
+
+    // A frame's shape travels by its serial: placed by the recorder, taken by the main thread.
+    enhance::set_aspect(16.0f / 9.0f, billy::Hud::edges);  // (gives hud enhance's own widening and sink)
+    Gx g;
+    g.setup(), g.backdrop(enhance::widening());
+    auto wide = g.end();
+    g.setup(), g.quad(20, 20, 120, 60);
+    auto flat = g.end();
+    check(wide && flat && wide->serial != flat->serial, "two frames with serials");
+    if (wide && flat) {
+        enhance::frame_taken(wide->serial);
+        check(close(enhance::shown_aspect(), 16.0f / 9.0f, 1e-5f), "the scene is shown 16:9");
+        enhance::frame_taken(flat->serial);
+        check(close(enhance::shown_aspect(), 4.0f / 3.0f, 1e-5f), "the flat frame 4:3");
+        enhance::frame_taken(flat->serial + 1000);
+        check(close(enhance::shown_aspect(), 4.0f / 3.0f, 1e-5f), "a frame never placed keeps the shape before");
+    }
+    if (wide) gx::recycle_frame(std::move(wide));
+    if (flat) gx::recycle_frame(std::move(flat));
+    enhance::set_aspect(4.0f / 3.0f, billy::Hud::edges);
+}
+
+const rt::FunctionEntry kNoFunctions[] = {{0x80004000u, [](rt::Cpu&) {}}};
+
+}  // namespace
+
+int main() {
+    rt::init({kNoFunctions, {}});  // guest memory
+    gx::set_rendering(true);       // (frames are kept for whoever takes them: here, the test)
+    test_hud();
+    test_frames();
+    test_game_side();
+    if (g_failures) {
+        std::printf("enhance_test: %d check(s) failed\n", g_failures);
+        return 1;
+    }
+    std::puts("enhance_test: all checks passed");
+    return 0;
+}

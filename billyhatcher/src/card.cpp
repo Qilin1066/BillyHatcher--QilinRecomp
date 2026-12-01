@@ -843,6 +843,10 @@ const rt::Provided kReplacements[] = {
     {0x801EF7B4u, "CARDSetStatusAsync", CARDSetStatusAsync},
 };
 
+// Seeded with the rest and not registered for Billy Hatcher: kept, and listed so that GCC and
+// Clang see them used.
+[[maybe_unused]] const rt::Replacement kUnregistered[] = {CARDMount, CARDCheck, CARDFormat, CARDFastOpen, CARDCreate, CARDRead, CARDWrite, CARDDelete, CARDFastDelete, CARDFastDeleteAsync, CARDSetStatus, CARDRename, CARDRenameAsync};
+
 }  // namespace
 
 fs::path card_folder(uint32_t slot) { return user() / (slot == 0 ? "card-a" : "card-b"); }

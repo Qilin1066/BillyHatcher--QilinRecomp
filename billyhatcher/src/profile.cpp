@@ -3,8 +3,8 @@
 // SIGPROF fires every millisecond of CPU time the process uses, on whichever
 // thread is running; the handler records the interrupted instruction address.
 // Every five seconds the addresses so far are written to <file>, one hex
-// address per line with its count, for tools/analysis/profile_report.py to
-// resolve against the executable; the first line gives its load address. It needs no ptrace or perf events, which
+// address per line with its count, for Mario Kart QilinRecomp's
+// tools/analysis/profile_report.py (not here yet) to resolve against the executable; the first line gives its load address. It needs no ptrace or perf events, which
 // sandboxes often lack.
 //
 // Each sample carries its thread: "thread <n> <tid> <name>" lines name them,

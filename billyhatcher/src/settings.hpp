@@ -65,7 +65,7 @@ struct Player {
 // Frames a second: the game's own 59.94 (original and sixty are the same
 // for this game: each frame is shown as it comes), the display's refresh
 // rate, or as many as the computer draws. Above the game's own they are
-// pictures drawn between its frames (interp.hpp, docs/graphics.md).
+// pictures drawn between its frames (interp.hpp; not yet for Billy Hatcher).
 enum class FrameRate : uint8_t { original, sixty, display, unlimited };
 // The HUD where the picture is wider than 4:3: at the screen's edges, in the
 // middle 4:3, or stretched with the picture.
@@ -77,8 +77,8 @@ struct Settings {
     bool fullscreen = false;          // borderless, at the desktop's mode (F11 or Alt+Enter switch it)
     std::string monitor;              // the display's name (empty: the main one)
     // The picture's shape, width:height: 4:3 the original, wider ones show more
-    // at the sides (up to 4:1); 0:0 is "auto", the screen's own shape. Wider
-    // than 4:3 needs the game patched (enhance.hpp): until then it's 4:3.
+    // at the sides (up to 4:1); 0:0 is "auto", the screen's own shape. Frames
+    // without a 3D scene stay 4:3 (enhance.hpp).
     unsigned aspect_w = 0, aspect_h = 0;
     Hud hud = Hud::edges;
     qilin::host::Scaling scaling = qilin::host::Scaling::fit;
@@ -110,21 +110,21 @@ struct Settings {
     unsigned trigger_threshold = 50;  // L and R click (their digital press) past this much of a trigger's travel, 5-95
     unsigned rumble_strength = 100;   // 0-100
     // The console's reset button, held while one of these is (a pad's input on any controller).
-    // None by default: a stray press throws away the race or cup being played.
+    // None by default: a stray press throws away anything not yet saved.
     std::vector<Binding> reset;
     Player players[kPlayers];         // [player1] to [player4]
     // [console]: what the game reads as the GameCube's own settings (its SRAM). The os layer
     // answers OSGetLanguage, OSGetSoundMode, OSGetProgressiveMode and OSGetEuRgb60Mode from these;
     // component_cable is the console's hardware, not SRAM (VIGetDTVStatus).
-    unsigned language = 0;            // OS_LANG_*: 0 English, the only one the USA disc has (files/MRAM_Locale/English)
+    unsigned language = 0;            // OS_LANG_*: 0 English, the only one offered
     unsigned sound = 1;               // OSGetSoundMode: 0 mono, 1 stereo
-    bool progressive = true;          // OSGetProgressiveMode: 480p rather than 480i (the game saves its own choice here)
+    bool progressive = true;          // OSGetProgressiveMode: 480p rather than 480i (the game saves its own choice here; with it set, it asks)
     bool component_cable = true;      // VIGetDTVStatus: the game offers progressive scan only with one
     bool eu_rgb60 = false;            // OSGetEuRgb60Mode: PAL consoles only; never set for this disc, and not in the file
 };
 
 Settings default_settings();
-// One player's controls back to the defaults (docs/runtime.md): the pad's for
+// One player's controls back to the defaults: the pad's for
 // every player, the keyboard's for the first.
 void default_controls(Settings& s, unsigned player);
 // Sets a preset's enhancements (and its name); false for an unknown one.
