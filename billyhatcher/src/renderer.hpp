@@ -62,7 +62,8 @@ public:
     bool cpu_wrote_xfb(uint32_t address);
     // EFB copies the CPU reads (the small ones: gx::Copy::to_memory) reach
     // guest memory when a later render() finds their frame drawn; this waits
-    // for the GPU and writes them now (the tests; the end of a replay).
+    // for the GPU and writes them now (the tests; the end of a replay). The EFB's depth a
+    // frame kept for the CPU's peeks (Frame::z_at) is readable on return too.
     void finish_copies();
     // Anisotropic filtering for the game's textures: 1 (the console's), 2, 4,
     // 8 or 16, up to what the GPU allows. Waits for the GPU.
