@@ -583,7 +583,8 @@ private:
     std::string LR() { return use("lr"); }
     std::string CTR() { return use("ctr"); }
     // A GQR the psq instructions use, kept in a local: read on entry and after a call that may
-    // write it (RegSet::kWritesGqr), written through to the Cpu by mtspr.
+    // write it (RegSet::kWritesGqr), written through to the Cpu and the local by mtspr. A GQR
+    // only written (the SDK's setters) has no local.
     std::string GQR(unsigned n) {
         gqrs_.insert(n);
         return std::format("gqr{}", n);
@@ -816,6 +817,10 @@ public:
                 callee = static_cast<uint32_t>(std::stoul(std::string(ph.substr(colon + 1, 8)), nullptr, 16));
             if (ph == "SP") {
                 r += sp;
+            } else if (ph.starts_with("GQ")) {
+                const size_t eq = ph.find('=');
+                const unsigned n = static_cast<unsigned>(std::stoul(std::string(ph.substr(2, eq - 2))));
+                if (gqrs_.contains(n)) r += std::format(" gqr{} = {};", n, ph.substr(eq + 1));
             } else if (ph.starts_with("IN")) {
                 auto it = reads.find(callee);
                 if (it == reads.end()) it = reads.emplace(callee, sync_texts(callee ? regs_of(callee) : nullptr).second).first;
@@ -1369,7 +1374,8 @@ private:
             } else {
                 // Through to the Cpu (native code and the out-of-line psq helpers read it there) and the local.
                 writes_gqr_ = true;
-                line(std::format("c.gqr[{0}] = {1}; {2} = {1};", n - kGqr0, R(d), GQR(n - kGqr0)));
+                // (@GQn=rX@: the local's update, if a psq instruction uses that GQR; expand() knows.)
+                line(std::format("c.gqr[{0}] = {1};@GQ{0}={1}@", n - kGqr0, R(d)));
             }
             return true;
         }
