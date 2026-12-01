@@ -310,6 +310,15 @@ QILIN_INLINE void put32(Mem m, uint32_t a, uint32_t v) {
     const uint32_t s = std::byteswap(v);
     std::memcpy(m.base + a, &s, 4);
 }
+QILIN_INLINE uint32_t read16_plain(Mem m, uint32_t a) {
+    uint16_t v;
+    std::memcpy(&v, m.base + a, 2);
+    return std::byteswap(v);
+}
+QILIN_INLINE void write16_plain(Mem m, uint32_t a, uint32_t v) {
+    const uint16_t s = std::byteswap(static_cast<uint16_t>(v));
+    std::memcpy(m.base + a, &s, 2);
+}
 QILIN_OUTLINE void load_words_slow(Cpu& c, uint32_t a, unsigned first) {
     const Mem m{c.mem, c};
     for (unsigned r = first; r < 32; ++r) c.r[r] = read32(m, a + 4 * (r - first));
@@ -906,6 +915,21 @@ QILIN_OUTLINE void psq_load_quantized_s(Cpu& c, uint32_t ea, unsigned i, bool w,
     ps0 = v0;
     ps1 = v1;
 }
+// One integer of type T in plain memory at a, scaled by k.
+template <typename T>
+QILIN_INLINE float dequantize_at(Mem m, uint32_t a, float k) {
+    if constexpr (sizeof(T) == 1) return static_cast<float>(static_cast<int32_t>(static_cast<T>(m.base[a]))) * k;
+    else return static_cast<float>(static_cast<int32_t>(static_cast<T>(read16_plain(m, a)))) * k;
+}
+// psq_l of integers of type T, scaled by k, from plain memory; false (nothing read) in the slow range.
+template <typename T>
+QILIN_INLINE bool psq_load_ints(Mem m, uint32_t ea, float k, bool w, float& ps0, float& ps1) {
+    constexpr uint32_t n = sizeof(T);
+    if (is_slow_n(ea, w ? n : 2 * n)) [[unlikely]] return false;
+    ps1 = w ? 1.0f : dequantize_at<T>(m, ea + n, k);
+    ps0 = dequantize_at<T>(m, ea, k);
+    return true;
+}
 QILIN_INLINE void psq_load_s(Mem m, uint32_t ea, unsigned i, bool w, float& ps0, float& ps1) {
     if (((m.c.gqr[i] >> 16) & 7) == 0) [[likely]] {
         if (w) {
@@ -916,21 +940,33 @@ QILIN_INLINE void psq_load_s(Mem m, uint32_t ea, unsigned i, bool w, float& ps0,
         ps0 = fp::ffrom(static_cast<uint32_t>(v >> 32)), ps1 = fp::ffrom(static_cast<uint32_t>(v));
         return;
     }
-    if (i != 0 && ((m.c.gqr[i] >> 16) & 7) == 7) {  // s16 (not at GQR0, the float pair: see psq_store_s): the SDK's "fast cast" of a short, a movie's DCT coefficients
-        const float k = fp::pow2f(-fp::signed_scale((m.c.gqr[i] >> 24) & 63));
-        const float v0 = static_cast<float>(static_cast<int16_t>(read16(m, ea))) * k;
-        const float v1 = w ? 1.0f : static_cast<float>(static_cast<int16_t>(read16(m, ea + 2))) * k;
-        ps0 = v0;
-        ps1 = v1;
-        return;
+    // The integer types here too where the GQR isn't the SDK's float pair (GQR0; `i` is a
+    // constant, so the test costs nothing there): the SDK's "fast cast" of a short, and a movie
+    // decoder's coefficients (s16) and pixels (u8). A pair is one check of the range and one
+    // load; the slow range and the invalid types go the general way.
+    if (i != 0) {
+        const uint32_t g = m.c.gqr[i];
+        const float k = fp::pow2f(-fp::signed_scale((g >> 24) & 63));
+        switch ((g >> 16) & 7) {
+        case 4: if (psq_load_ints<uint8_t>(m, ea, k, w, ps0, ps1)) return; break;
+        case 5: if (psq_load_ints<uint16_t>(m, ea, k, w, ps0, ps1)) return; break;
+        case 6: if (psq_load_ints<int8_t>(m, ea, k, w, ps0, ps1)) return; break;
+        case 7: if (psq_load_ints<int16_t>(m, ea, k, w, ps0, ps1)) return; break;
+        default: break;
+        }
     }
     psq_load_quantized_s(m.c, ea, i, w, ps0, ps1);
 }
-// One float to store as a quantised integer: scaled, clamped, truncated (fp::quantize's rule).
+// One float to store as a quantised integer: scaled, clamped, truncated (fp::quantize's rule:
+// a NaN stores as 0). Selects, not branches (a maximum and a minimum where the host has them):
+// a NaN fails the first comparison into `lo`, which is 0 for the unsigned types; the signed
+// ones choose 0 for it after (the test folds away for a constant `lo` of 0).
 QILIN_INLINE uint32_t quantize_s(float value, float k, float lo, float hi) {
     const float v = value * k;
-    if (v != v) return 0;
-    return static_cast<uint32_t>(static_cast<int32_t>(v < lo ? lo : v > hi ? hi : v));
+    float x = v > lo ? v : lo;
+    x = x < hi ? x : hi;
+    if (lo != 0.0f) x = v == v ? x : 0.0f;
+    return static_cast<uint32_t>(static_cast<int32_t>(x));
 }
 QILIN_OUTLINE void psq_store_quantized_s(Cpu& c, uint32_t ea, unsigned i, bool w, float ps0, float ps1) {
     const uint32_t g = c.gqr[i];
@@ -960,27 +996,48 @@ QILIN_INLINE uint32_t psq_bits_s(float f) {  // a value in the single-subnormal 
     const uint32_t b = fp::fbits(f);
     return (b & 0x7F800000u) ? b : b & 0x80000000u;
 }
+// psq_st of integers of type T, scaled by k, to plain memory; false (nothing written) in the slow range.
+template <typename T>
+QILIN_INLINE bool psq_store_ints(Mem m, uint32_t ea, float k, bool w, float ps0, float ps1) {
+    constexpr uint32_t n = sizeof(T);
+    constexpr float lo = static_cast<float>(std::numeric_limits<T>::min()), hi = static_cast<float>(std::numeric_limits<T>::max());
+    if (is_slow_n(ea, w ? n : 2 * n)) [[unlikely]] return false;
+    const uint32_t b0 = quantize_s(ps0, k, lo, hi);
+    if constexpr (n == 1) {
+        if (w) {
+            m.base[ea] = static_cast<uint8_t>(b0);
+            return true;
+        }
+        const uint16_t s = static_cast<uint16_t>((b0 & 0xFFu) | (quantize_s(ps1, k, lo, hi) & 0xFFu) << 8);  // (b0 at ea: memory order)
+        std::memcpy(m.base + ea, &s, 2);
+    } else {
+        if (w) {
+            write16_plain(m, ea, b0);
+            return true;
+        }
+        put32(m, ea, (b0 & 0xFFFFu) << 16 | (quantize_s(ps1, k, lo, hi) & 0xFFFFu));
+    }
+    return true;
+}
 QILIN_INLINE void psq_store_s(Mem m, uint32_t ea, unsigned i, bool w, float ps0, float ps1) {
     const uint32_t g = m.c.gqr[i];
     if ((g & 7) == 0) [[likely]] {
         if (w) return write32(m, ea, psq_bits_s(ps0));
         return write64(m, ea, uint64_t{psq_bits_s(ps0)} << 32 | psq_bits_s(ps1));
     }
-    // u8 here too, where the GQR isn't the SDK's float pair (GQR0; `i` is a constant, so
-    // the test costs nothing there): a movie's pixels, 96 pairs in each decoded row
-    // (GQR6), and JSystem's GQR2. Both bytes at once where both are plain memory.
-    if (i != 0 && (g & 7) == 4) {
+    // The integer types here too where the GQR isn't the SDK's float pair (GQR0; `i` is a
+    // constant, so the test costs nothing there): a movie's pixels (u8, 96 pairs in each decoded
+    // row) and coefficients (s16), JSystem's GQR2. A pair is one check of the range and one
+    // store; the slow range and the invalid types go the general way.
+    if (i != 0) {
         const float k = fp::pow2f(fp::signed_scale((g >> 8) & 63));
-        const uint32_t b0 = quantize_s(ps0, k, 0.0f, 255.0f);
-        if (w) return write8(m, ea, b0);
-        const uint32_t b1 = quantize_s(ps1, k, 0.0f, 255.0f);
-        if (is_slow(ea) || is_slow(ea + 1)) [[unlikely]] {
-            write8(m, ea, b0);
-            return write8(m, ea + 1, b1);
+        switch (g & 7) {
+        case 4: if (psq_store_ints<uint8_t>(m, ea, k, w, ps0, ps1)) return; break;
+        case 5: if (psq_store_ints<uint16_t>(m, ea, k, w, ps0, ps1)) return; break;
+        case 6: if (psq_store_ints<int8_t>(m, ea, k, w, ps0, ps1)) return; break;
+        case 7: if (psq_store_ints<int16_t>(m, ea, k, w, ps0, ps1)) return; break;
+        default: break;
         }
-        const uint16_t s = static_cast<uint16_t>(b0 | b1 << 8);  // (b0 at ea: memory order)
-        std::memcpy(m.base + ea, &s, 2);
-        return;
     }
     psq_store_quantized_s(m.c, ea, i, w, ps0, ps1);
 }
