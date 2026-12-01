@@ -1,18 +1,19 @@
 // Pictures between two of the game's frames (frame rates above its own).
 //
-// The game steps its logic and draws once per retrace, 59.94 times a second,
-// and has no time step to scale (docs/enhancements.md, A), so more pictures a
-// second can only come from here: the renderer keeps two consecutive recorded
+// The game steps its logic and draws once per retrace, 59.94 times a second
+// (its frame end, 80214E90, shows the new frame and waits for the next retrace;
+// the frame interval it waits by, [802C60B8], is only ever set to 1, at
+// 80214FFC), so more pictures a second can only come from here: the renderer keeps two consecutive recorded
 // frames and draws the newer one's draw list again with its position matrices
 // moved part of the way back towards the older one's. The guest takes no part
 // and can't see it.
 //
 // Which matrix of the older frame belongs to a matrix of the newer one is told
-// by the tags the two native loaders give (mtxtag.cpp; gx.hpp's Load): the
+// by the tags the native loader gives (mtxtag.cpp; gx.hpp's Load): the
 // n-th load by one tag into one slot in each frame is the same thing, as long
 // as both frames have as many. Each loaded matrix is split into the camera's
 // view (given with the tag) and the model's own; the two are blended apart,
-// rotations as rotations (a wheel turns half a revolution a tick), and put
+// rotations as rotations, and put
 // together again. What has no partner keeps its place in the world under the
 // blended camera; a camera that cuts, a model that jumps, flat (orthographic)
 // drawing and anything untagged are drawn as the newer frame has them.
@@ -29,16 +30,12 @@
 #include "settings.hpp"
 
 namespace billy::mtxtag {
-// The two matrix loaders, natively (mtxtag.cpp): for rt::provide, once the plan
-// marks 80067A64-80067AE8 and 801F7A6C-801F7ABC replaced. Asking for them is
-// what says they are in (installed()).
+// The position-matrix loader, natively (mtxtag.cpp): for rt::provide, once the plan
+// marks 801F7A6C-801F7ABC replaced. Asking for it is what says it is in (installed()).
 std::span<const qilin::rt::Provided> replacements();
-// And the wrappers of Race2D::drawPlayerMark (8014573C), drawAlarm (80146CF0) and drawBomb
-// (80147B1C), which the plan must wrap: for rt::provide too.
-std::span<const qilin::rt::Provided> wrappers();
 bool installed();
-// For hud::set_follows_world: a flat draw that follows something in the 3D
-// scene, as far as the tags tell (the lens flare; see mtxtag.cpp for what they can't).
+// For hud::set_follows_world: a flat draw that follows something in the 3D scene, as far
+// as the tags tell (a load's context; nothing in this game sets one yet).
 bool follows_world(const gx::Frame& frame, const gx::Draw& draw);
 }  // namespace billy::mtxtag
 

@@ -77,8 +77,8 @@ struct Settings {
     bool fullscreen = false;          // borderless, at the desktop's mode (F11 or Alt+Enter switch it)
     std::string monitor;              // the display's name (empty: the main one)
     // The picture's shape, width:height: 4:3 the original, wider ones show more
-    // at the sides (up to 4:1); 0:0 is "auto", the screen's own shape. Wider
-    // than 4:3 needs the game patched (enhance.hpp): until then it's 4:3.
+    // at the sides (up to 4:1); 0:0 is "auto", the screen's own shape. Frames
+    // without a 3D scene stay 4:3 (enhance.hpp).
     unsigned aspect_w = 0, aspect_h = 0;
     Hud hud = Hud::edges;
     qilin::host::Scaling scaling = qilin::host::Scaling::fit;
