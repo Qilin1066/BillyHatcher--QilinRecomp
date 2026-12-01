@@ -32,12 +32,30 @@ namespace qilin::host {
 namespace {
 constexpr VkFormat kFrameFormat = VK_FORMAT_R8G8B8A8_UNORM;
 
+#if !defined(QILIN_IOS)
 VkSurfaceKHR make_sdl_surface(VkInstance instance, void* window) {
     VkSurfaceKHR s = VK_NULL_HANDLE;
     if (!SDL_Vulkan_CreateSurface(static_cast<SDL_Window*>(window), instance, nullptr, &s))
         die("cannot create a Vulkan surface for the window: %s", SDL_GetError());
     return s;
 }
+#else
+// iPadOS and iOS: the window is a Metal one, and its surface is made from its
+// layer here, so SDL never looks for a Vulkan library of its own (MoltenVK
+// is linked in, and SDL's search would find volk's names first). A surface
+// made again (recreate_surface) is the same view's.
+SDL_MetalView g_metal_view = nullptr;
+VkSurfaceKHR make_metal_surface(VkInstance instance, void* window) {
+    if (!g_metal_view) g_metal_view = SDL_Metal_CreateView(static_cast<SDL_Window*>(window));
+    if (!g_metal_view) die("cannot make a Metal view for the window: %s", SDL_GetError());
+    VkMetalSurfaceCreateInfoEXT ci{VK_STRUCTURE_TYPE_METAL_SURFACE_CREATE_INFO_EXT};
+    ci.pLayer = static_cast<const CAMetalLayer*>(SDL_Metal_GetLayer(g_metal_view));
+    if (!ci.pLayer) die("the window's Metal view has no layer: %s", SDL_GetError());
+    VkSurfaceKHR s = VK_NULL_HANDLE;
+    check(vkCreateMetalSurfaceEXT(instance, &ci, nullptr, &s), "vkCreateMetalSurfaceEXT");
+    return s;
+}
+#endif
 
 void need_format(const Gpu& gpu, VkFormat f, VkFormatFeatureFlags want, const char* what) {
     VkFormatProperties p;
@@ -122,6 +140,9 @@ struct Display::Impl {
     Image target;     // headless: what's presented
     bool need_rebuild = false;
     bool vsync_built = true;  // the present mode the swapchain has
+    // iPadOS: the app isn't in front (in the background, or the system's view
+    // over it). Nothing is drawn or submitted then (in_background).
+    bool background = false;
     // Rebuilds for a suboptimal swapchain since the window last changed size:
     // a few, then it is used as it is (a surface that stays suboptimal would
     // otherwise cost a rebuild, with a wait for the GPU, every frame).
@@ -368,7 +389,11 @@ struct Display::Impl {
         if (swapchain) vkDestroySwapchainKHR(gpu.device, swapchain, nullptr);
         swapchain = VK_NULL_HANDLE;
         vkDestroySurfaceKHR(gpu.instance, surface, nullptr);
+#if defined(QILIN_IOS)
+        surface = make_metal_surface(gpu.instance, window);
+#else
         surface = make_sdl_surface(gpu.instance, window);
+#endif
         VkBool32 can = VK_FALSE;
         vkGetPhysicalDeviceSurfaceSupportKHR(gpu.physical, gpu.family, surface, &can);
         if (!can) die("%s can't show the window any more (it is on a display another graphics adapter drives?)", gpu.name.c_str());
@@ -566,17 +591,30 @@ Display::Display(const Options& options) : impl_(std::make_unique<Impl>()) {
         SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, options.height);
         SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_X_NUMBER, SDL_WINDOWPOS_CENTERED_DISPLAY(on));
         SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_Y_NUMBER, SDL_WINDOWPOS_CENTERED_DISPLAY(on));
+#if defined(QILIN_IOS)
+        // The whole screen, always (the status bar hidden with it), its
+        // surface from a Metal layer (make_metal_surface).
+        SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_METAL_BOOLEAN, true);
+        SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_HIGH_PIXEL_DENSITY_BOOLEAN, true);
+        SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_FULLSCREEN_BOOLEAN, true);
+#else
         SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_VULKAN_BOOLEAN, true);
         SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_RESIZABLE_BOOLEAN, true);
         SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_HIGH_PIXEL_DENSITY_BOOLEAN, true);
         SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_FULLSCREEN_BOOLEAN, options.fullscreen);
+#endif
         d.window = SDL_CreateWindowWithProperties(props);
         SDL_DestroyProperties(props);
         if (!d.window) die("can't open a window: %s", SDL_GetError());
+#if defined(QILIN_IOS)
+        static const char* const ext[] = {VK_KHR_SURFACE_EXTENSION_NAME, VK_EXT_METAL_SURFACE_EXTENSION_NAME};
+        d.gpu = Gpu::create(ext, true, make_metal_surface, d.window, &d.surface);
+#else
         Uint32 n = 0;
         const char* const* ext = SDL_Vulkan_GetInstanceExtensions(&n);
         if (!ext) die("SDL has no Vulkan surface support here: %s", SDL_GetError());
         d.gpu = Gpu::create(std::span(ext, n), true, make_sdl_surface, d.window, &d.surface);
+#endif
     }
     need_format(d.gpu, kFrameFormat, VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT,
                 "frames");
@@ -598,7 +636,9 @@ Display::Display(const Options& options) : impl_(std::make_unique<Impl>()) {
     VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     fi.flags = VK_FENCE_CREATE_SIGNALED_BIT;
     check(vkCreateFence(d.gpu.device, &fi, nullptr, &d.done), "vkCreateFence");
+#if !defined(QILIN_IOS)  // (iPadOS: the whole screen, always)
     if (d.window && options.fullscreen) set_fullscreen(true);  // created borderless: now the mode that shows frames evenly
+#endif
 }
 
 Display::~Display() {
@@ -626,6 +666,10 @@ Display::~Display() {
         if (d.swapchain) vkDestroySwapchainKHR(d.gpu.device, d.swapchain, nullptr);
     }
     if (d.surface) vkDestroySurfaceKHR(d.gpu.instance, d.surface, nullptr);
+#if defined(QILIN_IOS)
+    if (g_metal_view) SDL_Metal_DestroyView(g_metal_view);
+    g_metal_view = nullptr;
+#endif
     d.gpu.destroy();
     while (!d.pads.empty()) d.close_pad(d.pads.back().id);
     if (d.window) {
@@ -646,6 +690,25 @@ bool Display::poll() {
         if (e.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED || e.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED ||
             e.type == SDL_EVENT_WINDOW_RESTORED || e.type == SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED)
             d.need_rebuild = true, d.suboptimal_rebuilds = 0;
+#if defined(QILIN_IOS)
+        // iPadOS allows no GPU work in the background: from "will enter the
+        // background" (the app no longer in front: Control Centre, a call,
+        // the home screen) nothing is presented and what was submitted is let
+        // finish; the caller stops its own drawing too (in_background). In
+        // front again, the window's images are made again (they may have
+        // changed size, or be out of date).
+        if (e.type == SDL_EVENT_WILL_ENTER_BACKGROUND || e.type == SDL_EVENT_DID_ENTER_BACKGROUND) {
+            if (!d.background) {
+                d.background = true;
+                vkDeviceWaitIdle(d.gpu.device);
+                say("the app is in the background: the game is paused");
+            }
+        } else if (e.type == SDL_EVENT_DID_ENTER_FOREGROUND && d.background) {
+            d.background = false;
+            d.need_rebuild = true, d.suboptimal_rebuilds = 0;
+            say("the app is in front again: the game goes on");
+        }
+#endif
         if (e.type == SDL_EVENT_JOYSTICK_ADDED && !SDL_IsGamepad(e.jdevice.which)) list_controllers();  // say why it isn't used
         if (e.type == SDL_EVENT_GAMEPAD_ADDED) d.open_pad(e.gdevice.which);
         if (e.type == SDL_EVENT_GAMEPAD_REMOVED) d.close_pad(e.gdevice.which);
@@ -730,7 +793,13 @@ bool Display::key_down(int code) const {
     return code < n && k[code];
 }
 int Display::joined_pads() const { return static_cast<int>(std::count_if(impl_->pads.begin(), impl_->pads.end(), [](const Impl::Pad& pad) { return pad.pressed; })); }
+#if defined(QILIN_IOS)
+// The app's only window has the input whenever the app is in front.
+bool Display::focused() const { return impl_->window && !impl_->background; }
+#else
 bool Display::focused() const { return impl_->window && (SDL_GetWindowFlags(impl_->window) & SDL_WINDOW_INPUT_FOCUS); }
+#endif
+bool Display::in_background() const { return impl_->background; }
 std::vector<Display::Controller> Display::controllers() const {
     std::vector<Controller> out;
     for (const Impl::Pad& pad : impl_->pads) {
@@ -790,6 +859,7 @@ void Display::Impl::show(VkImage src, VkImageView view, uint32_t sw, uint32_t sh
     VkExtent2D dst_size;
     uint32_t index = 0;
     if (d.window) {
+        if (d.background) return;  // iPadOS: nothing drawn in the background
         if (d.need_rebuild || d.vsync_built != d.picture.vsync || !d.swapchain) d.build_swapchain();
         if (d.extent.width == 0 || !d.swapchain) {  // minimised
             d.wait_hidden();
@@ -879,6 +949,7 @@ void Display::Impl::show(VkImage src, VkImageView view, uint32_t sw, uint32_t sh
 
 void Display::present(uint32_t width, uint32_t height, const uint8_t* rgba, float aspect, uint32_t lines) {
     Impl& d = *impl_;
+    if (d.background) return;  // iPadOS: no GPU work in the background (not even the upload)
     check(vkWaitForFences(d.gpu.device, 1, &d.done, VK_TRUE, UINT64_MAX), "vkWaitForFences");
     const VkDeviceSize bytes = VkDeviceSize{width} * height * 4;
     if (d.staging.size < bytes) {
@@ -992,7 +1063,11 @@ const std::string& Display::device_name() const { return impl_->gpu.name; }
 void Display::set_picture(const Picture& p) { impl_->picture = p; }
 const Picture& Display::picture() const { return impl_->picture; }
 
+#if defined(QILIN_IOS)
+bool Display::fullscreen() const { return impl_->window != nullptr; }  // the whole screen, always
+#else
 bool Display::fullscreen() const { return impl_->window && (SDL_GetWindowFlags(impl_->window) & SDL_WINDOW_FULLSCREEN) != 0; }
+#endif
 // The fullscreen mode for even frames: the desktop's (borderless) when its
 // refresh is a whole multiple of the console's 59.94 Hz (or of 60) within
 // half a percent (pacing.hpp), or with variable refresh; else the highest
@@ -1030,6 +1105,10 @@ static const SDL_DisplayMode* even_mode(SDL_Window* w, const Picture& p, std::st
 
 void Display::set_fullscreen(bool on) {
     if (!impl_->window) return;
+#if defined(QILIN_IOS)
+    (void)on;
+    return;  // the whole screen, always: no modes to choose
+#endif
     std::string why;
     const SDL_DisplayMode* mode = on ? even_mode(impl_->window, impl_->picture, why) : nullptr;
     impl_->mode_note = why;

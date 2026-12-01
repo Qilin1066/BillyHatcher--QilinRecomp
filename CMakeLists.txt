@@ -1,4 +1,9 @@
 cmake_minimum_required(VERSION 3.25)
+# iPadOS and iOS (-DCMAKE_SYSTEM_NAME=iOS, tools/player-kit/ios.cmake): iOS 16,
+# the oldest the iOS kit is built for (tools/player-kit/ios/README-ios.txt.in).
+if(CMAKE_SYSTEM_NAME STREQUAL "iOS" AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
+    set(CMAKE_OSX_DEPLOYMENT_TARGET 16.0 CACHE STRING "oldest iOS the runtime runs on")
+endif()
 project(BillyHatcherQilinRecomp VERSION 0.1.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 23)
@@ -14,6 +19,16 @@ endif()
 option(QILIN_VULKAN "Build the Vulkan 1.3 host" ON)
 option(QILIN_NATIVE "Optimize for the local CPU with GCC/Clang" OFF)
 option(QILIN_WERROR "Treat warnings in this project's own code as errors (CI)" OFF)
+# iPadOS and iOS: the game's runtime only (the iOS kit, for the Mac download's
+# "Play on iPad"), for a device or the Simulator. QILIN_IOS is defined for every
+# compile: the host layer's iOS side (host/src/ios.cpp), the disc from the app's
+# Documents (billyhatcher/src/main.cpp). Other systems are unchanged.
+if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+    set(QILIN_IOS ON)
+    add_compile_definitions(QILIN_IOS=1)
+else()
+    set(QILIN_IOS OFF)
+endif()
 include(CTest)
 find_package(Threads REQUIRED)
 
@@ -110,6 +125,16 @@ if(QILIN_VULKAN)
     target_include_directories(qilin_volk SYSTEM PUBLIC "${volk_SOURCE_DIR}")
     target_compile_definitions(qilin_volk PUBLIC VK_NO_PROTOTYPES)
     target_link_libraries(qilin_volk PUBLIC Vulkan::Headers ${CMAKE_DL_LIBS})
+    if(QILIN_IOS)
+        # MoltenVK is linked in statically (an iOS app can't load a library of
+        # its own), and its library defines every Vulkan function under its own
+        # name: volk's pointers of the same names go into namespace volk
+        # (VOLK_NAMESPACE, which compiles volk.c as C++), and volk is given
+        # MoltenVK's vkGetInstanceProcAddr (host/src/moltenvk.cpp). The window's
+        # surface is a Metal layer's (VK_EXT_metal_surface).
+        set_source_files_properties("${volk_SOURCE_DIR}/volk.c" PROPERTIES LANGUAGE CXX)
+        target_compile_definitions(qilin_volk PUBLIC VOLK_NAMESPACE VK_USE_PLATFORM_METAL_EXT)
+    endif()
 endif()
 
 # The downloads' launcher (tools/player-kit/launcher, the same files in every Qilin
@@ -189,7 +214,8 @@ if(BUILD_TESTING)
     if(QILIN_SH)
         foreach(script billy.sh tools/player-kit/package.sh tools/player-kit/package-linux.sh tools/player-kit/package-macos.sh
                        tools/player-kit/smoke-linux.sh tools/player-kit/check-macos.sh tools/player-kit/licences.sh
-                       tools/player-kit/game.sh tools/player-kit/trim-toolchain.sh)
+                       tools/player-kit/game.sh tools/player-kit/trim-toolchain.sh tools/player-kit/package-ios-kit.sh
+                       tools/player-kit/check-ios-kit.sh)
             get_filename_component(name ${script} NAME_WE)
             add_test(NAME billyhatcher_sh_syntax_test_${name} COMMAND ${QILIN_SH} -n ${CMAKE_CURRENT_SOURCE_DIR}/${script})
         endforeach()

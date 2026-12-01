@@ -11,6 +11,14 @@ set(SDL_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(SDL_TESTS OFF CACHE BOOL "" FORCE)
 set(SDL_INSTALL OFF CACHE BOOL "" FORCE)
 set(SDL_X11_XTEST OFF CACHE BOOL "" FORCE)
+if(QILIN_IOS)
+    # Not used on iPadOS: OpenGL ES (the renderer is Vulkan's, through MoltenVK),
+    # the camera, and HIDAPI, whose Bluetooth controllers would need a Bluetooth
+    # permission; controllers come through Apple's GameController framework.
+    set(SDL_OPENGLES OFF CACHE BOOL "" FORCE)
+    set(SDL_CAMERA OFF CACHE BOOL "" FORCE)
+    set(SDL_HIDAPI OFF CACHE BOOL "" FORCE)
+endif()
 FetchContent_Declare(SDL3 GIT_REPOSITORY https://github.com/libsdl-org/SDL GIT_TAG release-3.4.20 GIT_SHALLOW ON)
 # Dear ImGui (MIT) for the settings menu, pinned as in the other Qilin recomps.
 FetchContent_Declare(imgui
@@ -43,9 +51,12 @@ add_library(qilin_host STATIC host/src/vulkan.cpp host/src/display.cpp host/src/
             host/src/capture.cpp host/src/audio.cpp host/src/paths.cpp)
 target_include_directories(qilin_host PUBLIC host/include PRIVATE ${QILIN_POST_SOURCES})
 target_link_libraries(qilin_host PUBLIC qilin_volk PRIVATE SDL3::SDL3-static qilin_warnings)
+if(QILIN_IOS)  # iPadOS and iOS: the app's side (host/include/qilin/host/ios.hpp), MoltenVK linked in
+    target_sources(qilin_host PRIVATE host/src/ios.cpp host/src/moltenvk.cpp)
+endif()
 if(NOT MSVC)
     set_source_files_properties(host/src/vulkan.cpp host/src/display.cpp host/src/post.cpp host/src/audio.cpp host/src/paths.cpp
-                                host/tests/vktest.cpp PROPERTIES COMPILE_OPTIONS -Wno-missing-field-initializers)
+                                host/src/ios.cpp host/tests/vktest.cpp PROPERTIES COMPILE_OPTIONS -Wno-missing-field-initializers)
 endif()
 set_source_files_properties(host/src/fsr_constants.cpp PROPERTIES COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/W0,-w>")
 
@@ -108,7 +119,9 @@ endfunction()
 if(QILIN_PLAYER_KIT)
     include(tools/player-kit/kit.cmake)  # the downloads' prebuilt runtime (billy_kit)
 endif()
-if(QILIN_DISC_IMAGE)
+if(QILIN_DISC_IMAGE AND QILIN_IOS)
+    message(FATAL_ERROR "iOS builds make the iOS kit only (QILIN_PLAYER_KIT=ON): the game is linked by its Xcode project (tools/player-kit/ios)")
+elseif(QILIN_DISC_IMAGE)
     # A plan of its own (data/GEZE8P/plan.tsv): the OS, DVD, VI, PAD, CARD, SI and EXI
     # libraries are replaced by the native code in billyhatcher/src.
     set(game_dir "${CMAKE_CURRENT_BINARY_DIR}/billyhatcher/game")
@@ -141,7 +154,7 @@ if(QILIN_DISC_IMAGE)
         target_link_options(billyhatcher_dsp_bench PRIVATE /DEBUG /OPT:REF /OPT:ICF)
         target_link_libraries(billyhatcher_dsp_bench PRIVATE dbghelp)
     endif()
-else()
+elseif(NOT QILIN_IOS)  # (iOS: an app, linked by the iOS kit's Xcode project, tools/player-kit/check-ios-kit.sh)
     # Compile and link the complete runtime without game data.
     add_executable(billyhatcher_runtime_check ${billy_runtime_sources} tools/player-kit/link_check.cpp
                    ${billy_src}/dsp_no_ucode.cpp)

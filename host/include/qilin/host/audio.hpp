@@ -165,6 +165,10 @@ public:
     void push(const int16_t* left_right, size_t frames, unsigned rate);
 
     void set_volume(unsigned percent, bool muted = false);
+    // The device stopped (true) or playing again: for an app sent to the
+    // background (iPadOS). A device opened again meanwhile stays as asked,
+    // and keep_playing doesn't take the quiet for a lost device. Main thread.
+    void set_paused(bool paused);
 
     // For the main thread, every pass (cheap: it looks twice a second): a
     // device that stopped asking for sound for a second (unplugged, lost) is
@@ -200,6 +204,7 @@ private:
     std::atomic<uint64_t> feeds_{0};  // the device's callbacks so far
     uint64_t feeds_seen_ = 0, checked_ns_ = 0, retry_ns_ = 0;  // keep_playing's own
     unsigned silent_ = 0;
+    bool paused_ = false;  // set_paused's (the main thread's, as keep_playing)
     unsigned rate_ = 0, channels_ = 2;
     std::string device_name_;
     SurroundDecoder surround_;       // the device thread's own

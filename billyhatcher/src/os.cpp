@@ -631,7 +631,8 @@ GuestClock g_clock;
             "the game's clock goes on from where it was", double(gap_ns) / 1e9);
 }, true);
 int64_t host_ns() { return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - g_boot).count(); }
-std::atomic<bool> g_pause_asked{false};
+std::atomic<bool> g_pause_asked{false};  // for either reason below
+bool g_menu_pause = false, g_background_pause = false;  // under g_pause_lock
 // Never destroyed: a guest thread parked on them at exit (the window closed
 // from the menu) would block glibc's pthread_cond_destroy (see gpu.cpp).
 std::mutex& g_pause_lock = *new std::mutex;
@@ -648,13 +649,19 @@ uint64_t steady_ns_at(uint64_t t) {
     return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(g_boot.time_since_epoch()).count() + since_boot);
 }
 
-void request_pause(bool on) {
+namespace {
+void ask_pause(bool& reason, bool on) {
     {
         std::lock_guard l(g_pause_lock);
-        g_pause_asked.store(on, std::memory_order_relaxed);
+        reason = on;
+        g_pause_asked.store(g_menu_pause || g_background_pause, std::memory_order_relaxed);
     }
     g_pause_cv.notify_all();
 }
+}  // namespace
+
+void request_pause(bool on) { ask_pause(g_menu_pause, on); }
+void request_background_pause(bool on) { ask_pause(g_background_pause, on); }
 
 bool game_parked() {
     std::lock_guard l(g_pause_lock);
