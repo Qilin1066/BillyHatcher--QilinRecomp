@@ -39,7 +39,7 @@ constexpr unsigned kCaptureFrames = 4; // F9: this many pictures in a row
 constexpr const char* kHint = "F1 or Esc (controller: Back + Start): settings";
 // What an option that needs the game patched says beside it (enhance.hpp).
 constexpr const char* kNeedsAspect = "(not yet: needs the game's cameras, culling and HUD patched; the picture is 4:3)";
-constexpr const char* kNeedsFrameRate = "(not in this build: the game's two matrix loaders aren't replaced, so no pictures can be drawn between its frames)";
+constexpr const char* kNeedsFrameRate = "(not yet: the game's matrices can't be matched from one frame to the next, so no pictures can be drawn between its frames)";
 
 // ImGui's Vulkan backend loads its functions through volk's loader.
 VkInstance g_instance = VK_NULL_HANDLE;
