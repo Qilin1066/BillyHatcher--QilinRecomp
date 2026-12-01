@@ -356,6 +356,38 @@ void check_indexed_draw_decoder() {
         throw std::runtime_error("GX untextured color quad lost vertex color or read-only depth state");
     if (color.vertices.data() != vertex_storage || color.invalid_projected_texture)
         throw std::runtime_error("GX decoder did not reuse storage and reset draw state");
+
+    cp(0x60, 1);
+    cp(0x70, 0x50F77009);
+    bp(0, 0x4011);
+    bp(0x28, 0x080040);
+    bp(0x30, 7);
+    bp(0x31, 7);
+    bp(0x40, 0xF);
+    bp(0x88, 0x801C07);
+    bp(0x94, 0x18);
+    bp(0x98, 1u);
+    bp(0x64, 0x1Au);
+    bp(0x65, (1u << 10) | 1u);
+    bp(0xC0, 0x08F8AF);
+    bp(0xC1, 0x08F2F0);
+    xf(0x1012, 0);
+    xf(0x1018, 9u << 6);
+    xf(0x103F, 1);
+    xf(0x1040, 0x280);
+    mem[0x340] = 0xFF;
+    mem[0x341] = 0xE0;
+    submit();
+    std::array<uint8_t, 80> signed_uv{};
+    signed_uv[16] = 0xFF;
+    signed_uv[17] = 0x80;
+    signed_uv[18] = 1;
+    const auto menu = qilin::decode_boot_quads(gx, {4, 20, 0x80}, signed_uv, mem);
+    if (!menu) throw std::runtime_error(menu.error());
+    if (menu->alpha_reference != 0 || menu->texture.format != qilin::BootTexture::Format::c4 ||
+        menu->texture.palette.size() != 32 || menu->texture.palette[1] != 0xE0 ||
+        menu->vertices[0].texture != std::array{-0.5f, 1.f, 1.f})
+        throw std::runtime_error("GX menu quad did not decode signed direct UVs and its uploaded C4 palette");
 }
 } // namespace
 
@@ -401,7 +433,7 @@ int main(int argc, char** argv) {
             throw std::runtime_error("RGB5A3 tile packing, opacity or mip sizing was incorrect");
 
         qilin::BootVulkan host({}, !stencil_fallback);
-        std::vector<uint8_t> mem1(1024 * 1024);
+        std::vector<uint8_t> mem1(2 * 1024 * 1024);
         qilin::BootGx::EfbCopy copy{.x = 3, .y = 2, .width = 8, .height = 4, .destination = 32, .stride = 32,
             .to_xfb = true, .clear = true, .control = 0x4800, .y_scale = 256, .pixel_format = 0,
             .blend = 8, .depth_mode = 16, .clear_ar = 0xFF11, .clear_gb = 0x7FCD, .clear_z = 0x345678};
@@ -843,6 +875,45 @@ int main(int argc, char** argv) {
         if (const auto* error = host.copy(copy, mem1)) throw std::runtime_error(error);
         if (host.read_xfb_pixel(160, 220) != std::array<uint8_t, 4>{33, 66, 99, 65})
             throw std::runtime_error("Persistent render pass was not completed before the framebuffer copy");
+
+        auto next_xfb = copy;
+        next_xfb.destination += 0x100000;
+        texel = {111, 112, 113, 255};
+        host.draw(draw);
+        if (const auto* error = host.copy(next_xfb, mem1)) throw std::runtime_error(error);
+        const auto retained = host.capture_xfb(copy.destination);
+        if (!retained || !std::ranges::equal(std::span{retained->rgba}.subspan(center, 4),
+                                             std::array<uint8_t, 4>{33, 66, 99, 65}) ||
+            host.read_xfb_pixel(160, 220) != std::array<uint8_t, 4>{111, 112, 113, 65})
+            throw std::runtime_error("Copying to a second guest XFB address changed the preceding framebuffer");
+
+        std::array<uint8_t, 32> indices{};
+        std::array<uint8_t, 512> palette{};
+        palette[0] = 255;
+        palette[1] = 84;
+        draw.texture = {.bytes = indices, .format = qilin::BootTexture::Format::c8,
+                        .width = 1, .height = 1, .palette = palette};
+        host.draw(draw);
+        if (const auto* error = host.copy(copy, mem1)) throw std::runtime_error(error);
+        if (host.read_xfb_pixel(160, 220) != std::array<uint8_t, 4>{84, 84, 84, 65})
+            throw std::runtime_error("C8 draw did not use the selected IA8 palette");
+        palette[1] = 156;
+        host.draw(draw);
+        if (const auto* error = host.copy(copy, mem1)) throw std::runtime_error(error);
+        if (host.read_xfb_pixel(160, 220) != std::array<uint8_t, 4>{156, 156, 156, 65})
+            throw std::runtime_error("C8 texture cache retained the old palette after a reload");
+
+        indices[0] = 0x12;
+        palette[2] = 0xF8;
+        palette[3] = 0;
+        palette[4] = 0;
+        palette[5] = 0x1F;
+        const qilin::BootTexture ci4{
+            .bytes = indices, .format = qilin::BootTexture::Format::c4, .width = 2, .height = 1,
+            .palette_format = qilin::BootTexture::Palette::rgb565, .palette = std::span{palette}.first(32)};
+        if (qilin::decode_indexed_texture(ci4, indices, 2, 1) !=
+            std::vector<uint8_t>{255, 0, 0, 255, 0, 0, 255, 255})
+            throw std::runtime_error("C4 high and low indices did not decode consecutive RGB565 entries");
 
         const auto& props = host.properties();
         std::println("Vulkan {}.{}.{} on {} ({}): RGBA6, triangle strip depth and fog, CMPR mips, projected I4, additive triangles, read-only and early depth, RGB5A3 copies, IA8 indirect texturing, EFB depth, draw batching, and XFB readback passed.",

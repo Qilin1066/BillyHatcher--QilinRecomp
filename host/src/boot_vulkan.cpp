@@ -71,7 +71,7 @@ BootVulkan::~BootVulkan() {
         destroy_upload();
         for (const auto& texture : textures_) destroy_image(texture.image);
         for (const auto& texture : retired_textures_) destroy_image(texture);
-        destroy_image(xfb_);
+        for (const auto& frame : xfbs_) destroy_image(frame.image);
         destroy_image(depth_);
         destroy_image(color_);
         vkDestroyDevice(device_, nullptr);
@@ -194,7 +194,6 @@ void BootVulkan::init() {
     if (depth_format_ == VK_FORMAT_UNDEFINED) throw std::runtime_error("No Vulkan depth and stencil attachment format");
     create_image(depth_, efb_size, depth_format_, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
                  VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
-    create_image(xfb_, efb_size, color_format, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
 }
 
 bool BootVulkan::update_swapchain() {
@@ -277,9 +276,10 @@ std::optional<uint32_t> BootVulkan::acquire_window_image() {
     return index;
 }
 
-void BootVulkan::blit_window_frame(uint32_t index, uint32_t width, uint32_t height) {
+void BootVulkan::blit_window_frame(uint32_t index, Xfb& frame) {
     auto& output = swapchain_images_[index];
-    transition(xfb_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    const auto [width, height] = frame.extent;
+    transition(frame.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     transition(output, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     const auto target_width = swapchain_extent_.width;
     const auto target_height = swapchain_extent_.height;
@@ -297,17 +297,55 @@ void BootVulkan::blit_window_frame(uint32_t index, uint32_t width, uint32_t heig
     constexpr VkImageSubresourceLayers layers{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     const VkImageBlit blit{.srcSubresource = layers, .srcOffsets = {{}, {int32_t(width), int32_t(height), 1}},
         .dstSubresource = layers, .dstOffsets = {{x, y, 0}, {x + present_width, y + present_height, 1}}};
-    vkCmdBlitImage(command_, xfb_.image, xfb_.layout, output.image, output.layout, 1, &blit, VK_FILTER_NEAREST);
+    vkCmdBlitImage(command_, frame.image.image, frame.image.layout, output.image, output.layout, 1, &blit, VK_FILTER_NEAREST);
     transition(output, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
 }
 
-void BootVulkan::present_window_frame(uint32_t index) {
+bool BootVulkan::present_window_frame(uint32_t index) {
     const VkPresentInfoKHR present{.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
         .swapchainCount = 1, .pSwapchains = &swapchain_, .pImageIndices = &index};
     const auto result = vkQueuePresentKHR(queue_, &present);
     if (result == VK_SUBOPTIMAL_KHR || result == VK_ERROR_OUT_OF_DATE_KHR) swapchain_extent_ = {};
     else require(result, "vkQueuePresentKHR");
-    if (result != VK_ERROR_OUT_OF_DATE_KHR) ++presented_frames_;
+    if (result == VK_ERROR_OUT_OF_DATE_KHR) return false;
+    ++presented_frames_;
+    return true;
+}
+
+BootVulkan::Xfb* BootVulkan::find_xfb(uint32_t address) {
+    const auto found = std::ranges::find_if(xfbs_, [address](const Xfb& frame) {
+        return frame.generation && frame.address == address;
+    });
+    return found == xfbs_.end() ? nullptr : &*found;
+}
+
+BootVulkan::Xfb& BootVulkan::prepare_xfb(uint32_t address) {
+    if (auto* existing = find_xfb(address)) return *existing;
+    auto& frame = *std::ranges::min_element(xfbs_, {}, &Xfb::generation);
+    if (!frame.image.image)
+        create_image(frame.image, efb_size, color_format, VK_IMAGE_ASPECT_COLOR_BIT,
+                     VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+    frame.address = address;
+    return frame;
+}
+
+bool BootVulkan::select_scanout(std::optional<uint32_t> address) {
+    if (!surface_) return false;
+    scanout_address_ = address;
+    auto* frame = address ? find_xfb(*address) : latest_xfb_;
+    if (!frame) return false;
+    if (frame->generation == presented_generation_) return address.has_value();
+    if (auto image = acquire_window_image()) {
+        begin();
+        end_draws();
+        blit_window_frame(*image, *frame);
+        submit();
+        if (present_window_frame(*image)) {
+            presented_generation_ = frame->generation;
+            return address.has_value();
+        }
+    }
+    return false;
 }
 
 uint32_t BootVulkan::memory_type(uint32_t bits, VkMemoryPropertyFlags required) const {
@@ -386,7 +424,7 @@ void BootVulkan::submit() {
     require(vkQueueSubmit2(queue_, 1, &info, VK_NULL_HANDLE), "vkQueueSubmit2");
     require(vkQueueWaitIdle(queue_), "vkQueueWaitIdle");
     recording_ = false;
-    batch_draws_ = batch_texture_sets_ = 0;
+    batch_draws_ = batch_texture_sets_ = batch_xfb_copies_ = 0;
     upload_used_ = 0;
     ++submissions_;
     for (const auto& texture : retired_textures_) destroy_image(texture);
@@ -456,7 +494,9 @@ const char* BootVulkan::copy(const BootGx::EfbCopy& copy, std::span<uint8_t> mem
     const unsigned first_sample = (copy.control & 1u) || copy.y == 0 ? copy.y : copy.y - 1;
     const unsigned last_sample = (copy.control & 2u) ? last_row : std::min(last_row + 1, efb_size.height - 1);
     const unsigned sample_height = last_sample - first_sample + 1;
-    const auto window_image = copy.to_xfb ? acquire_window_image() : std::nullopt;
+    auto* frame = copy.to_xfb ? &prepare_xfb(copy.destination) : nullptr;
+    const bool display_copy = frame && (!scanout_address_ || *scanout_address_ == copy.destination);
+    const auto window_image = display_copy ? acquire_window_image() : std::nullopt;
     const auto readback = copy.to_xfb ? 0 : reserve_upload(VkDeviceSize{copy.width} * sample_height * 4);
     begin();
     initialize_efb();
@@ -464,11 +504,12 @@ const char* BootVulkan::copy(const BootGx::EfbCopy& copy, std::span<uint8_t> mem
 
     transition(color_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     constexpr VkImageSubresourceLayers color_subresource{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    if (copy.to_xfb) {
-        transition(xfb_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    if (frame) {
+        frame->extent = {copy.width, copy.height};
+        transition(frame->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         const VkImageCopy region{.srcSubresource = color_subresource, .srcOffset = {int32_t(copy.x), int32_t(copy.y), 0},
             .dstSubresource = color_subresource, .extent = {copy.width, copy.height, 1}};
-        vkCmdCopyImage(command_, color_.image, color_.layout, xfb_.image, xfb_.layout, 1, &region);
+        vkCmdCopyImage(command_, color_.image, color_.layout, frame->image.image, frame->image.layout, 1, &region);
     } else {
         const VkBufferImageCopy region{.bufferOffset = readback, .imageSubresource = color_subresource,
             .imageOffset = {int32_t(copy.x), int32_t(first_sample), 0}, .imageExtent = {copy.width, sample_height, 1}};
@@ -479,12 +520,16 @@ const char* BootVulkan::copy(const BootGx::EfbCopy& copy, std::span<uint8_t> mem
         render_clear({{int32_t(copy.x), int32_t(copy.y)}, {copy.width, copy.height}},
                      clear_rgb ? &color : nullptr, clear_z ? &depth : nullptr);
     }
-    if (window_image) blit_window_frame(*window_image, copy.width, copy.height);
-    submit();
-    if (window_image) present_window_frame(*window_image);
-    if (copy.to_xfb) {
-        xfb_width_ = copy.width;
-        xfb_height_ = copy.height;
+    if (window_image) blit_window_frame(*window_image, *frame);
+    // A GPU-only copy can share the next scanout submission. Bound the
+    // pending copies even if VI never selects one of the retained addresses.
+    const bool wait_for_scanout = frame && surface_ && scanout_address_ && !window_image &&
+                                  ++batch_xfb_copies_ < xfbs_.size();
+    if (!wait_for_scanout) submit();
+    if (frame) {
+        frame->generation = ++xfb_generation_;
+        latest_xfb_ = frame;
+        if (window_image && present_window_frame(*window_image)) presented_generation_ = frame->generation;
         return nullptr;
     }
 
@@ -733,7 +778,8 @@ VkSampler BootVulkan::choose_sampler(const BootTexture& quad) {
 BootVulkan::Texture& BootVulkan::choose_texture(const BootTexture& quad) {
     for (auto& entry : textures_) {
         if (entry.extent.width == quad.width && entry.extent.height == quad.height && entry.image.levels == quad.mip_levels &&
-            entry.format == quad.format && std::ranges::equal(entry.source, quad.bytes)) {
+            entry.format == quad.format && entry.palette_format == quad.palette_format &&
+            std::ranges::equal(entry.source, quad.bytes) && std::ranges::equal(entry.palette, quad.palette)) {
             entry.last_used = ++draw_serial_;
             return entry;
         }
@@ -749,6 +795,7 @@ BootVulkan::Texture& BootVulkan::choose_texture(const BootTexture& quad) {
         entry.extent = {quad.width, quad.height};
     }
     entry.format = quad.format;
+    entry.palette_format = quad.palette_format;
     // Leave a miss distinguishable until the GPU upload has completed.
     entry.source.clear();
     entry.last_used = ++draw_serial_;
@@ -823,6 +870,8 @@ void BootVulkan::draw(const BootQuad& quad) {
             throw std::runtime_error("Invalid GX texture dimensions or mip count");
         const auto expected = texture_size(src.format, src.width, src.height, src.mip_levels);
         if (src.bytes.size() != expected) throw std::runtime_error("Invalid GX texture size");
+        const auto palette_size = src.format == Format::c4 ? 32u : src.format == Format::c8 ? 512u : 0u;
+        if (src.palette.size() != palette_size) throw std::runtime_error("Invalid GX texture palette size");
     }
 
     if (!device_) init();
@@ -872,6 +921,7 @@ void BootVulkan::draw(const BootQuad& quad) {
                 case Format::i4: rgba = decode_i4(pixels, width, height); break;
                 case Format::rgb5a3: rgba = decode_rgb5a3(pixels, width, height); break;
                 case Format::ia8: rgba = decode_ia8(pixels, width, height); break;
+                case Format::c4: case Format::c8: rgba = decode_indexed_texture(*entry.source, pixels, width, height); break;
                 case Format::rgba8: break;
                 }
                 std::memcpy(destination, rgba.data(), rgba.size());
@@ -974,8 +1024,11 @@ void BootVulkan::draw(const BootQuad& quad) {
         vkCmdPushConstants(command_, quad_layout_, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(state), &state);
         draw();
     }
-    for (const auto& entry : bound)
-        if (entry.upload_levels) entry.cached->source.assign(entry.source->bytes.begin(), entry.source->bytes.end());
+    for (const auto& entry : bound) {
+        if (!entry.upload_levels) continue;
+        entry.cached->source.assign(entry.source->bytes.begin(), entry.source->bytes.end());
+        entry.cached->palette.assign(entry.source->palette.begin(), entry.source->palette.end());
+    }
     if (++batch_draws_ == batch_draw_limit) submit();
 }
 
@@ -995,10 +1048,12 @@ std::span<const uint8_t> BootVulkan::read_image(Image& image, VkImageAspectFlags
     return {upload_data_ + readback, bytes};
 }
 
-std::optional<BootVulkan::Frame> BootVulkan::capture_xfb() {
-    if (!device_ || !xfb_width_ || !xfb_height_) return std::nullopt;
-    const auto rgba = read_image(xfb_, VK_IMAGE_ASPECT_COLOR_BIT, {}, {xfb_width_, xfb_height_, 1});
-    return Frame{xfb_width_, xfb_height_, {rgba.begin(), rgba.end()}};
+std::optional<BootVulkan::Frame> BootVulkan::capture_xfb(std::optional<uint32_t> address) {
+    auto* frame = address ? find_xfb(*address) : latest_xfb_;
+    if (!frame) return std::nullopt;
+    const auto [width, height] = frame->extent;
+    const auto rgba = read_image(frame->image, VK_IMAGE_ASPECT_COLOR_BIT, {}, {width, height, 1});
+    return Frame{width, height, {rgba.begin(), rgba.end()}};
 }
 
 uint32_t BootVulkan::read_efb_depth(uint32_t x, uint32_t y) {
@@ -1015,9 +1070,9 @@ uint32_t BootVulkan::read_efb_depth(uint32_t x, uint32_t y) {
 }
 
 std::array<uint8_t, 4> BootVulkan::read_xfb_pixel(uint32_t x, uint32_t y) {
-    if (!device_ || x >= xfb_width_ || y >= xfb_height_)
+    if (!latest_xfb_ || x >= latest_xfb_->extent.width || y >= latest_xfb_->extent.height)
         throw std::runtime_error("Invalid XFB readback");
-    const auto pixel = read_image(xfb_, VK_IMAGE_ASPECT_COLOR_BIT, {int32_t(x), int32_t(y), 0}, {1, 1, 1});
+    const auto pixel = read_image(latest_xfb_->image, VK_IMAGE_ASPECT_COLOR_BIT, {int32_t(x), int32_t(y), 0}, {1, 1, 1});
     return {pixel[0], pixel[1], pixel[2], pixel[3]};
 }
 } // namespace qilin

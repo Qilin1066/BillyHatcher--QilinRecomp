@@ -65,6 +65,8 @@ private:
 
     std::array<uint32_t, 256> cp_{}, bp_{};
     std::array<std::array<uint32_t, 8>, 2> tev_{};
+    static constexpr unsigned kTlutBytes = 1024u * 1024u;
+    std::vector<uint8_t> tlut_;
     std::array<uint32_t, 0x1058> xf_{};
     uint32_t bp_mask_ = 0xFFFFFFu;
     // The longest supported command is a direct XF write of 16 words.
@@ -224,6 +226,17 @@ private:
                     if (!copy_backend_) return fail("EFB copy needs a graphics backend", reg);
                     if (const char* error = copy_backend_(copy_context_, *copy_, mem1)) return fail(error, reg);
                 }
+                if (reg == 0x65) {
+                    const auto source = (bp_[0x64] & 0x1FFFFFu) << 5;
+                    const auto destination = (next & 0x3FFu) << 9;
+                    const auto bytes = ((next >> 10) & 0x7FFu) << 5;
+                    if (bytes) {
+                        if (source > mem1.size() || bytes > mem1.size() - source)
+                            return fail("GX palette load is outside MEM1", reg);
+                        if (tlut_.empty()) tlut_.resize(kTlutBytes);
+                        std::ranges::copy(mem1.subspan(source, bytes), tlut_.begin() + destination);
+                    }
+                }
                 // FIFO state is consumed in order. The backend makes GPU
                 // results visible before any operation that reads them.
                 if (reg == 0x45 && (next & 0xFFu) == 2u) pe_events_ |= 8u;
@@ -281,6 +294,11 @@ public:
         return (tev_[konst][reg * 2 + word[component]] >> shift[component]) & 0x7FFu;
     }
     uint32_t xf_state(unsigned reg) const { return xf_[reg]; }
+    std::span<const uint8_t> palette(unsigned index, unsigned bytes) const {
+        const auto start = (index & 0x3FFu) << 9;
+        if (start > tlut_.size() || bytes > tlut_.size() - start) return {};
+        return std::span{tlut_}.subspan(start, bytes);
+    }
     uint16_t pe_interrupts() const { return static_cast<uint16_t>((pe_events_ >> 2) & pe_io_[0x0A / 2]); }
     bool is_pipe(uint32_t address) const { return (address & ~31u) == 0xCC008000u; }
 

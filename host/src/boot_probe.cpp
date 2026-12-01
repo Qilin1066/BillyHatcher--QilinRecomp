@@ -73,6 +73,13 @@ qilin::BootThreads* boot_threads = nullptr;
 qilin::BootVulkan* capture_renderer = nullptr;
 const char* capture_output = nullptr;
 
+void record_vulkan_progress(const qilin::BootVulkan& renderer) {
+    gx_submissions = renderer.submissions();
+    if (renderer.presented_frames() && !gx_presented_frames)
+        qilin::rt::log("Presented the first XFB through the Vulkan swapchain");
+    gx_presented_frames = renderer.presented_frames();
+}
+
 bool capture_boot_frame() {
     if (!capture_output) return true;
     if (!capture_renderer) return false;
@@ -295,7 +302,7 @@ uint32_t read_boot_mmio(qilin::rt::Cpu& cpu, uint32_t address, unsigned size) {
     advance_boot_mmio(address);
     if (const auto value = boot_mmio.read(address, size)) {
         if (trace_scripted_si && address == 0xCC006404u && size == 4u) {
-            const auto buttons = static_cast<uint16_t>((*value >> 16) & 0x1300u);
+            const auto buttons = static_cast<uint16_t>((*value >> 16) & 0x1F0Fu);
             if (buttons != last_scripted_buttons) {
                 last_scripted_buttons = buttons;
                 qilin::rt::log("Guest read SI port 1 buttons %04X at XFB %u", unsigned(buttons), xfb_copies);
@@ -473,6 +480,21 @@ void dispatch_boot_interrupt(qilin::rt::Cpu& cpu) {
         rt::call(irq, handler);
         rt::call(irq, enable_scheduler);
         dispatching_boot_interrupt = false;
+#if defined(_WIN32) && defined(QILIN_BOOT_VULKAN)
+        if (number == 24 && boot_window && capture_renderer) {
+            try {
+                static bool logged_scanout = false;
+                const auto address = boot_mmio.scanout_address();
+                if (capture_renderer->select_scanout(address) && !logged_scanout) {
+                    qilin::rt::log("VI selected XFB %08X through the Vulkan swapchain", *address);
+                    logged_scanout = true;
+                }
+                record_vulkan_progress(*capture_renderer);
+            } catch (const std::exception& error) {
+                rt::fatal(&cpu, "Vulkan VI scanout: %s", error.what());
+            }
+        }
+#endif
         // The timer is hardware state and can be rearmed by the handler.
         cpu.dec_value = irq.dec_value;
         cpu.dec_written_at = irq.dec_written_at;
@@ -693,10 +715,7 @@ int boot(const char* input, const char* western_font_path, unsigned seconds_to_r
         try {
             auto& renderer = *static_cast<BootVulkan*>(context);
             if (const auto* error = renderer.copy(copy, mem1)) return error;
-            gx_submissions = renderer.submissions();
-            if (renderer.presented_frames() && !gx_presented_frames)
-                rt::log("Presented the first XFB through the Vulkan swapchain");
-            gx_presented_frames = renderer.presented_frames();
+            record_vulkan_progress(renderer);
             if (!copy.to_xfb) {
                 if (++gx_texture_copies <= 2)
                     rt::log("GX Vulkan texture copy: %ux%u to MEM1 %08X after %u draws",
@@ -797,10 +816,13 @@ int main(int argc, char** argv) {
                         const auto [last, code] = std::from_chars(frames.data(), frames.data() + frames.size(), length);
                         if (code != std::errc{} || last != frames.data() + frames.size() || length == 0) return usage();
                     }
-                    if (button == "Start") controls.presses.push_back({number, length, 0x1000, "Start"});
-                    else if (button == "A") controls.presses.push_back({number, length, 0x0100, "A"});
-                    else if (button == "B") controls.presses.push_back({number, length, 0x0200, "B"});
-                    else return usage();
+                    constexpr std::pair<std::string_view, uint16_t> buttons[]{
+                        {"A", 0x0100}, {"B", 0x0200}, {"X", 0x0400}, {"Y", 0x0800}, {"Start", 0x1000},
+                        {"Left", 0x0001}, {"Right", 0x0002}, {"Down", 0x0004}, {"Up", 0x0008},
+                    };
+                    const auto found = std::ranges::find_if(buttons, [button](auto entry) { return entry.first == button; });
+                    if (found == std::end(buttons)) return usage();
+                    controls.presses.push_back({number, length, found->second, found->first.data()});
                 }
             } else if (option == "--capture-xfb" && !capture_path && !value.empty()) {
                 capture_path = command.values()[i + 1];

@@ -9,6 +9,7 @@ namespace qilin {
 // Headless video beam, framebuffer registers and display interrupt comparators.
 class BootVideo {
     static constexpr uint32_t kControl = 0x02u;
+    static constexpr uint32_t kFramebufferTop = 0x1Cu;
     static constexpr uint32_t kBeamVertical = 0x2Cu;
     static constexpr uint32_t kBeamHorizontal = 0x2Eu;
     static constexpr uint32_t kFirstInterrupt = 0x30u;
@@ -69,6 +70,13 @@ class BootVideo {
 
 public:
     uint32_t line_ticks() const { return samples_per_half_line() * ticks_per_sample(); }
+
+    std::optional<uint32_t> scanout_address() const {
+        if (!(registers_[kControl / 2] & kEnabled) || !(registers_[0] & 0x3FF0u)) return std::nullopt;
+        const auto high = registers_[kFramebufferTop / 2];
+        const auto address = (uint32_t{high & 0xFFu} << 16) | registers_[kFramebufferTop / 2 + 1];
+        return address << ((high & 0x1000u) ? 5u : 0u);
+    }
 
     void advance(uint64_t now) {
         const auto before = last_tick_.value_or(now);
