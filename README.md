@@ -20,8 +20,46 @@ Every check so far is a run with `--headless` (no window, GPU or sound) or `--of
 - Anything after the start of stage 1: playing a stage, the other worlds, bosses, the battle mode for two to four players, the ending.
 - Looking at it and listening to it on a real display; comparing pictures and sound with Dolphin.
 - Enhancements. The runtime came from the Mario Kart: Double Dash!! recompilation with its wider pictures and frame rates above 59.94, but those hook Mario Kart's own code. Billy Hatcher's counterparts aren't written, so the picture is 4:3 at the game's own rate whatever the settings say.
-- A player kit (the launcher and per-platform downloads the other Qilin recomps have): only the launcher's framework and its tests are here. For now you build from source.
+- A released download. The player kit (below, "Play") is written but has not been built: no release is tagged yet, and its packaging has not run. For now you build from source.
 - Measuring anything on a Raspberry Pi 4, or running on Linux, macOS or ARM64. The game has only been built and run on Windows x64 with MSVC. CI builds and tests everything except the game's own code (which needs the disc) on Windows, Linux and macOS.
+
+## Play
+
+The game's code is built on your own computer from your own disc, and never distributed. There are two ways: a download with a launcher, which builds the game for you, or the source.
+
+Your disc must be an image: `.iso`, `.gcm` or `.ciso` (GameCube discs aren't encrypted, so nothing has to be extracted first). The build reads two files from it, `main.dol` and the movie module, and the game reads the rest as it runs. Compressed formats aren't read: convert an `.rvz` or `.gcz` to ISO with Dolphin (right-click the game, Convert File); an NKit image has to be converted back to the original with NKit. The launcher says which it is and what to do.
+
+### Downloads
+
+Each tagged release (`vX.Y.Z`) is to have these attached, built by `.github/workflows/player-kit.yml` (which has not run yet):
+
+| System | Download | Start |
+|---|---|---|
+| Windows 10 or 11, x64 | `BillyHatcher--QilinRecomp-<version>-windows-x64.zip` | unzip, double-click **Play Billy Hatcher.exe** |
+| Linux x86-64 | `BillyHatcher--QilinRecomp-<version>-linux-x86_64.tar.gz` | unpack, double-click **Play Billy Hatcher** |
+| Linux ARM64 (Raspberry Pi 4 or 5, 64-bit Raspberry Pi OS) | `BillyHatcher--QilinRecomp-<version>-linux-arm64.tar.gz` | the same |
+| macOS 14.5 or newer, Apple silicon or Intel | `BillyHatcher--QilinRecomp-<version>-macos.dmg` | drag **Billy Hatcher.app** to Applications, open it |
+
+The launcher asks for your disc (or takes it dropped onto its window), checks it with `qilin identify`, and the first time builds the game from it with the bundled compiler (LLVM-MinGW on Windows, zig on Linux; on a Mac, Apple's own, which it offers to install): it copies out `main.dol`, lifts it and the movie module to C++, lifts the DSP microcode, and compiles that against the prebuilt rest. That takes a few minutes, much longer on a Raspberry Pi. After that Play starts the game at once, and Check for updates fetches a newer release. The download holds nothing made from the game. Each download's `README.txt` has the details, and `tools/player-kit/` how they are made (the launcher in `tools/player-kit/launcher` is the shared one from Toy Commander QilinRecomp). iPad (Play on iPad, from the Mac download) isn't offered yet: the runtime has to be ported to iPadOS first.
+
+### From the source on Windows
+
+With Visual Studio 2022 (17.10 or newer, with "Desktop development with C++") and Git installed, in the project's folder:
+
+- **`Play Billy Hatcher.bat`** starts the game. The first time it builds it (10 to 40 minutes), asking for your disc image.
+- **`Update Billy Hatcher.bat`** pulls the latest code, rebuilds what changed and starts the game.
+
+Both run `tools/build-billy.ps1` (`-ChooseDisc` picks another disc).
+
+### From the source on Linux and macOS
+
+```sh
+./billy.sh --disc path/to/your/disc.iso    # the first time: builds, then starts
+./billy.sh                                 # after that
+./billy.sh update                          # git pull, rebuild what changed, start
+```
+
+By hand, see "Building and running" below.
 
 ## Building and running
 
@@ -96,7 +134,7 @@ build/qilin-dsp lift path/to/main.dol -o dsp_ucode.cpp            # the DSP micr
 | `host/` | The platform layer: window, Vulkan presentation and the picture's passes, controllers, sound output, captures, paths; the DSP core |
 | `billyhatcher/` | The game's runtime: OS, threads, disc, video, controllers, memory cards, ARAM, sound, the GX renderer, settings and the menu |
 | `data/GEZE8P/` | `plan.tsv`: which of the game's code is lifted, replaced natively or dropped |
-| `tools/player-kit/` | The shared launcher's framework and its tests |
+| `tools/player-kit/` | The downloads: the shared launcher (`launcher/`), the prebuilt runtime's CMake (`kit.cmake`), the game's details (`game.sh`), packaging and checks |
 | `docs/` | The design (`design.md`) and where the code came from (`provenance.md`) |
 
 ## Licence
