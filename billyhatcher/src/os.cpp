@@ -374,8 +374,11 @@ void DCZeroRange(Cpu& c) {
 
 // ---- the locked cache: 16 KB at 0xE0000000 (the runtime backs it). Its DMA
 // is a copy, done at once, so there's never a queue to wait for. Enabling it
-// sets HID2's LCE bit, which code reads to know it's there: the movie decoder
-// (THPVideoDecode, 800F0848) refuses to decode without it.
+// sets HID2's LCE bit for PPCMfhid2. The game enables it for its own scratch
+// (80214F48). The movie module reads HID2 itself (mfspr at 80EEF590, lifted),
+// which lifted code answers from Cpu::hid2: never set, so the module takes
+// its path without the locked cache, and its dcbz_l loops (80EEF400,
+// 80EEF618), which would trap with HID0's data cache off, don't run.
 constexpr uint32_t kHid2Lce = 0x10000000u;
 void LCEnable(Cpu&) { g_hid2 |= kHid2Lce; }
 void LCDisable(Cpu&) { g_hid2 &= ~kHid2Lce; }
