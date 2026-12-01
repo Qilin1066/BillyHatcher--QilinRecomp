@@ -2,12 +2,15 @@
 // the game: path lookups as the SDK resolves them, what a file's information
 // holds, and the drive: one command at a time, by priority, each finishing as
 // an interrupt after a drive's time, with the data and the callback then and
-// not before; cancelling, synchronously and (Billy Hatcher's SDK) asynchronously.
+// not before; cancelling, synchronously and (Billy Hatcher's SDK) asynchronously;
+// the reader thread, whose bytes reach the guest only when a read completes.
+#include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "boot.hpp"
@@ -202,6 +205,28 @@ int main() {
           "the cancel's own callback hears 0 and the block at the next chance");
     advance(cpu, ms(500));
     check(callbacks.size() == 3 && *rt::guest_ptr(buffer) == 0 && *rt::guest_ptr(buffer2) == 0, "and neither read delivers anything");
+    // ---- the reader thread: the bytes are fetched while the drive's time passes, but reach the
+    // guest only when the read completes; a read cancelled after its fetch finished leaves none.
+    callbacks.clear();
+    std::memset(rt::guest_ptr(buffer), 0, 0x8000);
+    dvd("DVDReadAsyncPrio", file2, buffer, 0x8000, 0x20000, cb, 2);
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));  // (the test's clock stands still: the fetch is long done)
+    check(*rt::guest_ptr(buffer) == 0 && rt::peek32(file2 + 0x0C) == 1, "a fetched read is still busy, its buffer untouched");
+    dvd("DVDCancel", file2);
+    advance(cpu, ms(500));
+    check(callbacks.size() == 1 && callbacks[0].a0 == 0xFFFFFFFDu && *rt::guest_ptr(buffer) == 0 && *rt::guest_ptr(buffer + 0x7FFF) == 0,
+          "cancelled after its fetch: nothing lands in guest memory");
+    // Three queued back to back, each completing as soon as the clock allows (the fetch may
+    // still be running then: completion waits for it): all whole, in their queue's order.
+    callbacks.clear();
+    check(open("/Course/big.bin", file1) == 1 && open("/Course/big.bin", file3) == 1, "two more files on big.bin");
+    const uint32_t blocks[] = {file1, file2, file3};
+    for (uint32_t k = 0; k < 3; ++k) dvd("DVDReadAsyncPrio", blocks[k], buffer2 + k * 0x10000, 0x10000, k * 0x10000, cb + 4 * k, 2);
+    advance(cpu, ms(1000));
+    bool whole = callbacks.size() == 3;
+    for (uint32_t k = 0; whole && k < 3; ++k)
+        whole = callbacks[k].fn == cb + 4 * k && callbacks[k].a0 == 0x10000 && holds(buffer2 + k * 0x10000, kBig + k * 0x10000, 0x10000);
+    check(whole, "back-to-back reads all arrive whole, in order");
     check(dvd("DVDCheckDisk") == 1 && dvd("DVDGetCurrentDiskID") == 0x80000000u, "the disc is in; its ID is where the boot ROM read it");
 
     disc.reset();

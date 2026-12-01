@@ -171,7 +171,7 @@ if(BUILD_TESTING)
     # The DVD replacements over a small synthetic disc image (later.cpp: DVDCancelAsync's callback).
     add_executable(billyhatcher_dvd_test billyhatcher/tests/dvd_test.cpp ${billy_src}/dvd.cpp ${billy_src}/later.cpp)
     target_include_directories(billyhatcher_dvd_test PRIVATE ${billy_src})
-    target_link_libraries(billyhatcher_dvd_test PRIVATE qilin_rt qilin_disc qilin_warnings)
+    target_link_libraries(billyhatcher_dvd_test PRIVATE qilin_rt qilin_disc qilin_warnings Threads::Threads)  # (dvd.cpp's reader thread)
     add_test(NAME billyhatcher_dvd_test COMMAND billyhatcher_dvd_test)
 
     # The other devices over synthetic guest memory (tests/device_harness.hpp stands in for the OS).
