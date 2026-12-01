@@ -997,6 +997,22 @@ void dff_note_memory(uint32_t physical, uint32_t size) {
     const uint32_t at = uint32_t(g_dl_address != 0 ? g_dl_call_at : d.bytes.size());
     d.updates.push_back({at, a + lo, std::vector<uint8_t>(now + lo, now + hi)});
 }
+// CPU reads of the EFB's depth (GXPeekZ: 0xC8400000 | y << 12 | x << 2). Billy Hatcher
+// tests the sun's flare against the depth this way. TEMPORARY: every peek answers
+// "far" (nothing in front), so the flare always shows, until the renderer keeps the
+// last frame's depth where the CPU can read it.
+uint32_t peek_z_read(Cpu& c, uint32_t a, unsigned size) {
+    if (size != 4) rt::fatal(&c, "a %u-byte read of the EFB's depth at %08X", size, a);
+    static bool said = false;
+    if (!said) {
+        said = true;
+        rt::log("gpu: the game reads the EFB's depth (first at %u,%u): answered as far for now", (a >> 2) & 0x3FFu, (a >> 12) & 0x3FFu);
+    }
+    return 0x00FFFFFFu;
+}
+void peek_z_write(Cpu& c, uint32_t a, uint32_t v, unsigned size) {
+    rt::fatal(&c, "a %u-byte write (%08X) to the EFB's depth at %08X: pokes aren't modelled", size, v, a);
+}
 }  // namespace
 
 void init_gpu() {
@@ -1008,6 +1024,7 @@ void init_gpu() {
     map_mmio({0xCC001000u, 0xCC001080u, "the pixel engine", read_reg, write_reg});
     map_mmio({0xCC003000u, 0xCC003100u, "the processor interface", read_reg, write_reg});
     map_mmio({0xCC008000u, 0xCC008020u, "the write-gather pipe", read_reg, write_reg});
+    map_mmio({0xC8400000u, 0xC8800000u, "the EFB's depth (GXPeekZ)", peek_z_read, peek_z_write});
     rt::g_pipe_write = pipe_write;  // the stores' direct route (cpu.hpp)
     add_timer_source(poll_pe, pe_deadline);
     if (g_gpu_threaded) std::thread(gpu_thread).detach();  // runs until the process exits

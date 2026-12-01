@@ -26,4 +26,5 @@
 8023AC14	8023C700	replace	dolphin/si
 8023C700	8023E2C0	replace	dolphin/exi
 8023E60C	8023E8B8	replace	dolphin/exi: EXIUart (the debug serial port)
-80EE2BA4	80EE2BA8	wrap	movie REL: its prolog (the module is checked against the lifted code first)
+801D664C	801D6670	wrap	dolphin/os: OSLink (where the game linked the movie module: rel_module.cpp)
+801D68A8	801D6A7C	wrap	dolphin/os: OSUnlink

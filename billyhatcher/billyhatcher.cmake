@@ -70,9 +70,10 @@ set(billy_runtime_sources
     save_history.cpp latency.cpp main.cpp boot.cpp os.cpp dvd.cpp vi.cpp threads.cpp gpu.cpp video.cpp pad.cpp
     pilot.cpp card.cpp exi.cpp ar.cpp later.cpp hw.cpp dsp.cpp recorder.cpp texture.cpp renderer.cpp
     interp.cpp mtxtag.cpp settings.cpp restart.cpp profile.cpp menu.cpp priority.cpp dsp_trace.cpp input.cpp
-    enhance.cpp hud.cpp)
+    enhance.cpp hud.cpp rel_module.cpp)
 list(TRANSFORM billy_runtime_sources PREPEND ${billy_src}/)
 list(APPEND billy_runtime_sources ${CMAKE_CURRENT_SOURCE_DIR}/host/src/dsp_core.cpp ${ipl_font_dir}/ipl_font.cpp)
+list(APPEND billy_runtime_sources ${CMAKE_CURRENT_SOURCE_DIR}/recomp/src/rel.cpp)  # (linking the movie module again: rel_module.cpp)
 
 function(billy_manifest target)
     if(MSVC)
@@ -84,7 +85,7 @@ endfunction()
 
 function(billy_game_target target)
     billy_manifest(${target})
-    target_include_directories(${target} PRIVATE ${billy_src} ${CMAKE_CURRENT_SOURCE_DIR}/host/src)
+    target_include_directories(${target} PRIVATE ${billy_src} ${CMAKE_CURRENT_SOURCE_DIR}/host/src ${CMAKE_CURRENT_SOURCE_DIR}/recomp/src)
     target_link_libraries(${target} PRIVATE qilin_rt qilin_dol qilin_disc qilin_host qilin_imgui SDL3::SDL3-static)
     target_compile_definitions(${target} PRIVATE BILLY_VERSION="${PROJECT_VERSION}")
     if(WIN32)

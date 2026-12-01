@@ -56,6 +56,9 @@ struct LiftInput {
     std::function<const RegSet*(uint32_t)> callee_regs;
     // A call target that is pure (idle.hpp), with its effects: lets poll loops call getters.
     std::function<bool(uint32_t, RegEffects&)> pure_call;
+    // A relocatable module's addis with a high-half relocation into the module (0) or its
+    // BSS (1), else -1: the register gets the run-time distance from the lifted placement too.
+    std::function<int(uint32_t)> rel_ha;
 };
 
 struct Lifted {

@@ -450,6 +450,12 @@ int cmd_lift(const Args& a) {
               "namespace qilin::gen {\nusing namespace ::qilin::rt;\n\n" + chunk + "}  // namespace qilin::gen\n");
         chunk.clear();
     };
+    std::function<int(uint32_t)> rel_ha;
+    if (movie)
+        rel_ha = [&relocations = movie->ha_relocations](uint32_t pc) {
+            const auto it = relocations.find(pc);
+            return it == relocations.end() ? -1 : int{it->second};
+        };
     for (const auto& [start, f] : cfg.functions()) {
         header += std::format("void {}(::qilin::rt::Cpu& c);\n", fn_name(start));
         table += std::format("    {{0x{:08X}u, {}}},\n", start, fn_name(start));
@@ -458,6 +464,7 @@ int cmd_lift(const Args& a) {
             LiftInput input = lift_input(cfg, f);
             input.callee_regs = callee_regs;
             input.name = fn_name(start) + "_wrapped";
+            input.rel_ha = rel_ha;
             const Lifted l = lift(input);
             if (!l.ok) throw Failure{std::format("can't wrap {:08X}: {} at {:08X}", start, l.why, l.why_at)};
             header += std::format("void {}(::qilin::rt::Cpu& c);\n", input.name);
@@ -482,6 +489,7 @@ int cmd_lift(const Args& a) {
         LiftInput input = lift_input(cfg, f);
         input.single_leaf_only = a.leaf_single;  // (single mode as it was, to measure against)
         input.callee_regs = callee_regs;         // (--full-sync: nothing known, everything goes back and forth)
+        input.rel_ha = rel_ha;
         const Lifted l = lift(input);
         if (l.ok) {
             chunk += l.code + "\n";

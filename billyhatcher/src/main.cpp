@@ -369,6 +369,7 @@ int main(int argc, char** argv) {
     rt::provide(billy::card_replacements());
     rt::provide(billy::exi_replacements());
     rt::provide(billy::ar_replacements());
+    rt::provide(billy::rel_replacements());  // the movie module, wherever the game links it
     // Mario Kart's hooks into its own game code (enhance.cpp: the aspect getters; mtxtag.cpp: the
     // tagged matrix loads and the HUD's marks) have no Billy Hatcher counterparts yet: not registered.
     billy::hud::set_follows_world(billy::mtxtag::follows_world);
