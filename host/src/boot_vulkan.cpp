@@ -922,6 +922,9 @@ void BootVulkan::draw(const BootQuad& quad) {
                 case Format::rgb5a3: rgba = decode_rgb5a3(pixels, width, height); break;
                 case Format::ia8: rgba = decode_ia8(pixels, width, height); break;
                 case Format::c4: case Format::c8: rgba = decode_indexed_texture(*entry.source, pixels, width, height); break;
+                case Format::i8: case Format::ia4: case Format::rgb565: case Format::rgba8_tiles:
+                    rgba = decode_direct_texture(format, pixels, width, height);
+                    break;
                 case Format::rgba8: break;
                 }
                 std::memcpy(destination, rgba.data(), rgba.size());

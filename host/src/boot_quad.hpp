@@ -7,7 +7,7 @@
 namespace qilin {
 
 struct BootTexture {
-    enum class Format : uint8_t { rgba8, cmpr, i4, rgb5a3, ia8, c4, c8 };
+    enum class Format : uint8_t { rgba8, cmpr, i4, rgb5a3, ia8, c4, c8, i8, ia4, rgb565, rgba8_tiles };
     enum class Wrap : uint8_t { clamp, repeat, mirror };
     std::span<const uint8_t> bytes;
     Format format = Format::rgba8;
@@ -62,6 +62,7 @@ std::vector<uint8_t> decode_cmpr(std::span<const uint8_t>, uint32_t width, uint3
 std::vector<uint8_t> decode_i4(std::span<const uint8_t>, uint32_t width, uint32_t height);
 std::vector<uint8_t> decode_rgb5a3(std::span<const uint8_t>, uint32_t width, uint32_t height);
 std::vector<uint8_t> decode_ia8(std::span<const uint8_t>, uint32_t width, uint32_t height);
+std::vector<uint8_t> decode_direct_texture(BootTexture::Format, std::span<const uint8_t>, uint32_t width, uint32_t height);
 std::vector<uint8_t> decode_indexed_texture(const BootTexture&, std::span<const uint8_t>, uint32_t width, uint32_t height);
 
 std::expected<void, const char*> decode_boot_quads(

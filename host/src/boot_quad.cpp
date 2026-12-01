@@ -69,15 +69,30 @@ float diffuse_light(const BootGx& gx, unsigned normal_index, const Vec3& source,
 
 } // namespace
 
+namespace {
+struct TextureTile {
+    unsigned width, height, bytes;
+};
+
+TextureTile texture_tile(BootTexture::Format format) {
+    using Format = BootTexture::Format;
+    switch (format) {
+    case Format::i8: case Format::ia4: case Format::c8: return {8, 4, 32};
+    case Format::rgb565: case Format::rgb5a3: case Format::ia8: return {4, 4, 32};
+    case Format::rgba8_tiles: return {4, 4, 64};
+    default: return {8, 8, 32};
+    }
+}
+} // namespace
+
 std::size_t texture_size(BootTexture::Format format, uint32_t width, uint32_t height, uint32_t levels) {
     using Format = BootTexture::Format;
     if (format == Format::rgba8) return std::size_t{width} * height * 4;
 
-    const unsigned tile_width = (format == Format::rgb5a3 || format == Format::ia8) ? 4u : 8u;
-    const unsigned tile_height = format == Format::c8 ? 4u : tile_width;
+    const auto [tile_width, tile_height, tile_bytes] = texture_tile(format);
     std::size_t bytes = 0;
     for (uint32_t level = 0; level < levels; ++level) {
-        bytes += std::size_t{(width + tile_width - 1) / tile_width} * ((height + tile_height - 1) / tile_height) * 32;
+        bytes += std::size_t{(width + tile_width - 1) / tile_width} * ((height + tile_height - 1) / tile_height) * tile_bytes;
         width = std::max(1u, width / 2);
         height = std::max(1u, height / 2);
     }
@@ -134,11 +149,17 @@ std::vector<uint8_t> decode_i4(std::span<const uint8_t> bytes, uint32_t width, u
 }
 
 namespace {
+uint8_t expand5(unsigned value) { return static_cast<uint8_t>((value << 3) | (value >> 2)); }
+
+std::array<uint8_t, 4> unpack_rgb565(uint16_t value) {
+    const auto green = (value >> 5) & 63u;
+    return {expand5(value >> 11), static_cast<uint8_t>((green << 2) | (green >> 4)),
+            expand5(value & 31u), 255u};
+}
+
 std::array<uint8_t, 4> unpack_rgb5a3(uint16_t value) {
-    if (value & 0x8000u) {
-        const auto expand = [](unsigned n) { return static_cast<uint8_t>((n << 3) | (n >> 2)); };
-        return {expand((value >> 10) & 31u), expand((value >> 5) & 31u), expand(value & 31u), 255u};
-    }
+    if (value & 0x8000u)
+        return {expand5((value >> 10) & 31u), expand5((value >> 5) & 31u), expand5(value & 31u), 255u};
     const auto alpha = (value >> 12) & 7u;
     return {static_cast<uint8_t>(((value >> 8) & 15u) * 17u),
             static_cast<uint8_t>(((value >> 4) & 15u) * 17u),
@@ -174,11 +195,44 @@ std::vector<uint8_t> decode_ia8(std::span<const uint8_t> bytes, uint32_t width, 
     return rgba;
 }
 
+std::vector<uint8_t> decode_direct_texture(BootTexture::Format format, std::span<const uint8_t> pixels,
+                                           uint32_t width, uint32_t height) {
+    using Format = BootTexture::Format;
+    const auto [tile_width, tile_height, tile_bytes] = texture_tile(format);
+    const auto row_tiles = (width + tile_width - 1u) / tile_width;
+    std::vector<uint8_t> rgba(std::size_t{width} * height * 4);
+    for (uint32_t y = 0; y < height; ++y) {
+        for (uint32_t x = 0; x < width; ++x) {
+            const auto* tile = pixels.data() + ((y / tile_height) * row_tiles + x / tile_width) * tile_bytes;
+            const auto i = (y % tile_height) * tile_width + x % tile_width;
+            std::array<uint8_t, 4> pixel{};
+            switch (format) {
+            case Format::i8:
+                pixel.fill(tile[i]);
+                break;
+            case Format::ia4: {
+                const auto intensity = static_cast<uint8_t>((tile[i] & 15u) * 17u);
+                pixel = {intensity, intensity, intensity, static_cast<uint8_t>((tile[i] >> 4) * 17u)};
+                break;
+            }
+            case Format::rgb565:
+                pixel = unpack_rgb565(be16(tile + i * 2u));
+                break;
+            case Format::rgba8_tiles:
+                pixel = {tile[i * 2u + 1u], tile[32u + i * 2u], tile[33u + i * 2u], tile[i * 2u]};
+                break;
+            default: break;
+            }
+            std::ranges::copy(pixel, rgba.data() + (std::size_t{y} * width + x) * 4);
+        }
+    }
+    return rgba;
+}
+
 std::vector<uint8_t> decode_indexed_texture(const BootTexture& texture, std::span<const uint8_t> pixels,
                                             uint32_t width, uint32_t height) {
     const bool c4 = texture.format == BootTexture::Format::c4;
     const auto entries = c4 ? 16u : 256u;
-    const auto expand5 = [](unsigned n) { return static_cast<uint8_t>((n << 3) | (n >> 2)); };
     std::array<std::array<uint8_t, 4>, 256> palette{};
     for (unsigned i = 0; i < entries; ++i) {
         const auto* word = texture.palette.data() + i * 2u;
@@ -187,12 +241,9 @@ std::vector<uint8_t> decode_indexed_texture(const BootTexture& texture, std::spa
         case BootTexture::Palette::ia8:
             palette[i] = {word[1], word[1], word[1], word[0]};
             break;
-        case BootTexture::Palette::rgb565: {
-            const auto green = (value >> 5) & 63u;
-            palette[i] = {expand5(value >> 11), static_cast<uint8_t>((green << 2) | (green >> 4)),
-                          expand5(value & 31u), 255u};
+        case BootTexture::Palette::rgb565:
+            palette[i] = unpack_rgb565(value);
             break;
-        }
         case BootTexture::Palette::rgb5a3:
             palette[i] = unpack_rgb5a3(value);
             break;
@@ -247,8 +298,12 @@ std::expected<BootTexture, const char*> texture_at(const BootGx& gx, std::span<c
     using Format = BootTexture::Format;
     switch (format) {
     case 0: result.format = Format::i4; break;
+    case 1: result.format = Format::i8; break;
+    case 2: result.format = Format::ia4; break;
     case 3: result.format = Format::ia8; break;
+    case 4: result.format = Format::rgb565; break;
     case 5: result.format = Format::rgb5a3; break;
+    case 6: result.format = Format::rgba8_tiles; break;
     case 8: result.format = Format::c4; break;
     case 9: result.format = Format::c8; break;
     case 14: result.format = Format::cmpr; break;
@@ -426,7 +481,8 @@ std::expected<void, const char*> decode_boot_quads(
     result = BootQuad{.vertices = std::move(vertex_buffer)};
     using Cull = BootQuad::Cull;
     constexpr std::array indexed_cull{Cull::none, Cull::back, Cull::front, Cull::both};
-    result.cull = (indexed || texture_alpha_compare || quad_indexed_uv) ? indexed_cull[(gen_mode >> 14) & 3u] : (two_colors ? Cull::none : Cull::front);
+    const bool decode_cull = indexed || color_quad || texture_alpha_compare || quad_indexed_uv || direct_fixed_uv;
+    result.cull = decode_cull ? indexed_cull[(gen_mode >> 14) & 3u] : (two_colors ? Cull::none : Cull::front);
     using Primitive = BootQuad::Primitive;
     result.primitive = strip ? Primitive::strip : triangles ? Primitive::triangles : Primitive::quads;
     result.depth_test = indexed || color_quad || (additive && z_mode != 0x0Fu) || quad_indexed_uv;

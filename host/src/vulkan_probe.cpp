@@ -384,7 +384,8 @@ void check_indexed_draw_decoder() {
     signed_uv[18] = 1;
     const auto menu = qilin::decode_boot_quads(gx, {4, 20, 0x80}, signed_uv, mem);
     if (!menu) throw std::runtime_error(menu.error());
-    if (menu->alpha_reference != 0 || menu->texture.format != qilin::BootTexture::Format::c4 ||
+    if (menu->alpha_reference != 0 || menu->cull != qilin::BootQuad::Cull::back ||
+        menu->texture.format != qilin::BootTexture::Format::c4 ||
         menu->texture.palette.size() != 32 || menu->texture.palette[1] != 0xE0 ||
         menu->vertices[0].texture != std::array{-0.5f, 1.f, 1.f})
         throw std::runtime_error("GX menu quad did not decode signed direct UVs and its uploaded C4 palette");
@@ -914,6 +915,25 @@ int main(int argc, char** argv) {
         if (qilin::decode_indexed_texture(ci4, indices, 2, 1) !=
             std::vector<uint8_t>{255, 0, 0, 255, 0, 0, 255, 255})
             throw std::runtime_error("C4 high and low indices did not decode consecutive RGB565 entries");
+
+        using Format = qilin::BootTexture::Format;
+        std::array<uint8_t, 64> two_planes{};
+        two_planes[0] = 0xD2;
+        two_planes[1] = 0xB5;
+        two_planes[32] = 0x69;
+        two_planes[33] = 0x48;
+        if (qilin::decode_direct_texture(Format::i8, two_planes, 1, 1) != std::vector<uint8_t>(4, 0xD2) ||
+            qilin::decode_direct_texture(Format::ia4, two_planes, 1, 1) != std::vector<uint8_t>{34, 34, 34, 221})
+            throw std::runtime_error("GX intensity formats lost intensity or alpha");
+        two_planes[2] = 0x07;
+        two_planes[3] = 0xE0;
+        const auto color565 = qilin::decode_direct_texture(Format::rgb565, two_planes, 2, 1);
+        if (!std::ranges::equal(std::span{color565}.subspan(4), std::array<uint8_t, 4>{0, 255, 0, 255}) ||
+            qilin::decode_direct_texture(Format::rgba8_tiles, two_planes, 1, 1) !=
+            std::vector<uint8_t>{0xB5, 0x69, 0x48, 0xD2} ||
+            qilin::texture_size(Format::i8, 9, 5) != 128 ||
+            qilin::texture_size(Format::rgba8_tiles, 5, 5) != 256)
+            throw std::runtime_error("GX direct texture layout or color conversion was incorrect");
 
         const auto& props = host.properties();
         std::println("Vulkan {}.{}.{} on {} ({}): RGBA6, triangle strip depth and fog, CMPR mips, projected I4, additive triangles, read-only and early depth, RGB5A3 copies, IA8 indirect texturing, EFB depth, draw batching, and XFB readback passed.",
