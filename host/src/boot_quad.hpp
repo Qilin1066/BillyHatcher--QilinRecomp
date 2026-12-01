@@ -60,6 +60,9 @@ std::vector<uint8_t> decode_i4(std::span<const uint8_t>, uint32_t width, uint32_
 std::vector<uint8_t> decode_rgb5a3(std::span<const uint8_t>, uint32_t width, uint32_t height);
 std::vector<uint8_t> decode_ia8(std::span<const uint8_t>, uint32_t width, uint32_t height);
 
+std::expected<void, const char*> decode_boot_quads(
+    const BootGx&, const BootGx::Draw&, std::span<const uint8_t> vertices,
+    std::span<const uint8_t> mem1, BootQuad& result);
 std::expected<BootQuad, const char*> decode_boot_quads(
     const BootGx&, const BootGx::Draw&, std::span<const uint8_t> vertices,
     std::span<const uint8_t> mem1);

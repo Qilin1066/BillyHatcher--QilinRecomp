@@ -345,12 +345,17 @@ void check_indexed_draw_decoder() {
     color_packet[13] = 0x40;
     color_packet[14] = 0x60;
     color_packet[15] = 0x80;
-    const auto color = qilin::decode_boot_quads(gx, {4, 16, 0x84}, color_packet, mem);
-    if (!color) throw std::runtime_error(color.error());
-    if (!color->depth_test || !color->depth_less || color->depth_write || !color->blend ||
-        color->destination_alpha != 16 || color->texture.width != 1 ||
-        color->vertices[0].color != std::array<uint8_t, 4>{0x20, 0x40, 0x60, 0x80})
+    auto color = *invalid;
+    color.vertices.reserve(8);
+    const auto* vertex_storage = color.vertices.data();
+    if (const auto reused = qilin::decode_boot_quads(gx, {4, 16, 0x84}, color_packet, mem, color); !reused)
+        throw std::runtime_error(reused.error());
+    if (!color.depth_test || !color.depth_less || color.depth_write || !color.blend ||
+        color.destination_alpha != 16 || color.texture.width != 1 ||
+        color.vertices[0].color != std::array<uint8_t, 4>{0x20, 0x40, 0x60, 0x80})
         throw std::runtime_error("GX untextured color quad lost vertex color or read-only depth state");
+    if (color.vertices.data() != vertex_storage || color.invalid_projected_texture)
+        throw std::runtime_error("GX decoder did not reuse storage and reset draw state");
 }
 } // namespace
 
@@ -800,7 +805,7 @@ int main(int argc, char** argv) {
         const auto before_batch = host.submissions();
         // Change image dimensions as well as bytes so recycled texture views
         // remain alive until all previously recorded draws are submitted.
-        for (unsigned i = 0; i < 80; ++i) {
+        for (unsigned i = 0; i < 336; ++i) {
             std::array<uint8_t, 20> frame_texture{};
             const unsigned width = 1 + i % 5;
             for (unsigned x = 0; x < width; ++x) {
@@ -813,7 +818,7 @@ int main(int argc, char** argv) {
             host.draw(draw);
         }
         if (host.submissions() != before_batch + 1)
-            throw std::runtime_error("The Vulkan renderer did not batch 64 consecutive draws");
+            throw std::runtime_error("The Vulkan renderer did not submit exactly once across the 256-draw boundary");
         if (const auto* error = host.copy(copy, mem1)) throw std::runtime_error(error);
         if (host.submissions() != before_batch + 2 ||
             host.read_xfb_pixel(160, 220) != std::array<uint8_t, 4>{79, 80, 81, 65})
@@ -830,9 +835,11 @@ int main(int argc, char** argv) {
         draw.texture = {.bytes = texel, .width = 1, .height = 1};
         const auto passes = host.draw_passes();
         const auto updates = host.descriptor_updates();
-        for (unsigned i = 0; i < 24; ++i) host.draw(draw);
-        if (host.draw_passes() != passes + 1 || host.descriptor_updates() != updates + 1)
-            throw std::runtime_error("Consecutive draws with cached textures should share one pass and descriptor set");
+        const auto submissions = host.submissions();
+        for (unsigned i = 0; i < 128; ++i) host.draw(draw);
+        if (host.draw_passes() != passes + 1 || host.descriptor_updates() != updates + 1 ||
+            host.submissions() != submissions)
+            throw std::runtime_error("Consecutive draws with cached textures should share one unsubmitted pass and descriptor set");
         if (const auto* error = host.copy(copy, mem1)) throw std::runtime_error(error);
         if (host.read_xfb_pixel(160, 220) != std::array<uint8_t, 4>{33, 66, 99, 65})
             throw std::runtime_error("Persistent render pass was not completed before the framebuffer copy");

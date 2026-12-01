@@ -45,7 +45,7 @@ For the boot probe's Western font read, use a local copy of Dolphin's Apache-2.0
 build/billyhatcher_boot_probe "/path/to/disc.ciso" --western-font "/path/to/font_western.bin"
 ```
 
-Use `--seconds N` to extend the 20-second diagnostic run. On Windows, `--display window` opens the Vulkan window and uses connected XInput controllers. `--audio on` enables Windows PCM output. The probe can save its last complete frame locally with `--capture-xfb build/last-frame.ppm`. Repeat `--press-at N:BUTTON` to schedule test presses on controller port 1 at selected XFB copies. Supported buttons are `Start`, `A` and `B`.
+Use `--seconds N` to extend the 20-second diagnostic run. Add `--stop-after-xfb N` to exit successfully once the target framebuffer copy completes. On Windows, `--display window` opens the Vulkan window and uses connected XInput controllers. `--audio on` enables Windows PCM output. The probe can save its last complete frame locally with `--capture-xfb build/last-frame.ppm`. Repeat `--press-at N:BUTTON` to schedule test presses on controller port 1 at selected XFB copies. Supported buttons are `Start`, `A` and `B`. Append `:FRAMES` to hold a button for more than the default two XFB copies.
 
 The disc-image path populates boot memory with the disc header, BI2, and file table. The probe still accepts `build/billyhatcher/main.dol` for DOL-only diagnostics. See [the design targets](docs/design.md) for the runtime work and performance goals.
 
