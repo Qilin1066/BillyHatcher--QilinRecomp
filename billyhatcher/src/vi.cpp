@@ -70,13 +70,7 @@ void report() {
             static_cast<unsigned long long>((s.fifo_bytes - last.fifo_bytes) / 1024));
     last = s;
     last_frames = g_frames;
-    static AudioStats a_last;
-    const AudioStats& a = audio_stats();
-    rt::log("  sound: %llu DMA buffers, %llu command lists, %llu voice-frames, %llu mails in and %llu out",
-            static_cast<unsigned long long>(a.dma_periods - a_last.dma_periods), static_cast<unsigned long long>(a.command_lists - a_last.command_lists),
-            static_cast<unsigned long long>(a.voices - a_last.voices), static_cast<unsigned long long>(a.mails_in - a_last.mails_in),
-            static_cast<unsigned long long>(a.mails_out - a_last.mails_out));
-    a_last = a;
+    audio_report();
     if (g_late.retraces) {
         rt::log("  retraces on time: average %.2f ms late, worst %.2f ms; %llu over 1 ms late, %llu over 4 ms; %llu a frame behind (restarted)",
                 double(g_late.total_us) / 1000.0 / double(g_late.retraces), double(g_late.worst_us) / 1000.0,
