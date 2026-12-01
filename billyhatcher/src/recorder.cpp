@@ -621,65 +621,99 @@ size_t decode_columns(const Registers& r, const Format& f, const Plan& pl, const
     return size_t(size) * count;
 }
 
-// The game's models come in a handful of layouts, every attribute by a 16-bit
-// index (a race frame: 30,000 primitives of 4.6 vertices, nine in ten in six
-// layouts). For those, a decoder compiled for the layout: one pass a vertex,
-// each attribute at a constant offset with a constant format, and every byte
-// of the vertex written once (decode_columns' results, the same bytes).
-enum Code : uint8_t { kCPosMtx, kCTexMtx0, kCTexMtx1, kCPosF3, kCNrmS16, kCNrmF, kCColRGBA8, kCUv0S16, kCUv1S16 };
-constexpr unsigned code_bytes(Code c) { return c == kCPosMtx || c == kCTexMtx0 || c == kCTexMtx1 ? 1 : 2; }
-template <Code... C>
-constexpr std::array<unsigned, sizeof...(C)> code_offsets() {
-    std::array<unsigned, sizeof...(C)> at{};
+// The game's models come in a handful of layouts (a stage's frame: 8,800 primitives of 7.4
+// vertices, nine in ten in five layouts). For each, a decoder compiled for the layout: one pass
+// a vertex, each attribute at a constant offset, fetched (inline, or by an 8- or 16-bit index)
+// and converted with constant formats, and every byte of the vertex written once
+// (decode_columns' results, the same bytes). The other layouts take decode_columns.
+struct Attr {  // a step of a Plan as a template argument: Step's kind, how, fmt, n and slot
+    uint8_t kind, how, fmt, n, slot;
+    constexpr bool operator==(const Attr&) const = default;
+};
+constexpr uint8_t kDirect = 1, kI8 = 2, kI16 = 3;                  // how: inline, or by an 8- or 16-bit index
+constexpr uint8_t kS16 = 3, kF32 = 4;  // component formats: signed 16-bit, float
+constexpr uint8_t kRGBA8 = 5;                                     // a colour format
+constexpr Attr PM{Step::kPosMtx, 0, 0, 0, 0};
+constexpr Attr P(uint8_t how, uint8_t fmt, uint8_t n) { return {Step::kPos, how, fmt, n, 0}; }
+constexpr Attr N(uint8_t how, uint8_t fmt) { return {Step::kNormal, how, fmt, 1, 0}; }
+constexpr Attr C(uint8_t slot, uint8_t how, uint8_t fmt) { return {Step::kColor, how, fmt, 0, slot}; }
+constexpr Attr U(uint8_t slot, uint8_t how, uint8_t fmt, uint8_t n) { return {Step::kUv, how, fmt, n, slot}; }
+// The element's bytes in its array (or inline).
+constexpr unsigned attr_data(Attr a) {
+    const unsigned cs = a.fmt <= 1 ? 1 : a.fmt <= 3 ? 2 : 4;
+    switch (a.kind) {
+        case Step::kPos: return cs * a.n;
+        case Step::kNormal: return cs * 3u * a.n;
+        case Step::kColor: return a.fmt == 0 || a.fmt == 3 ? 2 : a.fmt == 1 || a.fmt == 4 ? 3 : 4;
+        case Step::kUv: return cs * a.n;
+        default: return 1;
+    }
+}
+// Its bytes in the vertex.
+constexpr unsigned attr_bytes(Attr a) {
+    if (a.kind == Step::kPosMtx || a.kind == Step::kTexMtx || a.how == kI8) return 1;
+    return a.how == kI16 ? 2 : attr_data(a);
+}
+template <Attr... A>
+constexpr std::array<unsigned, sizeof...(A)> attr_offsets() {
+    std::array<unsigned, sizeof...(A)> at{};
     unsigned o = 0, i = 0;
-    ((at[i++] = o, o += code_bytes(C)), ...);
+    ((at[i++] = o, o += attr_bytes(A)), ...);
     return at;
 }
 struct FusedIn {
     const Registers& r;
     const Format& f;
-    // The element an index in the vertex points at (array_data reports one outside memory).
-    QILIN_RECORDER_INLINE const uint8_t* element(unsigned array, uint32_t bytes, const uint8_t* p) const {
-        const Array& a = f.arrays[array];
-        const uint32_t index = be16(p);
-        if (a.any && index <= a.last) [[likely]] return a.host + size_t(index) * a.stride;
-        return array_data(r, array, index, bytes);
+    // The element an attribute of the vertex at `p` gives (array_data reports one outside memory).
+    template <Attr A, unsigned At>
+    QILIN_RECORDER_INLINE const uint8_t* element(const uint8_t* p) const {
+        if constexpr (A.how == kDirect) {
+            return p + At;
+        } else {
+            constexpr unsigned array = A.kind == Step::kPos ? 0u : A.kind == Step::kNormal ? 1u : A.kind == Step::kColor ? 2u + A.slot : 4u + A.slot;
+            const Array& a = f.arrays[array];
+            const uint32_t index = A.how == kI8 ? p[At] : be16(p + At);
+            if (a.any && index <= a.last) [[likely]] return a.host + size_t(index) * a.stride;
+            return array_data(r, array, index, attr_data(A));
+        }
     }
 };
-template <Code C, unsigned At, class V>
+template <Attr A, unsigned At, class V>
 QILIN_RECORDER_INLINE void fused_step(const FusedIn& in, const uint8_t* p, V& v) {
-    if constexpr (C == kCPosMtx) {
+    if constexpr (A.kind == Step::kPosMtx) {
         v.matrices[0] = (v.matrices[0] & ~0xFFu) | (p[At] & 63u);
-    } else if constexpr (C == kCTexMtx0) {
-        v.matrices[0] = (v.matrices[0] & ~0xFF00u) | ((p[At] & 63u) << 8);
-    } else if constexpr (C == kCTexMtx1) {
-        v.matrices[0] = (v.matrices[0] & ~0xFF0000u) | ((p[At] & 63u) << 16);
-    } else if constexpr (C == kCPosF3) {
-        const uint8_t* d = in.element(0, 12, p + At);
-        v.pos[0] = as_float(be32(d)), v.pos[1] = as_float(be32(d + 4)), v.pos[2] = as_float(be32(d + 8));
-    } else if constexpr (C == kCNrmS16) {
-        const uint8_t* d = in.element(1, 6, p + At);
-        for (unsigned j = 0; j < 3; ++j) v.normal[j] = float(static_cast<int16_t>(be16(d + 2 * j))) * (1.0f / 16384.0f);
-    } else if constexpr (C == kCNrmF) {
-        const uint8_t* d = in.element(1, 12, p + At);
-        for (unsigned j = 0; j < 3; ++j) v.normal[j] = as_float(be32(d + 4 * j));
-    } else if constexpr (C == kCColRGBA8) {  // the only colour: both channels are it
-        const uint8_t* d = in.element(2, 4, p + At);
-        std::memcpy(v.color0, d, 4), std::memcpy(v.color1, d, 4);
+    } else if constexpr (A.kind == Step::kTexMtx) {
+        constexpr unsigned word = (1u + A.slot) / 4, shift = 8 * ((1u + A.slot) % 4);
+        v.matrices[word] = (v.matrices[word] & ~(0xFFu << shift)) | ((p[At] & 63u) << shift);
+    } else if constexpr (A.kind == Step::kPos) {
+        const uint8_t* d = in.element<A, At>(p);
+        constexpr unsigned cs = attr_data(A) / A.n;
+        for (unsigned k = 0; k < A.n; ++k) v.pos[k] = component(d + k * cs, A.fmt, in.f.pos_scale, in.f.dequant);
+    } else if constexpr (A.kind == Step::kNormal) {
+        const uint8_t* d = in.element<A, At>(p);
+        constexpr unsigned cs = attr_data(A) / 3;
+        for (unsigned j = 0; j < 3; ++j) v.normal[j] = normal_component(d + j * cs, A.fmt);
+    } else if constexpr (A.kind == Step::kColor) {
+        const uint8_t* d = in.element<A, At>(p);
+        uint8_t* o = A.slot ? v.color1 : v.color0;
+        if constexpr (A.fmt == kRGBA8) std::memcpy(o, d, 4);
+        else read_color(d, A.fmt, o);
     } else {
-        constexpr unsigned slot = C == kCUv0S16 ? 0 : 1;
-        const uint8_t* d = in.element(4 + slot, 4, p + At);
-        const float scale = in.f.tc_scale[slot];
-        v.uv[slot][0] = float(int16_t(be16(d))) * scale;
-        v.uv[slot][1] = float(int16_t(be16(d + 2))) * scale;
+        static_assert(A.slot < std::extent_v<decltype(V::uv)>, "the layout has more texture coordinates than the vertex");
+        const uint8_t* d = in.element<A, At>(p);
+        constexpr unsigned cs = attr_data(A) / A.n;
+        const float scale = in.f.tc_scale[A.slot];
+        for (unsigned k = 0; k < A.n; ++k) v.uv[A.slot][k] = component(d + k * cs, A.fmt, scale, in.f.dequant);
     }
 }
-template <class V, Code... C>
+template <class V, Attr... A>
 size_t decode_fused(const Registers& r, const Format& f, const Plan& pl, const uint8_t* data, uint32_t count, V* out) {
     constexpr bool kFull = std::is_same_v<V, Vertex>;
-    constexpr unsigned kSize = (code_bytes(C) + ...);
-    static constexpr auto kAt = code_offsets<C...>();
-    constexpr bool kNormal = ((C == kCNrmS16 || C == kCNrmF) || ...), kColor = ((C == kCColRGBA8) || ...);
+    constexpr unsigned kSize = (attr_bytes(A) + ...);
+    static constexpr auto kAt = attr_offsets<A...>();
+    constexpr bool kNormal = ((A.kind == Step::kNormal) || ...);
+    constexpr bool kColor0 = ((A.kind == Step::kColor && A.slot == 0) || ...), kColor1 = ((A.kind == Step::kColor && A.slot == 1) || ...);
+    constexpr bool kPos2 = ((A.kind == Step::kPos && A.n == 2) || ...);
     uint32_t m0 = 0, m1 = 0;
     for (int k = 0; k < 4; ++k) m0 |= uint32_t(pl.mtx[k]) << (8 * k), m1 |= uint32_t(pl.mtx[4 + k]) << (8 * k);
     const uint32_t m2 = pl.mtx[8];
@@ -687,67 +721,89 @@ size_t decode_fused(const Registers& r, const Format& f, const Plan& pl, const u
     for (uint32_t i = 0; i < count; ++i) {
         const uint8_t* const p = data + size_t(i) * kSize;
         V& v = out[i];
+        if constexpr (kPos2) v.pos[2] = 0;
         if constexpr (!kNormal) std::memcpy(v.normal, g_last_normal, 12);
         if constexpr (kFull) std::memcpy(v.tangent, g_last_tangent, 12), std::memcpy(v.binormal, g_last_binormal, 12);
-        if constexpr (!kColor) std::memset(v.color0, 255, 4), std::memset(v.color1, 255, 4);
+        if constexpr (!kColor0 && !kColor1) std::memset(v.color0, 255, 4), std::memset(v.color1, 255, 4);
         std::memset(v.uv, 0, sizeof v.uv);
         v.matrices[0] = m0, v.matrices[1] = m1, v.matrices[2] = m2;
-        [&]<size_t... I>(std::index_sequence<I...>) { (fused_step<C, kAt[I]>(in, p, v), ...); }(std::make_index_sequence<sizeof...(C)>{});
+        [&]<size_t... I>(std::index_sequence<I...>) { (fused_step<A, kAt[I]>(in, p, v), ...); }(std::make_index_sequence<sizeof...(A)>{});
+        if constexpr (kColor0 && !kColor1) std::memcpy(v.color1, v.color0, 4);  // one colour: both channels are it
+        if constexpr (kColor1 && !kColor0) std::memcpy(v.color0, v.color1, 4);
     }
     if constexpr (kNormal) std::memcpy(g_last_normal, out[count - 1].normal, 12);
     return size_t(kSize) * count;
 }
 struct Fused {
-    Code codes[6];
+    Attr attrs[8];
     unsigned n;
     decltype(Plan::fused_small) small;
     decltype(Plan::fused_tiny) tiny;
     decltype(Plan::fused_full) full;
 };
-template <Code... C>
-constexpr Fused fused() { return {{C...}, sizeof...(C), &decode_fused<SmallVertex, C...>, &decode_fused<TinyVertex, C...>, &decode_fused<Vertex, C...>}; }
-// The layouts, as counted in race frames (one view and four) and the menus.
+template <Attr... A>
+constexpr Fused fused() {
+    constexpr unsigned kUvs = std::max({0u, (A.kind == Step::kUv ? A.slot + 1u : 0u)...});
+    Fused k{{A...}, sizeof...(A), nullptr, nullptr, &decode_fused<Vertex, A...>};
+    if constexpr (kUvs <= kSmallUvs) k.small = &decode_fused<SmallVertex, A...>;
+    if constexpr (kUvs <= kTinyUvs) k.tiny = &decode_fused<TinyVertex, A...>;
+    return k;
+}
+// Billy Hatcher's layouts, as counted in a stage's frame and the title's (the log names the others, once each).
 constexpr Fused kFused[] = {
-    fused<kCPosF3, kCColRGBA8, kCUv0S16>(),
-    fused<kCPosF3, kCNrmS16, kCUv0S16>(),
-    fused<kCPosF3, kCColRGBA8, kCUv0S16, kCUv1S16>(),
-    fused<kCPosF3, kCNrmF>(),
-    fused<kCPosMtx, kCTexMtx0, kCPosF3, kCNrmS16, kCUv0S16>(),
-    fused<kCPosF3, kCNrmS16>(),
-    fused<kCPosF3, kCNrmF, kCUv0S16>(),
-    fused<kCPosMtx, kCPosF3, kCNrmS16, kCUv0S16>(),
-    fused<kCPosF3, kCUv0S16>(),
-    fused<kCPosMtx, kCTexMtx1, kCPosF3, kCNrmS16, kCUv0S16>(),  // (an eighth of a race frame's primitives)
+    fused<P(kI16, kF32, 3), C(0, kI16, kRGBA8), U(0, kI16, kS16, 2)>(),  // the stage's ground: two thirds of its vertices
+    fused<P(kI8, kF32, 3), N(kI8, kF32), C(0, kI8, kRGBA8), U(0, kI8, kS16, 2)>(),  // the title's scenery
+    fused<P(kI16, kF32, 3), N(kI16, kF32), C(0, kI16, kRGBA8), U(0, kI16, kS16, 2)>(),
+    fused<P(kI16, kF32, 3), N(kI16, kF32), C(0, kI16, kRGBA8), U(0, kI8, kS16, 2)>(),
+    fused<P(kI16, kF32, 3), N(kI16, kF32), C(0, kI16, kRGBA8)>(),
+    fused<P(kI16, kS16, 3), N(kI16, kS16), U(0, kI16, kS16, 2)>(),  // characters
+    fused<P(kI16, kS16, 3), N(kI16, kS16), U(0, kI8, kS16, 2)>(),
+    fused<P(kI8, kS16, 3), N(kI8, kS16), U(0, kI16, kS16, 2)>(),
+    fused<P(kI8, kS16, 3), N(kI8, kS16), U(0, kI8, kS16, 2)>(),
+    fused<P(kI8, kF32, 3), N(kI8, kF32), U(0, kI8, kS16, 2)>(),
+    fused<P(kI8, kF32, 3), N(kI8, kF32)>(),
+    fused<P(kI8, kF32, 3), C(0, kI8, kRGBA8), U(0, kI8, kS16, 2)>(),
+    fused<P(kI16, kF32, 3), U(0, kI16, kS16, 2)>(),
+    fused<P(kDirect, kF32, 3), U(0, kI8, kF32, 2)>(),  // 2D: sprites and text
+    fused<P(kDirect, kF32, 3), U(0, kDirect, kF32, 2)>(),
+    fused<P(kDirect, kF32, 3), C(0, kDirect, kRGBA8), U(0, kI8, kF32, 2)>(),
+    fused<PM, P(kDirect, kF32, 3), C(0, kDirect, kRGBA8), U(0, kI8, kF32, 2)>(),
+    fused<P(kDirect, kF32, 3), C(0, kDirect, kRGBA8), C(1, kDirect, kRGBA8), U(0, kDirect, kF32, 2)>(),
 };
-void choose_fused(Plan& pl) {
-    if (!pl.usable || pl.count > 6) return;
-    Code codes[6];
+// The plan's steps as Attrs (the fields that don't apply to a kind zeroed).
+void attrs_of(const Plan& pl, Attr* attrs) {
     for (unsigned i = 0; i < pl.count; ++i) {
         const Step& st = pl.steps[i];
-        const bool idx16 = st.how == 3;
-        switch (st.kind) {
-            case Step::kPosMtx: codes[i] = kCPosMtx; break;
-            case Step::kTexMtx: if (st.slot > 1) return; codes[i] = st.slot ? kCTexMtx1 : kCTexMtx0; break;
-            case Step::kPos: if (!idx16 || st.fmt != 4 || st.n != 3) return; codes[i] = kCPosF3; break;
-            case Step::kNormal:
-                if (!idx16 || st.n != 1 || (st.fmt != 3 && st.fmt != 4)) return;
-                codes[i] = st.fmt == 3 ? kCNrmS16 : kCNrmF;
-                break;
-            case Step::kColor:
-                if (!idx16 || st.fmt != 5 || st.slot != 0) return;
-                codes[i] = kCColRGBA8;
-                break;
-            case Step::kUv:
-                if (!idx16 || st.fmt != 3 || st.n != 2 || st.slot > 1) return;
-                codes[i] = st.slot ? kCUv1S16 : kCUv0S16;
-                break;
-        }
+        Attr& a = attrs[i];
+        a = {uint8_t(st.kind), st.how, st.fmt, st.n, st.slot};
+        if (st.kind == Step::kPosMtx || st.kind == Step::kTexMtx) a.how = a.fmt = a.n = 0;
+        if (st.kind == Step::kPosMtx || st.kind == Step::kPos || st.kind == Step::kNormal) a.slot = 0;
+        if (st.kind == Step::kColor) a.n = 0;
     }
+}
+void choose_fused(Plan& pl) {
+    if (!pl.usable || pl.count > 8) return;
+    Attr attrs[8];
+    attrs_of(pl, attrs);
     for (const Fused& k : kFused)
-        if (k.n == pl.count && std::equal(codes, codes + pl.count, k.codes)) {
+        if (k.n == pl.count && std::equal(attrs, attrs + pl.count, k.attrs)) {
             pl.fused_small = k.small, pl.fused_tiny = k.tiny, pl.fused_full = k.full;
             return;
         }
+    // Said once a layout (up to 32): one to add to kFused if it's common.
+    static unsigned said = 0;
+    static std::vector<std::array<Attr, 8>> seen;
+    std::array<Attr, 8> key{};
+    std::copy(attrs, attrs + pl.count, key.begin());
+    if (said >= 32 || std::find(seen.begin(), seen.end(), key) != seen.end()) return;
+    seen.push_back(key), ++said;
+    char text[256];
+    int n = 0;
+    static constexpr const char* kKind[] = {"posmtx", "texmtx", "pos", "normal", "colour", "uv"};
+    for (unsigned i = 0; i < pl.count && n < 200; ++i)
+        n += std::snprintf(text + n, sizeof text - size_t(n), "%s%s(how %u fmt %u n %u slot %u)", i ? " " : "", kKind[attrs[i].kind], attrs[i].how,
+                           attrs[i].fmt, attrs[i].n, attrs[i].slot);
+    rt::log("gx: a vertex layout without a decoder of its own (the general one decodes it): %s", text);
 }
 template <class V>
 size_t decode_best(const Registers& r, const Format& f, const Plan& pl, const uint8_t* data, uint32_t count, V* out) {
