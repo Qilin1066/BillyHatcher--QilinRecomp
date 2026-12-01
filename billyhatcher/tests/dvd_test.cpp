@@ -2,7 +2,7 @@
 // the game: path lookups as the SDK resolves them, what a file's information
 // holds, and the drive: one command at a time, by priority, each finishing as
 // an interrupt after a drive's time, with the data and the callback then and
-// not before.
+// not before; cancelling, synchronously and (Billy Hatcher's SDK) asynchronously.
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -137,15 +137,15 @@ int main() {
     check(open("/Course/Luigi.arc", file1) == 1 && rt::peek32(file1 + 0x30) == kLuigi && rt::peek32(file1 + 0x34) == kLuigiSize &&
               rt::peek32(file1 + 0x0C) == 0,
           "DVDOpen fills the file's start (in bytes), its length and an idle state");
-    check(open("/nothing", file2) == 0 && dvd("DVDFastOpen", 2, file2) == 0 && dvd("DVDFastOpen", 99, file2) == 0,
-          "there's no opening a missing file, a directory or a number past the table");
-    check(dvd("DVDFastOpen", 4, file2) == 1 && rt::peek32(file2 + 0x30) == kBig && dvd("DVDFastOpen", 1, file3) == 1, "DVDFastOpen by entry number");
+    check(open("/nothing", file2) == 0 && open("/Course", file2) == 0, "there's no opening a missing file or a directory");
+    check(open("/Course/big.bin", file2) == 1 && rt::peek32(file2 + 0x30) == kBig && open("a.bin", file3) == 1, "and the others open");
 
     // ---- an asynchronous read: busy until the drive's time has passed, then the data and the callback
     std::memset(rt::guest_ptr(buffer), 0xEE, 0x2000);
     check(dvd("DVDReadAsyncPrio", file1, buffer, 0x1220, 0x20, cb, 2) == 1 && rt::peek32(file1 + 0x0C) == 1 && dvd("DVDGetDriveStatus") == 1,
           "an asynchronous read returns at once with its block busy");
-    check(callbacks.empty() && *rt::guest_ptr(buffer) == 0xEE && rt::peek32(file1 + 0x20) == 0, "nothing has arrived yet: no data, no callback");
+    check(callbacks.empty() && *rt::guest_ptr(buffer) == 0xEE && rt::peek32(file1 + 0x20) == 0 && dvd("DVDGetTransferredSize", file1) == 0,
+          "nothing has arrived yet: no data, no callback, nothing transferred");
     // A second and a third queue behind it; the third has the better priority.
     dvd("DVDReadAsyncPrio", file2, buffer2, 0x40000, 0, cb + 4, 3);
     dvd("DVDReadAsyncPrio", file3, buffer2 + 0x50000, 96, 0, cb + 8, 1);
@@ -157,8 +157,9 @@ int main() {
     check(callbacks.size() >= 1 && callbacks[0].fn == cb && callbacks[0].a0 == 0x1220 && callbacks[0].a1 == file1 &&
               callbacks[0].at - t0 >= ms(2),
           "the callback comes with the length and the file, after the transfer's time");
-    check(holds(buffer, kLuigi + 0x20, kLuigiSize - 0x20) && rt::peek32(file1 + 0x20) == 0x1220 && rt::peek32(file1 + 0x0C) == 0,
-          "the data is there, the count is the length, the block is done");
+    check(holds(buffer, kLuigi + 0x20, kLuigiSize - 0x20) && rt::peek32(file1 + 0x20) == 0x1220 && rt::peek32(file1 + 0x0C) == 0 &&
+              dvd("DVDGetTransferredSize", file1) == 0x1220,
+          "the data is there, the count (DVDGetTransferredSize too) is the length, the block is done");
     check(callbacks.size() == 3 && callbacks[1].fn == cb + 8 && callbacks[2].fn == cb + 4, "waiting reads run by priority, one at a time");
     check(callbacks[2].at - callbacks[1].at >= 0x40000 * billy::kTimerHz / (4u << 20), "a larger read takes its bytes' time (under 4 MiB a second)");
     check(holds(buffer2, kBig, 0x40000) && holds(buffer2 + 0x50000, kA, 96) && dvd("DVDGetDriveStatus") == 0, "both arrived; the drive is idle");
@@ -183,6 +184,24 @@ int main() {
           "a cancel's callbacks run with interrupts off, as the SDK's DVDCancelAsync calls them; on again after");
     advance(cpu, ms(500));
     check(callbacks.size() == 2 && callbacks[1].a0 == 0xFFFFFFFDu, "and nothing more comes of either");
+
+    // ---- DVDCancelAsync: cancelled at once (the read's own callback hears -3), its callback hears 0 a moment later
+    callbacks.clear();
+    std::memset(rt::guest_ptr(buffer), 0, 0x1000);
+    std::memset(rt::guest_ptr(buffer2), 0, 0x1000);
+    dvd("DVDReadAsyncPrio", file1, buffer, 0x1000, 0, cb, 2);
+    dvd("DVDReadAsyncPrio", file2, buffer2, 0x1000, 0, cb + 4, 2);
+    check(dvd("DVDCancelAsync", file2, cb + 12) == 1 && rt::peek32(file2 + 0x0C) == 10 && callbacks.size() == 1 &&
+              callbacks[0] == Callback{cb + 4, 0xFFFFFFFDu, file2, now},
+          "a waiting read cancelled asynchronously: TRUE, state 10, its read's callback hears -3 at once");
+    check(dvd("DVDCancelAsync", file1, 0) == 1 && rt::peek32(file1 + 0x0C) == 10 && callbacks.size() == 2 && callbacks[1].fn == cb &&
+              dvd("DVDGetDriveStatus") == 0,
+          "the read in flight too (no callback of its own asked for): the drive stops");
+    advance(cpu, 1);
+    check(callbacks.size() == 3 && callbacks[2].fn == cb + 12 && callbacks[2].a0 == 0 && callbacks[2].a1 == file2,
+          "the cancel's own callback hears 0 and the block at the next chance");
+    advance(cpu, ms(500));
+    check(callbacks.size() == 3 && *rt::guest_ptr(buffer) == 0 && *rt::guest_ptr(buffer2) == 0, "and neither read delivers anything");
     check(dvd("DVDCheckDisk") == 1 && dvd("DVDGetCurrentDiskID") == 0x80000000u, "the disc is in; its ID is where the boot ROM read it");
 
     disc.reset();

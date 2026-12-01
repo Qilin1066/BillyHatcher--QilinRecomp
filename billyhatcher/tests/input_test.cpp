@@ -1,4 +1,4 @@
-// The controller ports (billy/src/input.cpp): a player's bindings applied to
+// The controller ports (billyhatcher/src/input.cpp): a player's bindings applied to
 // a controller and the keyboard give the GameCube controller expected, the
 // ports hold what is put in them, and scripts read and play back.
 #include <cstdio>
