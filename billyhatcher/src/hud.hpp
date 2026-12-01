@@ -1,8 +1,9 @@
-// The HUD on a picture wider than the game drew it for (hud.cpp): the frame is
-// stretched across the screen with everything flat in it, and what isn't
-// meant to fill the width is squeezed back to its own proportions about a
-// point that depends on where it is. Only gx.hpp is needed, so the recorder's
-// tests link it without the game's patches (enhance.cpp gives it the widening).
+// A frame on a picture wider than the game drew it for (hud.cpp): whether it is
+// shown wide at all (it holds a 3D scene across the screen), and if so its flat
+// parts squeezed back to their own proportions about a point that depends on
+// where they are; if not, any camera widened in it narrowed back. Only gx.hpp
+// is needed, so the recorder's tests link it without the game's wrappers
+// (enhance.cpp gives it the widening).
 #pragma once
 
 #include <cstdint>
@@ -17,22 +18,31 @@ namespace billy::hud {
 enum class Place : uint8_t { edges, middle, stretched };
 void set_place(Place p);
 
-// How many times wider than drawn the frame now ending will be shown (1:
+// How many times wider than 4:3 the game's cameras are being set up (1:
 // nothing to do). Asked once per frame, on the thread that records.
 void set_widening_source(float (*source)());
+// Told, for each frame placed, how many times wider than 4:3 it is to be shown
+// (1 or the widening): with the frame's serial (gx::Frame::serial).
+void set_shown_sink(void (*sink)(uint64_t serial, float widening));
 
-// Whether a flat draw follows something in the 3D scene (a mark over a kart,
-// a flare): such a part is squeezed about its own centre wherever it is. The
-// recorder's matrix tags answer this once they exist; without a source,
-// nothing does.
+// Whether a flat draw follows something in the 3D scene (a mark over an
+// object): such a part is squeezed about its own centre wherever it is. The
+// recorder's matrix tags could answer this; without a source, nothing does.
 void set_follows_world(bool (*source)(const gx::Frame&, const gx::Draw&));
 
-// A finished frame, before it goes to the renderer: its flat draws placed.
-void place(gx::Frame& frame);
+// A finished frame, before it goes to the renderer: shown wide or not, and
+// its draws placed for that. Returns the widening it is shown at.
+float place(gx::Frame& frame);
 
 // The rule itself, in EFB pixels: where a part spanning [x0, x1] in a view
 // spanning [left, right] is squeezed about; false if it's left as it is (it
 // fills the view's width, or the HUD is stretched).
 bool anchor_of(Place p, float left, float right, float x0, float x1, bool follows_world, float& anchor);
+
+// A perspective projection whose x scale is `p00` and y scale `p11`, drawn in a
+// viewport `width` by `height`: whether it is a camera the perspective setter
+// widened by `widening` (its aspect nearer the viewport's times the widening
+// than the viewport's own).
+bool was_widened(float p00, float p11, float width, float height, float widening);
 
 }  // namespace billy::hud

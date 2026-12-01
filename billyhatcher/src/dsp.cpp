@@ -23,7 +23,7 @@
 // on the game's thread, so the game's busy-waits end at once and a run is the
 // same every time. BILLY_DSP_THREAD=1 runs it on a host thread of its own
 // instead ("the DSP's thread", below): an experiment, off by default, because
-// it only pays where a core is free for it (docs/audio.md has the numbers). Only the DSP's ROM is ours: its task
+// it only pays where a core is free for it. Only the DSP's ROM is ours: its task
 // loader (the mails 80F3xxxx that hand it a microcode; the entry at 0x80B5 a
 // microcode jumps to when the CPU switches tasks; reset at 0x8000), which
 // finds the lifted program by the image's hash, and the stub
@@ -36,8 +36,9 @@
 // The audio DMA plays 32-byte blocks (8 stereo samples, right then left,
 // big-endian) at the AI's DMA rate; when the last block of a buffer has
 // played it reloads from the source registers and raises the AI DMA flag.
-// JAudio answers that flag by queueing the next buffer and asking the DSP
-// for the next frame, so this clock drives all of the sound.
+// AX answers that flag by queueing the next buffer and mailing the DSP the
+// next frame's command list (0xBABE0180, then its address), so this clock
+// drives all of the sound.
 //
 // AI (0xCC006C00, 32-bit): 00 control (0 counter run, 1 stream rate,
 // 2 interrupt enable, 3 interrupt flag, 4 interrupt valid, 5 counter reset,
@@ -50,6 +51,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -59,6 +61,7 @@
 #include <vector>
 
 #include "audio.hpp"
+#include "dsp_capture.hpp"
 #include "dsp_core.hpp"
 #include "hw.hpp"
 #include "os.hpp"
@@ -77,6 +80,14 @@ constexpr uint16_t kFlags = kAid | kAram | kDspFlag;
 constexpr uint16_t kMicrocodeBits = 0x0C07;  // reset, assert, halt, init code, init: the DSP's side
 
 AudioStats g_stats;
+// The AX microcode's protocol (E2136399): the CPU mails 0xBABE0180 and then the command list's
+// address for each 5 ms frame; the microcode mails DCD10002 when the frame is mixed. It reads
+// each voice's parameter block (0x62 words, at 0x0B80 in its data memory) through a DMA, all
+// 64 of them every frame; the block's word 7 is AXPB.state, 1 while the voice plays.
+constexpr uint32_t kAxListMail = 0xBABE0000u, kAxFrameDone = 0xDCD10002u;
+constexpr unsigned kAxPbAt = 0x0B80, kAxPbWords = 0x62, kAxPbState = 7;
+uint64_t g_frames_at_last_buffer = 0;  // ax_frames when the last DMA buffer started
+std::atomic<unsigned> g_voices_now{0};  // running voices read since the last frame done (the DSP's thread counts them)
 bool g_trace = false;  // BILLY_AUDIO_DUMP or BILLY_AUDIO_TRACE
 AudioSink g_sink = nullptr;
 void* g_sink_user = nullptr;
@@ -112,8 +123,8 @@ uint64_t g_ai_counter_t0 = 0;
 
 // Lateness, to tell a busy host from a fault of ours (time-base ticks; the worst since last asked):
 // the longest stretch without the timers being polled at all (the game's thread not running, or
-// running with no safe point), how late a finished DMA buffer was noticed, and how long JAudio
-// took from the AI DMA interrupt to asking the DSP for the next frame.
+// running with no safe point), how late a finished DMA buffer was noticed, and how long AX
+// took from the AI DMA interrupt to sending the DSP the next frame's command list.
 uint64_t g_last_poll = 0, g_poll_gap_worst = 0, g_dma_late_worst = 0, g_aid_raised = 0, g_request_worst = 0;
 
 uint64_t dma_end() { return g_dma_t0 + uint64_t(g_dma_blocks) * 8 * kTimerHz / g_dma_rate; }
@@ -169,19 +180,15 @@ bool g_dsp_asleep = false;                // (under the mutex) the worker waits 
 std::atomic<bool> g_dsp_work{false};      // something for the microcode to look at
 std::atomic<bool> g_dsp_busy{false};      // work pending or the worker inside the microcode
 std::atomic<bool> g_dsp_irq{false};       // the microcode asked for the CPU's interrupt
-std::atomic<uint64_t> g_dsp_ns{0}, g_dsp_runs{0}, g_dsp_mails_out{0};
+std::atomic<uint64_t> g_dsp_ns{0}, g_dsp_runs{0};
 uint64_t g_settle_ns = 0, g_settle_worst_ns = 0, g_wakes = 0;  // (the game's thread's)
 
-void run_core() {
+void run_core() {  // (timed always: a thousand or so runs a second, two clock reads each)
     g_dsp_runs.fetch_add(1, std::memory_order_relaxed);
-    if (g_trace) {
-        const auto t0 = std::chrono::steady_clock::now();
-        g_core.run();
-        g_dsp_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()),
-                           std::memory_order_relaxed);
-    } else {
-        g_core.run();
-    }
+    const auto t0 = std::chrono::steady_clock::now();
+    g_core.run();
+    g_dsp_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()),
+                       std::memory_order_relaxed);
 }
 
 void dsp_thread() {
@@ -250,7 +257,6 @@ void settle_stopped() {
 constexpr uint16_t kAssert = 1u << 1;
 
 void mail_from_dsp(uint32_t mail) {
-    g_dsp_mails_out.fetch_add(1, std::memory_order_relaxed);
     g_core.dsp_mail = mail | 0x80000000u;
 }
 
@@ -296,7 +302,7 @@ void rom_mail(Cpu& c, uint32_t mail) {
     switch (param) {
         case 0x80F3A001: g_rom_iram = mail; break;           // microcode in main memory
         case 0x80F3A002: g_rom_length = mail & 0xFFFF; break;  // its length in bytes
-        case 0x80F3B002:                                      // data memory to load: JAudio's needs none
+        case 0x80F3B002:                                      // data memory to load: AX's needs none
             if (mail & 0xFFFF) rt::fatal(&c, "a DSP task asks for %u bytes of data memory at boot: not handled", mail & 0xFFFF);
             break;
         case 0x80F3C002:  // where it goes in instruction memory
@@ -355,8 +361,47 @@ bool rom_entry(void*, dsp::Core& core, uint16_t address) {
     return true;
 }
 
+// BILLY_DSP_CAPTURE=<file>: the state at one AX frame's command list (dsp_capture.hpp), the
+// BILLY_DSP_CAPTURE_AT'th (default 2000: ten seconds in), and that frame's mails.
+FILE* g_capture = nullptr;
+uint64_t g_capture_at = 2000;
+unsigned g_capture_mails = 0;
+
+void capture_mail(Cpu& c, uint32_t mail) {
+    if (g_capture_mails == 0) {
+        if ((mail & 0xFFFF0000u) != kAxListMail || g_ucode != Microcode::Lifted || g_stats.ax_lists + 1 != g_capture_at) return;
+        if (g_threaded) rt::fatal(&c, "BILLY_DSP_CAPTURE with BILLY_DSP_THREAD=1: the DSP's thread may be inside the microcode");
+        const auto put = [](const void* p, size_t n) {
+            if (std::fwrite(p, 1, n, g_capture) != n) rt::fatal(nullptr, "BILLY_DSP_CAPTURE: the file couldn't be written");
+        };
+        const uint32_t head[] = {dsp::kCaptureVersion, g_core.program ? g_core.program->hash : 0};
+        put(dsp::kCaptureMagic, sizeof dsp::kCaptureMagic);
+        put(head, sizeof head);
+        dsp::for_each_plain_field(g_core, put);
+        const uint32_t atomics[] = {g_core.halted.load(), g_core.ext_int.load(), g_core.cpu_mail.load(), g_core.dsp_mail.load()};
+        put(atomics, sizeof atomics);
+        put(rt::guest_ptr(0x80000000u), dsp::kCaptureMain);
+        put(aram_base(), kAramSize);
+        put(&dsp::kCaptureMails, sizeof dsp::kCaptureMails);
+    }
+    std::fwrite(&mail, 4, 1, g_capture);
+    if (++g_capture_mails == dsp::kCaptureMails) {
+        std::fclose(g_capture);
+        g_capture = nullptr;
+        rt::log("dsp: captured AX frame %llu (BILLY_DSP_CAPTURE)", static_cast<unsigned long long>(g_capture_at));
+    }
+}
+
 void mail_to_dsp(Cpu& c, uint32_t mail) {
     ++g_stats.mails_in;
+    if (g_capture) capture_mail(c, mail);
+    if ((mail & 0xFFFF0000u) == kAxListMail && g_ucode == Microcode::Lifted) {  // the next frame's command list
+        ++g_stats.ax_lists;
+        if (g_aid_raised) {
+            g_request_worst = std::max(g_request_worst, time_base() - g_aid_raised);
+            g_aid_raised = 0;
+        }
+    }
     if (g_trace) dsp::trace::mail_to_dsp(mail, g_ucode == Microcode::Lifted);
     switch (g_ucode) {
         case Microcode::Rom: rom_mail(c, mail); break;
@@ -371,6 +416,13 @@ void mail_to_dsp(Cpu& c, uint32_t mail) {
 uint16_t read_mail_low() {
     const uint32_t mail = g_core.dsp_mail.load();
     if (mail & 0x80000000u) {
+        ++g_stats.mails_out;
+        if (mail == (kAxFrameDone | 0x80000000u)) {
+            ++g_stats.ax_frames;
+            const unsigned voices = g_voices_now.exchange(0, std::memory_order_relaxed);
+            g_stats.voice_frames += voices;
+            g_stats.voices_max = std::max(g_stats.voices_max, voices);
+        }
         if (g_trace) dsp::trace::mail_from_dsp(mail);
         g_core.dsp_mail.fetch_and(0x7FFFFFFFu);
         run_dsp();  // it may have been waiting for exactly this
@@ -395,12 +447,7 @@ uint16_t microcode_control_write(uint16_t v) {
     if (v & kAssert) {
         if (g_ucode == Microcode::Lifted) {
             g_core.ext_int = true;
-            ++g_stats.command_lists;
             if (g_trace) dsp::trace::interrupt_dsp(g_core.cpu_mail);
-            if (g_aid_raised && (g_core.cpu_mail.load() & 0xFFFF)) {  // a command: the next frame's request
-                g_request_worst = std::max(g_request_worst, time_base() - g_aid_raised);
-                g_aid_raised = 0;
-            }
         } else {
             g_dsp_bits &= ~kAssert;
         }
@@ -444,6 +491,9 @@ void aram_dma(Cpu& c) {
 
 void play(Cpu* c, uint32_t source, uint32_t blocks) {
     ++g_stats.dma_periods;
+    // (The first buffer is AX's silence before its first frame: not counted.)
+    if (g_stats.dma_periods > 1 && g_stats.ax_frames == g_frames_at_last_buffer) ++g_stats.late_buffers;
+    g_frames_at_last_buffer = g_stats.ax_frames;
     const uint32_t frames = blocks * 8;
     g_stats.frames += frames;
     if (!g_sink && !g_trace) return;
@@ -481,6 +531,7 @@ void poll() {
                 static_cast<unsigned long long>((now - dma_end()) * 1000 / kTimerHz), static_cast<unsigned long long>(gap * 1000 / kTimerHz),
                 gap >= kTimerHz / 20 ? "the game's thread did not run, or ran without a safe point" : "the DMA fell behind while the timers were polled");
         g_dma_t0 = now;
+        ++g_stats.late_buffers;
         return;
     }
     if (now < dma_end()) return;
@@ -684,7 +735,16 @@ void init_audio() {
     }
     g_core.rom = rom_entry;
     g_trace = dsp::trace::init();
-    if (g_trace) g_core.dma_hook = [](void*, unsigned control, unsigned at, unsigned words, const uint8_t* p) { dsp::trace::dma(control, at, words, p); };
+    if (const char* path = std::getenv("BILLY_DSP_CAPTURE"); path && *path && !g_capture && !g_capture_mails) {
+        g_capture = std::fopen(path, "wb");
+        if (!g_capture) rt::fatal(nullptr, "BILLY_DSP_CAPTURE: can't write %s", path);
+        if (const char* at = std::getenv("BILLY_DSP_CAPTURE_AT")) g_capture_at = std::strtoull(at, nullptr, 10);
+    }
+    g_core.dma_hook = [](void*, unsigned control, unsigned at, unsigned words, const uint8_t* p) {
+        if (at == kAxPbAt && words == kAxPbWords && !(control & 1) && ((p[2 * kAxPbState] << 8) | p[2 * kAxPbState + 1]) == 1)
+            g_voices_now.fetch_add(1, std::memory_order_relaxed);
+        if (g_trace) dsp::trace::dma(control, at, words, p);
+    };
     g_core.fatal = [](void*, const char* message) { rt::fatal(nullptr, "%s", message); };
     set_microcode(Microcode::Rom);
 }
@@ -703,11 +763,28 @@ void set_audio_sink(AudioSink sink, void* user) {
 const AudioStats& audio_stats() {
     g_stats.dsp_runs = g_dsp_runs.load(std::memory_order_relaxed);
     g_stats.dsp_ns = g_dsp_ns.load(std::memory_order_relaxed);
-    g_stats.mails_out = g_dsp_mails_out.load(std::memory_order_relaxed);
     g_stats.settle_ns = g_settle_ns;
     g_stats.wakes = g_wakes;
     g_stats.settle_worst_ns = std::exchange(g_settle_worst_ns, 0);
     return g_stats;
+}
+void audio_report() {
+    static AudioStats last;
+    const AudioStats& a = audio_stats();
+    const auto d = [](uint64_t now, uint64_t before) { return static_cast<unsigned long long>(now - before); };
+    const uint64_t buffers = a.dma_periods - last.dma_periods, frames = a.ax_frames - last.ax_frames;
+    const double per_buffer = buffers ? double(frames) / double(buffers) : 0.0;
+    rt::log("  sound: %llu DMA buffers, %.2f AX frames each, %llu late; %llu command lists; voices mixed %.1f a frame, %u at most; "
+            "%llu mails in and %llu out",
+            d(a.dma_periods, last.dma_periods), per_buffer, d(a.late_buffers, last.late_buffers), d(a.ax_lists, last.ax_lists),
+            frames ? double(a.voice_frames - last.voice_frames) / double(frames) : 0.0, a.voices_max, d(a.mails_in, last.mails_in),
+            d(a.mails_out, last.mails_out));
+    const double played_ms = double(a.frames - last.frames) * 1000.0 / g_dma_rate, dsp_ms = double(a.dsp_ns - last.dsp_ns) / 1e6;
+    rt::log("  the DSP: %.3f ms of host time an AX frame (%.2f%% of the sound's time) in %.1f runs a frame%s", frames ? dsp_ms / double(frames) : 0.0,
+            played_ms > 0 ? dsp_ms / played_ms * 100.0 : 0.0, frames ? double(a.dsp_runs - last.dsp_runs) / double(frames) : 0.0,
+            g_threaded ? ", on its own thread" : "");
+    last = a;
+    g_stats.voices_max = 0;
 }
 
 }  // namespace billy
