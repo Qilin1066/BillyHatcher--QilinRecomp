@@ -327,6 +327,25 @@ QILIN_OUTLINE void store_words_slow(Cpu& c, uint32_t a, unsigned first) {
     const Mem m{c.mem, c};
     for (unsigned r = first; r < 32; ++r) write32(m, a + 4 * (r - first), c.r[r]);
 }
+// Through the stack pointer (r1 plus a displacement, as the lifter emits them): plain memory,
+// without the test for the slow range. The stack is in MEM1 (or the locked cache); were r1
+// ever in the slow range, the access would fault on the unbacked mirror, as loudly as the hooks
+// would stop there, and the crash report names it.
+QILIN_INLINE uint32_t read8_stack(Mem m, uint32_t a) { return m.base[a]; }
+QILIN_INLINE uint32_t read16_stack(Mem m, uint32_t a) { return read16_plain(m, a); }
+QILIN_INLINE uint32_t read32_stack(Mem m, uint32_t a) { return get32(m, a); }
+QILIN_INLINE uint64_t read64_stack(Mem m, uint32_t a) {
+    uint64_t v;
+    std::memcpy(&v, m.base + a, 8);
+    return std::byteswap(v);
+}
+QILIN_INLINE void write8_stack(Mem m, uint32_t a, uint32_t v) { m.base[a] = static_cast<uint8_t>(v); }
+QILIN_INLINE void write16_stack(Mem m, uint32_t a, uint32_t v) { write16_plain(m, a, v); }
+QILIN_INLINE void write32_stack(Mem m, uint32_t a, uint32_t v) { put32(m, a, v); }
+QILIN_INLINE void write64_stack(Mem m, uint32_t a, uint64_t v) {
+    const uint64_t s = std::byteswap(v);
+    std::memcpy(m.base + a, &s, 8);
+}
 // The same from the Cpu, for native code.
 QILIN_INLINE uint32_t read8(Cpu& c, uint32_t a) { return read8(Mem{c.mem, c}, a); }
 QILIN_INLINE uint32_t read16(Cpu& c, uint32_t a) { return read16(Mem{c.mem, c}, a); }
