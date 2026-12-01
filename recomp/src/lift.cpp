@@ -554,6 +554,12 @@ private:
     std::string CA() { return use("ca"); }
     std::string LR() { return use("lr"); }
     std::string CTR() { return use("ctr"); }
+    // A GQR the psq instructions use, kept in a local: read on entry and after a call that may
+    // write it (RegSet::kWritesGqr), written through to the Cpu by mtspr.
+    std::string GQR(unsigned n) {
+        gqrs_.insert(n);
+        return std::format("gqr{}", n);
+    }
     std::string use(const char* n) {
         specials_.insert(n);
         return n;
@@ -583,6 +589,7 @@ private:
             for (unsigned n : ps1s_) p += std::format("    double p{0} = c.ps1[{0}];\n", n);
         }
         if (uses_memory_) p += "    const Mem m{c.mem, c};\n";  // (cpu.hpp, Mem)
+        for (unsigned n : gqrs_) p += std::format("    uint32_t gqr{0} = c.gqr[{0}];\n", n);
         if (specials_.contains("lr")) p += "    uint32_t lr = c.lr;\n";
         if (specials_.contains("ctr")) p += "    uint32_t ctr = c.ctr;\n";
         if (specials_.contains("so")) p += "    uint32_t so = c.xer_so;\n";
@@ -705,6 +712,7 @@ public:
         for (unsigned n : crs_) s.own.other |= 1u << n;
         unsigned bit = 8;
         for (const char* name : {"lr", "ctr", "so", "ov", "ca"}) s.own.other |= specials_.contains(name) ? 1u << bit : 0u, ++bit;
+        if (writes_gqr_) s.own.other |= RegSet::kWritesGqr;
         s.callees = callees_;
         return s;
     }
@@ -743,6 +751,8 @@ public:
             merged += std::format(" | (cr{} << {})", n, 28 - 4 * n);
         }
         if (!merged.empty()) out_s += std::format("c.cr = (c.cr & {}){}; ", hex(keep), merged);
+        if (!only || (only->other & RegSet::kWritesGqr))
+            for (unsigned n : gqrs_) in_s += std::format("gqr{0} = c.gqr[{0}]; ", n);
         unsigned bit = 8;
         for (const char* s : {"lr", "ctr", "so", "ov", "ca"}) {
             const bool in = specials_.contains(s) && (!only || (only->other & (1u << bit)));
@@ -924,7 +934,7 @@ private:
                 const std::string base = u ? R(a) : RA0(a);
                 ea = x ? (base == "0u" ? R(b) : std::format("{} + {}", base, R(b)))
                        : (base == "0u" ? std::format("{}u", static_cast<uint32_t>(in.psq_d())) : base + plus(in.psq_d()));
-                s = std::format("psq_store(m, ea, {}, {}, {}, {});", i, w != 0, dv(d), w ? std::string("0.0") : dv(32 + d));
+                s = std::format("psq_store(m, ea, {}, {}, {}, {}, {});", i, GQR(i), w != 0, dv(d), w ? std::string("0.0") : dv(32 + d));
             }
             line(std::format("{{ const uint32_t ea = {}; {}{} }}", ea, s, u ? std::format(" {} = ea;", R(a)) : ""));
             return true;
@@ -972,8 +982,8 @@ private:
             const std::string ea = x ? (base == "0u" ? R(b) : std::format("{} + {}", base, R(b)))
                                      : (base == "0u" ? std::format("{}u", static_cast<uint32_t>(in.psq_d())) : base + plus(in.psq_d()));
             std::string s = std::format("{{ const uint32_t ea = {}; ", ea);
-            s += load ? std::format("psq_load_s(m, ea, {}, {}, {}, {});{}", i, w != 0, F(d), P(d), wrote(FP(d)))
-                      : std::format("psq_store_s(m, ea, {}, {}, {}, {});", i, w != 0, F(d), w ? std::string("0.0f") : P(d));
+            s += load ? std::format("psq_load_s(m, ea, {}, {}, {}, {}, {});{}", i, GQR(i), w != 0, F(d), P(d), wrote(FP(d)))
+                      : std::format("psq_store_s(m, ea, {}, {}, {}, {}, {});", i, GQR(i), w != 0, F(d), w ? std::string("0.0f") : P(d));
             if (u) s += std::format(" {} = ea;", R(a));
             line(s + " }");
             return true;
@@ -1328,7 +1338,11 @@ private:
                 else write = std::format("{} = {};", value, reg);
                 line(std::format("if (c.msr & Cpu::kProblemState) {{ {} }} else {{ {} }}",
                                  trap(pc, "supervisor register access"), write));
-            } else line(std::format("c.gqr[{}] = {};", n - kGqr0, R(d)));
+            } else {
+                // Through to the Cpu (native code and the out-of-line psq helpers read it there) and the local.
+                writes_gqr_ = true;
+                line(std::format("c.gqr[{0}] = {1}; {2} = {1};", n - kGqr0, R(d), GQR(n - kGqr0)));
+            }
             return true;
         }
         // ---------------------------------------------------------------- traps
@@ -1537,8 +1551,8 @@ private:
             const std::string ea = x ? (base == "0u" ? R(b) : std::format("{} + {}", base, R(b)))
                                      : (base == "0u" ? std::format("{}u", static_cast<uint32_t>(in.psq_d())) : base + plus(in.psq_d()));
             std::string s = std::format("{{ const uint32_t ea = {}; ", ea);
-            s += load ? std::format("psq_load(m, ea, {}, {}, {}, {});", i, w != 0, F(d), P(d))
-                      : std::format("psq_store(m, ea, {}, {}, {}, {});", i, w != 0, F(d), P(d));
+            s += load ? std::format("psq_load(m, ea, {}, {}, {}, {}, {});", i, GQR(i), w != 0, F(d), P(d))
+                      : std::format("psq_store(m, ea, {}, {}, {}, {}, {});", i, GQR(i), w != 0, F(d), P(d));
             if (load) defs_[cur_].f |= uint64_t{1} << d | uint64_t{1} << (32 + d);  // (out-parameters: not assignments in the text)
             if (u) s += std::format(" {} = ea;", R(a));
             line(s + " }");
@@ -1605,6 +1619,8 @@ private:
     std::map<uint32_t, const JumpTable*> tables_;
     std::set<unsigned> gprs_, crs_, fprs_, ps1s_;
     std::set<std::string> specials_;
+    std::set<unsigned> gqrs_;
+    bool writes_gqr_ = false;  // an mtspr to a GQR
     uint64_t flags_read_ = 0;
     bool uses_memory_ = false;  // a load or store: the function takes the guest's base (Mem) on entry
     std::vector<Regs> defs_, din_;   // per instruction: the locals it assigns; those dirty before it
