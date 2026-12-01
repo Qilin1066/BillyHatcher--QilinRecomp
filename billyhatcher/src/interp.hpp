@@ -9,14 +9,15 @@
 // and can't see it.
 //
 // Which matrix of the older frame belongs to a matrix of the newer one is told
-// by the tags the native loader gives (mtxtag.cpp; gx.hpp's Load): the
-// n-th load by one tag into one slot in each frame is the same thing, as long
-// as both frames have as many. Each loaded matrix is split into the camera's
-// view (given with the tag) and the model's own; the two are blended apart,
-// rotations as rotations, and put
-// together again. What has no partner keeps its place in the world under the
-// blended camera; a camera that cuts, a model that jumps, flat (orthographic)
-// drawing and anything untagged are drawn as the newer frame has them.
+// by the tags the native loader gives (mtxtag.cpp; gx.hpp's Load): a load
+// pairs with one by the same tag and id into the same slot, and of several
+// such, with the nearest in the world. Each loaded matrix is split into the
+// camera's view (given with the tag: the camera's look-at) and the model's
+// own; the two are blended apart, rotations as rotations, and put together
+// again. What has no partner keeps its place in the world under the blended
+// camera; a camera that cuts, a model that jumps, flat (orthographic)
+// drawing, the game's 2D through the perspective (on_screen) and anything
+// untagged are drawn as the newer frame has them.
 //
 // Runtime code: no std::format (macOS 10.15).
 #pragma once
@@ -37,14 +38,18 @@ bool installed();
 // For hud::set_follows_world: a flat draw that follows something in the 3D scene, as far
 // as the tags tell (a load's context; nothing in this game sets one yet).
 bool follows_world(const gx::Frame& frame, const gx::Draw& draw);
+// The game's 2D drawn through the perspective (80217248: a screen-space matrix that lands on
+// the same pixels whatever the camera): the tag of its load (the call at 8021730C, bit 1 set).
+// Not blended between frames, and flat for the HUD's placing (enhance.cpp).
+constexpr uint32_t kScreenSpaceTag = 0x80217310u | 2u;
+constexpr bool on_screen(uint32_t tag) { return tag == kScreenSpaceTag; }
 }  // namespace billy::mtxtag
 
 namespace billy::interp {
 
 // ---- pacing (main.cpp; enhance.hpp's frame-rate pair forwards here)
 
-// Pictures between frames can be offered: the tagged matrix loader is in the
-// build and its tags pair enough of a frame (not yet: mtxtag.cpp).
+// Pictures between frames can be offered: the tagged matrix loader is in the build.
 bool supported();
 // The frame-rate setting, with the display's refresh in Hz (0: not known).
 // original and sixty: every frame is shown as it comes, nothing is held back
@@ -95,7 +100,7 @@ private:
         float m[12];
     };
     struct Prepared {
-        uint8_t how;  // 0 as loaded, 1 paired (from/to), 2 alone (to under the blended view)
+        uint8_t how;  // 0 as loaded, 1 paired (from/to), 2 alone (to under the blended view), 3 on the screen (as loaded)
         Pose from, to;
         float mv0[12];  // paired: the older frame's matrix as it was loaded (phase 0 is exactly it)
         uint32_t prev;  // paired: the older frame's load
@@ -117,6 +122,16 @@ private:
         bool has_projection;
     };
     std::vector<Key> prev_keys_, cur_keys_;
+    std::vector<float> prev_models_, cur_models_;  // each keyed load's own matrix (the view taken off), twelve floats a load
+    struct Candidate {
+        float d;      // squared distance apart
+        uint32_t i, j;  // in the group: the newer frame's, the older's
+    };
+    static constexpr uint32_t kNone = 0xFFFFFFFFu;
+    static constexpr size_t kNearestMost = 1u << 16;  // larger groups pair n-th with n-th
+    std::vector<Candidate> candidates_;
+    std::vector<uint32_t> match_;
+    std::vector<uint8_t> taken_;
     std::vector<Prepared> prepared_;  // one for each of cur's loads
     std::vector<ViewPair> views_;
     std::vector<float> last_step_;    // each view's eye movement in the pair before (below 0: not known)

@@ -55,6 +55,18 @@ constexpr float kLineGap = 0.03f;  // of the view's width: pieces of one line
 constexpr float kReaches = 0.05f;  // of the view's width: a part this near the middle reaches it
 constexpr float kPort = 0.45f;     // of the viewport, both ways: a scissor this large bounds a view (a quarter is 0.498)
 
+// A state made from another for some of its draws, added to the frame: its info (the matrices it
+// holds and its view, for pictures between frames) is that one's. Returns its index.
+uint32_t push_like(gx::Frame& f, const gx::State& s, uint32_t from) {
+    const uint32_t to = uint32_t(f.states.size());
+    f.states.push(s);
+    if (f.state_info.size() == to && from < to) {
+        const gx::StateInfo info = f.state_info[from];
+        f.state_info.push_back(info);
+    }
+    return to;
+}
+
 struct Box {
     float x0, y0, x1, y1;  // EFB pixels
 };
@@ -192,8 +204,7 @@ void narrow(gx::Frame& f, float w) {
         if (flat(s, d) || !was_widened(s.projection[0][0], s.projection[1][1], d.viewport[2], d.viewport[3], w)) continue;
         gx::State narrowed = f.states[d.state];
         for (unsigned c = 0; c < 4; ++c) narrowed.projection[0][c] *= w;
-        const uint32_t to = uint32_t(f.states.size());
-        f.states.push(narrowed);
+        const uint32_t to = push_like(f, narrowed, d.state);
         made.push_back({d.state, to});
         d.state = to;
     }
@@ -319,13 +330,12 @@ void squeeze(gx::Frame& f, float w, Place p) {
             d.state = same->to;
             continue;
         }
-        const uint32_t to = uint32_t(f.states.size());
         gx::State placed = f.states[d.state];
         // x' = k x + anchor (1 - k) w: row 0 times k plus row 3 (w) times anchor (1 - k).
         float* row = placed.projection[0];
         const float* wrow = placed.projection[3];
         for (unsigned c = 0; c < 4; ++c) row[c] = row[c] * k + wrow[c] * anchor * (1 - k);
-        f.states.push(placed);
+        const uint32_t to = push_like(f, placed, d.state);
         made.push_back({d.state, to, anchor});
         d.state = to;
     }

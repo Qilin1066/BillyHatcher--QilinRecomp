@@ -79,7 +79,7 @@ void set_perspective(Cpu& c) {
 // fixed depth, its scale from the same aspect (+0x4C) and the render mode's size, so that through the
 // perspective projection they land on the same pixels at any aspect. Its draws carry that call's tag
 // (mtxtag.cpp: the return address with bit 1 set).
-bool screen_space(const gx::Draw& d) { return gx::draw_tag(d) == (0x80217310u | 2u); }
+bool screen_space(const gx::Draw& d) { return mtxtag::on_screen(gx::draw_tag(d)); }
 
 const rt::Provided kWrappers[] = {
     {0x8020CD80u, "the perspective setter (the cameras' aspect)", set_perspective},

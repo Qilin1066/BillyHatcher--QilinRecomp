@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <unordered_map>
 
 namespace billy::interp {
@@ -248,7 +249,15 @@ bool Blender::pair(const gx::Frame& prev, const gx::Frame& cur) {
         for (const gx::Load& l : cur.loads) g_probe->untagged += l.tag == 0 || l.view == gx::kNoView;
         if (prev.views.size() != views) ++g_probe->view_changes;
     }
-    if (cur.state_info.size() != cur.states.size() || views == 0) return false;
+    if (cur.state_info.size() != cur.states.size()) {
+        // Every state the recorder or the HUD's placing (hud.cpp) adds has its info; one without is
+        // a state added by something else that should give it one.
+        static bool told = false;
+        if (!told) told = true, qilin::rt::log("pictures between frames: a frame's states and their infos differ in number (%zu, %zu): none drawn",
+                                              cur.states.size(), cur.state_info.size());
+        return false;
+    }
+    if (views == 0) return false;
     // Views pair by their order in the frame, which holds while there are as
     // many: a camera a player, drawn in the same order every frame. Another
     // count is a change of scene.
@@ -297,17 +306,44 @@ bool Blender::pair(const gx::Frame& prev, const gx::Frame& cur) {
     }
     if (!any) return false;
     if (g_probe) ++g_probe->blendable;
-    // Loads pair by tag and slot: the n-th of a kind in each frame, where both have as many.
-    const auto keys_of = [](const gx::Frame& f, std::vector<Key>& keys) {
+    // Loads pair by tag, id and slot. Of several of one kind (one model drawn many times, a
+    // bone of each of several enemies) each takes the older frame's nearest not yet taken, by
+    // where its own matrix (the view taken off) puts it in the world, nearest pairs first: the
+    // order they are drawn in changes whenever one is culled or comes into view, and copies of
+    // one model standing still find themselves exactly. Nothing pairs beyond a jump (below).
+    // Matrices drawn on the screen (mtxtag::on_screen: the game's 2D through the perspective)
+    // are left as loaded.
+    const auto keys_of = [](const gx::Frame& f, std::vector<Key>& keys, std::vector<float>& models) {
         keys.clear();
-        for (size_t i = 0; i < f.loads.size(); ++i)
-            if (f.loads[i].tag != 0 && f.loads[i].view != gx::kNoView)
-                keys.push_back({(uint64_t(f.loads[i].tag) << 32) | f.loads[i].id, f.loads[i].slot, uint32_t(i)});
+        models.resize(12 * f.loads.size());
+        for (size_t i = 0; i < f.loads.size(); ++i) {
+            const gx::Load& l = f.loads[i];
+            if (l.tag == 0 || l.view == gx::kNoView || l.view >= f.views.size() || mtxtag::on_screen(l.tag)) continue;
+            keys.push_back({(uint64_t(l.tag) << 32) | l.id, l.slot, uint32_t(i)});
+            float inverse[12];
+            invert_rigid(f.views[l.view].m, inverse);
+            multiply(inverse, l.mv, models.data() + 12 * i);
+        }
         std::sort(keys.begin(), keys.end(), [](const Key& a, const Key& b) {
             return a.key != b.key ? a.key < b.key : a.slot != b.slot ? a.slot < b.slot : a.index < b.index;
         });
     };
-    keys_of(prev, prev_keys_), keys_of(cur, cur_keys_);
+    keys_of(prev, prev_keys_, prev_models_), keys_of(cur, cur_keys_, cur_models_);
+    for (size_t i = 0; i < loads; ++i)
+        if (mtxtag::on_screen(cur.loads[i].tag)) prepared_[i].how = 3;
+    // A jump (a rescue, a cannon, an item changing hands): more than a 128th of the view's depth in
+    // a tick. It keeps its new place.
+    const auto reach = [&](uint16_t view) {
+        const ViewPair& vp = views_[view];
+        const float far_z = vp.has_projection && vp.projection[1][4] != 0 ? std::fabs(vp.projection[1][5] / vp.projection[1][4]) : 0.0f;
+        return far_z > 0 ? kJump * far_z : std::numeric_limits<float>::infinity();
+    };
+    const auto distance2 = [&](uint32_t c, uint32_t p) {
+        const float* a = cur_models_.data() + 12 * size_t(c), *b = prev_models_.data() + 12 * size_t(p);
+        float d = 0;
+        for (int k = 0; k < 3; ++k) d += (a[4 * k + 3] - b[4 * k + 3]) * (a[4 * k + 3] - b[4 * k + 3]);
+        return d;
+    };
     size_t p = 0;
     for (size_t c = 0; c < cur_keys_.size();) {
         const uint64_t key = cur_keys_[c].key;
@@ -319,48 +355,69 @@ bool Blender::pair(const gx::Frame& prev, const gx::Frame& cur) {
         while (p < prev_keys_.size() && before(prev_keys_[p])) ++p;
         size_t p_end = p;
         while (p_end < prev_keys_.size() && same_kind(prev_keys_[p_end])) ++p_end;
-        const bool same = p_end - p == c_end - c;
-        for (size_t i = c; i < c_end; ++i) {
-            const gx::Load& l1 = cur.loads[cur_keys_[i].index];
-            const ViewPair& vp = views_[l1.view];
-            if (g_probe) {
-                Probe::Tag& t = g_probe->tags[l1.tag];
-                if (!vp.blend) ++g_probe->other_view;
-                else if (p_end == p) ++g_probe->fresh, ++t.fresh;
-                else if (!same) ++g_probe->miscounted, ++t.miscounted;
-            }
-            if (!vp.blend) continue;
-            Prepared& pr = prepared_[cur_keys_[i].index];
-            float m1[12];
-            multiply(vp.inverse, l1.mv, m1);  // the model's own matrix: the view taken off
-            std::memcpy(pr.to.m, m1, sizeof m1);
-            pr.how = 2;
-            const gx::Load* l0 = same ? &prev.loads[prev_keys_[p + (i - c)].index] : nullptr;
-            if (l0 && l0->view == l1.view) {
-                float inverse0[12], m0[12];
-                invert_rigid(prev.views[l0->view].m, inverse0);
-                multiply(inverse0, l0->mv, m0);
-                // A jump (a rescue, a cannon, an item changing hands): more than a fiftieth of the
-                // view's depth in a tick. It keeps its new place.
-                const float far_z = vp.has_projection && vp.projection[1][4] != 0 ? std::fabs(vp.projection[1][5] / vp.projection[1][4]) : 0.0f;
-                float moved = 0;
-                for (int k = 0; k < 3; ++k) moved += (m1[4 * k + 3] - m0[4 * k + 3]) * (m1[4 * k + 3] - m0[4 * k + 3]);
-                if (g_probe && far_z > 0) ++g_probe->model_move[Probe::bucket(std::sqrt(moved) / far_z)];
-                if (far_z > 0 && std::sqrt(moved) > kJump * far_z) {
-                    ++counts_.jumped;
-                    if (g_probe) ++g_probe->jumped, ++g_probe->tags[l1.tag].jumped;
-                } else {
-                    from_parts(parts_of(m0), pr.from), from_parts(parts_of(m1), pr.to);
-                    std::memcpy(pr.from.m, m0, sizeof m0);
-                    std::memcpy(pr.mv0, l0->mv, sizeof pr.mv0);
-                    pr.prev = prev_keys_[p + (i - c)].index;
-                    pr.how = 1;
+        const size_t n = c_end - c, m = p_end - p;
+        // match_[i]: the older frame's key paired with cur_keys_[c + i] (or none).
+        match_.assign(n, kNone);
+        if (m > 0) {
+            candidates_.clear();
+            const bool nearest = n * m <= kNearestMost;
+            for (size_t i = 0; i < n; ++i) {
+                const uint32_t ci = cur_keys_[c + i].index;
+                const uint16_t view = cur.loads[ci].view;
+                if (!views_[view].blend) continue;
+                const float most = reach(view);
+                for (size_t j = nearest ? 0 : i; j < (nearest ? m : std::min(i + 1, m)); ++j) {
+                    const uint32_t pj = prev_keys_[p + j].index;
+                    if (prev.loads[pj].view != view) continue;
+                    const float d = distance2(ci, pj);
+                    if (d <= most * most) candidates_.push_back({d, uint32_t(i), uint32_t(j)});
                 }
             }
-            if (g_probe && pr.how == 1) ++g_probe->paired, ++g_probe->tags[l1.tag].paired;
-            else if (g_probe && l0 && l0->view != l1.view) ++g_probe->other_view;
-            if (pr.how == 1) ++counts_.paired;
-            else ++counts_.alone;
+            std::sort(candidates_.begin(), candidates_.end(), [](const Candidate& a, const Candidate& b) {
+                return a.d != b.d ? a.d < b.d : a.i != b.i ? a.i < b.i : a.j < b.j;
+            });
+            taken_.assign(m, 0);
+            for (const Candidate& k : candidates_)
+                if (match_[k.i] == kNone && !taken_[k.j]) match_[k.i] = k.j, taken_[k.j] = 1;
+        }
+        for (size_t i = 0; i < n; ++i) {
+            const uint32_t ci = cur_keys_[c + i].index;
+            const gx::Load& l1 = cur.loads[ci];
+            const ViewPair& vp = views_[l1.view];
+            if (!vp.blend) {
+                if (g_probe) ++g_probe->other_view;
+                continue;
+            }
+            Prepared& pr = prepared_[ci];
+            const float* m1 = cur_models_.data() + 12 * size_t(ci);
+            std::memcpy(pr.to.m, m1, sizeof pr.to.m);
+            pr.how = 2;
+            if (match_[i] != kNone) {
+                const uint32_t pj = prev_keys_[p + match_[i]].index;
+                const float* m0 = prev_models_.data() + 12 * size_t(pj);
+                from_parts(parts_of(m0), pr.from), from_parts(parts_of(m1), pr.to);
+                std::memcpy(pr.from.m, m0, sizeof pr.from.m);
+                std::memcpy(pr.mv0, prev.loads[pj].mv, sizeof pr.mv0);
+                pr.prev = pj;
+                pr.how = 1;
+                ++counts_.paired;
+            } else {
+                ++counts_.alone;
+                if (m > 0) ++counts_.jumped;
+            }
+            if (g_probe) {
+                Probe::Tag& t = g_probe->tags[l1.tag];
+                if (pr.how == 1) {
+                    ++g_probe->paired, ++t.paired;
+                    const float far_z = vp.has_projection && vp.projection[1][4] != 0 ? std::fabs(vp.projection[1][5] / vp.projection[1][4]) : 0.0f;
+                    if (far_z > 0) ++g_probe->model_move[Probe::bucket(std::sqrt(distance2(ci, pr.prev)) / far_z)];
+                } else if (m == 0) {
+                    ++g_probe->fresh, ++t.fresh;
+                } else {
+                    ++g_probe->jumped, ++t.jumped;
+                }
+                if (n != m) ++g_probe->miscounted, ++t.miscounted;
+            }
         }
         c = c_end;
     }
@@ -435,7 +492,7 @@ void Blender::states(const gx::Frame& cur, float phase, gx::State* out) {
     }
     for (size_t i = 0; i < loads; ++i) {
         const Prepared& pr = prepared_[i];
-        if (pr.how == 0) continue;
+        if (pr.how == 0 || pr.how == 3) continue;
         if (pr.how == 1 && t <= 0.0f) {
             std::memcpy(blended_.data() + 12 * i, pr.mv0, 48);
             continue;
@@ -461,9 +518,11 @@ void Blender::states(const gx::Frame& cur, float phase, gx::State* out) {
         gx::State& s = out[i];
         if (was.projection[3][2] != -1.0f) continue;  // flat drawing (orthographic): as the newer frame has it
         const gx::StateInfo& info = cur.state_info[i];
+        bool on_screen = false;  // a matrix of the game's 2D: its lights and projection aren't the scene's to move
         for (unsigned slot = 0; slot < gx::kMatrixSlots; ++slot) {
             const uint32_t l = info.load[slot];
-            if (l == gx::kNoLoad || prepared_[l].how == 0) continue;
+            if (l != gx::kNoLoad && prepared_[l].how == 3) on_screen = true;
+            if (l == gx::kNoLoad || prepared_[l].how == 0 || prepared_[l].how == 3) continue;
             const float* m = blended_.data() + 12 * size_t(l);
             const float (*rows)[4] = was.posmtx + 3 * slot;
             // The normal matrix follows: the inverse transpose of what was done to the position matrix.
@@ -479,7 +538,7 @@ void Blender::states(const gx::Frame& cur, float phase, gx::State* out) {
             }
             std::memcpy(s.posmtx + 3 * slot, m, 48);
         }
-        if (info.view == gx::kNoView || !views_[info.view].blend) continue;
+        if (on_screen || info.view == gx::kNoView || !views_[info.view].blend) continue;
         const ViewPair& vp = views_[info.view];
         // Lights are in view space: they move with the camera.
         const float* move = view_at + 24 * info.view + 12;
@@ -522,12 +581,9 @@ std::atomic<double> g_display_hz{0.0};
 constexpr double kTickNs = 1e9 * 1.001 / 60.0;  // the game's tick: NTSC's 59.94 a second
 }  // namespace
 
-// Not yet for this game: the tags pair too little of a frame (mtxtag.cpp, "Not enough yet"), so
-// the option stays off; BILLY_INTERP_TRY=1 offers it anyway, for that work.
-bool supported() {
-    static const bool tried = [] { const char* e = std::getenv("BILLY_INTERP_TRY"); return e && *e == '1'; }();
-    return mtxtag::installed() && tried;
-}
+// Offered wherever the tagged loader is in (mtxtag.cpp: the camera's view, 93-99% of a stage
+// frame's loads paired at 120 Hz, the title and the stage's opening scenes looked at).
+bool supported() { return mtxtag::installed(); }
 void set_frame_rate(FrameRate rate, double display_hz) {
     g_rate.store(uint8_t(rate), std::memory_order_relaxed);
     g_display_hz.store(display_hz, std::memory_order_relaxed);
