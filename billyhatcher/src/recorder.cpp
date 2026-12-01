@@ -1636,6 +1636,10 @@ void survey(const Frame& f, uint64_t frame_number) {
 
 // ---- the frame's end: at its copy to the frame buffer, or early (request_frame_end)
 static void end_frame(Frame& f) {
+    if (f.z_at < 0 && !f.confirming && z_peeks_wanted()) {  // (no draw sync: before the copy that ends it)
+        const bool copy_last = !f.packets.empty() && f.packets.back().kind == Packet::kCopy && f.copies[f.packets.back().index].to_xfb;
+        f.z_at = int32_t(f.packets.size()) - (copy_last ? 1 : 0);
+    }
     f.captured = g_capture_next;
     g_capture_next = false;
     f.serial = g_stats.frames.load(std::memory_order_relaxed) + 1;
@@ -1898,12 +1902,11 @@ static void record_copy_timed(const Registers& r, uint32_t command) {
         g_last_xfb_command = command;
         std::memcpy(g_bp_now, r.bp, sizeof g_bp_now);  // (the state the next one is foretold from starts here)
     } else {
-        c.texture = texture_from_copy(c.dest, c.dest_width, c.dest_height, f);
+        c.texture = texture_from_copy(c.dest, c.dest_width, c.dest_height, c.format, f);
         // A copy of one tile or less in the 32-bit layout (RGBA8, Z24X8) also
-        // goes to guest memory, for the CPU: the game copies 2x2 pixels of
-        // depth and reads them to see whether a player's mark or the sun is
-        // hidden (ZCaptureNode, doldecomp's name). Larger copies stay on the
-        // GPU: this game reads none of them (docs/graphics.md).
+        // goes to guest memory, for the CPU (Mario Kart reads its 2x2 depth copies
+        // so; Billy Hatcher reads none: texture.hpp). Larger copies stay on the
+        // GPU: neither game reads them back.
         c.to_memory = c.dest_width <= 4 && c.dest_height <= 4 && (c.format & 0xFF) == 6 && in_memory(c.dest & 0x03FFFFFFu, 64);
     }
     if (c.to_xfb && early_copy_made(c, f)) return;
@@ -1913,6 +1916,12 @@ static void record_copy_timed(const Registers& r, uint32_t command) {
         note_xfb_copy(c);
         end_frame(f);
     }
+}
+
+void record_draw_sync() {
+    if (!z_peeks_wanted()) return;
+    g_frame->z_at = int32_t(g_frame->packets.size());
+    g_join.valid = false;  // (what is drawn after it is not joined to a draw before it)
 }
 
 RecorderStats& recorder_stats() { return g_stats; }

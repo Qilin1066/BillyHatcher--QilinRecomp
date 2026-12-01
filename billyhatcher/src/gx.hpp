@@ -385,6 +385,10 @@ struct Frame {
     bool foretold = false;          // ended early, its copy to the frame buffer foretold (recorder.hpp's request_frame_end)
     uint64_t serial = 0;            // the recorder's count of frames ended before it (recorder.hpp's real_copy)
     bool confirming = false;        // only the real copy of the frame before, which was foretold
+    // The game peeks at the EFB's depth (texture.hpp's peek_z): the renderer keeps it for the CPU
+    // before packet z_at (packets.size(): after the last), at the frame's last draw sync token, else
+    // before its copy to the frame buffer, whose clear would lose it. -1: not kept.
+    int32_t z_at = -1;
     // Empty again, keeping the vectors' capacity (recycle_frame). A new
     // member must be reset here too.
     void clear() {
@@ -395,6 +399,7 @@ struct Frame {
         captured = false;
         foretold = confirming = false;
         serial = 0;
+        z_at = -1;
     }
 };
 // For a fatal error met while decoding (a texture, array or list outside memory): where the
