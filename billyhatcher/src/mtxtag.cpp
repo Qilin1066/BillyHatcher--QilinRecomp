@@ -63,7 +63,11 @@ void GXLoadPosMtxImm(Cpu& c) {
     uint32_t id = 0;
     for (const Site& s : kSites)
         if (s.lr == c.lr) id = c.r[s.reg];
-    load_position_matrix(c, c.r[3], c.r[4] << 2, (c.lr & ~3u) | 2u, rt::peek32(kStackBottom), id);
+    // Before the library has made its stack (GXInit's own loads) the bottom is 0: the matrix itself
+    // stands in as its view (an identity model; nothing is drawn then).
+    const uint32_t bottom = rt::peek32(kStackBottom);
+    const bool in_ram = bottom >= 0x80000000u && bottom <= 0x81800000u - 48;
+    load_position_matrix(c, c.r[3], c.r[4] << 2, (c.lr & ~3u) | 2u, in_ram ? bottom : c.r[3], id);
 }
 
 const rt::Provided kReplacements[] = {
