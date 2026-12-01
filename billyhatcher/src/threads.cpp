@@ -494,6 +494,12 @@ void OSIsThreadTerminated(Cpu& c) {  // moribund, or finished and detached (0)
 // interrupt's end, or the next call that would, does).
 void OSDisableScheduler(Cpu& c) { c.r[3] = static_cast<uint32_t>(g_scheduler_off++); }
 void OSEnableScheduler(Cpu& c) { c.r[3] = static_cast<uint32_t>(g_scheduler_off--); }
+// __OSReschedule (801D8CA4): the switch an interrupt handler asks for at its end, should it
+// have readied a thread above the one it interrupted. Billy Hatcher's GBA library calls it
+// from its SI callback (8023FD2C, every GBA command's answer, "no GBA" included) after the
+// game's own callback. Inside an interrupt the end of the interrupt switches here, so this
+// does only what OSResumeThread would outside one.
+void OSReschedule(Cpu& c) { reschedule(c); }
 
 void OSSleepThread(Cpu& c) { sleep_on(c, c.r[3]); }
 void OSWakeupThread(Cpu& c) { wake_all(c, c.r[3]); }
@@ -698,6 +704,7 @@ const rt::Provided kReplacements[] = {
     {0x801D9640u, "OSWakeupThread", OSWakeupThread},
     {0x801D9744u, "OSSetThreadPriority", OSSetThreadPriority},
     {0x801D9804u, "OSGetThreadPriority", OSGetThreadPriority},
+    {0x801D8CA4u, "__OSReschedule", OSReschedule},
     // (Billy Hatcher links no OSMutex.c or OSMessage.c, nor OSYieldThread, OSDetachThread,
     // OSIsThreadTerminated or OSSetPeriodicAlarm: their replacements stay, unregistered.)
     // OSAlarm.c. OSInitAlarm (Billy Hatcher's EXI code calls it again) installs the decrementer's
