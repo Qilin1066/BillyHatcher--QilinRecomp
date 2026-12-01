@@ -6,8 +6,11 @@ name: Downloads
 #   BillyHatcher--QilinRecomp-X.Y.Z-linux-x86_64.tar.gz  (package-linux.sh: built with the zig it bundles)
 #   BillyHatcher--QilinRecomp-X.Y.Z-linux-arm64.tar.gz   (the same on ARM64: the Raspberry Pi's)
 #   BillyHatcher--QilinRecomp-X.Y.Z-macos.dmg            (package-macos.sh: universal, Apple's clang)
-# Each is checked as a player gets it (smoke-linux.sh, check-macos.sh on both
-# kinds of Mac). By hand (workflow_dispatch), as artifacts to check. No game
+# The Mac app carries the iOS kit for the launcher's "Play on iPad"
+# (package-ios-kit.sh, built in the ios-kit job for a device and the Simulator;
+# check-ios-kit.sh links an app from each and runs the Simulator's in its self
+# test). Each is checked as a player gets it (smoke-linux.sh, check-macos.sh on
+# both kinds of Mac). By hand (workflow_dispatch), as artifacts to check. No game
 # data is used or included: players lift the code from their own disc with
 # the bundled tools (the launcher, tools/player-kit/launcher).
 on:
@@ -34,6 +37,11 @@ env:
   # names (its ExternalRevisions folder).
   MOLTENVK_VERSION: v1.4.2
   MOLTENVK_SHA256: f95765a6229cb7b915990a2890ce12ebe36a730b021545d3d52ae69ce4c4024e
+  # The same release for iPadOS and iOS: MoltenVK-ios.tar's static library
+  # (ios-arm64) goes into the iOS kit; MoltenVK-all.tar's Simulator one
+  # (ios-arm64_x86_64-simulator) only into CI's Simulator check.
+  MOLTENVK_IOS_SHA256: b5d947b1660e6e9fed40b9cd2387e160aaab9e80b775c0cef7e14059405178c1
+  MOLTENVK_ALL_SHA256: 562a15a29bc358446a56a4091c5f7e08f604184187c1d34f712148b61ef17276
   SPIRV_CROSS_REV: 6c09849fe88c48eaed08413aa022aaa136a3a057
   SPIRV_CROSS_LICENSE_SHA256: cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30
   SPIRV_TOOLS_REV: 0d6fd73ca73830ccab5fa1f00ed5ed40124e2c55
@@ -138,7 +146,46 @@ jobs:
           path: ${{ env.TARBALL }}
           retention-days: 14
 
+  # The iOS kit (iPadOS and iOS): built for a device, which the Mac download
+  # carries, and for the Simulator; an app linked from each by the kit's Xcode
+  # project (unsigned), and the Simulator's run there in its self test.
+  ios-kit:
+    runs-on: macos-15   # Apple silicon, Xcode 16 with the iOS SDK and Simulator
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0   # the tags, for the version of an untagged build
+      - name: Get MoltenVK for iOS and the Simulator (pinned, checked)
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/tools/moltenvk-ios" "$RUNNER_TEMP/tools/moltenvk-all" && cd "$RUNNER_TEMP/tools"
+          base="https://github.com/KhronosGroup/MoltenVK/releases/download/$MOLTENVK_VERSION"
+          curl -sSfL -o MoltenVK-ios.tar "$base/MoltenVK-ios.tar"
+          echo "$MOLTENVK_IOS_SHA256  MoltenVK-ios.tar" | shasum -a 256 -c
+          tar xf MoltenVK-ios.tar -C moltenvk-ios MoltenVK/MoltenVK/static/MoltenVK.xcframework/ios-arm64/libMoltenVK.a
+          curl -sSfL -o MoltenVK-all.tar "$base/MoltenVK-all.tar"
+          echo "$MOLTENVK_ALL_SHA256  MoltenVK-all.tar" | shasum -a 256 -c
+          tar xf MoltenVK-all.tar -C moltenvk-all MoltenVK/MoltenVK/static/MoltenVK.xcframework/ios-arm64_x86_64-simulator/libMoltenVK.a
+          rm MoltenVK-ios.tar MoltenVK-all.tar
+          echo "MOLTENVK_IOS_LIB=$PWD/moltenvk-ios/MoltenVK/MoltenVK/static/MoltenVK.xcframework/ios-arm64/libMoltenVK.a" >> "$GITHUB_ENV"
+          echo "MOLTENVK_SIMULATOR_LIB=$PWD/moltenvk-all/MoltenVK/MoltenVK/static/MoltenVK.xcframework/ios-arm64_x86_64-simulator/libMoltenVK.a" >> "$GITHUB_ENV"
+      - name: Build the iOS kit (device and Simulator)
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then version="${GITHUB_REF_NAME#v}"; else version="$(git describe --tags --always --match 'v*')"; version="${version#v}"; fi
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          tools/player-kit/package-ios-kit.sh "$version" "$PWD/ios-kit" device
+          tools/player-kit/package-ios-kit.sh "$version" "$PWD/ios-kit-simulator" simulator
+      - name: Check (an app for a device and for the Simulator, run there)
+        run: tools/player-kit/check-ios-kit.sh "$PWD/ios-kit" "$PWD/ios-kit-simulator"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.PACKAGE }}-ios-kit
+          path: ios-kit
+          retention-days: 14
+
   macos:
+    needs: ios-kit
     runs-on: macos-15   # Apple silicon, Xcode 16
     steps:
       - uses: actions/checkout@v5
@@ -162,8 +209,13 @@ jobs:
           get cereal "$raw/USCiLab/cereal/$CEREAL_REV/LICENSE" "$CEREAL_LICENSE_SHA256"
           echo "MOLTENVK=$PWD/moltenvk" >> "$GITHUB_ENV"
           echo "MOLTENVK_NOTICES=$PWD/notices" >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ env.PACKAGE }}-ios-kit
+          path: ${{ runner.temp }}/ios-kit
       - name: Package
         run: |
+          export IOS_KIT="$RUNNER_TEMP/ios-kit"
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then version="${GITHUB_REF_NAME#v}"; else version="$(git describe --tags --always --match 'v*')"; version="${version#v}"; fi
           echo "VERSION=$version" >> "$GITHUB_ENV"
           clang++ --version
@@ -218,6 +270,7 @@ jobs:
           - Windows: $PACKAGE-$version-windows-x64.zip. Unzip it, open the folder and double-click Play Billy Hatcher.exe.
           - Linux: $PACKAGE-$version-linux-x86_64.tar.gz, or -linux-arm64.tar.gz for ARM computers such as a Raspberry Pi 4 or 5 (64-bit Raspberry Pi OS only). Unpack it and double-click Play Billy Hatcher.
           - macOS 14.5 or newer, Apple silicon or Intel: $PACKAGE-$version-macos.dmg. Open it and drag Billy Hatcher.app onto Applications, then open it. The app isn't signed by an Apple developer account, so the first time macOS stops it: open System Settings, Privacy & Security, click Open Anyway beside \"Billy Hatcher was blocked\" and confirm. The game is compiled with Apple's own compiler: if the Mac doesn't have Apple's command line tools yet, the app offers Apple's installer.
+          - iPad (or iPhone), iOS 16 or newer: through the Mac download. Its app's Play on iPad builds the game for the iPad from your disc with Xcode (free, from the App Store), signs it with your own Apple ID and installs it over a cable, with a copy of your disc image. With a free Apple ID it must be reinstalled every 7 days (Reinstall on iPad). Play with a controller. Not yet tried on a real iPad: reports are welcome.
 
           Changes: CHANGELOG.md."
           notes=$(printf '%s\n' "$notes" | sed 's/^          //')

@@ -65,6 +65,11 @@ public:
     // The controller at a place, as of the last poll (not connected: at rest).
     PadState pad_state(int place) const;
     bool focused() const;
+    // iPadOS and iOS: the app isn't in front (the system's "will enter the
+    // background" until "did enter the foreground", as of the last poll).
+    // Nothing is presented meanwhile (the system allows no GPU work there);
+    // the caller stops its own drawing too. Always false elsewhere.
+    bool in_background() const;
     // Where a stick's direction and a trigger count as buttons (percent of their travel, 5-95).
     void set_input_thresholds(unsigned stick, unsigned trigger);
     void set_rumble_strength(unsigned percent);

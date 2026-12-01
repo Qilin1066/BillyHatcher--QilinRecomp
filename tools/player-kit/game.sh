@@ -28,7 +28,12 @@ fill() {
 # (movie_module.rel, which it reads from the disc: --movie-disc) at its
 # lifted placement, and qilin-dsp lifts the DSP microcode in main.dol. The
 # runtime reads the rest of the game from the same image as it runs
-# (run_args). Releases are tagged vX.Y.Z, as Mario Kart QilinRecomp's.
+# (run_args). Releases are tagged vX.Y.Z, as Mario Kart QilinRecomp's. The
+# Mac app's "Play on iPad" (launcher/ios_install.cpp) needs no keys of its
+# own: it takes game (the iOS kit's lib<game>_ios_kit.a, the bundle
+# identifier), title, input and input_noun (the image is copied as it is into
+# the app's Documents, where billyhatcher/src/main.cpp finds it) and
+# compile_memory_mb from here, and the rest from ios-kit/build-flags.txt.
 write_game_txt() {
     {
         printf 'game=%s\ntitle=%s\nexe=%s\nboot=main.dol\n' "$game" "$TITLE" "$2"

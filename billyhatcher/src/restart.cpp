@@ -20,6 +20,9 @@
 
 #include "os.hpp"
 #include "qilin/rt/system.hpp"
+#if defined(QILIN_IOS)
+#include "qilin/host/ios.hpp"
+#endif
 
 namespace billy {
 namespace {
@@ -36,7 +39,14 @@ void set_command_line(int argc, char** argv) {
 
 void restart_program() {
     before_exit();  // the pipeline cache, for the program started next
-#if defined(_WIN32)
+#if defined(QILIN_IOS)
+    // An app can't start itself again: the player opens it again (a save
+    // restore asked for from the menu is written already, and done then).
+    qilin::rt::log("reset: an iPad app can't start itself again: closing, to be opened again");
+    qilin::host::ios::tell("Billy Hatcher", "The game is starting again: it closes now. Open it again from the Home Screen.");
+    std::fflush(nullptr);
+    std::_Exit(0);  // guest threads are parked on host threads: no static destructors
+#elif defined(_WIN32)
     // The command line exactly as this process got it: arguments with spaces
     // (game folders often have them) stay quoted as the user quoted them.
     STARTUPINFOW si{};

@@ -94,6 +94,7 @@ bool AudioOut::open(bool fallback) {
         stream_ = nullptr;
         return false;
     }
+    if (paused_) SDL_PauseAudioStreamDevice(stream_);  // opened while paused: stays quiet
     return true;
 }
 
@@ -116,6 +117,10 @@ std::string AudioOut::keep_playing() {
     const uint64_t feeds = feeds_.load(std::memory_order_relaxed);
     const bool moved = feeds != feeds_seen_;
     feeds_seen_ = feeds;
+    if (paused_) {  // quiet because it was asked to be (set_paused)
+        silent_ = 0;
+        return {};
+    }
     // A long time since the last look: this thread didn't run either (the PC asleep): not the device's fault.
     if (moved || since > 2'000'000'000) {
         silent_ = 0;
@@ -214,6 +219,15 @@ void AudioOut::set_volume(unsigned percent, bool muted) {
     const StreamLock stream_lock(stream_);
     if (!SDL_SetAudioStreamGain(stream_, gain)) fail("sound volume cannot change");
     gain_ = gain;
+}
+
+void AudioOut::set_paused(bool paused) {
+    const std::lock_guard device_lock(device_lock_);
+    if (paused == paused_) return;
+    paused_ = paused;
+    if (!stream_) return;  // (a device opened later takes it: open)
+    if (!(paused ? SDL_PauseAudioStreamDevice(stream_) : SDL_ResumeAudioStreamDevice(stream_)))
+        std::fprintf(stderr, "billy: the sound device can't be %s: %s\n", paused ? "paused" : "resumed", SDL_GetError());
 }
 
 AudioOut::Stats AudioOut::take_stats() {
