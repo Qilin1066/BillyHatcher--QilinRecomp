@@ -6,7 +6,7 @@
 namespace fs = std::filesystem;
 int main() {
     const fs::path folder = fs::temp_directory_path() / ("billy-history-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    const fs::path save = folder / "card-a" / "GM4E01-save.gci";
+    const fs::path save = folder / "card-a" / "GEZE8P-save.gci";
     fs::create_directories(save.parent_path());
     int failures = 0;
     const auto check = [&](bool ok, const char* what) { std::printf("%s %s\n", ok ? "ok" : "FAIL", what); if (!ok) ++failures; };
@@ -62,7 +62,7 @@ int main() {
     check(billy::save_backups(folder).size() == 5, "a backup that would restore outside the cards is not offered");
     check(!billy::request_save_restore(folder, folder / "save-backups/elsewhere/file.history/00000000000000000001-000000.bak", error),
           "nor accepted");
-    check(billy::save_backups(folder).front().label.starts_with("Card A: GM4E01-save / "), "labels name the card and the file");
+    check(billy::save_backups(folder).front().label.starts_with("Card A: GEZE8P-save / "), "labels name the card and the file");
     fs::remove_all(folder);
     return failures ? 1 : 0;
 }

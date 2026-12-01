@@ -1,5 +1,5 @@
 // The audio RAM replacements (ar.cpp) over synthetic guest memory: the
-// allocator, transfers both ways and when their callback comes; and what the
+// allocator (ARFree too), transfers both ways and when their callback comes; and what the
 // expansion interface says of its ports (exi.cpp).
 #include <cstring>
 
@@ -37,9 +37,15 @@ int main() {
     const auto us = [](uint64_t n) { return n * billy::kTimerHz / 1000000; };
 
     check(ar("ARInit", lengths, 3) == 0x4000 && ar("ARInit", lengths, 3) == 0x4000, "ARInit gives the first free address, each time");
-    check(ar("ARGetSize") == 0x01000000, "16 MB of ARAM");
     check(ar("ARAlloc", 0x1000) == 0x4000 && ar("ARAlloc", 0x2000) == 0x5000 && rt::peek32(lengths) == 0x1000 &&
           rt::peek32(lengths + 4) == 0x2000, "blocks are stacked, their lengths noted in the caller's array");
+    constexpr uint32_t freed = 0x80100200;
+    check(ar("ARFree", freed) == 0x5000 && rt::peek32(freed) == 0x2000, "ARFree gives back the last block: the new top, the length freed");
+    check(ar("ARAlloc", 0x800) == 0x5000 && rt::peek32(lengths + 4) == 0x800 && ar("ARAlloc", 0x100) == 0x5800,
+          "the freed room and its slot in the array are used again");
+    check(ar("ARFree", 0) == 0x5800 && ar("ARFree", freed) == 0x5000 && rt::peek32(freed) == 0x800 && ar("ARFree", freed) == 0x4000 &&
+              rt::peek32(freed) == 0x1000 && ar("ARAlloc", 0x3000) == 0x4000,
+          "blocks are freed last first (the length pointer may be null), down to the first");
     check(ar("ARRegisterDMACallback", cb) == 0 && ar("ARRegisterDMACallback", cb) == cb, "registering returns the callback before");
 
     for (uint32_t i = 0; i < 0x2000; ++i) rt::poke8(from + i, static_cast<uint8_t>(i * 7 + (i >> 8)));

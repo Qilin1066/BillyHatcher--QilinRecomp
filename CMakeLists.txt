@@ -191,6 +191,9 @@ if(BUILD_TESTING)
     add_executable(qilin_tests recomp/tests/tests.cpp)
     target_link_libraries(qilin_tests PRIVATE qilin_core qilin_rt qilin_warnings)
     add_test(NAME qilin_tests COMMAND qilin_tests)
+    add_executable(qilin_rel_test recomp/tests/rel_test.cpp)  # the movie module lifted at one placement, run at another
+    target_link_libraries(qilin_rel_test PRIVATE qilin_core qilin_rt qilin_warnings)
+    add_test(NAME qilin_rel_test COMMAND qilin_rel_test)
 
     add_executable(qilin_difftest_gen recomp/tests/difftest/gen.cpp)
     target_link_libraries(qilin_difftest_gen PRIVATE qilin_core qilin_warnings)

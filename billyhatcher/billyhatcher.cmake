@@ -142,7 +142,7 @@ if(BUILD_TESTING)
     set_tests_properties(billyhatcher_render_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1500)
 
     add_executable(billyhatcher_threads_test billyhatcher/tests/threads_test.cpp ${billy_src}/threads.cpp ${billy_src}/os.cpp
-                   ${billy_src}/restart.cpp ${billy_src}/priority.cpp)
+                   ${billy_src}/restart.cpp ${billy_src}/priority.cpp ${ipl_font_dir}/ipl_font.cpp)  # (os.cpp's __OSReadROM)
     target_include_directories(billyhatcher_threads_test PRIVATE ${billy_src})
     target_link_libraries(billyhatcher_threads_test PRIVATE qilin_rt qilin_warnings)
     add_test(NAME billyhatcher_threads_test COMMAND billyhatcher_threads_test)
@@ -161,8 +161,48 @@ if(BUILD_TESTING)
     target_link_libraries(billyhatcher_card_test PRIVATE qilin_rt qilin_warnings)
     add_test(NAME billyhatcher_card_test COMMAND billyhatcher_card_test)
 
-    add_executable(billyhatcher_dvd_test billyhatcher/tests/dvd_test.cpp ${billy_src}/dvd.cpp)
+    add_test(NAME billyhatcher_threads_test_shutdown COMMAND billyhatcher_threads_test)
+    set_tests_properties(billyhatcher_threads_test_shutdown PROPERTIES TIMEOUT 30 ENVIRONMENT THREADS_TEST_LEAVE=shutdown
+                         PASS_REGULAR_EXPRESSION "the game chose the console's menu: closing" FAIL_REGULAR_EXPRESSION "FAIL")
+    add_test(NAME billyhatcher_threads_test_restart COMMAND billyhatcher_threads_test)
+    set_tests_properties(billyhatcher_threads_test_restart PROPERTIES TIMEOUT 30 ENVIRONMENT THREADS_TEST_LEAVE=restart
+                         PASS_REGULAR_EXPRESSION "OSResetSystem started the program again(.|\n)*all passed")
+
+    # The DVD replacements over a small synthetic disc image (later.cpp: DVDCancelAsync's callback).
+    add_executable(billyhatcher_dvd_test billyhatcher/tests/dvd_test.cpp ${billy_src}/dvd.cpp ${billy_src}/later.cpp)
     target_include_directories(billyhatcher_dvd_test PRIVATE ${billy_src})
     target_link_libraries(billyhatcher_dvd_test PRIVATE qilin_rt qilin_disc qilin_warnings)
     add_test(NAME billyhatcher_dvd_test COMMAND billyhatcher_dvd_test)
+
+    # The other devices over synthetic guest memory (tests/device_harness.hpp stands in for the OS).
+    add_executable(billyhatcher_pad_test billyhatcher/tests/pad_test.cpp ${billy_src}/pad.cpp ${billy_src}/later.cpp
+                   ${billy_src}/latency.cpp)
+    target_include_directories(billyhatcher_pad_test PRIVATE ${billy_src})
+    target_link_libraries(billyhatcher_pad_test PRIVATE qilin_rt qilin_warnings)
+    add_test(NAME billyhatcher_pad_test COMMAND billyhatcher_pad_test)
+    # (With an ARAM block of its own: the real one is the audio layer's.)
+    add_executable(billyhatcher_ar_test billyhatcher/tests/ar_test.cpp ${billy_src}/ar.cpp ${billy_src}/exi.cpp ${billy_src}/later.cpp)
+    target_include_directories(billyhatcher_ar_test PRIVATE ${billy_src})
+    target_compile_definitions(billyhatcher_ar_test PRIVATE BILLY_DEVICES_STANDALONE)
+    target_link_libraries(billyhatcher_ar_test PRIVATE qilin_rt qilin_warnings)
+    add_test(NAME billyhatcher_ar_test COMMAND billyhatcher_ar_test)
+
+    add_executable(billyhatcher_save_history_test billyhatcher/tests/save_history_test.cpp ${billy_src}/save_history.cpp)
+    target_include_directories(billyhatcher_save_history_test PRIVATE ${billy_src})
+    target_link_libraries(billyhatcher_save_history_test PRIVATE qilin_rt qilin_warnings)
+    add_test(NAME billyhatcher_save_history_test COMMAND billyhatcher_save_history_test)
+
+    add_executable(billyhatcher_guest_clock_test billyhatcher/tests/guest_clock_test.cpp)
+    target_include_directories(billyhatcher_guest_clock_test PRIVATE ${billy_src})
+    target_link_libraries(billyhatcher_guest_clock_test PRIVATE qilin_warnings Threads::Threads)
+    add_test(NAME billyhatcher_guest_clock_test COMMAND billyhatcher_guest_clock_test)
+    set_tests_properties(billyhatcher_guest_clock_test PROPERTIES TIMEOUT 30)
+
+    if(WIN32)  # the manifest at work: paths in any script through the narrow APIs
+        add_executable(billyhatcher_utf8_paths_test billyhatcher/tests/utf8_paths_test.cpp)
+        target_link_libraries(billyhatcher_utf8_paths_test PRIVATE qilin_warnings)
+        billy_manifest(billyhatcher_utf8_paths_test)
+        add_test(NAME billyhatcher_utf8_paths_test COMMAND billyhatcher_utf8_paths_test)
+    endif()
+    # (No enhance_test: enhance.cpp and hud.cpp are Mario Kart's widescreen cameras and HUD, inactive here.)
 endif()
