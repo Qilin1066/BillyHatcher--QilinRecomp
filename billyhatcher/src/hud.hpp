@@ -29,6 +29,10 @@ void set_shown_sink(void (*sink)(uint64_t serial, float widening));
 // object): such a part is squeezed about its own centre wherever it is. The
 // recorder's matrix tags could answer this; without a source, nothing does.
 void set_follows_world(bool (*source)(const gx::Frame&, const gx::Draw&));
+// Whether a perspective draw is flat drawing in disguise: through a matrix that
+// takes screen coordinates to the camera's view at a fixed depth (enhance.cpp: the
+// game's 2D). Such draws are measured and squeezed as flat ones, and are no scene.
+void set_screen_space(bool (*source)(const gx::Draw&));
 
 // A finished frame, before it goes to the renderer: shown wide or not, and
 // its draws placed for that. Returns the widening it is shown at.

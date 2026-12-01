@@ -1,10 +1,12 @@
 // A frame's shape and the HUD's place on a widened picture. The game's cameras
 // are widened (enhance.cpp) and its 640x480 frame is shown stretched; the 3D
-// comes out right, and whatever is drawn flat (orthographic projection: the
-// HUD, menus, text) is too wide by the same factor. A flat draw is squeezed
-// across by 1/widening about an anchor, by scaling the first row of its
-// state's projection (x' = x / w + anchor (1 - 1/w) in clip space; w is 1 in
-// an orthographic projection), in a copy of the state that only it uses.
+// comes out right, and whatever is drawn flat (an orthographic projection, or
+// the game's own 2D: a perspective one through a screen-space matrix, which
+// lands on the same pixels whatever the aspect) is too wide by the same factor.
+// A flat draw is squeezed across by k = 1/widening about an anchor, through a
+// copy of its state's projection that only it uses: row 0 becomes k row 0 +
+// anchor (1 - k) row 3, so x' = k x + anchor (1 - k) w in clip space (w is 1 in
+// an orthographic projection).
 //
 // Which frames are wide: those holding a scene, perspective drawing whose
 // viewports reach across nine tenths of the frame (one camera, or split
@@ -44,6 +46,9 @@ std::atomic<Place> g_place{Place::edges};
 float (*g_widening)() = nullptr;
 void (*g_shown)(uint64_t, float) = nullptr;
 bool (*g_follows)(const gx::Frame&, const gx::Draw&) = nullptr;
+bool (*g_screen)(const gx::Draw&) = nullptr;
+// Drawn flat: an orthographic projection, or a perspective one through a screen-space matrix.
+bool flat(const gx::State& s, const gx::Draw& d) { return s.projection[3][3] == 1.0f || (g_screen && g_screen(d)); }
 
 constexpr float kFills = 0.9f;     // of the view's width: not a part of the HUD
 constexpr float kLineGap = 0.03f;  // of the view's width: pieces of one line
@@ -88,9 +93,12 @@ void extent(const gx::Frame& f, const gx::Draw& d, const gx::State& s, const V* 
             const float* m = s.posmtx[std::min(row + k, 63u)];
             view[k] = m[0] * p.pos[0] + m[1] * p.pos[1] + m[2] * p.pos[2] + m[3];
         }
+        const float* q = s.projection[3];  // w: 1 in an orthographic projection; a screen-space draw's is its depth
+        const float w = q[0] * view[0] + q[1] * view[1] + q[2] * view[2] + q[3];
+        if (!(w > 0)) return;
         for (unsigned a = 0; a < 2; ++a) {
             const float* r = s.projection[a];
-            const float c = r[0] * view[0] + r[1] * view[1] + r[2] * view[2] + r[3];
+            const float c = (r[0] * view[0] + r[1] * view[1] + r[2] * view[2] + r[3]) / w;
             lo[a] = std::min(lo[a], c), hi[a] = std::max(hi[a], c);
         }
     };
@@ -106,6 +114,7 @@ void set_place(Place p) { g_place.store(p, std::memory_order_relaxed); }
 void set_widening_source(float (*source)()) { g_widening = source; }
 void set_shown_sink(void (*sink)(uint64_t, float)) { g_shown = sink; }
 void set_follows_world(bool (*source)(const gx::Frame&, const gx::Draw&)) { g_follows = source; }
+void set_screen_space(bool (*source)(const gx::Draw&)) { g_screen = source; }
 
 bool anchor_of(Place p, float left, float right, float x0, float x1, bool follows_world, float& anchor) {
     const float width = right - left;
@@ -156,7 +165,7 @@ bool has_scene(const gx::Frame& f) {
         const float x0 = std::min(d.viewport[0], d.viewport[0] + d.viewport[2]);
         if (x0 >= lo && x0 + vw <= hi) continue;  // (inside what's found: no need to look at its state)
         if (d.state != s_at) f.states.resolve(d.state, s), s_at = d.state;
-        if (s.projection[3][3] == 1.0f) continue;  // flat
+        if (flat(s, d)) continue;
         lo = std::min(lo, x0), hi = std::max(hi, x0 + vw);
         if (hi - lo >= 0.9f * width) return true;
     }
@@ -180,7 +189,7 @@ void narrow(gx::Frame& f, float w) {
             continue;
         }
         if (d.state != s_at) f.states.resolve(d.state, s), s_at = d.state;
-        if (s.projection[3][3] == 1.0f || !was_widened(s.projection[0][0], s.projection[1][1], d.viewport[2], d.viewport[3], w)) continue;
+        if (flat(s, d) || !was_widened(s.projection[0][0], s.projection[1][1], d.viewport[2], d.viewport[3], w)) continue;
         gx::State narrowed = f.states[d.state];
         for (unsigned c = 0; c < 4; ++c) narrowed.projection[0][c] *= w;
         const uint32_t to = uint32_t(f.states.size());
@@ -213,7 +222,7 @@ void squeeze(gx::Frame& f, float w, Place p) {
         if (f.packets[pi].kind != gx::Packet::kDraw) continue;
         const gx::Draw& d = f.draws[f.packets[pi].index];
         if (d.state != s_at) f.states.resolve(d.state, s), s_at = d.state;
-        if (s.projection[3][3] != 1.0f || d.index_count == 0) continue;  // perspective: the cameras' business
+        if (!flat(s, d) || d.index_count == 0) continue;  // perspective: the cameras' business
         float lo[2] = {1e30f, 1e30f}, hi[2] = {-1e30f, -1e30f};
         if (d.pipeline.small_vertices == gx::kLayoutTiny) extent(f, d, s, f.tiny.data(), lo, hi);
         else if (d.pipeline.small_vertices) extent(f, d, s, f.small.data(), lo, hi);
@@ -312,9 +321,10 @@ void squeeze(gx::Frame& f, float w, Place p) {
         }
         const uint32_t to = uint32_t(f.states.size());
         gx::State placed = f.states[d.state];
+        // x' = k x + anchor (1 - k) w: row 0 times k plus row 3 (w) times anchor (1 - k).
         float* row = placed.projection[0];
-        for (unsigned c = 0; c < 4; ++c) row[c] *= k;
-        row[3] += anchor * (1 - k);
+        const float* wrow = placed.projection[3];
+        for (unsigned c = 0; c < 4; ++c) row[c] = row[c] * k + wrow[c] * anchor * (1 - k);
         f.states.push(placed);
         made.push_back({d.state, to, anchor});
         d.state = to;
