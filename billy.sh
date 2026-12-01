@@ -107,7 +107,7 @@ cmake -S "$root" -B "$build" -DCMAKE_BUILD_TYPE=Release -DQILIN_NATIVE=ON >/dev/
 cmake --build "$build" --target qilin --parallel "$jobs" >/dev/null || stop "the recompiler didn't build (run cmake --build $build --target qilin to see why)"
 if ! answer=$("$build/qilin" identify "$disc" --json --build "$wanted" 2>/dev/null); then
     message=$(printf '%s\n' "$answer" | json_message)
-    stop "${message:-qilin identify couldn't read $disc}"
+    stop "${message:-qilin identify could not read $disc}"  # (no apostrophe in \${...}: bash 3.2 reads it as a quote)
 fi
 # The build reads main.dol and the movie module from the image (CMakeLists.txt's QILIN_DISC_IMAGE).
 cmake -S "$root" -B "$build" -DCMAKE_BUILD_TYPE=Release -DQILIN_NATIVE=ON -DQILIN_DISC_IMAGE="$disc" >/dev/null ||
