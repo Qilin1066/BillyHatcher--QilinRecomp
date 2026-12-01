@@ -1709,6 +1709,66 @@ int bench_dff(const char* path, unsigned times) {
 #endif
 }
 
+// billy_render_test --hash-dff <file.dff> [loops]: a hash of every frame the replay records, member by
+// member (vertices, indices, states, draws, copies, textures): for checking that a recorder change
+// records the same frames, a stronger test than the picture.
+struct FrameHash {
+    uint64_t h = 0xCBF29CE484222325ull;
+    void bytes(const void* p, size_t n) {
+        const auto* b = static_cast<const uint8_t*>(p);
+        for (size_t i = 0; i < n; ++i) h = (h ^ b[i]) * 0x100000001B3ull;
+    }
+    template <class T>
+    void value(const T& v) { bytes(&v, sizeof v); }
+};
+int hash_dff(const char* path, unsigned loops) {
+    unsigned n = 0;
+    billy::replay_dff(path, loops, [&](gx::Frame& f) {
+        FrameHash v, ix, st, dr, rest;
+        v.bytes(f.vertices.data(), f.vertices.size() * sizeof(gx::Vertex));
+        v.bytes(f.small.data(), f.small.size() * sizeof(gx::SmallVertex));
+        v.bytes(f.tiny.data(), f.tiny.size() * sizeof(gx::TinyVertex));
+        ix.bytes(f.indices.data(), f.indices.size() * 4);
+        for (size_t i = 0; i < f.states.size(); ++i) {
+            const gx::State s = f.states[i];
+            st.value(s);
+        }
+        for (const gx::StateInfo& i : f.state_info) st.value(i.load), st.value(i.view);
+        for (const gx::Draw& d : f.draws) {
+            dr.value(d.state), dr.value(d.has), dr.value(d.first_index), dr.value(d.index_count), dr.value(d.direct);
+            const gx::PipelineKey& k = d.pipeline;
+            for (uint8_t b : {k.topology, k.blend, k.src, k.dst, k.src_alpha, k.dst_alpha, k.op, k.op_alpha, k.write_mask, k.logic, k.depth_out,
+                              k.small_vertices, k.no_clip})
+                dr.value(b);
+            dr.value(d.shape), dr.value(d.cull), dr.value(d.depth_test), dr.value(d.depth_write), dr.value(d.depth_func);
+            dr.value(d.viewport), dr.value(d.scissor), dr.value(d.line_width), dr.value(d.point_size), dr.value(d.textures);
+            for (const gx::Sampler& s : d.samplers)
+                for (int b : {int(s.wrap_s), int(s.wrap_t), int(s.mag_linear), int(s.min_linear), int(s.mip), int(s.lod_bias), int(s.min_lod),
+                              int(s.max_lod), int(s.max_aniso)})
+                    dr.value(b);
+            dr.value(d.primitive), dr.value(d.tag), dr.value(d.context);
+        }
+        for (const gx::Copy& c : f.copies) {
+            rest.value(c.src), rest.value(c.dest), rest.value(c.dest_width), rest.value(c.dest_height), rest.value(c.format);
+            for (bool b : {c.to_xfb, c.half_scale, c.from_depth, c.to_memory, c.efb_alpha, c.clear, c.clear_color, c.clear_alpha, c.clear_depth,
+                           c.clamp_top, c.clamp_bottom})
+                rest.value(b);
+            rest.value(c.texture), rest.value(c.clear_rgba), rest.value(c.clear_z), rest.value(c.gamma), rest.value(c.filter);
+        }
+        for (const gx::Packet& p : f.packets) rest.value(uint8_t(p.kind)), rest.value(p.index);
+        for (const gx::Texture& t : f.textures) rest.value(t.id), rest.value(t.width), rest.value(t.height), rest.value(t.levels), rest.bytes(t.rgba.data(), t.rgba.size());
+        rest.bytes(f.released.data(), f.released.size() * 4);
+        for (const gx::Load& l : f.loads) rest.value(l.tag), rest.value(l.id), rest.value(l.context), rest.value(l.slot), rest.value(l.view), rest.value(l.mv);
+        for (const gx::View& w : f.views) rest.value(w.m), rest.value(w.projection), rest.value(w.has_projection);
+        rest.value(f.alpha_target), rest.value(f.z_at);
+        std::printf("frame %u: vertices %016llX (%zu %zu %zu) indices %016llX (%zu) states %016llX (%zu) draws %016llX (%zu) rest %016llX\n", n++,
+                    static_cast<unsigned long long>(v.h), f.vertices.size(), f.small.size(), f.tiny.size(), static_cast<unsigned long long>(ix.h),
+                    f.indices.size(), static_cast<unsigned long long>(st.h), f.states.size(), static_cast<unsigned long long>(dr.h), f.draws.size(),
+                    static_cast<unsigned long long>(rest.h));
+    });
+    return 0;
+}
+
 // billy_render_test --zwait-dff <file.dff> [loops]: what answering the copies the CPU reads costs
 // on a captured frame. Each loop's frame is drawn while another thread, as the game's would,
 // waits for every one of them (texture.hpp); the times from the start of drawing to the last
@@ -1870,6 +1930,10 @@ int main(int argc, char** argv) {
     if (argc >= 3 && std::strcmp(argv[1], "--bench-dff") == 0) {
         gx::set_rendering(true);
         return bench_dff(argv[2], argc >= 4 ? unsigned(std::atoi(argv[3])) : 200);
+    }
+    if (argc >= 3 && std::strcmp(argv[1], "--hash-dff") == 0) {
+        gx::set_rendering(true);
+        return hash_dff(argv[2], argc >= 4 ? unsigned(std::max(1, std::atoi(argv[3]))) : 3);
     }
     if (argc >= 3 && std::strcmp(argv[1], "--bench-pipe") == 0) {  // gpu.hpp's bench_handover, the GPU thread running
         billy::init_gpu();
