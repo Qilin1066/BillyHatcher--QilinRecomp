@@ -7,9 +7,10 @@
 // clock, as a player's thumb would, for a fifth of a second. Each press is
 // followed through the pipeline and logged:
 //   sampled   the main thread's next look at the input (set_gc_pad)
-//   read      the guest's PADRead that sees it (its pass reads the pads
-//             before it draws, and calculates after: the pass after it is
-//             the first whose drawing can show it)
+//   read      the guest's PADRead that sees it (Mario Kart's pass read the
+//             pads before it drew and calculated after, so the pass after it
+//             was the first whose drawing could show it; Billy Hatcher's
+//             order isn't checked, and BILLY_LATENCY_AHEAD changes the 2)
 //   frame     that drawing's frame handed to the main thread (the recorder's)
 //   drawn     the main thread has drawn it
 //   presented the first picture presented that holds it (submitted: the

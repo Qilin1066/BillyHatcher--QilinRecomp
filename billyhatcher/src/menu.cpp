@@ -366,7 +366,7 @@ void Menu::finish_capture() {
     const std::string settings = settings_text(s_);
     tar.add(name + "/billy.ini", settings.data(), settings.size());
     tar.add_file(name + "/billy.log", folder_ / "billy.log");  // (a run with BILLY_SAVE_DIR elsewhere has none here: left out)
-    std::string info = std::string("Mario Kart: Double Dash!! QilinRecomp ") + BILLY_VERSION + "\n";
+    std::string info = std::string("Billy Hatcher and the Giant Egg QilinRecomp ") + BILLY_VERSION + "\n";
     info += "graphics device: " + display_.device_name() + "\n";
     info += "render resolution: " + std::to_string(running_scale_) + "x\n";
     char line[160];
@@ -441,7 +441,7 @@ void Menu::draw_menu() {
     ImGui::SetNextWindowSize(vp->WorkSize);
     ImGui::SetNextWindowBgAlpha(0.88f);
     ImGui::Begin("Settings", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
-    ImGui::TextUnformatted("Mario Kart: Double Dash!! - settings (the game is paused)");
+    ImGui::TextUnformatted("Billy Hatcher and the Giant Egg - settings (the game is paused)");
     // Close and Quit, top right on every page, as in the other recomps.
     const ImGuiStyle& st = ImGui::GetStyle();
     const float buttons = ImGui::CalcTextSize("Close (Esc)").x + ImGui::CalcTextSize("Quit the game").x + 4 * st.FramePadding.x + st.ItemSpacing.x;
@@ -656,8 +656,8 @@ void Menu::controls_page() {
     ImGui::TextWrapped("Pad inputs are the player's own controller's, by an Xbox pad's names; by default its buttons are the GameCube's by "
                        "position (pad X is B, pad B is X), a shoulder button is Z and the triggers are L and R. A stick or trigger on the "
                        "sticks, L or R is analogue; a key or button there presses all the way. A key presses one control.");
-    ImGui::TextWrapped("Reset is the console's button: held while pressed, and the game's own reset follows (back to its start; a race "
-                       "or cup being played is lost). Unused by default for that reason.");
+    ImGui::TextWrapped("Reset is the console's button: held while pressed, and the game's own reset follows (back to its start; anything "
+                       "not yet saved is lost). Unused by default for that reason.");
     ImGui::TextDisabled("F1 or Esc (controller: Back + Start): this menu. F3: frame times. F9: capture frames for a report. F11 or Alt+Enter: full screen.");
 }
 
@@ -843,11 +843,11 @@ void Menu::game_page() {
     int volume = int(s_.volume);
     if (ImGui::SliderInt("Volume", &volume, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp)) s_.volume = unsigned(volume);
     ImGui::Checkbox("Mute when unfocused", &s_.mute_unfocused);
-    static constexpr const char* kOutputs[] = {"Stereo", "Surround (5.1 from the game's Dolby Surround)", "The device's own (surround where it has six speakers)"};
+    static constexpr const char* kOutputs[] = {"Stereo", "Surround (5.1 decoded from Dolby Surround)", "The device's own (surround where it has six speakers)"};
     int output = int(s_.sound_output);
     if (ImGui::Combo("Sound output (from the next start)", &output, kOutputs, 3)) s_.sound_output = host::SoundOutput(output);
     if (s_.sound_output != host::SoundOutput::stereo)
-        ImGui::TextDisabled("For surround, choose Surround in the game's own sound options too.");
+        ImGui::TextDisabled("Whether Billy Hatcher's sound carries Dolby Surround hasn't been checked.");
     // The playback device: the system's default (followed when it changes: a
     // controller with a headset socket, a streaming app or a monitor can take
     // the default over while the game runs), or one by name.
@@ -870,7 +870,7 @@ void Menu::game_page() {
     ImGui::Checkbox("Progressive scan (480p; off: interlaced)", &s_.progressive);
     ImGui::TextDisabled("The game saves its own choice here when it asks at start-up.");
     ImGui::Checkbox("Component cable plugged in", &s_.component_cable);
-    ImGui::TextDisabled(s_.component_cable ? "While it is saved on, the game starts in progressive scan without asking; hold B at start-up to be asked."
+    ImGui::TextDisabled(s_.component_cable ? "While it is saved on, the game asks at start-up whether to use progressive scan; hold B at start-up to be asked anyway."
                                            : "Without one the game never offers progressive scan and stays interlaced.");
 
     ImGui::SeparatorText("Save recovery");
@@ -894,7 +894,7 @@ void Menu::game_page() {
     if (!note_.empty()) ImGui::TextWrapped("%s", note_.c_str());
 
     ImGui::SeparatorText("About");
-    ImGui::TextWrapped("Mario Kart: Double Dash!! QilinRecomp %s: a static recompilation, the game's own code compiled for this computer.",
+    ImGui::TextWrapped("Billy Hatcher and the Giant Egg QilinRecomp %s: a static recompilation, the game's own code compiled for this computer.",
                        BILLY_VERSION);
     ImGui::TextWrapped("Graphics: Vulkan. Window, sound and input: SDL3 (zlib). Menu: Dear ImGui (MIT). SMAA (MIT, Jimenez et al.). "
                        "AMD FidelityFX FSR 1 (MIT).");
