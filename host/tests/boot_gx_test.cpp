@@ -85,6 +85,21 @@ int main() {
           indexed_xf.stop()->opcode == 0x30 && indexed_xf.xf_state(0x20) == 0x11223344u,
           "indexed XF rejects an out-of-range source without changing the destination");
 
+    qilin::BootGx palettes;
+    check(palettes.write(pi + 0x10, 4, 32u, mem) && palettes.write(cp + 2, 2, 0x11u, mem),
+          "configure GX palette FIFO");
+    constexpr std::array<uint8_t, 32> load_palette{0x61, 0x64, 0, 0, 2, 0x61, 0x65, 0, 4, 1};
+    mem[64] = 0x84;
+    mem[65] = 0x17;
+    for (auto byte : load_palette) check(palettes.write(pipe, 1, byte, mem), "load palette");
+    mem[64] = mem[65] = 0;
+    const auto uploaded = palettes.palette(1, 32);
+    check(uploaded.size() == 32 && uploaded[0] == 0x84 && uploaded[1] == 0x17,
+          "GX snapshots a palette before guest RAM changes");
+    check(palettes.palette(1, 33).size() == 33 && palettes.palette(1, 33)[32] == 0 &&
+              palettes.palette(1, 1024 * 1024).empty(),
+          "GX palette reads honor the full zero-initialized TMEM range");
+
     qilin::BootGx with_backend;
     unsigned copy_count = 0;
     with_backend.set_copy_backend(&copy_count, [](void* context, const qilin::BootGx::EfbCopy& request,

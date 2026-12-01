@@ -47,9 +47,21 @@ private:
         std::vector<uint8_t> source;
         uint64_t last_used = 0;
         BootTexture::Format format = BootTexture::Format::rgba8;
+        BootTexture::Palette palette_format = BootTexture::Palette::ia8;
+        std::vector<uint8_t> palette;
     };
 
-    Image color_, depth_, xfb_;
+    Image color_, depth_;
+    struct Xfb {
+        Image image;
+        VkExtent2D extent{};
+        uint32_t address = 0;
+        uint64_t generation = 0;
+    };
+    std::array<Xfb, 4> xfbs_{};
+    Xfb* latest_xfb_ = nullptr;
+    uint64_t xfb_generation_ = 0, presented_generation_ = 0;
+    std::optional<uint32_t> scanout_address_;
     VkFormat depth_format_ = VK_FORMAT_UNDEFINED;
     bool permit_dual_source_ = true, dual_source_ = false;
     std::array<Texture, 16> textures_;
@@ -64,7 +76,7 @@ private:
     std::array<VkDescriptorImageInfo, texture_slots> last_textures_{};
     VkDescriptorSet bound_textures_ = VK_NULL_HANDLE;
     VkPipeline bound_pipeline_ = VK_NULL_HANDLE;
-    uint32_t batch_draws_ = 0, batch_texture_sets_ = 0;
+    uint32_t batch_draws_ = 0, batch_texture_sets_ = 0, batch_xfb_copies_ = 0;
     bool recording_ = false, drawing_ = false;
     uint64_t submissions_ = 0, draw_passes_ = 0, descriptor_updates_ = 0;
     VkPipelineLayout quad_layout_ = VK_NULL_HANDLE;
@@ -78,13 +90,13 @@ private:
     VkDeviceMemory upload_memory_ = VK_NULL_HANDLE;
     VkDeviceSize upload_capacity_ = 0, upload_used_ = 0;
     uint8_t* upload_data_ = nullptr;
-    uint32_t xfb_width_ = 0, xfb_height_ = 0;
-
     void init();
+    Xfb* find_xfb(uint32_t address);
+    Xfb& prepare_xfb(uint32_t address);
     std::optional<uint32_t> acquire_window_image();
     bool update_swapchain();
-    void blit_window_frame(uint32_t index, uint32_t width, uint32_t height);
-    void present_window_frame(uint32_t index);
+    void blit_window_frame(uint32_t index, Xfb& frame);
+    bool present_window_frame(uint32_t index);
     uint32_t memory_type(uint32_t bits, VkMemoryPropertyFlags required) const;
     void create_image(Image&, VkExtent3D, VkFormat, VkImageAspectFlags, VkImageUsageFlags, uint32_t levels = 1);
     void create_quad_pipeline();
@@ -119,7 +131,8 @@ public:
         uint32_t width, height;
         std::vector<uint8_t> rgba;
     };
-    std::optional<Frame> capture_xfb();
+    bool select_scanout(std::optional<uint32_t> address);
+    std::optional<Frame> capture_xfb(std::optional<uint32_t> address = std::nullopt);
     uint32_t read_efb_depth(uint32_t x, uint32_t y);
     std::array<uint8_t, 4> read_xfb_pixel(uint32_t x, uint32_t y);
     bool uses_dual_source() const { return dual_source_; }

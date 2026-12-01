@@ -194,6 +194,11 @@ int main() {
               !mmio.write(vi + 0x2C, 2, 1u), "VI starts in NTSC with a read-only beam position");
     check(mmio.write(vi + 0x1C, 2, 0x9123u) && mmio.write(vi + 0x1E, 2, 0x4567u) &&
               mmio.read(vi + 0x1C, 4) == 0x81234567u, "VI framebuffer readback reflects page-offset reset");
+    check(!mmio.scanout_address() && mmio.write(vi, 2, 0x0F06u) &&
+              mmio.scanout_address() == 0x234567u &&
+              mmio.write(vi + 0x1C, 2, 0x1302u) && mmio.write(vi + 0x1E, 2, 0x1000u) &&
+              mmio.scanout_address() == 0x420000u,
+          "VI reports visible top-field addresses in byte and 32-byte units");
     check(mmio.write(vi + 0x30, 2, 0x9107u) && mmio.read(pi_cause, 4) == 0x10100u &&
               mmio.write(vi + 2, 2, 3u) && mmio.read(vi + 2, 2) == 1u &&
               mmio.read(vi + 0x30, 4) == 0u && mmio.read(pi_cause, 4) == 0x10000u,

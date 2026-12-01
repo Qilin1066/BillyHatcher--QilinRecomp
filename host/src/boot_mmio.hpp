@@ -370,6 +370,7 @@ public:
         return pending;
     }
 
+    std::optional<uint32_t> scanout_address() const { return video_.scanout_address(); }
     void request_dsp_stop() { dsp_.request_stop(); }
     const BootDsp::Task* boot_dsp_task() const { return dsp_.boot_task(); }
     void set_disc_reader(const void* disc, BootDisc::Reader read) { disc_.set_reader(disc, read); }

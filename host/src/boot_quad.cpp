@@ -73,10 +73,11 @@ std::size_t texture_size(BootTexture::Format format, uint32_t width, uint32_t he
     using Format = BootTexture::Format;
     if (format == Format::rgba8) return std::size_t{width} * height * 4;
 
-    const unsigned tile = (format == Format::rgb5a3 || format == Format::ia8) ? 4u : 8u;
+    const unsigned tile_width = (format == Format::rgb5a3 || format == Format::ia8) ? 4u : 8u;
+    const unsigned tile_height = format == Format::c8 ? 4u : tile_width;
     std::size_t bytes = 0;
     for (uint32_t level = 0; level < levels; ++level) {
-        bytes += std::size_t{(width + tile - 1) / tile} * ((height + tile - 1) / tile) * 32;
+        bytes += std::size_t{(width + tile_width - 1) / tile_width} * ((height + tile_height - 1) / tile_height) * 32;
         width = std::max(1u, width / 2);
         height = std::max(1u, height / 2);
     }
@@ -132,6 +133,20 @@ std::vector<uint8_t> decode_i4(std::span<const uint8_t> bytes, uint32_t width, u
     return rgba;
 }
 
+namespace {
+std::array<uint8_t, 4> unpack_rgb5a3(uint16_t value) {
+    if (value & 0x8000u) {
+        const auto expand = [](unsigned n) { return static_cast<uint8_t>((n << 3) | (n >> 2)); };
+        return {expand((value >> 10) & 31u), expand((value >> 5) & 31u), expand(value & 31u), 255u};
+    }
+    const auto alpha = (value >> 12) & 7u;
+    return {static_cast<uint8_t>(((value >> 8) & 15u) * 17u),
+            static_cast<uint8_t>(((value >> 4) & 15u) * 17u),
+            static_cast<uint8_t>((value & 15u) * 17u),
+            static_cast<uint8_t>((alpha << 5) | (alpha << 2) | (alpha >> 1))};
+}
+} // namespace
+
 std::vector<uint8_t> decode_rgb5a3(std::span<const uint8_t> bytes, uint32_t width, uint32_t height) {
     std::vector<uint8_t> rgba(std::size_t{width} * height * 4);
     const auto row_tiles = (width + 3u) / 4u;
@@ -139,18 +154,7 @@ std::vector<uint8_t> decode_rgb5a3(std::span<const uint8_t> bytes, uint32_t widt
         for (uint32_t x = 0; x < width; ++x) {
             const auto tile = ((y / 4) * row_tiles + x / 4) * 32;
             const auto value = be16(bytes.data() + tile + 2 * ((y % 4) * 4 + x % 4));
-            auto* pixel = rgba.data() + (std::size_t{y} * width + x) * 4;
-            if (value & 0x8000u) {
-                for (unsigned c = 0; c < 3; ++c) {
-                    const auto v = (value >> (10 - 5 * c)) & 31u;
-                    pixel[c] = static_cast<uint8_t>((v << 3) | (v >> 2));
-                }
-                pixel[3] = 255;
-            } else {
-                for (unsigned c = 0; c < 3; ++c) pixel[c] = static_cast<uint8_t>(((value >> (8 - 4 * c)) & 15u) * 17u);
-                const auto alpha = (value >> 12) & 7u;
-                pixel[3] = static_cast<uint8_t>((alpha << 5) | (alpha << 2) | (alpha >> 1));
-            }
+            std::ranges::copy(unpack_rgb5a3(value), rgba.data() + (std::size_t{y} * width + x) * 4);
         }
     }
     return rgba;
@@ -165,6 +169,46 @@ std::vector<uint8_t> decode_ia8(std::span<const uint8_t> bytes, uint32_t width, 
             const auto dst = (std::size_t{y} * width + x) * 4;
             std::fill_n(rgba.data() + dst, 3, bytes[src + 1]);
             rgba[dst + 3] = bytes[src];
+        }
+    }
+    return rgba;
+}
+
+std::vector<uint8_t> decode_indexed_texture(const BootTexture& texture, std::span<const uint8_t> pixels,
+                                            uint32_t width, uint32_t height) {
+    const bool c4 = texture.format == BootTexture::Format::c4;
+    const auto entries = c4 ? 16u : 256u;
+    const auto expand5 = [](unsigned n) { return static_cast<uint8_t>((n << 3) | (n >> 2)); };
+    std::array<std::array<uint8_t, 4>, 256> palette{};
+    for (unsigned i = 0; i < entries; ++i) {
+        const auto* word = texture.palette.data() + i * 2u;
+        const auto value = be16(word);
+        switch (texture.palette_format) {
+        case BootTexture::Palette::ia8:
+            palette[i] = {word[1], word[1], word[1], word[0]};
+            break;
+        case BootTexture::Palette::rgb565: {
+            const auto green = (value >> 5) & 63u;
+            palette[i] = {expand5(value >> 11), static_cast<uint8_t>((green << 2) | (green >> 4)),
+                          expand5(value & 31u), 255u};
+            break;
+        }
+        case BootTexture::Palette::rgb5a3:
+            palette[i] = unpack_rgb5a3(value);
+            break;
+        }
+    }
+
+    std::vector<uint8_t> rgba(std::size_t{width} * height * 4);
+    const auto tile_height = c4 ? 8u : 4u;
+    const auto row_tiles = (width + 7u) / 8u;
+    for (uint32_t y = 0; y < height; ++y) {
+        for (uint32_t x = 0; x < width; ++x) {
+            const auto tile = ((y / tile_height) * row_tiles + x / 8u) * 32u;
+            const auto texel = (y % tile_height) * 8u + x % 8u;
+            const auto index = c4 ? (pixels[tile + texel / 2u] >> ((texel & 1u) ? 0u : 4u)) & 15u :
+                                    pixels[tile + texel];
+            std::ranges::copy(palette[index], rgba.data() + (std::size_t{y} * width + x) * 4);
         }
     }
     return rgba;
@@ -205,8 +249,19 @@ std::expected<BootTexture, const char*> texture_at(const BootGx& gx, std::span<c
     case 0: result.format = Format::i4; break;
     case 3: result.format = Format::ia8; break;
     case 5: result.format = Format::rgb5a3; break;
+    case 8: result.format = Format::c4; break;
+    case 9: result.format = Format::c8; break;
     case 14: result.format = Format::cmpr; break;
     default: return std::unexpected("GX draw requires an unsupported texture format");
+    }
+    if (result.format == Format::c4 || result.format == Format::c8) {
+        const auto tlut = gx.bp_state(static_cast<uint8_t>(0x98 + unit));
+        const auto encoding = (tlut >> 10) & 3u;
+        if (encoding > 2u) return std::unexpected("GX palette selects an unsupported encoding");
+        result.palette_format = static_cast<BootTexture::Palette>(encoding);
+        const auto bytes = result.format == Format::c4 ? 32u : 512u;
+        result.palette = gx.palette(tlut, bytes);
+        if (result.palette.empty()) return std::unexpected("GX indexed image requires a loaded palette");
     }
     result.wrap_s = static_cast<BootTexture::Wrap>(wrap_s);
     result.wrap_t = static_cast<BootTexture::Wrap>(wrap_t);
@@ -233,6 +288,7 @@ std::expected<void, const char*> decode_boot_quads(
     const auto vat = gx.cp_state(static_cast<uint8_t>(0x70 + (draw.opcode & 7u)));
     constexpr uint32_t used_vat_fields = 0x01FDC00Fu;
     constexpr uint32_t float_xyz_rgba8_rgba8_float_st = 0x01354009u;
+    constexpr uint32_t float_xyz_rgba8_rgba8_s16_st = 0x00F54009u;
     const auto vcd = gx.cp_state(0x50);
     const bool two_colors = vcd == 0xA200u;
     const bool vertex_matrix = !indexed && vcd == 0x2201u;
@@ -256,13 +312,17 @@ std::expected<void, const char*> decode_boot_quads(
          color8_indexed ? draw.stride == 3u :
          strip && (material_only || vcd == 0x6600u) && draw.stride == (material_only ? 4u : 6u));
     const auto expected_indexed_vat = fixed_xyz ? 0x50E16007u : float_xyz_rgba8_s16_st;
+    const auto quad_vat = vat & used_vat_fields;
+    const bool direct_fixed_uv = !indexed && !quad_indexed_uv && texcoord_mode == 1u &&
+                                 quad_vat == float_xyz_rgba8_rgba8_s16_st;
+    const auto direct_quad_stride = (two_colors ? 20u : 16u) + (direct_fixed_uv ? 4u : 8u);
     const bool supported_layout = indexed ?
         (index_layout && (vat & indexed_vat_fields) == (expected_indexed_vat & indexed_vat_fields)) :
         color_quad ? (vat & 0x1E00Fu) == 0x16009u && draw.stride == 16u :
         ((two_colors || vcd == 0x2200u || vertex_matrix) &&
          (quad_indexed_uv || (!vertex_matrix && gx.cp_state(0x60) == 1u)) &&
-         (vat & used_vat_fields) == float_xyz_rgba8_rgba8_float_st &&
-         draw.stride == (quad_indexed_uv ? 17u + unsigned(vertex_matrix) : two_colors ? 28u : 24u));
+         (quad_vat == float_xyz_rgba8_rgba8_float_st || direct_fixed_uv) &&
+         draw.stride == (quad_indexed_uv ? 17u + unsigned(vertex_matrix) : direct_quad_stride));
     if (!supported_layout || vertices.size() != std::size_t{draw.count} * draw.stride)
         return std::unexpected("GX vertex layout is outside the boot renderer");
 
@@ -308,7 +368,7 @@ std::expected<void, const char*> decode_boot_quads(
             return std::unexpected("GX quad with indexed UVs requires an unsupported TEV program");
     } else if (gx.bp_state(0) != 0x4011u || (gx.bp_state(0x28) & 0x3FFu) != 0x40u ||
                (!textured && (color_combine != 0x08FFFAu || alpha_combine != 0x08FFD0u)) ||
-               (alpha & 0xFFFF00u) != 0x1CFF00u) {
+               (!alpha_greater && (alpha & 0xFFFF00u) != 0x1CFF00u)) {
         return std::unexpected("GX single-stage quad requires an unsupported TEV program");
     }
     const auto pe = gx.bp_state(0x43), destination_alpha = gx.bp_state(0x42);
@@ -520,9 +580,10 @@ std::expected<void, const char*> decode_boot_quads(
         const auto fixed_st = [&](const uint8_t* p) {
             return float(std::bit_cast<int16_t>(be16(p))) / float(1u << ((vat >> 25) & 31u));
         };
+        const bool fixed_uv = indexed || direct_fixed_uv;
         const auto uv = color_quad ? std::array{0.f, 0.f, 1.f, 1.f} :
-            std::array{indexed ? fixed_st(texcoord) : be_float(texcoord),
-                            indexed ? fixed_st(texcoord + 2) : be_float(texcoord + 4), 1.f, 1.f};
+            std::array{fixed_uv ? fixed_st(texcoord) : be_float(texcoord),
+                       fixed_uv ? fixed_st(texcoord + 2) : be_float(texcoord + 4), 1.f, 1.f};
 
         BootQuad::Vertex vertex{
             {(2.f * vx / 640.f) * cx + (2.f * x_origin / 640.f - 1.f) * w,

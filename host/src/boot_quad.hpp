@@ -7,12 +7,15 @@
 namespace qilin {
 
 struct BootTexture {
-    enum class Format : uint8_t { rgba8, cmpr, i4, rgb5a3, ia8 };
+    enum class Format : uint8_t { rgba8, cmpr, i4, rgb5a3, ia8, c4, c8 };
     enum class Wrap : uint8_t { clamp, repeat, mirror };
     std::span<const uint8_t> bytes;
     Format format = Format::rgba8;
     Wrap wrap_s = Wrap::clamp, wrap_t = Wrap::clamp;
     uint32_t width = 0, height = 0, mip_levels = 1;
+    enum class Palette : uint8_t { ia8, rgb565, rgb5a3 };
+    Palette palette_format = Palette::ia8;
+    std::span<const uint8_t> palette;
 };
 
 struct BootQuad {
@@ -59,6 +62,7 @@ std::vector<uint8_t> decode_cmpr(std::span<const uint8_t>, uint32_t width, uint3
 std::vector<uint8_t> decode_i4(std::span<const uint8_t>, uint32_t width, uint32_t height);
 std::vector<uint8_t> decode_rgb5a3(std::span<const uint8_t>, uint32_t width, uint32_t height);
 std::vector<uint8_t> decode_ia8(std::span<const uint8_t>, uint32_t width, uint32_t height);
+std::vector<uint8_t> decode_indexed_texture(const BootTexture&, std::span<const uint8_t>, uint32_t width, uint32_t height);
 
 std::expected<void, const char*> decode_boot_quads(
     const BootGx&, const BootGx::Draw&, std::span<const uint8_t> vertices,
