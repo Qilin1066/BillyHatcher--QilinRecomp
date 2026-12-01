@@ -143,6 +143,10 @@ if(QILIN_VULKAN)
     endif()
 endif()
 
+if(QILIN_VULKAN)
+    include(billyhatcher/billyhatcher.cmake)
+endif()
+
 if(BUILD_TESTING)
     set(dsp_synth "${CMAKE_CURRENT_BINARY_DIR}/dsp_test/dsp_synth.cpp")
     set(dsp_fixture "${CMAKE_CURRENT_SOURCE_DIR}/host/tests/dsp_synth.txt")

@@ -31,11 +31,11 @@
 #include <cstdint>
 
 #if defined(_MSC_VER)
-#define MKDD_DSP_INLINE __forceinline
+#define BILLY_DSP_INLINE __forceinline
 #elif defined(__GNUC__) || defined(__clang__)
-#define MKDD_DSP_INLINE inline __attribute__((always_inline))
+#define BILLY_DSP_INLINE inline __attribute__((always_inline))
 #else
-#define MKDD_DSP_INLINE inline
+#define BILLY_DSP_INLINE inline
 #endif
 
 namespace qilin::dsp {
@@ -97,11 +97,11 @@ struct Regs {
 // ---- arithmetic on values. Each flag-setting function has a form without the
 // status register, for where the lifter found the flags unused. ----
 
-MKDD_DSP_INLINE int64_t sx40(int64_t v) { return static_cast<int64_t>(static_cast<uint64_t>(v) << 24) >> 24; }
-MKDD_DSP_INLINE bool above32(int64_t v) { return v != static_cast<int32_t>(v); }
+BILLY_DSP_INLINE int64_t sx40(int64_t v) { return static_cast<int64_t>(static_cast<uint64_t>(v) << 24) >> 24; }
+BILLY_DSP_INLINE bool above32(int64_t v) { return v != static_cast<int32_t>(v); }
 
 // Flags of a 40-bit result.
-MKDD_DSP_INLINE void flags64(uint16_t& sr, int64_t v, bool carry = false, bool overflow = false) {
+BILLY_DSP_INLINE void flags64(uint16_t& sr, int64_t v, bool carry = false, bool overflow = false) {
     const uint32_t lo = static_cast<uint32_t>(v);
     unsigned f = sr & ~0x3Fu;
     f |= static_cast<unsigned>(carry) | (overflow ? unsigned(kO | kOS) : 0u);
@@ -111,7 +111,7 @@ MKDD_DSP_INLINE void flags64(uint16_t& sr, int64_t v, bool carry = false, bool o
     sr = static_cast<uint16_t>(f);
 }
 // Flags of a 16-bit result (the logic instructions on acX.m, TSTAXH); AS from the whole accumulator.
-MKDD_DSP_INLINE void flags16(uint16_t& sr, uint16_t v, bool above) {
+BILLY_DSP_INLINE void flags16(uint16_t& sr, uint16_t v, bool above) {
     unsigned f = sr & ~0x3Fu;
     f |= static_cast<unsigned>(v == 0) << 2 | static_cast<unsigned>(v >> 15) << 3;
     f |= static_cast<unsigned>(above) << 4;
@@ -119,89 +119,89 @@ MKDD_DSP_INLINE void flags16(uint16_t& sr, uint16_t v, bool above) {
     sr = static_cast<uint16_t>(f);
 }
 
-MKDD_DSP_INLINE int64_t add(int64_t a, int64_t b) { return sx40(a + b); }
-MKDD_DSP_INLINE int64_t add(uint16_t& sr, int64_t a, int64_t b) {
+BILLY_DSP_INLINE int64_t add(int64_t a, int64_t b) { return sx40(a + b); }
+BILLY_DSP_INLINE int64_t add(uint16_t& sr, int64_t a, int64_t b) {
     const int64_t res = sx40(a + b);
     flags64(sr, res, static_cast<uint64_t>(a) > static_cast<uint64_t>(res), ((a ^ res) & (b ^ res)) < 0);
     return res;
 }
 // a - b; the carry is "no borrow".
-MKDD_DSP_INLINE int64_t sub(int64_t a, int64_t b) { return sx40(a - b); }
-MKDD_DSP_INLINE int64_t sub(uint16_t& sr, int64_t a, int64_t b) {
+BILLY_DSP_INLINE int64_t sub(int64_t a, int64_t b) { return sx40(a - b); }
+BILLY_DSP_INLINE int64_t sub(uint16_t& sr, int64_t a, int64_t b) {
     const int64_t res = sx40(a - b);
     flags64(sr, res, static_cast<uint64_t>(a) >= static_cast<uint64_t>(res), ((a ^ res) & (-b ^ res)) < 0);
     return res;
 }
-MKDD_DSP_INLINE int64_t neg(int64_t a) { return sx40(-a); }
-MKDD_DSP_INLINE int64_t neg(uint16_t& sr, int64_t a) {
+BILLY_DSP_INLINE int64_t neg(int64_t a) { return sx40(-a); }
+BILLY_DSP_INLINE int64_t neg(uint16_t& sr, int64_t a) {
     const int64_t res = sx40(-a);
     flags64(sr, res, a == 0, a == -(int64_t(1) << 39));
     return res;
 }
-MKDD_DSP_INLINE int64_t mov(int64_t v) { return sx40(v); }
-MKDD_DSP_INLINE int64_t mov(uint16_t& sr, int64_t v) {
+BILLY_DSP_INLINE int64_t mov(int64_t v) { return sx40(v); }
+BILLY_DSP_INLINE int64_t mov(uint16_t& sr, int64_t v) {
     v = sx40(v);
     flags64(sr, v);
     return v;
 }
-MKDD_DSP_INLINE void tst(int64_t) {}
-MKDD_DSP_INLINE void tst(uint16_t& sr, int64_t v) { flags64(sr, v); }
+BILLY_DSP_INLINE void tst(int64_t) {}
+BILLY_DSP_INLINE void tst(uint16_t& sr, int64_t v) { flags64(sr, v); }
 // Shifts: logical ones work on the 40 bits, arithmetic ones on the sign-extended value.
-MKDD_DSP_INLINE int64_t lsl(int64_t a, unsigned n) { return sx40(static_cast<int64_t>(static_cast<uint64_t>(a) << n)); }
-MKDD_DSP_INLINE int64_t lsr(int64_t a, unsigned n) { return sx40(static_cast<int64_t>((static_cast<uint64_t>(a) & 0xFFFFFFFFFFull) >> n)); }
-MKDD_DSP_INLINE int64_t asr(int64_t a, unsigned n) { return a >> n; }
-MKDD_DSP_INLINE int64_t lsl(uint16_t& sr, int64_t a, unsigned n) { return mov(sr, lsl(a, n)); }
-MKDD_DSP_INLINE int64_t lsr(uint16_t& sr, int64_t a, unsigned n) { return mov(sr, lsr(a, n)); }
-MKDD_DSP_INLINE int64_t asr(uint16_t& sr, int64_t a, unsigned n) { return mov(sr, asr(a, n)); }
+BILLY_DSP_INLINE int64_t lsl(int64_t a, unsigned n) { return sx40(static_cast<int64_t>(static_cast<uint64_t>(a) << n)); }
+BILLY_DSP_INLINE int64_t lsr(int64_t a, unsigned n) { return sx40(static_cast<int64_t>((static_cast<uint64_t>(a) & 0xFFFFFFFFFFull) >> n)); }
+BILLY_DSP_INLINE int64_t asr(int64_t a, unsigned n) { return a >> n; }
+BILLY_DSP_INLINE int64_t lsl(uint16_t& sr, int64_t a, unsigned n) { return mov(sr, lsl(a, n)); }
+BILLY_DSP_INLINE int64_t lsr(uint16_t& sr, int64_t a, unsigned n) { return mov(sr, lsr(a, n)); }
+BILLY_DSP_INLINE int64_t asr(uint16_t& sr, int64_t a, unsigned n) { return mov(sr, asr(a, n)); }
 // The variable shifts: bit 6 of the count selects right, by 64 minus the low six bits.
-MKDD_DSP_INLINE int64_t lsrn(int64_t a, uint16_t count) {
+BILLY_DSP_INLINE int64_t lsrn(int64_t a, uint16_t count) {
     const unsigned n = count & 0x3F;
     if (n == 0) return a;
     return (count & 0x40) ? lsr(a, 64 - n) : lsl(a, n);
 }
-MKDD_DSP_INLINE int64_t asrn(int64_t a, uint16_t count) {
+BILLY_DSP_INLINE int64_t asrn(int64_t a, uint16_t count) {
     const unsigned n = count & 0x3F;
     if (n == 0) return a;
     return (count & 0x40) ? asr(a, 64 - n) : lsl(a, n);
 }
-MKDD_DSP_INLINE int64_t lsrn(uint16_t& sr, int64_t a, uint16_t count) { return mov(sr, lsrn(a, count)); }
-MKDD_DSP_INLINE int64_t asrn(uint16_t& sr, int64_t a, uint16_t count) { return mov(sr, asrn(a, count)); }
+BILLY_DSP_INLINE int64_t lsrn(uint16_t& sr, int64_t a, uint16_t count) { return mov(sr, lsrn(a, count)); }
+BILLY_DSP_INLINE int64_t asrn(uint16_t& sr, int64_t a, uint16_t count) { return mov(sr, asrn(a, count)); }
 // LSRN and ASRN themselves (ac0 by ac1.m) go the other way: a plain count shifts right, bit 6
 // makes it a left shift by 64 minus the low six bits. (Dolphin's interpreter, and what JAudio's
 // microcode needs: it turns a byte address into a word address with LSRN by 1. The manual's text
 // gives these two the same sense as the RX and R forms above; that reads 16-bit samples from four
 // times their address.)
-MKDD_DSP_INLINE int64_t shift_right_by(int64_t a, uint16_t count, bool arithmetic) {
+BILLY_DSP_INLINE int64_t shift_right_by(int64_t a, uint16_t count, bool arithmetic) {
     const unsigned n = count & 0x3F;
     if (n == 0) return a;
     if (count & 0x40) return lsl(a, 64 - n);
     return arithmetic ? asr(a, n) : lsr(a, n);
 }
-MKDD_DSP_INLINE int64_t lsrn_ac(int64_t a, uint16_t count) { return shift_right_by(a, count, false); }
-MKDD_DSP_INLINE int64_t asrn_ac(int64_t a, uint16_t count) { return shift_right_by(a, count, true); }
-MKDD_DSP_INLINE int64_t lsrn_ac(uint16_t& sr, int64_t a, uint16_t count) { return mov(sr, shift_right_by(a, count, false)); }
-MKDD_DSP_INLINE int64_t asrn_ac(uint16_t& sr, int64_t a, uint16_t count) { return mov(sr, shift_right_by(a, count, true)); }
+BILLY_DSP_INLINE int64_t lsrn_ac(int64_t a, uint16_t count) { return shift_right_by(a, count, false); }
+BILLY_DSP_INLINE int64_t asrn_ac(int64_t a, uint16_t count) { return shift_right_by(a, count, true); }
+BILLY_DSP_INLINE int64_t lsrn_ac(uint16_t& sr, int64_t a, uint16_t count) { return mov(sr, shift_right_by(a, count, false)); }
+BILLY_DSP_INLINE int64_t asrn_ac(uint16_t& sr, int64_t a, uint16_t count) { return mov(sr, shift_right_by(a, count, true)); }
 
 // Accumulator parts.
-MKDD_DSP_INLINE uint16_t acl(int64_t a) { return static_cast<uint16_t>(a); }
-MKDD_DSP_INLINE uint16_t acm(int64_t a) { return static_cast<uint16_t>(a >> 16); }
-MKDD_DSP_INLINE uint16_t ach(int64_t a) { return static_cast<uint16_t>(a >> 32); }
+BILLY_DSP_INLINE uint16_t acl(int64_t a) { return static_cast<uint16_t>(a); }
+BILLY_DSP_INLINE uint16_t acm(int64_t a) { return static_cast<uint16_t>(a >> 16); }
+BILLY_DSP_INLINE uint16_t ach(int64_t a) { return static_cast<uint16_t>(a >> 32); }
 // acX.m as a store or move reads it: saturated in 40-bit mode.
-MKDD_DSP_INLINE uint16_t acm_sat(uint16_t sr, int64_t a) {
+BILLY_DSP_INLINE uint16_t acm_sat(uint16_t sr, int64_t a) {
     if ((sr & kSXM) && above32(a)) return a > 0 ? 0x7FFF : 0x8000;
     return static_cast<uint16_t>(a >> 16);
 }
-MKDD_DSP_INLINE int64_t set_acl(int64_t a, uint16_t v) { return (a & ~int64_t(0xFFFF)) | v; }
-MKDD_DSP_INLINE int64_t set_acm_raw(int64_t a, uint16_t v) { return (a & ~int64_t(0xFFFF0000)) | (int64_t(v) << 16); }
-MKDD_DSP_INLINE int64_t set_ach(int64_t a, uint16_t v) { return (a & 0xFFFFFFFFll) | (int64_t(static_cast<int8_t>(v)) << 32); }
+BILLY_DSP_INLINE int64_t set_acl(int64_t a, uint16_t v) { return (a & ~int64_t(0xFFFF)) | v; }
+BILLY_DSP_INLINE int64_t set_acm_raw(int64_t a, uint16_t v) { return (a & ~int64_t(0xFFFF0000)) | (int64_t(v) << 16); }
+BILLY_DSP_INLINE int64_t set_ach(int64_t a, uint16_t v) { return (a & 0xFFFFFFFFll) | (int64_t(static_cast<int8_t>(v)) << 32); }
 // A load into acX.m: the whole accumulator in 40-bit mode.
-MKDD_DSP_INLINE int64_t set_acm(uint16_t sr, int64_t a, uint16_t v) {
+BILLY_DSP_INLINE int64_t set_acm(uint16_t sr, int64_t a, uint16_t v) {
     return (sr & kSXM) ? int64_t(static_cast<int16_t>(v)) << 16 : set_acm_raw(a, v);
 }
-MKDD_DSP_INLINE int64_t ax(uint16_t h, uint16_t l) { return static_cast<int32_t>((uint32_t(h) << 16) | l); }
+BILLY_DSP_INLINE int64_t ax(uint16_t h, uint16_t l) { return static_cast<int32_t>((uint32_t(h) << 16) | l); }
 // The logic instructions: acX.m changes, the flags are the 16-bit ones.
-MKDD_DSP_INLINE int64_t logic(int64_t a, uint16_t v) { return set_acm_raw(a, v); }
-MKDD_DSP_INLINE int64_t logic(uint16_t& sr, int64_t a, uint16_t v) {
+BILLY_DSP_INLINE int64_t logic(int64_t a, uint16_t v) { return set_acm_raw(a, v); }
+BILLY_DSP_INLINE int64_t logic(uint16_t& sr, int64_t a, uint16_t v) {
     a = set_acm_raw(a, v);
     flags16(sr, v, above32(a));
     return a;
@@ -209,7 +209,7 @@ MKDD_DSP_INLINE int64_t logic(uint16_t& sr, int64_t a, uint16_t v) {
 
 // The multiplier. mode 0: both signed. With SR's SU set, mode 1: both unsigned; mode 2: a unsigned
 // (the MULX family, where an ax?.l operand is the unsigned one).
-MKDD_DSP_INLINE int64_t mul(uint16_t sr, uint16_t a, uint16_t b, int mode = 0) {
+BILLY_DSP_INLINE int64_t mul(uint16_t sr, uint16_t a, uint16_t b, int mode = 0) {
     int64_t p;
     if (mode == 1 && (sr & kSU)) p = static_cast<int64_t>(uint32_t(a) * uint32_t(b));
     else if (mode == 2 && (sr & kSU)) p = int64_t(a) * static_cast<int16_t>(b);
@@ -217,20 +217,20 @@ MKDD_DSP_INLINE int64_t mul(uint16_t sr, uint16_t a, uint16_t b, int mode = 0) {
     return (sr & kAM) ? p : p * 2;
 }
 // The product with its low word rounded away, to even.
-MKDD_DSP_INLINE int64_t round_low(int64_t p) { return ((p & 0x10000) ? p + 0x8000 : p + 0x7FFF) & ~int64_t(0xFFFF); }
+BILLY_DSP_INLINE int64_t round_low(int64_t p) { return ((p & 0x10000) ? p + 0x8000 : p + 0x7FFF) & ~int64_t(0xFFFF); }
 
 // Address registers: stepping wraps by the wrap register.
-MKDD_DSP_INLINE uint16_t ar_inc(uint32_t a, uint32_t w) {
+BILLY_DSP_INLINE uint16_t ar_inc(uint32_t a, uint32_t w) {
     uint32_t n = a + 1;
     if ((n ^ a) > ((w | 1) << 1)) n -= w + 1;
     return static_cast<uint16_t>(n);
 }
-MKDD_DSP_INLINE uint16_t ar_dec(uint32_t a, uint32_t w) {
+BILLY_DSP_INLINE uint16_t ar_dec(uint32_t a, uint32_t w) {
     uint32_t n = a + w;
     if (((n ^ a) & ((w | 1) << 1)) > w) n -= w + 1;
     return static_cast<uint16_t>(n);
 }
-MKDD_DSP_INLINE uint16_t ar_add(uint32_t a, uint32_t w, uint16_t index) {
+BILLY_DSP_INLINE uint16_t ar_add(uint32_t a, uint32_t w, uint16_t index) {
     const int32_t ix = static_cast<int16_t>(index);
     const uint32_t mx = (w | static_cast<uint32_t>(ix)) << 1;
     uint32_t n = a + static_cast<uint32_t>(ix);
@@ -242,7 +242,7 @@ MKDD_DSP_INLINE uint16_t ar_add(uint32_t a, uint32_t w, uint16_t index) {
     }
     return static_cast<uint16_t>(n);
 }
-MKDD_DSP_INLINE uint16_t ar_sub(uint32_t a, uint32_t w, uint16_t index) {
+BILLY_DSP_INLINE uint16_t ar_sub(uint32_t a, uint32_t w, uint16_t index) {
     const int32_t ix = static_cast<int16_t>(index);
     const uint32_t mx = (w | static_cast<uint32_t>(ix)) << 1;
     uint32_t n = a - static_cast<uint32_t>(ix);
@@ -309,11 +309,11 @@ struct Core {
     [[noreturn]] void bad_pc() const;
 
     // Data memory.
-    MKDD_DSP_INLINE uint16_t rd(uint16_t a) {
+    BILLY_DSP_INLINE uint16_t rd(uint16_t a) {
         if (a < 0x1000) [[likely]] return dram[a];
         return rd_slow(a);
     }
-    MKDD_DSP_INLINE void wr(uint16_t a, uint16_t v) {
+    BILLY_DSP_INLINE void wr(uint16_t a, uint16_t v) {
         progress = true;
         if (a < 0x1000) [[likely]] dram[a] = v;
         else wr_slow(a, v);
@@ -328,7 +328,7 @@ struct Core {
     }
     // The extended loads from two address registers share the bus: with both in one 1K page
     // the second load sees the first's word.
-    MKDD_DSP_INLINE uint16_t rd_second(uint16_t first, uint16_t second) { return ((first ^ second) >> 10) ? rd(second) : rd(first); }
+    BILLY_DSP_INLINE uint16_t rd_second(uint16_t first, uint16_t second) { return ((first ^ second) >> 10) ? rd(second) : rd(first); }
 
     // Stacks.
     void push(int k, uint16_t v) {
@@ -361,7 +361,7 @@ struct Core {
     bool int_due(uint16_t sr) const { return ext_int.load(std::memory_order_relaxed) && (sr & kEIE); }
     // At a backward jump: has the CPU's side asked for something meanwhile? (Never, when the CPU's
     // side and the DSP are one thread: the interrupt is then taken before the microcode runs on.)
-    MKDD_DSP_INLINE bool attention() const {
+    BILLY_DSP_INLINE bool attention() const {
         return ext_int.load(std::memory_order_relaxed) || stop.load(std::memory_order_relaxed);
     }
     // Enter it: the place to come back to and SR go on the stacks; the new SR is returned.
@@ -385,7 +385,7 @@ struct Core {
 
     // At a taken backward jump: false if the DSP has certainly done something since it last took
     // this jump; otherwise the caller stores its registers back and asks idle_slow().
-    MKDD_DSP_INLINE bool maybe_idle(uint16_t edge) {
+    BILLY_DSP_INLINE bool maybe_idle(uint16_t edge) {
         ++back_jumps;
         if (progress || edge != idle_edge) [[likely]] {
             progress = false;

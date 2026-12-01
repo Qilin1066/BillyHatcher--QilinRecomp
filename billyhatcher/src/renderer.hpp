@@ -1,0 +1,85 @@
+// The renderer (renderer.cpp): the guest's frames (gx.hpp) drawn with Vulkan
+// on the main thread.
+#pragma once
+
+#include <cstdint>
+#include <memory>
+
+#include "gx.hpp"
+#include "interp.hpp"
+#include "qilin/host/vulkan.hpp"
+
+namespace billy {
+
+class Renderer {
+public:
+    // `scale`: the EFB's resolution as a multiple of the console's 640x528.
+    Renderer(qilin::host::Gpu& gpu, unsigned scale, unsigned anisotropy = 1);
+    ~Renderer();
+    Renderer(const Renderer&) = delete;
+    Renderer& operator=(const Renderer&) = delete;
+
+    // Draw a frame's work (submitted to the GPU on return).
+    void render(gx::Frame& frame);
+    // For pictures between frames (interp.hpp; docs/graphics.md, "Pictures between frames").
+    // render_held: render(), and the frame is kept (with the one before it; the one before
+    // that goes back to the recorder). Its own picture is xfb()'s as ever.
+    void render_held(std::unique_ptr<gx::Frame> frame);
+    // The held frame's picture at `phase`, above 0 (the frame before it) and up to 1 (itself),
+    // submitted to the GPU on return; in TRANSFER_SRC_OPTIMAL layout like xfb()'s, and good
+    // until the third call after this one. Null when this frame can't be blended (the first
+    // frame, a frame that doesn't start from a cleared EFB, a change of scene): show xfb()'s.
+    // At 1 it draws the frame again as it is, the same picture as xfb()'s: callers show that.
+    const qilin::host::Image* render_between(float phase);
+    // Between frames, a foretold copy that was wrong (recorder.hpp's real_copy): once the real one
+    // has come, the held frame's own picture (xfb()) and its pictures between are drawn with it.
+    // Each pass (render_between does it too); nothing waits for it.
+    void take_real_copy();
+    // The frame held (the newer), what the pairing of its matrices with the frame before's
+    // found, and the GPU's time for a picture between, averaged over those timed so far.
+    const gx::Frame* held() const;
+    const interp::Blender::Counts& pairing() const;
+    double between_gpu_ms() const;
+    // The EFB's scale from the next frame drawn (1 to 8): it is made again at
+    // the new size between two frames, with the picture it held (its depth
+    // starts at the far plane, as the game's own clear leaves it). Copies made
+    // before keep their size until the game makes them again. scale(): the
+    // one in use.
+    void request_scale(unsigned scale);
+    unsigned scale() const;
+    // The picture is shown `times` as wide as the game drew it for (1 to 3; enhance::widening()):
+    // from the next frame drawn the EFB has enough whole columns for each of the console's that
+    // the stretch doesn't blur it (scale x times, rounded up; width_scale() says how many).
+    // Lines stay `scale`. As request_scale, it remakes the EFB between two frames.
+    void request_widening(float times);
+    unsigned width_scale() const;
+    // The latest external frame buffer copied to `address` (in
+    // TRANSFER_SRC_OPTIMAL layout, sampled usage), or null if there's none.
+    const qilin::host::Image* xfb(uint32_t address) const;
+    // The CPU has written the frame buffer at ddress since the last copy to it, and no copy
+    // has come for a tenth of a second (JUTException's crash screen, JUTDirectPrint): show the
+    // frame buffer in guest memory (video.hpp's take_frame), not xfb()'s picture.
+    bool cpu_wrote_xfb(uint32_t address);
+    // EFB copies the CPU reads (the small ones: gx::Copy::to_memory) reach
+    // guest memory when a later render() finds their frame drawn; this waits
+    // for the GPU and writes them now (the tests; the end of a replay).
+    void finish_copies();
+    // Anisotropic filtering for the game's textures: 1 (the console's), 2, 4,
+    // 8 or 16, up to what the GPU allows. Waits for the GPU.
+    void set_anisotropy(unsigned level);
+    // True colour: an EFB with alpha (six bits a channel on the console, dithered) keeps all
+    // eight bits, with no dither. Off, the console's own colour depth. From the next frame.
+    void set_true_color(bool on);
+    // Write the pipeline cache and the keys met since the last save, now (the
+    // program is about to end without its destructors).
+    void save_now();
+    // Whether draws may use pipelines specialised to their shape (on unless
+    // BILLY_UBERSHADER is set); off, everything draws with the ubershader.
+    void set_specialization(bool on);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace billy

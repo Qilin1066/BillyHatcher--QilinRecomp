@@ -1,0 +1,952 @@
+// billy: the recompiled game.
+//
+//   billy [--headless | --offscreen] <the disc: an image (.iso, .gcm, .ciso) or an extracted folder (sys/, files/)>
+//
+// The guest runs on threads of its own (threads.cpp); this thread owns the
+// window and the GPU: it handles the window's events, draws the frames the
+// guest records (renderer.cpp) and shows the frame buffer VI names.
+// --headless runs without a window, GPU or sound; --offscreen draws without a
+// window (with BILLY_DUMP=<folder>, every 60th frame shown is saved there as
+// PPM; BILLY_DUMP_EVERY=n changes the 60).
+// billy.ini in the game's data folder holds the settings (settings.hpp),
+// which the settings menu (F1 or Esc, menu.hpp) changes; BILLY_SCALE
+// overrides the render resolution.
+// BILLY_INPUT plays the first controller port on a schedule, for runs without
+// a player (BILLY_INPUT2 to BILLY_INPUT4 the others; a port with a script is
+// connected from the start): "Start@12,A@14.5,Stick:-100:0@20+3" holds each
+// for a fifth of a second, or for the seconds after a +, from that many
+// seconds of game time (the game's frames over 60, so a slow GPU doesn't
+// shift them); input_map.hpp has the whole of it.
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <span>
+#include <thread>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "boot.hpp"
+#include "audio.hpp"
+#include "hw.hpp"
+#include "gx.hpp"
+#include "gpu.hpp"
+#include "enhance.hpp"
+#include "hud.hpp"
+#include "interp.hpp"
+#include "input.hpp"
+#include "input_map.hpp"
+#include "latency.hpp"
+#include "menu.hpp"
+#include "os.hpp"
+#include "priority.hpp"
+#include "profile.hpp"
+#include "settings.hpp"
+#include "save_history.hpp"
+#include "build.hpp"
+#include "qilin/host/paths.hpp"
+#include "qilin/rt/report.hpp"
+#include "renderer.hpp"
+#include "recorder.hpp"
+#include "qilin/host/audio.hpp"
+#include "qilin/host/display.hpp"
+#include "qilin/host/pacing.hpp"
+#include <SDL3/SDL_hints.h>
+#include <SDL3/SDL_timer.h>
+#include <SDL3/SDL_video.h>
+#include "threads.hpp"
+#include "video.hpp"
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <timeapi.h>
+#endif
+
+// The lifted code's tables (qilin lift's table.cpp and replaced.cpp), declared
+// here rather than through its functions.hpp, so this file builds without the
+// lifted code (the Windows download's prebuilt part, tools/player-kit).
+namespace qilin::gen {
+extern const ::qilin::rt::FunctionEntry kFunctions[];
+extern const unsigned kFunctionCount;
+extern const ::qilin::rt::ReplacedEntry kReplaced[];
+extern const unsigned kReplacedCount;
+extern const ::qilin::rt::FunctionEntry kWrapped[];
+extern const unsigned kWrappedCount;
+}  // namespace qilin::gen
+
+namespace {
+bool g_display_locked = false;  // the retraces run at the display's refresh (or a whole fraction of it)
+
+// Vblank steering (Beat the Beat's, Windows): with the retraces locked to the
+// display, nudge their speed (within 0.2%) so each frame is presented a few
+// ms before a vblank, every frame alike: shown as soon after it's drawn as the
+// display allows, without the slow drift between the two clocks bringing
+// spells where a frame waits most of a refresh. A PI loop on the time from
+// the present to the next vblank (the slack), against a target of 1 ms plus
+// four standard deviations of its spread, at least 3 ms.
+struct VblankSteer {
+    double mean = 0, var = 0, integral = 0, delta = 0;
+    uint64_t last = 0, frames = 0, late = 0, slack_count = 0;
+    double slack_sum = 0, target = 0;
+} g_vbl;
+void steer_to_vblank() {
+    uint64_t vblank = 0, period = 0;
+    if (!g_display_locked || !billy::display_vblank(vblank, period)) return;
+    const auto now = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+    const double dt = g_vbl.last ? double(now - g_vbl.last) : 0;
+    g_vbl.last = now;
+    if (dt <= 0 || dt > 4.0 * 1e9 / 59.0) {  // a long gap (loading, the menu): start the averages again
+        g_vbl.frames = 0;
+        return;
+    }
+    const double p = double(period);
+    double since = std::fmod(double(int64_t(now - vblank)), p);
+    if (since < 0) since += p;
+    const double slack = p - since;  // to the next vblank
+    g_vbl.target = std::clamp(1e6 + 4.0 * std::sqrt(g_vbl.var), 3.0e6, p / 2);
+    double e = slack - g_vbl.target;
+    if (e > p / 2) e -= p;
+    if (e < -p / 2) e += p;
+    if (g_vbl.frames >= 16 && std::abs(g_vbl.mean) < 0.5e6 && slack > p - 0.5e6) ++g_vbl.late;  // just missed one
+    ++g_vbl.frames;
+    constexpr double a = 1.0 / 16;  // about a quarter of a second
+    if (g_vbl.frames == 1) g_vbl.mean = e, g_vbl.var = 0;
+    const double d = e - g_vbl.mean;
+    g_vbl.mean += a * d;
+    g_vbl.var = (1 - a) * (g_vbl.var + a * d * d);
+    if (g_vbl.frames < 16) return;
+    g_vbl.slack_sum += slack, ++g_vbl.slack_count;
+    // Presenting early (slack above the target) slows the game a little. Kp 1/s, Ki 0.25/s^2.
+    const double es = g_vbl.mean / 1e9, dts = dt / 1e9;
+    g_vbl.integral = std::clamp(g_vbl.integral + 0.25 * es * dts, -0.001, 0.001);
+    g_vbl.delta = std::clamp(-(1.0 * es + g_vbl.integral), -0.002, 0.002);
+    if (g_vbl.frames % 4 == 0) billy::set_retrace_speed(1.0 + g_vbl.delta);
+}
+
+// The retrace rate for the display the window is on (video.hpp's
+// set_retrace_rate), as host/pacing.hpp chooses it: the display's refresh, or
+// a whole fraction of it, when that is the console's 59.94 Hz to within half
+// a percent; otherwise, without vsync and on a variable-refresh display
+// (which follows the game on its own), the console's own 59.94 Hz by the
+// clock. Logged when it changes.
+void match_retrace_to_display(qilin::host::Display& display) {
+    namespace rt = qilin::rt;
+    static uint64_t chosen = 0;  // num << 32 | den
+    uint32_t n = 0, d = 0;
+    auto* window = static_cast<SDL_Window*>(display.sdl_window());
+    if (const SDL_DisplayMode* m = window ? SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window)) : nullptr) {
+        n = static_cast<uint32_t>(m->refresh_rate_numerator), d = static_cast<uint32_t>(m->refresh_rate_denominator);
+        if (n == 0 || d == 0) n = static_cast<uint32_t>(std::lround(m->refresh_rate * 1000.0)), d = 1000;
+    }
+    const double display_hz = n && d ? double(n) / double(d) : 0;
+    const qilin::host::RetraceRate r = qilin::host::retrace_rate(n, d, display.picture().vsync, display.picture().variable_refresh);
+    g_display_locked = r.locked;
+    billy::g_display_hz.store(display_hz, std::memory_order_relaxed);
+    const uint64_t key = uint64_t(r.num) << 32 | r.den;
+    if (key == chosen) return;
+    chosen = key;
+    billy::set_retrace_rate(r.num, r.den);
+    if (r.locked)
+        rt::log("retraces at %.3f Hz, matching the display's %.3f Hz refresh (a frame every %u)", r.hz(), display_hz, r.every);
+    else
+        rt::log("retraces at %.3f Hz, the console's own%s", r.hz(),
+                !display.picture().vsync              ? " (no vsync)"
+                : display.picture().variable_refresh ? " (variable refresh)"
+                : display_hz > 0                     ? " (the display's refresh isn't near a multiple of it: frames are uneven)"
+                                                     : "");
+}
+}  // namespace
+
+// Passes of the main loop, for the watchdog.
+static std::atomic<uint64_t> g_main_passes{0};
+
+// A thread that only watches: says in the log when the game draws no new
+// frame for 10 s while not paused (stuck, or a long load), and when the main
+// loop (input, drawing, presenting) stops for 5 s, and when each goes again.
+// It changes nothing: the log is for working out what happened.
+static void start_watchdog() {
+    std::thread([] {
+        namespace rt = qilin::rt;
+        billy::set_this_thread_priority(billy::Priority::background);
+        rt::set_thread_role("the watchdog");
+        uint32_t frames = billy::frame_count();
+        uint64_t passes = g_main_passes.load(std::memory_order_relaxed);
+        unsigned game_still = 0, main_still = 0;
+        for (;;) {
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+            const uint32_t f = billy::frame_count();
+            if (f != frames || billy::game_parked()) {
+                if (game_still >= 10) rt::log("watchdog: the game draws again, after %u s without a new frame", game_still);
+                frames = f, game_still = 0;
+            } else if (++game_still == 10) {
+                rt::log("watchdog: the game has drawn no new frame for 10 s (stuck, or a long load)");
+            }
+            const uint64_t p = g_main_passes.load(std::memory_order_relaxed);
+            if (p != passes) {
+                if (main_still >= 5) rt::log("watchdog: the main loop runs again, after %u s stopped", main_still);
+                passes = p, main_still = 0;
+            } else if (++main_still == 5) {
+                rt::log("watchdog: the main loop (input, drawing, presenting) has been stopped for 5 s");
+            }
+        }
+    }).detach();
+}
+
+// Pictures presented (the game's frames, and those between them), for the readout.
+static std::atomic<uint64_t> g_pictures_shown{0};
+
+// The F3 readout's details (each second) and the timing log (each 5 s).
+static void report_timing(qilin::host::Display* display, billy::Menu* menu, qilin::host::AudioOut* audio, billy::Renderer* renderer = nullptr) {
+    namespace rt = qilin::rt;
+    using clock = std::chrono::steady_clock;
+    static auto next = clock::now() + std::chrono::seconds(1);
+    static unsigned seconds = 0;
+    const auto t = clock::now();
+    if (t < next) return;
+    next = t + std::chrono::seconds(1);
+    // Per frame over the last second: the game's recording, the main thread's
+    // drawing, the GPU's own time, and waiting to present.
+    struct Totals {
+        uint64_t frames, record, rendered, render, gpu_ns, gpu_timed;
+    };
+    const billy::gx::RecorderStats& g = billy::gx::recorder_stats();
+    const auto rd = [](const std::atomic<uint64_t>& v) { return v.load(std::memory_order_relaxed); };
+    const Totals now{rd(g.frames), rd(g.record_ns), rd(g.rendered), rd(g.render_ns), rd(g.gpu_ns), rd(g.gpu_timed)};
+    static Totals last = now;
+    const auto per = [](uint64_t a, uint64_t b, uint64_t n) { return n ? double(a - b) / 1e6 / double(n) : 0.0; };
+    const double record = per(now.record, last.record, now.frames - last.frames);
+    const double draw = per(now.render, last.render, now.rendered - last.rendered);
+    const double gpu_ms = per(now.gpu_ns, last.gpu_ns, now.gpu_timed - last.gpu_timed);
+    const unsigned logic_fps = unsigned(now.rendered - last.rendered);  // the game's frames drawn in this second
+    last = now;
+    // Pictures between frames: how many were shown, and what the newest frame's matrices paired with.
+    static uint64_t shown_last = 0;
+    const uint64_t shown_now = g_pictures_shown.load(std::memory_order_relaxed);
+    const unsigned shown_fps = unsigned(shown_now - shown_last);
+    shown_last = shown_now;
+    const bool between = renderer && billy::interp::between_frames();
+    const billy::interp::Blender::Counts pairs = between ? renderer->pairing() : billy::interp::Blender::Counts{};
+    double present_wait = 0.0;
+    if (display) {
+        const auto ps = display->take_present_stats();
+        present_wait = ps.presents ? ps.wait_ms / ps.presents : 0.0;
+    }
+    // Sound: kept over the 5 s for the log.
+    static qilin::host::AudioOut::Stats sound{};
+    static uint64_t sound_pushes = 0;
+    static double sound_sum = 0;
+    double sound_now = 0;
+    if (audio) {
+        const auto a = audio->take_stats();
+        sound_now = a.average_ms;
+        sound_sum += a.average_ms * a.pushes, sound_pushes += a.pushes;
+        sound.max_ms = std::max(sound.max_ms, a.max_ms);
+        sound.empty += a.empty, sound.dropped += a.dropped, sound.dropped_ms += a.dropped_ms, sound.ratio = a.ratio;
+    }
+    if (menu && menu->frame_times_shown()) {
+        char a[96], b[96];
+        std::snprintf(a, sizeof a, "game %.1f ms  draw %.1f ms  GPU %.1f ms", record, draw, gpu_ms);
+        std::snprintf(b, sizeof b, "present wait %.1f ms  sound %.0f ms queued", present_wait, sound_now);
+        char c[128];
+        if (between)
+            std::snprintf(c, sizeof c, "logic %u fps  shown %u fps  matrices: %u of %u paired, %u alone, %u jumped; %u cuts", logic_fps,
+                          shown_fps, pairs.paired, pairs.loads, pairs.alone, pairs.jumped, pairs.cuts);
+        else
+            std::snprintf(c, sizeof c, "logic %u fps  shown %u fps", logic_fps, shown_fps);
+        menu->set_frame_details({a, b, c});
+    }
+    static unsigned logic_sum = 0, shown_sum = 0;
+    logic_sum += logic_fps, shown_sum += shown_fps;
+    if (++seconds % 5) return;
+    const auto ft = display ? display->frame_times().summary() : qilin::host::FrameTimes::Summary{};
+    if (ft.frames)
+        rt::log("  frame times (last %.0f s): %.1f fps (%.2f ms), 1%% low %.1f fps, 0.1%% low %.1f fps, worst %.1f ms; waiting to present %.2f ms a frame",
+                ft.average_ms * double(ft.frames) / 1000.0, ft.fps, ft.average_ms, ft.low1_fps, ft.low01_fps, ft.worst_ms, present_wait);
+    if (between)
+        rt::log("  pictures between frames: logic %.1f fps, shown %.1f fps; the newest frame's matrices: %u of %u paired, %u alone, %u jumped; "
+                "%u views, %u cuts; %.2f ms of GPU a picture",
+                logic_sum / 5.0, shown_sum / 5.0, pairs.paired, pairs.loads, pairs.alone, pairs.jumped, pairs.views, pairs.cuts,
+                renderer->between_gpu_ms());
+    logic_sum = shown_sum = 0;
+    if (g_vbl.slack_count) {
+        rt::log("  vblank steering: presented %.2f ms before the vblank on average (target %.2f), %llu just missed; game clock %+.3f%%",
+                g_vbl.slack_sum / double(g_vbl.slack_count) / 1e6, g_vbl.target / 1e6, static_cast<unsigned long long>(g_vbl.late),
+                g_vbl.delta * 100.0);
+        g_vbl.slack_sum = 0, g_vbl.slack_count = 0, g_vbl.late = 0;
+    }
+    if (audio && sound_pushes) {
+        rt::log("  sound: %.1f ms queued on average (aiming for %.0f), %.1f at most, played at %.4fx; ran dry %u times, dropped %.0f ms in %u times",
+                sound_sum / double(sound_pushes), audio->target_ms(), sound.max_ms, sound.ratio, sound.empty, sound.dropped_ms, sound.dropped);
+        sound = {}, sound_sum = 0, sound_pushes = 0;
+    }
+}
+
+int main(int argc, char** argv) {
+    namespace rt = qilin::rt;
+    billy::set_command_line(argc, argv);  // for the game's reset
+    billy::start_profiler();              // BILLY_PROFILE, for development
+#if defined(_WIN32)
+    // Windows' timers tick every 15.6 ms unless a program asks for finer: then a
+    // sleep to a retrace could end a whole frame late. Ended with the process.
+    timeBeginPeriod(1);
+#endif
+    billy::tune_process();  // Windows 11: no throttling when the window is hidden or covered
+    // The main loop presents frames: ahead of shader compiles and cache saves.
+    billy::set_this_thread_priority(billy::Priority::high);
+    bool headless = false, offscreen = false;
+    const char* folder = nullptr;
+    // --bench-record <file.dff> [times]: time the recorder on a captured frame (gpu.hpp).
+    const char* bench_dff = nullptr;
+    unsigned bench_times = 200;
+    if (argc >= 3 && std::strcmp(argv[1], "--bench-record") == 0) {
+        bench_dff = argv[2];
+        if (argc >= 4) bench_times = unsigned(std::max(1, std::atoi(argv[3])));
+        folder = argv[2];
+        argc = 1;  // nothing else to read
+    }
+    // --render-dff <file.dff> <out.ppm> [loops]: draw a captured frame with our renderer (below).
+    const char* render_dff = nullptr;
+    const char* render_out = nullptr;
+    unsigned render_loops = 1;
+    if (argc >= 4 && std::strcmp(argv[1], "--render-dff") == 0) {
+        render_dff = argv[2], render_out = argv[3];
+        if (argc >= 5) render_loops = unsigned(std::max(1, std::atoi(argv[4])));
+        folder = argv[2];
+        argc = 1;
+    }
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--headless") == 0) headless = true;
+        else if (std::strcmp(argv[i], "--offscreen") == 0) offscreen = true;
+        else if (!folder) folder = argv[i];
+        else folder = nullptr, i = argc;  // too many: usage
+    }
+    if (!folder) {
+        std::fprintf(stderr, "usage: billy [--headless | --offscreen] <the disc: an image (.iso, .gcm, .ciso) or an extracted folder (sys/, files/)>\n"
+                             "       billy --bench-record <file.dff> [times] | --render-dff <file.dff> <out.ppm> [loops]\n");
+        return 2;
+    }
+    // The log, beside the settings: billy.log for this run, billy.old.log
+    // the run before. On Windows the console closes with the game, so after
+    // a crash the file is what's left to read (or send).
+    rt::install_crash_handler();
+    rt::set_thread_role("the main thread (the window, drawing, presenting)");
+    // The host layer's fatal errors (Vulkan, SDL, the sound device) go through rt::fatal: into the log too.
+    qilin::host::set_fatal_handler([](const char* message) { rt::fatal(nullptr, "%s", message); });
+    if (!bench_dff && !render_dff) {  // (a benchmark or a replay leaves the game's log alone)
+        const std::filesystem::path dir = qilin::host::user_folder(), log = dir / "billy.log";
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        std::filesystem::rename(log, dir / "billy.old.log", ec);
+        static const std::string log_path = log.string();
+        if (std::FILE* f = std::fopen(log_path.c_str(), "w")) {
+            rt::set_log_file(f);  // open until the process ends
+            rt::set_log_path(log_path.c_str());
+        } else {
+            std::fprintf(stderr, "billy: the log %s can't be written: only here\n", log_path.c_str());
+        }
+    }
+    rt::init({std::span(qilin::gen::kFunctions, qilin::gen::kFunctionCount),
+              std::span(qilin::gen::kReplaced, qilin::gen::kReplacedCount),
+              std::span(qilin::gen::kWrapped, qilin::gen::kWrappedCount)});
+    rt::provide(billy::os_replacements());
+    rt::provide(billy::dvd_replacements());
+    rt::provide(billy::vi_replacements());
+    rt::provide(billy::thread_replacements());
+    rt::provide(billy::pad_replacements());
+    rt::provide(billy::card_replacements());
+    rt::provide(billy::exi_replacements());
+    rt::provide(billy::ar_replacements());
+    // Mario Kart's hooks into its own game code (enhance.cpp: the aspect getters; mtxtag.cpp: the
+    // tagged matrix loads and the HUD's marks) have no Billy Hatcher counterparts yet: not registered.
+    billy::hud::set_follows_world(billy::mtxtag::follows_world);
+    billy::init_hardware();
+    if (bench_dff) {  // then out at once: the GPU thread is waiting, and exit's destructors would wait for it
+        const int code = billy::bench_recording(bench_dff, bench_times);
+        std::fflush(nullptr);
+        std::_Exit(code);
+    }
+    if (render_dff) {
+        // The read back's size: the largest frame buffer a GameCube has (640x528, PAL's; this game
+        // draws 608x448), so any picture fits at its own size.
+        constexpr uint32_t kReadW = 640, kReadH = 528;
+        // A frame captured with BILLY_DFF, replayed through the recorder and drawn by the
+        // renderer with no game running: our picture of the very commands Dolphin's FIFO player
+        // draws from the same file (tools/check/picture_check.py compares the two), starting as
+        // the player starts and looping as it loops (replay_dff).
+        qilin::host::Display::Options o;
+        o.title = "Mario Kart: Double Dash!!";
+        o.headless = true;
+        o.width = kReadW, o.height = kReadH;
+        o.picture.scaling = qilin::host::Scaling::integer;  // a pixel for a pixel
+        o.picture.smooth = false;
+        qilin::host::Display display(o);
+        unsigned scale = 1;
+        if (const char* e = std::getenv("BILLY_SCALE")) scale = static_cast<unsigned>(std::clamp(std::atoi(e), 1, 8));
+        billy::Renderer renderer(display.gpu(), scale, 1);
+        renderer.set_true_color(std::getenv("BILLY_TRUE_COLOR") != nullptr);  // (the console's 18 bits unless asked)
+        // Shown at its own size, a pixel for a pixel (this game's 608x448, in the middle of the
+        // read back), and written so: Dolphin dumps the same pixels at its raw resolution, and the
+        // two compare without either being resampled.
+        uint32_t shown_w = 0, shown_h = 0;
+        billy::replay_dff(render_dff, render_loops, [&](billy::gx::Frame& f) {
+            f.captured = true;  // (BILLY_PROBE follows a pixel through a replayed frame too)
+            renderer.render(f);
+            for (const auto& c : f.copies)
+                if (const qilin::host::Image* x = c.to_xfb ? renderer.xfb(c.dest) : nullptr) {
+                    shown_w = x->width / scale, shown_h = x->height / scale;
+                    display.present_image(x->image, x->view, x->width, x->height, float(shown_w) / float(shown_h), shown_h);
+                }
+        });
+        if (!shown_w) rt::fatal(nullptr, "--render-dff: %s has no copy to the screen", render_dff);
+        if (shown_w > kReadW || shown_h > kReadH)
+            rt::fatal(nullptr, "--render-dff: a %ux%u picture doesn't fit the %ux%u read back", shown_w, shown_h, kReadW, kReadH);
+        const std::vector<uint8_t> px = display.read_back();
+        FILE* fp = std::fopen(render_out, "wb");
+        if (!fp) rt::fatal(nullptr, "--render-dff: %s can't be written", render_out);
+        std::fprintf(fp, "P6\n%u %u\n255\n", shown_w, shown_h);
+        const uint32_t x0 = (kReadW - shown_w) / 2, y0 = (kReadH - shown_h) / 2;
+        for (uint32_t y = 0; y < shown_h; ++y)
+            for (uint32_t x = 0; x < shown_w; ++x) std::fwrite(&px[(size_t(y0 + y) * kReadW + x0 + x) * 4], 1, 3, fp);
+        std::fclose(fp);
+        std::fflush(nullptr);
+        std::_Exit(0);
+    }
+    std::string restore_error;
+    if (!billy::apply_save_restore(qilin::host::user_folder(), restore_error))
+        rt::fatal(nullptr, "save recovery: %s (the restore request is restore-save.txt in the save folder)", restore_error.c_str());
+    billy::load_game(folder);
+
+    const std::filesystem::path data = qilin::host::user_folder();
+    billy::Settings settings = billy::load_settings(data);
+    // SRAM's language, sound mode and progressive flag; the component cable is the console's hardware (VIGetDTVStatus).
+    billy::set_console(settings.language, settings.sound != 0, settings.progressive);
+    billy::g_component_cable.store(settings.component_cable, std::memory_order_relaxed);
+    // The picture's shape in races (enhance.hpp); everything else is shown 4:3.
+    float aspect = 4.0f / 3.0f;
+    std::unique_ptr<qilin::host::Display> display;
+    std::unique_ptr<billy::Renderer> renderer;
+    std::unique_ptr<billy::Menu> menu;
+    unsigned renderer_scale = 1;
+    if (!headless) {
+        qilin::host::Gpu::prefer(settings.gpu);
+        qilin::host::Display::Options o;
+        o.title = "Mario Kart: Double Dash!!";
+        o.headless = offscreen;
+        if (offscreen) o.width = 1280, o.height = 960;  // what BILLY_DUMP saves: the picture as shown (4:3, the game's 608x448 EFB filling it), 960 lines
+        o.fullscreen = settings.fullscreen;
+        o.monitor = settings.monitor;
+        o.picture = billy::picture_of(settings);
+        display = std::make_unique<qilin::host::Display>(o);
+        if (!display->mode_note().empty()) rt::log("%s", display->mode_note().c_str());
+        if (auto* w = static_cast<SDL_Window*>(display->sdl_window()))
+            if (const SDL_DisplayMode* m = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(w)))
+                rt::log("display: %dx%d at %.2f Hz%s", m->w, m->h, double(m->refresh_rate), settings.variable_refresh ? " (variable refresh)" : "");
+        // The render resolution: auto is the smallest whole multiple whose 480 picture lines fill the
+        // window as it is now (full screen: the screen). The renderer keeps it for the run.
+        int window_w = 0, window_h = 0;
+        if (auto* w = static_cast<SDL_Window*>(display->sdl_window())) SDL_GetWindowSizeInPixels(w, &window_w, &window_h);
+        unsigned scale = billy::render_scale(settings, window_h);
+        if (settings.scale == 0) rt::log("render resolution auto: %ux for a window %d pixels high", scale, window_h);
+        if (billy::enhance::aspect_supported()) {
+            aspect = billy::aspect_ratio(settings, window_h > 0 ? float(window_w) / float(window_h) : 4.0f / 3.0f);
+            billy::enhance::set_aspect(aspect, settings.hud);
+        }
+        if (billy::enhance::frame_rate_supported()) billy::enhance::set_frame_rate(settings.frame_rate, 0);
+        else rt::log("frame rate: the game's own (pictures between frames aren't in this build)");
+        if (const char* e = std::getenv("BILLY_SCALE")) scale = static_cast<unsigned>(std::clamp(std::atoi(e), 1, 8));
+        renderer = std::make_unique<billy::Renderer>(display->gpu(), scale, settings.anisotropy);
+        static billy::Renderer* saving = nullptr;  // what was compiled since the last save, kept for next time
+        saving = renderer.get();
+        billy::g_before_exit = [] { saving->save_now(); };
+        billy::gx::set_rendering(true);
+        rt::log("drawing with %s, the EFB at %ux%s%s", display->device_name().c_str(), scale,
+                display->gpu().dynamic_blend ? "; blend state set per draw (no pipeline to build for a new one)" : "",
+                display->gpu().present_wait ? "; waits for each frame to reach the screen" : "");
+        renderer_scale = scale;
+        if (!offscreen) {
+            menu = std::make_unique<billy::Menu>(*display, settings, data);
+            menu->set_running_scale(scale);
+        }
+    }
+    std::unique_ptr<qilin::host::AudioOut> audio;
+    // (BILLY_AUDIO=1: sound without a window too, to test its queue; SDL_AUDIO_DRIVER=dummy plays to nowhere.)
+    if ((!headless && !offscreen) || std::getenv("BILLY_AUDIO")) {
+        // (With no window nothing reads SDL's events, so SDL mustn't turn Ctrl+C or a kill into one.)
+        if (headless) SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
+        qilin::host::AudioOut::Options ao;
+        ao.device = settings.sound_device, ao.output = settings.sound_output;
+        audio = std::make_unique<qilin::host::AudioOut>(ao);
+        rt::log("sound: %s, %s", audio->device_name().c_str(), audio->surround() ? "5.1 from the game's Dolby Surround" : "stereo");
+        billy::set_audio_sink([](const int16_t* lr, size_t frames, unsigned rate, void* out) {
+            static_cast<qilin::host::AudioOut*>(out)->push(lr, frames, rate);
+        }, audio.get());
+    }
+    billy::run_on_host_thread([](void*) { billy::start_game(); }, nullptr);
+
+    // Each port's controls, with each key's name looked up once (again when the menu changes them).
+    billy::BoundControls bound[billy::kPlayers];
+    std::vector<billy::BoundInput> bound_reset;  // the console's reset button
+    const auto look_up_controls = [&] {
+        bound_reset.clear();
+        for (const billy::Binding& b : settings.reset) {
+            int key = -1;
+            if (b.kind == billy::Binding::kKey && display && display->sdl_window() && (key = display->key_code(b.key.c_str())) < 0)
+                rt::fatal(nullptr, "billy.ini: [controls] reset = key:%s, but there's no key called '%s'", b.key.c_str(), b.key.c_str());
+            bound_reset.push_back({b.kind, b.pad, key});
+        }
+        for (unsigned p = 0; p < billy::kPlayers; ++p) {
+            bound[p] = {};
+            for (unsigned c = 0; c < billy::kControlCount; ++c)
+                for (const billy::Binding& b : settings.players[p].controls[c]) {
+                    int key = -1;
+                    if (b.kind == billy::Binding::kKey && display && display->sdl_window() && (key = display->key_code(b.key.c_str())) < 0)
+                        rt::fatal(nullptr, "billy.ini: [player%u] %s = key:%s, but there's no key called '%s'", p + 1,
+                                  billy::control_name(static_cast<billy::Control>(c)), b.key.c_str(), b.key.c_str());
+                    if (b.kind != billy::Binding::kPad) bound[p].has_keys = true;
+                    bound[p].controls[c].push_back({b.kind, b.pad, key});
+                }
+        }
+    };
+    look_up_controls();
+    // BILLY_INPUT, BILLY_INPUT2 ... BILLY_INPUT4: a script for each port (input_map.hpp).
+    std::vector<billy::ScriptStep> scripts[billy::kPlayers];
+    bool scripted[billy::kPlayers] = {};
+    for (unsigned p = 0; p < billy::kPlayers; ++p) {
+        const std::string variable = p ? "BILLY_INPUT" + std::to_string(p + 1) : std::string("BILLY_INPUT");
+        const char* text = std::getenv(variable.c_str());
+        std::string error;
+        scripted[p] = text != nullptr;
+        if (text && !billy::parse_input_script(text, scripts[p], error)) rt::fatal(nullptr, "%s: %s", variable.c_str(), error.c_str());
+    }
+
+    const char* dump = offscreen ? std::getenv("BILLY_DUMP") : nullptr;
+    std::ofstream dump_index;
+    if (dump) {
+        std::filesystem::create_directories(dump);
+        dump_index.open(std::filesystem::path(dump) / "frames.csv", std::ios::trunc);
+        if (!dump_index) rt::fatal(nullptr, "cannot write capture frame index");
+        dump_index << "file,vi_retrace\n";
+    }
+    const char* every_text = std::getenv("BILLY_DUMP_EVERY");
+    const uint64_t every = every_text ? std::max<uint64_t>(1, std::strtoull(every_text, nullptr, 10)) : 60;
+    const uint32_t dump_w = 1280, dump_h = 960;  // the offscreen target's size (above)
+    const uint32_t dump_burst = [] {  // BILLY_DUMP_BURST=n: see the dump, at the end of the loop
+        const char* t = std::getenv("BILLY_DUMP_BURST");
+        return t ? uint32_t(std::clamp(std::atoi(t), 1, 16)) : 1u;
+    }();
+    // Pictures between frames (interp.hpp): when the newest frame came, what VI shows, and the
+    // clock for presents that nothing else paces. BILLY_PRESENT_HZ stands in for a display's
+    // refresh where there is none (--offscreen), for tests.
+    const double present_hz_override = [] {
+        const char* t = std::getenv("BILLY_PRESENT_HZ");
+        return t ? std::clamp(std::atof(t), 1.0, 1000.0) : 0.0;
+    }();
+    const auto clock_ns = [] {
+        return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+    };
+    uint64_t arrived_ns = 0, next_present_ns = 0;
+    uint32_t vi_xfb = 0, vi_h = 0;
+    bool was_between = false, was_unlimited = false;
+    double shown_phase = 1.0;
+    uint8_t trigger_clicks[billy::kPlayers] = {};
+    bool wait_control_release = false;
+    uint64_t sequence = 0, shown = 0;
+    uint64_t taken = 0;                                // frames taken from the recorder, numbered as it hands them over
+    std::unordered_map<uint32_t, uint64_t> xfb_frame;  // the frame that last copied to each XFB (BILLY_LATENCY)
+    uint32_t newest_xfb = 0;                           // the frame buffer the newest frame copied to
+    std::unique_ptr<billy::gx::Frame> waiting_frame;    // taken while waiting to present, drawn next pass
+    bool newest_foretold = false;                      // the newest frame's copy is foretold, its real one not yet come
+    bool vi_pending = false;                           // a retrace waiting for that real copy, until confirm_by
+    uint32_t pending_xfb = 0, pending_w = 0, pending_h = 0;
+    uint64_t confirm_by = 0;
+    bool window_closed = false;                        // (seen by a look at the input between passes)
+    const uint64_t input_lead_ns = [] {
+        const char* t = std::getenv("BILLY_INPUT_LEAD_US");
+        return t ? uint64_t(std::max(0, std::atoi(t))) * 1000 : uint64_t{2000} * 1000;
+    }();
+    std::vector<uint8_t> rgba;
+    if (display) start_watchdog();
+    for (;;) {
+        g_main_passes.fetch_add(1, std::memory_order_relaxed);
+        {  // What the game itself set in SRAM (os.hpp) goes into the settings file, as the console keeps it.
+            const int stereo = billy::g_game_set_stereo.exchange(-1, std::memory_order_relaxed);
+            const int progressive = billy::g_game_set_progressive.exchange(-1, std::memory_order_relaxed);
+            const bool sound_changed = stereo >= 0 && settings.sound != unsigned(stereo);
+            const bool progressive_changed = progressive >= 0 && settings.progressive != (progressive != 0);
+            if (sound_changed) settings.sound = unsigned(stereo);
+            if (progressive_changed) settings.progressive = progressive != 0;
+            if (sound_changed || progressive_changed) {
+                rt::log("the game changed the console's settings: sound %s, progressive scan %s (saved)", settings.sound ? "stereo" : "mono",
+                        settings.progressive ? "on" : "off");
+                if (!billy::save_settings(data, settings)) rt::log("the settings can't be saved");
+            }
+        }
+        if (display) {
+            std::array<std::string, qilin::host::kPlayerPlaces> chosen;
+            for (unsigned p = 0; p < billy::kPlayers; ++p) chosen[p] = settings.players[p].controller;
+            display->set_player_controllers(chosen);
+            display->set_input_thresholds(settings.stick_threshold, settings.trigger_threshold);
+            display->set_rumble_strength(settings.rumble_strength);
+        }
+        if (audio) audio->set_volume(settings.volume, settings.mute_unfocused && display && display->sdl_window() && !display->focused());
+        if (audio)  // a sound device unplugged: on to the default one
+            if (const std::string note = audio->keep_playing(); !note.empty()) rt::log("%s", note.c_str());
+        if (display && (window_closed || !display->poll())) {
+            rt::log("window closed");
+            billy::before_exit();
+            std::fflush(nullptr);
+            std::_Exit(0);  // guest threads are parked on host threads: no static destructors
+        }
+        if (menu) {
+            menu->tick();
+            if (menu->quit_requested()) {
+                rt::log("quit from the settings menu");
+                billy::before_exit();
+                std::fflush(nullptr);
+                std::_Exit(0);
+            }
+            if (menu->take_controls_changed()) look_up_controls();
+            if (menu->is_open()) {  // the game is parked: the last picture, with the menu over it
+                wait_control_release = true;
+                billy::g_reset_button.store(false, std::memory_order_relaxed);
+                // Every controller at rest (and still plugged in: the game mustn't see them go).
+                for (unsigned p = 0; p < billy::kPlayers; ++p) {
+                    billy::GcPad rest = billy::gc_pad(int(p));
+                    rest = billy::GcPad{rest.connected, 0, 0, 0, 0, 0, 0, 0};
+                    billy::set_gc_pad(int(p), rest);
+                }
+                display->rumble_off();
+                display->present_again();
+                if (!settings.vsync) SDL_Delay(8);  // without vsync the menu needn't spin
+                continue;
+            }
+        }
+        if (renderer) renderer->set_anisotropy(settings.anisotropy);  // the menu's, once it's closed (unchanged: nothing to do)
+        if (renderer) renderer->set_true_color(settings.true_color);
+        if (display && billy::enhance::aspect_supported()) {  // the picture's shape and the HUD's place, as they are now
+            int ww = 0, wh = 0;
+            if (auto* w = static_cast<SDL_Window*>(display->sdl_window())) SDL_GetWindowSizeInPixels(w, &ww, &wh);
+            aspect = billy::aspect_ratio(settings, wh > 0 ? float(ww) / float(wh) : 4.0f / 3.0f);
+            billy::enhance::set_aspect(aspect, settings.hud);
+        }
+        const auto sample_input = [&] {  // (without a display, --headless: the scripts alone)
+            // The four controller ports (input.hpp), each from its player's bindings: the controller
+            // at its place (display.hpp: by name, or in the order the controllers joined), and the
+            // keyboard and mouse where the player has keys. The first port is always connected, as a
+            // console with a controller in it; the others while their controller is, or with keys or
+            // a script.
+            billy::KeySource keys;
+            if (display && display->sdl_window()) {
+                keys.key_down = [&](int code) { return display->key_down(code); };
+                keys.mouse = (display->buttons() & qilin::host::kPadClick) != 0;
+            }
+            const double now = billy::frame_count() / 60.0;  // game time: see the top
+            billy::GcPad pads[billy::kPlayers];
+            qilin::host::PadState states[billy::kPlayers];
+            bool any = false;
+            for (unsigned p = 0; p < billy::kPlayers; ++p) {
+                const qilin::host::PadState pad = states[p] = display ? display->pad_state(int(p)) : qilin::host::PadState{};
+                pads[p] = billy::map_gc_pad(bound[p], pad, keys, settings.stick_deadzone, settings.trigger_threshold, trigger_clicks[p]);
+                pads[p].connected = p == 0 || pad.connected || bound[p].has_keys || scripted[p];
+                any = any || pads[p].buttons || pads[p].stick_x || pads[p].stick_y || pads[p].c_x || pads[p].c_y || pads[p].l || pads[p].r;
+            }
+            // The reset button, held while its input is; the game's own reset (ResetAgent) does the rest.
+            bool reset = billy::reset_held(bound_reset, states, billy::kPlayers, keys);
+            for (unsigned p = 0; p < billy::kPlayers; ++p) reset = reset || billy::script_reset(scripts[p], now);
+            any = any || reset;
+            // After the menu: nothing reaches the game until everything is let go (the press that closed it).
+            if (wait_control_release && !any) wait_control_release = false;
+            if (wait_control_release) reset = false;
+            if (billy::g_reset_button.exchange(reset, std::memory_order_relaxed) != reset)
+                rt::log("the reset button %s", reset ? "pressed" : "let go");
+            for (unsigned p = 0; p < billy::kPlayers; ++p) {
+                if (wait_control_release) pads[p] = billy::GcPad{pads[p].connected, 0, 0, 0, 0, 0, 0, 0};
+                billy::apply_input_script(scripts[p], now, pads[p]);
+                if (p == 0) billy::latency::sample(pads[p], now);  // BILLY_LATENCY: the probe's press
+                billy::set_gc_pad(int(p), pads[p]);
+                if (display) display->rumble_pad(int(p), settings.players[p].rumble && billy::gc_rumble_wanted(int(p)));
+            }
+        };
+        sample_input();
+        // The input again just before the next retrace, after which the game's pass reads the
+        // pads (PADRead): what it reads is then at most about this old, rather than as old as
+        // the main loop's last pass (BILLY_INPUT_LEAD_US, 0: not). Waits below end there.
+        const uint64_t input_due = input_lead_ns && renderer ? [&]() -> uint64_t {
+            const uint64_t r = billy::next_retrace_ns();
+            return r > input_lead_ns ? r - input_lead_ns : 0;
+        }() : 0;
+        const auto sample_late = [&] {
+            if (display && !display->poll()) window_closed = true;
+            sample_input();
+        };
+        if (!renderer) {  // headless: nothing shows the frames, so they're only waited for, not converted
+            if (audio) report_timing(nullptr, nullptr, audio.get());  // (BILLY_AUDIO: the sound queue's numbers)
+            uint32_t xfb, w, h;
+            billy::take_xfb(&sequence, 10, xfb, w, h);
+            continue;
+        }
+        // BILLY_SPECIALIZE_FROM=<seconds of game time>: the ubershader until
+        // then (for comparing the two on the same scene).
+        static const double specialize_from = [] {
+            const char* t = std::getenv("BILLY_SPECIALIZE_FROM");
+            return t ? std::atof(t) : -1.0;
+        }();
+        if (specialize_from >= 0) renderer->set_specialization(billy::frame_count() / 60.0 >= specialize_from);
+        // The frame rate (enhance.hpp): the game's own, or pictures between its frames at the
+        // display's rate (or as fast as they draw, without vsync). The display's refresh as last
+        // looked at (below), or the stand-in.
+        const double present_hz = present_hz_override > 0 ? present_hz_override : billy::g_display_hz.load(std::memory_order_relaxed);
+        if (billy::enhance::frame_rate_supported()) billy::enhance::set_frame_rate(settings.frame_rate, present_hz);
+        // (At the display's rate on a display no faster than the game there is nothing to put
+        // between: the frames as they come, with no tick of latency added.)
+        const bool between = billy::interp::between_frames() && (billy::interp::unlimited() || present_hz > 60.5);
+        if (between != was_between) {
+            rt::log(between ? "frame rate: pictures between the game's frames (%s)" : "frame rate: the game's own%s",
+                    !between ? "" : billy::interp::unlimited() ? "unlimited, no vsync" : "the display's refresh rate");
+            was_between = between;
+        }
+        if (billy::interp::unlimited() && display->picture().vsync) {  // unlimited presents without waiting for the retrace
+            qilin::host::Picture p = display->picture();
+            p.vsync = false;
+            display->set_picture(p);
+            was_unlimited = true;
+        } else if (!billy::interp::unlimited() && was_unlimited) {  // and back to the settings' own
+            display->set_picture(billy::picture_of(settings));
+            was_unlimited = false;
+        }
+        bool frame_came = false;
+        billy::gx::set_copy_kept(!between);  // (the game's own rate: the picture shown is always the real copy's)
+        // Draw what the guest recorded, then show what VI shows.
+        for (int i = 0; i < 2; ++i)  // what's queued (two at most), then on to showing
+            if (auto f = waiting_frame ? std::move(waiting_frame) : billy::gx::next_frame_us(between ? 0 : i == 0 ? [&]() -> uint64_t {
+                    // Up to 4 ms, ending at the input's time before the retrace if that comes first;
+                    // at a retrace waiting for a foretold copy's real one, until that wait ends.
+                    const uint64_t now = clock_ns();
+                    if (vi_pending) return confirm_by > now ? (confirm_by - now) / 1000 : 0;
+                    return input_due > now && input_due - now < 4'000'000 ? (input_due - now) / 1000 : 4000;
+                }() : 0)) {
+                if (!f->confirming) ++taken;  // (BILLY_LATENCY numbers the passes' frames)
+                for (const auto& c : f->copies)
+                    if (c.to_xfb) xfb_frame[c.dest & 0x1FFFFFFFu] = taken, newest_xfb = c.dest, newest_foretold = f->foretold;
+                if (between) {  // drawn as ever, and kept: the pictures until the next one are blended towards it
+                    billy::gx::Frame* kept = f.get();
+                    renderer->render_held(std::move(f));
+                    billy::latency::frame_drawn(taken);
+                    arrived_ns = clock_ns(), frame_came = true;
+                    if (kept->captured) rt::log("BILLY_DFF: no picture of the captured frame while pictures between frames are on (frame_rate)");
+                    continue;
+                }
+                renderer->render(*f);
+                billy::latency::frame_drawn(taken);
+                if (billy::latency::hashing_frames() && display && !display->sdl_window())  // BILLY_PICTURE_HASHES: each frame's own picture
+                    for (const auto& c : f->copies)
+                        if (const qilin::host::Image* x = c.to_xfb && &c == &f->copies.back() ? renderer->xfb(c.dest) : nullptr) {
+                            display->present_image(x->image, x->view, x->width, x->height, billy::enhance::shown_aspect(), x->height / renderer_scale);
+                            billy::latency::hash_picture(display->read_back(), billy::frame_count() / 60.0,
+                                                        f->foretold ? "foretold" : f->confirming ? "real" : "frame");
+                        }
+                if (f->captured && display) {  // BILLY_DFF: our picture of the captured frame, beside it
+                    for (const auto& c : f->copies)
+                        if (const qilin::host::Image* x = c.to_xfb ? renderer->xfb(c.dest) : nullptr) {
+                            display->present_image(x->image, x->view, x->width, x->height, billy::enhance::shown_aspect(), x->height / renderer_scale);
+                            const std::vector<uint8_t> px = display->read_back();
+                            std::string name = std::getenv("BILLY_DFF");
+                            name = name.substr(0, name.rfind('@')) + ".ppm";
+                            if (FILE* fp = std::fopen(name.c_str(), "wb")) {
+                                std::fprintf(fp, "P6\n%u %u\n255\n", dump_w, dump_h);
+                                for (size_t k = 0; k + 3 < px.size(); k += 4) std::fwrite(&px[k], 1, 3, fp);
+                                std::fclose(fp);
+                                rt::log("BILLY_DFF: our picture of the frame: %s", name.c_str());
+                            }
+                        }
+                }
+                billy::gx::recycle_frame(std::move(f));
+            }
+            else break;
+        // Every second: the retrace rate follows the display (it may have moved, or changed mode).
+        if (display) {
+            static auto next_match = std::chrono::steady_clock::time_point{};
+            if (const auto t = std::chrono::steady_clock::now(); t >= next_match) {
+                next_match = t + std::chrono::seconds(1);
+                match_retrace_to_display(*display);
+                // And the render resolution follows the settings and, on auto, the window (looked at
+                // once a second, so a window being dragged to a new size settles first).
+                renderer->request_widening(billy::enhance::widening());  // (the EFB's columns follow the picture's shape)
+                if (!std::getenv("BILLY_SCALE")) {
+                    int ww = 0, wh = 0;
+                    if (auto* w = static_cast<SDL_Window*>(display->sdl_window())) SDL_GetWindowSizeInPixels(w, &ww, &wh);
+                    const unsigned want = wh > 0 || settings.scale ? billy::render_scale(settings, wh) : renderer->scale();
+                    if (want != renderer->scale()) {
+                        rt::log("render resolution: %ux (was %ux)", want, renderer->scale());
+                        renderer->request_scale(want);
+                        renderer_scale = want;
+                        if (menu) menu->set_running_scale(want);
+                    }
+                }
+            }
+        }
+        // Every second: where a frame's time goes, for the F3 readout; every
+        // 5 s, the log has it with how evenly frames reached the screen.
+        if (display) report_timing(display.get(), menu.get(), audio.get(), renderer.get());
+        uint32_t xfb, w, h;
+        bool vi_new = billy::take_xfb(&sequence, 0, xfb, w, h);
+        if (vi_new) vi_xfb = xfb, vi_h = h;
+        if (!between) {
+            // The game's own rate with the early frame end: a retrace whose newest frame's copy
+            // was foretold waits (3 ms at most) for the real copy, whose picture is the one shown;
+            // without it in time, VI's picture (what the console would show).
+            if (vi_new) vi_pending = true, pending_xfb = xfb, pending_w = w, pending_h = h, confirm_by = clock_ns() + 3'000'000;
+            if (vi_pending && newest_foretold && clock_ns() < confirm_by) continue;
+            if (vi_pending) {
+                static uint64_t waited = 0, late = 0;
+                if (++waited % 3600 == 0 || newest_foretold)
+                    if ((newest_foretold && ++late <= 5) || waited % 3600 == 0)
+                        rt::log("frame end: %llu retraces, %llu without the real copy in time%s", static_cast<unsigned long long>(waited),
+                                static_cast<unsigned long long>(late), newest_foretold ? " (now)" : "");
+                vi_new = true, xfb = pending_xfb, w = pending_w, h = pending_h, vi_pending = false;
+            }
+        }
+        // Pictures between frames: one a pass, each at the phase of the moment it will be seen,
+        // from the frame before (just above 0) to the newest (1, a tick after it came). Not while
+        // VI shows black or before a frame is held: then, and with the game's own rate, the path
+        // below, which shows each frame as VI shows it and nothing else.
+        const billy::gx::Frame* newest = between ? renderer->held() : nullptr;
+        if (newest) renderer->take_real_copy();  // (a wrong foretold copy's real one, once it has come)
+        // A frame buffer the CPU wrote (the crash screen), copies having stopped: VI's, from memory.
+        const bool cpu_xfb = vi_xfb && renderer->cpu_wrote_xfb(vi_xfb);
+        if (newest && vi_xfb && !cpu_xfb) {
+            const bool vsynced = display->sdl_window() && display->picture().vsync;
+            uint64_t now = clock_ns(), seen = now;
+            if (billy::interp::unlimited()) {
+                // as fast as they draw
+            } else if (vsynced) {
+                // The present itself waits for the display; the picture is seen at the next vblank.
+                uint64_t vblank = 0, period = 0;
+                if (billy::display_vblank(vblank, period)) seen = qilin::host::next_vblank(now, vblank, period);
+            } else {
+                // No vsync, or no window: a clock at the display's rate (59.94 if that isn't known).
+                const uint64_t period = static_cast<uint64_t>(1e9 / (present_hz > 0 ? present_hz : 59.94));
+                if (next_present_ns == 0 || now > next_present_ns + 4 * period) next_present_ns = now;  // the start, or after a stall
+                // Until the present: a frame that comes meanwhile is drawn at once (the pass again,
+                // the present still at its time), and the input is looked at before the retrace.
+                if (input_due > now && input_due < next_present_ns) {
+                    if ((waiting_frame = billy::gx::next_frame_us((input_due - now) / 1000))) continue;
+                    sample_late();
+                    now = clock_ns();
+                }
+                if (now < next_present_ns && (waiting_frame = billy::gx::next_frame_us((next_present_ns - now) / 1000))) continue;
+                now = clock_ns();
+                if (now < next_present_ns) std::this_thread::sleep_for(std::chrono::nanoseconds(next_present_ns - now));
+                seen = next_present_ns;
+                next_present_ns += period;
+            }
+            const double phase = billy::interp::phase(arrived_ns, seen);
+            const qilin::host::Image* x = phase < 1.0 ? renderer->render_between(float(phase)) : nullptr;
+            if (!x) {  // the newest frame itself (its phase has come, or it can't be blended): its own picture
+                uint32_t at = vi_xfb;
+                for (const auto& c : newest->copies)
+                    if (c.to_xfb) at = c.dest;
+                x = renderer->xfb(at);
+                if (!x) x = renderer->xfb(vi_xfb);
+                shown_phase = 1.0;
+            } else {
+                shown_phase = phase;
+            }
+            if (!x) continue;  // (no picture of it yet)
+            display->present_image(x->image, x->view, x->width, x->height, billy::enhance::shown_aspect(),
+                                   vi_h ? vi_h : x->height / renderer->scale());
+            billy::latency::presented(taken);  // (blended or whole, the newest frame is in it)
+            if ((billy::latency::checking() || billy::latency::hashing()) && !display->sdl_window()) {
+                const std::vector<uint8_t> px = display->read_back();
+                if (billy::latency::checking()) billy::latency::check_picture(px.data(), dump_w, dump_h);
+                if (billy::latency::hashing()) billy::latency::hash_picture(px, billy::frame_count() / 60.0, "shown");
+            }
+            g_pictures_shown.fetch_add(1, std::memory_order_relaxed);
+            if (frame_came) steer_to_vblank();
+            if (menu) menu->frame_shown();  // (F9: a capture takes it)
+        } else {
+            if (!vi_new) {
+                if (between) std::this_thread::sleep_for(std::chrono::milliseconds(1));  // (frames aren't waited for above)
+                continue;
+            }
+            shown_phase = 1.0;
+            // The newest frame's picture: its copy to the frame buffer, made just after this
+            // retrace, which VI would show at the next one: a tick sooner, the frame itself drawn
+            // already (the early frame end, recorder.hpp). With that off, VI's own.
+            const bool cpu_wrote = xfb && renderer->cpu_wrote_xfb(xfb);
+            if (xfb && newest_xfb && !newest_foretold && billy::gx::early_frame_end() && !cpu_wrote) xfb = newest_xfb;
+            if (const qilin::host::Image* x = xfb && !cpu_wrote ? renderer->xfb(xfb) : nullptr) {
+                display->present_image(x->image, x->view, x->width, x->height, billy::enhance::shown_aspect(), h);
+                if (const auto it = xfb_frame.find(xfb & 0x1FFFFFFFu); it != xfb_frame.end()) billy::latency::presented(it->second);
+                if ((billy::latency::checking() || billy::latency::hashing()) && !display->sdl_window()) {
+                    const std::vector<uint8_t> px = display->read_back();
+                    if (billy::latency::checking()) billy::latency::check_picture(px.data(), dump_w, dump_h);
+                    if (billy::latency::hashing()) billy::latency::hash_picture(px, billy::frame_count() / 60.0, "shown");
+                }
+                g_pictures_shown.fetch_add(1, std::memory_order_relaxed);
+                steer_to_vblank();
+                if (menu) menu->frame_shown();  // (F9: a capture takes it)
+            } else {
+                uint64_t s2 = sequence - 1;
+                if (billy::take_frame(&s2, 0, rgba, w, h)) {
+                    display->present(w, h, rgba.data(), billy::enhance::shown_aspect(), h);
+                    g_pictures_shown.fetch_add(1, std::memory_order_relaxed);
+                    if (menu) menu->frame_shown();
+                }
+            }
+        }
+        if (dump && ++shown % every == 0) {
+            const auto write = [&](const char* name, const std::vector<uint8_t>& px, double phase) {
+                FILE* fp = std::fopen(name, "wb");
+                if (!fp) return;
+                std::fprintf(fp, "P6\n%u %u\n255\n", dump_w, dump_h);
+                std::vector<uint8_t> rgb(px.size() / 4 * 3);
+                for (size_t n = 0; n < px.size() / 4; ++n) std::memcpy(&rgb[n * 3], &px[n * 4], 3);
+                std::fwrite(rgb.data(), 1, rgb.size(), fp);
+                std::fclose(fp);
+                dump_index << std::filesystem::path(name).filename().string() << ',' << sequence << '\n';
+                dump_index.flush();
+                if (!dump_index) rt::fatal(nullptr, "capture frame index write failed");
+                rt::log("dumped %s at %.1f s of game time (phase %.3f)", name, billy::frame_count() / 60.0, phase);
+            };
+            char name[512];
+            std::snprintf(name, sizeof name, "%s/frame%05llu.ppm", dump, static_cast<unsigned long long>(shown / every));
+            write(name, display->read_back(), shown_phase);
+            // BILLY_DUMP_BURST=n, with pictures between frames: the same two frames at phases 1/n to
+            // n/n as well (whatever the clock says), for comparing a picture between with its
+            // neighbours: frame00012_1of4.ppm ... The last is the newest frame itself.
+            if (const billy::gx::Frame* held = between && dump_burst > 1 && vi_xfb ? renderer->held() : nullptr) {
+                for (uint32_t k = 1; k <= dump_burst; ++k) {
+                    const double phase = double(k) / double(dump_burst);
+                    const qilin::host::Image* x = k < dump_burst ? renderer->render_between(float(phase)) : nullptr;
+                    const bool blended = x != nullptr;
+                    if (!x) {
+                        uint32_t at = vi_xfb;
+                        for (const auto& c : held->copies)
+                            if (c.to_xfb) at = c.dest;
+                        x = renderer->xfb(at);
+                    }
+                    if (!x) break;
+                    display->present_image(x->image, x->view, x->width, x->height, billy::enhance::shown_aspect(),
+                                           vi_h ? vi_h : x->height / renderer->scale());
+                    std::snprintf(name, sizeof name, "%s/frame%05llu_%uof%u%s.ppm", dump, static_cast<unsigned long long>(shown / every), k,
+                                  dump_burst, blended || k == dump_burst ? "" : "_unblended");
+                    write(name, display->read_back(), phase);
+                }
+            }
+        }
+    }
+}
