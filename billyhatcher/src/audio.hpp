@@ -1,7 +1,6 @@
 // Sound: the DSP's and the audio interface's registers and ARAM (dsp.cpp),
-// under the game's own DSP microcode, lifted (dsp_core.hpp; docs/audio.md).
-// The game's JAudio, AI and DSP libraries are lifted and drive this hardware
-// unchanged.
+// under the game's own DSP microcode, lifted (dsp_core.hpp). The game's AX,
+// AI and DSP libraries are lifted and drive this hardware unchanged.
 #pragma once
 
 #include <cstddef>
@@ -26,16 +25,27 @@ void dsp_interrupt_enables(uint32_t os_mask);
 using AudioSink = void (*)(const int16_t* left_right, size_t frames, unsigned rate, void* user);
 void set_audio_sink(AudioSink sink, void* user);
 
-// command_lists: times the CPU interrupted the DSP (a command or a release of channels).
+// What the DSP did, counted since the start (all cheap enough to count always).
+//   ax_lists: command lists the AX library sent (its 0xBABE mail, one an AX frame);
+//   ax_frames: frames the microcode reported done (its mail DCD10002);
+//   voice_frames: voices the microcode mixed, summed over frames (parameter blocks it read
+//   with the voice running); voices_max: the most in one frame since audio_report() last ran;
+//   late_buffers: DMA buffers that started playing with no AX frame finished since the one
+//   before (the AX frame was late: the buffer repeats old samples), and stalls the DMA skipped.
 struct AudioStats {
-    uint64_t dma_periods = 0, frames = 0, command_lists = 0, voices = 0, mails_in = 0, mails_out = 0, dsp_runs = 0;
-    uint64_t dsp_ns = 0;  // host time spent in the microcode (measured only while tracing: dsp_trace.cpp)
+    uint64_t dma_periods = 0, frames = 0, ax_lists = 0, ax_frames = 0, voice_frames = 0, late_buffers = 0;
+    uint64_t mails_in = 0, mails_out = 0, dsp_runs = 0;
+    unsigned voices_max = 0;
+    uint64_t dsp_ns = 0;  // host time spent in the microcode
     // With the DSP on its own thread: the game thread's time waiting on it (while tracing), the
     // times it had to be woken from sleep, and the longest wait (ns).
     uint64_t settle_ns = 0, wakes = 0, settle_worst_ns = 0;
     uint32_t ucode_crc = 0;
 };
 const AudioStats& audio_stats();
+// The periodic report's lines on sound (vi.cpp, every 5 s): what AX asked of the DSP since the
+// last one, and the DSP's host time.
+void audio_report();
 
 // ARAM: the 16 MB of audio memory behind the DSP, as bytes at their ARAM
 // addresses. The DSP's accelerator reads sample data from it; the AR library
@@ -61,7 +71,7 @@ void mail_from_dsp(uint32_t mail);
 void mail_to_dsp(uint32_t mail, bool lifted);
 void interrupt_dsp(uint32_t waiting_mail);
 // The worst, in microseconds, since last asked (dsp.cpp): the timers not polled; a finished DMA
-// buffer noticed late; from the AI DMA interrupt to JAudio's request for the next frame.
+// buffer noticed late; from the AI DMA interrupt to AX's command list for the next frame.
 struct Lateness {
     uint32_t poll_gap_us, dma_late_us, request_us;
 };

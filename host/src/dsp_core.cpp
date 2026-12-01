@@ -252,14 +252,33 @@ void Core::dma() {
     uint8_t* p = memory(user, address, words * 2);
     dma_bytes += words * 2;
     if (dma_hook) dma_hook(user, control, at, words, p);
-    if (control & 1) {
-        for (unsigned i = 0; i < words; ++i) {
-            const uint16_t w = dram[at + i];
-            p[2 * i] = static_cast<uint8_t>(w >> 8);
-            p[2 * i + 1] = static_cast<uint8_t>(w);
+    // Main memory is big-endian. Four words at a time, each turned round within a 64-bit
+    // integer (a vector loop's worth without one): AX moves every voice's parameter block both
+    // ways every frame.
+    uint16_t* d = dram + at;
+    unsigned i = 0;
+    if constexpr (std::endian::native == std::endian::little) {
+        constexpr uint64_t kLow = 0x00FF00FF00FF00FFull;
+        for (; i + 4 <= words; i += 4) {
+            uint64_t v;
+            if (control & 1) {
+                std::memcpy(&v, d + i, 8);
+                v = ((v & kLow) << 8) | ((v >> 8) & kLow);
+                std::memcpy(p + 2 * i, &v, 8);
+            } else {
+                std::memcpy(&v, p + 2 * i, 8);
+                v = ((v & kLow) << 8) | ((v >> 8) & kLow);
+                std::memcpy(d + i, &v, 8);
+            }
         }
-    } else {
-        for (unsigned i = 0; i < words; ++i) dram[at + i] = static_cast<uint16_t>((p[2 * i] << 8) | p[2 * i + 1]);
+    }
+    for (; i < words; ++i) {
+        if (control & 1) {
+            p[2 * i] = static_cast<uint8_t>(d[i] >> 8);
+            p[2 * i + 1] = static_cast<uint8_t>(d[i]);
+        } else {
+            d[i] = static_cast<uint16_t>((p[2 * i] << 8) | p[2 * i + 1]);
+        }
     }
 }
 
