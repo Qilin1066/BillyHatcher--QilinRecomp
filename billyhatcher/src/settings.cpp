@@ -200,13 +200,23 @@ Settings default_settings() {
 }
 
 bool apply_preset(Settings& s, const std::string& name) {
-    if (name == "original" || name == "low-end") {  // the console's picture: 1x, its filtering (a Pi 4 does exactly this)
+    if (name == "original" || name == "low-end") {  // the console's picture: 1x, its filtering
+        // low-end is what a Raspberry Pi 4-class board (four Cortex-A72s, a V3D 4.2 GPU sharing
+        // their memory) should run. Its GPU is bound by pixels filled and memory bandwidth, and its
+        // CPU by the game's own thread: so the console's own 640x480 drawn once a frame, nothing
+        // added after. 1x (the native resolution, never less: it is the game's own); no SMAA (a
+        // full-screen pass of three, each reading the picture again) and no FSR (two more); 1x
+        // filtering (anisotropic taps multiply texture reads); no CRT look (a pass of its own).
+        // The game's frame rate: pictures between frames (on a display faster than 60 Hz) draw
+        // each frame's scene again for every extra refresh, and pair its matrices on the CPU.
+        // The picture's shape stays the player's (a wider one is more pixels to fill). The
+        // renderer's cheaper path needs no choosing: pipelines specialised to each draw replace
+        // the ubershader once built and are kept across runs, so the ubershader runs only until then.
         s.scale = 1, s.anisotropy = 1, s.vsync = true, s.smaa = false, s.fsr = false;
         s.true_color = name == "low-end";  // original: the console's 18-bit colour and its dither; low-end: 24 bits (no cost)
-        if (name == "original") {  // and the console's shape and pace: no enhancement at all
-            s.aspect_w = 4, s.aspect_h = 3;
-            s.frame_rate = FrameRate::original;
-        }
+        s.frame_rate = FrameRate::original;
+        if (name == "original") s.aspect_w = 4, s.aspect_h = 3;  // and the console's shape: no enhancement at all
+        else s.look = host::Look::plain;
     } else if (name == "desktop") {  // a desktop GPU: the window's resolution, 16x anisotropic
         s.scale = 0, s.anisotropy = 16, s.vsync = true;
         s.true_color = true;
@@ -506,8 +516,8 @@ std::string settings_text(const Settings& s) {
         "\n"
         "[display]\n"
         "# A preset sets the enhancements below it: original (the console's picture: 1x, 4:3, its frame rate and\n"
-        "# colour), low-end (a Raspberry Pi\n"
-        "# 4-class board), desktop (the window's resolution, 16x anisotropic filtering). Keys after it override it.\n"
+        "# colour), low-end (a Raspberry Pi 4-class board: the same in 24-bit colour, any shape), desktop (the window's\n"
+        "# resolution, 16x anisotropic filtering). Keys after it override it.\n"
         "preset = " + s.preset + "\n"
         "# Borderless full screen (F11 or Alt+Enter switch it), and on which display (its name; empty: the main one).\n"
         "fullscreen = " + b(s.fullscreen) + "\n"

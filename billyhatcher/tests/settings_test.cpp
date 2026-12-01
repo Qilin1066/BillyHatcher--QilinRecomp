@@ -179,8 +179,8 @@ int main() {
         check(billy::parse_settings("[display]\naspect = 16:9\nframe_rate = display\npreset = original\n", o, eo) &&
                   o.aspect_w == 4 && o.aspect_h == 3 && o.frame_rate == billy::FrameRate::original &&
                   billy::parse_settings("[display]\npreset = low-end\n", l, eo) && l.aspect_w == 0 &&
-                  l.frame_rate == billy::FrameRate::display,
-              "the original preset is 4:3 at the console's frame rate; low-end leaves both alone");
+                  l.frame_rate == billy::FrameRate::original && l.look == host::Look::plain,
+              "the original preset is 4:3 at the console's frame rate; low-end leaves the shape alone, not the rate");
     }
     {
         // The picture's shape.
