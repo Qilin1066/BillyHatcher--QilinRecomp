@@ -5,11 +5,22 @@ on:
 permissions:
   contents: read
 jobs:
-  source:
+  # Everything that builds without game data (billyhatcher_runtime_check, the tools and every
+  # test), then every test. Warnings are errors where the tree is known to be clean of them
+  # (GCC 14 not yet checked: QILIN_WERROR off there).
+  build:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-24.04, macos-15]
+        include:
+          - { name: linux-x64-gcc14,     os: ubuntu-24.04,     cc: gcc-14,   cxx: g++-14,     werror: OFF }
+          - { name: linux-x64-clang19,   os: ubuntu-24.04,     cc: clang-19, cxx: clang++-19, werror: ON }
+          - { name: linux-arm64-gcc14,   os: ubuntu-24.04-arm, cc: gcc-14,   cxx: g++-14,     werror: OFF }
+          - { name: linux-arm64-clang19, os: ubuntu-24.04-arm, cc: clang-19, cxx: clang++-19, werror: ON }
+          - { name: macos-arm64,         os: macos-15,                                        werror: ON }
+          - { name: macos-x64,           os: macos-15-intel,                                  werror: ON }
+          - { name: windows-x64,         os: windows-2022,                                    werror: ON }
+    name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
@@ -21,16 +32,34 @@ jobs:
             printf 'Ignored files are tracked:\n%s\n' "$unexpected"
             exit 1
           fi
-      - name: Install GCC 14
+      # GCC 14's libstdc++ provides <print>; Clang on Linux uses it too.
+      - name: Install compilers and SDL3's build dependencies
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q gcc-14 g++-14
-          echo "CC=gcc-14" >> "$GITHUB_ENV"
-          echo "CXX=g++-14" >> "$GITHUB_ENV"
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq g++-14 ${{ startsWith(matrix.cc, 'clang') && matrix.cc || '' }}
+          # What SDL3 (fetched by CMake) builds against on Linux: without X11 or Wayland it refuses to configure.
+          sudo apt-get install -y -qq libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxss-dev \
+            libxtst-dev libxfixes-dev libxkbcommon-dev libwayland-dev libdecor-0-dev libegl-dev libdrm-dev libgbm-dev \
+            libasound2-dev libpulse-dev libudev-dev libdbus-1-dev
+          # A software Vulkan device (lavapipe) and a virtual display for the tests that draw.
+          sudo apt-get install -y -qq xvfb xauth libvulkan1 mesa-vulkan-drivers
       - name: Configure
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+        shell: bash
+        run: |
+          args=()
+          if [ -n "${{ matrix.cxx }}" ]; then
+            args+=(-DCMAKE_C_COMPILER=${{ matrix.cc }} -DCMAKE_CXX_COMPILER=${{ matrix.cxx }})
+          fi
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DQILIN_WERROR=${{ matrix.werror }} "${args[@]}"
       - name: Build
-        run: cmake --build build --config Release --parallel 3
-      - name: Run tests
-        run: ctest --test-dir build -C Release --output-on-failure
+        run: cmake --build build --config Release --parallel 4
+      - name: Test
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            # The render test must find lavapipe here rather than skip.
+            xvfb-run -a env QILIN_REQUIRE_GRAPHICS=1 ctest --test-dir build -C Release --output-on-failure
+          else
+            ctest --test-dir build -C Release --output-on-failure
+          fi
