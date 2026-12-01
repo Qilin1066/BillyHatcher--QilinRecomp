@@ -1,4 +1,4 @@
-// Windows: with the game's manifest (billy/res), the narrow APIs are UTF-8, so a
+// Windows: with the game's manifest (billyhatcher/res), the narrow APIs are UTF-8, so a
 // folder named in any script works through fopen, std::filesystem's string()
 // (which otherwise throws for a character outside the code page) and getenv.
 #include <windows.h>
