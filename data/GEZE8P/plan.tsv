@@ -1,0 +1,29 @@
+# The library plan: which code is lifted, replaced or dropped.
+# Billy Hatcher (USA, GEZE8P rev 0). The SDK ranges follow Mario Kart: Double Dash!!'s plan,
+# placed by matching the two builds' SDK functions. Everything not listed is lifted.
+# start	end	plan	library
+80000000	81800000	lift	GameCube MEM1
+80003100	80003400	replace	.init: OS start-up (__start, __init_registers, __init_data)
+80003400	80003458	replace	.init: OS start-up (__init_hardware, __flush_cache)
+80003458	8000540C	drop	.init: debugger stub and exception vectors
+801D1CA0	801D1DB4	replace	dolphin/base (CPU registers: HID, L2CR, MMCR ...)
+801D1DB4	801D1EA0	replace	dolphin/db (debugger hooks)
+801D1EA0	801D2FEC	replace	dolphin/os
+801D38B4	801D4764	replace	dolphin/os
+801D47E4	801D4E10	replace	dolphin/os
+801D583C	801D6058	replace	dolphin/os (OSFont before it is lifted: the game draws with the IPL font)
+801D6A94	801D9CDC	replace	dolphin/os (OSLink before it is lifted: the movie module is a REL)
+801DAF9C	801DF4A8	replace	dolphin/dvd
+801DF4A8	801E12B8	replace	dolphin/vi
+801E156C	801E2A38	replace	dolphin/pad
+801E39C0	801E5500	replace	dolphin/ar (ARAM)
+801E9364	801EF928	replace	dolphin/card
+801F886C	801FD9FC	drop	MetroTRK (debugger stub)
+801FD9FC	801FDBF8	replace	MetroTRK: console procedures behind MSL's FILE (no debugger)
+801FDDDC	801FE5E0	drop	MetroTRK (debugger stub)
+802191A8	802191B8	drop	debugger link stubs (amcstubs, odenotstub)
+802191C0	80219C38	drop	OdemuExi2 (debugger link over EXI2)
+8023AC14	8023C700	replace	dolphin/si
+8023C700	8023E2C0	replace	dolphin/exi
+8023E60C	8023E8B8	replace	dolphin/exi: EXIUart (the debug serial port)
+80EE2BA4	80EE2BA8	wrap	movie REL: its prolog (the module is checked against the lifted code first)

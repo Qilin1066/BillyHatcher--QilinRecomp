@@ -1,4 +1,4 @@
-; A synthetic DSP program for mkdd_dsp_test (dsp_test.cpp says what it does and checks).
+; A synthetic DSP program for billy_dsp_test (dsp_test.cpp says what it does and checks).
 ; Hexadecimal words; qilin-dsp lifts it with --roots 00e8,00ea,011b,012d. Written for this test: not game code.
 029f 0012 ; 0000  jmp 0x0012
 0000      ; 0002  nop
