@@ -6,7 +6,7 @@ The supported input for development is the USA disc, `GEZE8P`, revision 0. Use a
 
 ## Current status
 
-The USA main DOL and movie module have 16,374 discovered PowerPC functions together. The boot build lifts 16,327 functions directly, wraps two, replaces seven with native functions, and reports 38 stubs. With a local Western font, the Windows boot probe verifies and runs the native movie module and renders the startup quads offscreen through Vulkan, including RGBA6 draws with constant destination alpha. The probe renders lit triangle lists and strips from GX display lists, including fixed-point vertex formats, and runs the startup DSP voice decoders and native AX mixer. It reaches 12,239 draw submissions, 787 external framebuffer copies and a 640 × 480 RGB5A3 copy to guest memory. It stops at a draw that uses indirect texturing to sample the copied framebuffer. The Vulkan probe verifies the projected I4 texture stage with synthetic geometry. During USA startup the guest supplies non-finite coordinates for that stage, so the offscreen probe logs the problem and draws the base surface. The extracted DOL reaches an unsupported Expansion Interface (EXI) transfer. The framebuffer is offscreen and the game is not yet playable.
+The USA main DOL and movie module have 16,374 discovered PowerPC functions together. The boot build lifts 16,327 functions directly, wraps two, replaces seven with native functions, and reports 38 stubs. With a local Western font, the Windows boot probe verifies and runs the native movie module and renders the startup quads offscreen through Vulkan, including RGBA6 draws with constant destination alpha. The probe renders lit triangle lists and strips from GX display lists, including fixed-point vertex formats, and runs the startup DSP voice decoders and native AX mixer. The probe renders indirect framebuffer texturing, reads back depth through the GameCube EFB aperture and runs continuously until its configured deadline. In a 90-second Windows run it processed 768,997 draws and 882 external framebuffer copies using 12,995 Vulkan submissions. The Vulkan probe verifies the projected I4 texture stage with synthetic geometry. During USA startup the guest supplies a texture matrix with non-finite values for that stage. The probe logs the matrix and draws the base surface. The extracted DOL reaches an unsupported Expansion Interface (EXI) transfer. The framebuffer is offscreen and the game is not yet playable.
 
 ## Build and test
 
@@ -44,6 +44,8 @@ For the boot probe's Western font read, use a local copy of Dolphin's Apache-2.0
 ```sh
 build/billyhatcher_boot_probe "/path/to/disc.ciso" --western-font "/path/to/font_western.bin"
 ```
+
+Use `--seconds N` to extend the 20-second diagnostic run. On Windows, `--controller xinput` exposes connected XInput devices to the game. `--capture-xfb build/last-frame.ppm` saves the latest offscreen framebuffer locally when the probe stops.
 
 The disc-image path populates boot memory with the disc header, BI2, and file table. The probe still accepts `build/billyhatcher/main.dol` for DOL-only diagnostics. See [the design targets](docs/design.md) for the runtime work and performance goals.
 

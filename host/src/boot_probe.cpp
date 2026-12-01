@@ -12,11 +12,15 @@
 #include "sha256.hpp"
 #include "path.hpp"
 #include "qilin/disc/disc.hpp"
+#ifdef _WIN32
+#include <xinput.h>
+#endif
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <bit>
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -37,13 +41,72 @@ namespace {
 qilin::BootMmio boot_mmio;
 bool dispatching_boot_interrupt = false;
 unsigned disc_reads = 0;
-unsigned gx_draws = 0, xfb_copies = 0, gx_texture_copies = 0;
-bool gx_logged_rgba6 = false;
+unsigned gx_draws = 0, xfb_copies = 0, gx_texture_copies = 0, gx_indirect = 0, gx_depth_reads = 0;
+bool gx_logged_rgba6 = false, gx_logged_nonfinite_write = false;
+uint64_t gx_submissions = 0;
 unsigned gx_projected = 0, gx_invalid_projection = 0;
 std::array<unsigned, 32> interrupt_count{};
 std::atomic<bool> boot_deadline_expired{false};
 qilin::BootThreads* boot_threads = nullptr;
+#ifdef QILIN_BOOT_VULKAN
+qilin::BootVulkan* capture_renderer = nullptr;
+const char* capture_output = nullptr;
+
+void capture_boot_frame() {
+    if (!capture_output || !capture_renderer) return;
+    try {
+        const auto frame = capture_renderer->capture_xfb();
+        if (!frame) {
+            qilin::rt::log("No completed XFB frame is available to capture");
+            return;
+        }
+        std::ofstream output(qilin::native_path(capture_output), std::ios::binary | std::ios::noreplace);
+        if (!output) throw std::runtime_error("Could not create the requested capture file");
+        output << "P6\n" << frame->width << ' ' << frame->height << "\n255\n";
+        std::vector<char> rgb(std::size_t{frame->width} * frame->height * 3);
+        for (std::size_t i = 0; i < rgb.size() / 3; ++i)
+            std::memcpy(rgb.data() + 3 * i, frame->rgba.data() + 4 * i, 3);
+        output.write(rgb.data(), static_cast<std::streamsize>(rgb.size()));
+        output.close();
+        if (!output) throw std::runtime_error("Could not finish writing the capture file");
+        qilin::rt::log("Captured the last complete %ux%u XFB to %s", frame->width, frame->height, capture_output);
+    } catch (const std::exception& error) {
+        qilin::rt::log("XFB capture: %s", error.what());
+    }
+}
+#endif
 void check_deadline(qilin::rt::Cpu& cpu);
+
+#ifdef _WIN32
+std::optional<qilin::BootPad> read_xinput(void*, unsigned port) {
+    XINPUT_STATE state{};
+    if (XInputGetState(port, &state) != ERROR_SUCCESS) return std::nullopt;
+    const auto& gamepad = state.Gamepad;
+    qilin::BootPad pad;
+    constexpr std::pair<uint16_t, uint16_t> buttons[]{
+        {XINPUT_GAMEPAD_A, 0x0100}, {XINPUT_GAMEPAD_B, 0x0200}, {XINPUT_GAMEPAD_X, 0x0400},
+        {XINPUT_GAMEPAD_Y, 0x0800}, {XINPUT_GAMEPAD_START, 0x1000}, {XINPUT_GAMEPAD_RIGHT_SHOULDER, 0x0010},
+        {XINPUT_GAMEPAD_LEFT_SHOULDER, 0x0040}, {XINPUT_GAMEPAD_DPAD_UP, 0x0008}, {XINPUT_GAMEPAD_DPAD_DOWN, 0x0004},
+        {XINPUT_GAMEPAD_DPAD_LEFT, 0x0001}, {XINPUT_GAMEPAD_DPAD_RIGHT, 0x0002},
+    };
+    for (auto [source, target] : buttons)
+        if (gamepad.wButtons & source) pad.buttons |= target;
+    const auto axis = [](int value, int deadzone) {
+        if (value > deadzone) return uint8_t(128 + (value - deadzone) * 127 / (32767 - deadzone));
+        if (value < -deadzone) return uint8_t(128 + (value + deadzone) * 128 / (32768 - deadzone));
+        return uint8_t{128};
+    };
+    pad.stick_x = axis(gamepad.sThumbLX, XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE);
+    pad.stick_y = axis(gamepad.sThumbLY, XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE);
+    pad.c_x = axis(gamepad.sThumbRX, XINPUT_GAMEPAD_RIGHT_THUMB_DEADZONE);
+    pad.c_y = axis(gamepad.sThumbRY, XINPUT_GAMEPAD_RIGHT_THUMB_DEADZONE);
+    pad.trigger_l = (pad.buttons & 0x0040u) ? uint8_t{255} : gamepad.bLeftTrigger;
+    pad.trigger_r = gamepad.bRightTrigger;
+    if (pad.trigger_l >= 224u) pad.buttons |= 0x0040u;
+    if (pad.trigger_r >= 224u) pad.buttons |= 0x0020u;
+    return pad;
+}
+#endif
 
 void cache_sync(qilin::rt::Cpu&) {
     // Mario Kart replaces the same SDK cache routines on coherent guest RAM.
@@ -134,6 +197,12 @@ void write_boot_mmio(qilin::rt::Cpu& cpu, uint32_t address, uint32_t value, unsi
     advance_boot_mmio(address);
     const std::span mem1{qilin::rt::guest_ptr(qilin::kMem1Base), qilin::kMem1Size};
     if (boot_mmio.write(address, size, value, mem1)) {
+        if (!gx_logged_nonfinite_write && boot_mmio.gx().is_pipe(address) &&
+            (boot_mmio.gx().xf_state(0xB4u) & 0x7F800000u) == 0x7F800000u) {
+            gx_logged_nonfinite_write = true;
+            qilin::rt::log("First non-finite projected XF write at %u draws, LR %08X, r3 %08X r4 %08X r5 %08X",
+                           gx_draws, cpu.lr, cpu.r[3], cpu.r[4], cpu.r[5]);
+        }
         check_deadline(cpu);
         if (const auto* task = boot_mmio.boot_dsp_task())
             qilin::rt::fatal(&cpu, "DSP task at %08X, %u bytes, load %04X, entry %04X, data %u bytes: no lifted DSP program",
@@ -169,6 +238,18 @@ void write_boot_mmio(qilin::rt::Cpu& cpu, uint32_t address, uint32_t value, unsi
                                gx.bp_state(static_cast<uint8_t>(0x88 + unit1)), gx.bp_state(static_cast<uint8_t>(0x94 + unit1)),
                                gx.xf_state(0x1041), gx.xf_state(0x1051), gx.cp_state(0x30));
             }
+            if (((gx.bp_state(0) >> 10) & 15u) >= 2u) {
+                const auto order2 = gx.bp_state(0x29) & 0xFFFu;
+                qilin::rt::log("GX TEV stage 2: order %06X color %06X alpha %06X indirect %06X konst %06X",
+                               order2, gx.bp_state(0xC4), gx.bp_state(0xC5), gx.bp_state(0x12), gx.bp_state(0xF7));
+                if (order2 & 0x40u) {
+                    const auto map = order2 & 7u;
+                    const auto unit = (map & 3u) + (map >= 4u ? 0x20u : 0u);
+                    qilin::rt::log("GX TEV stage 2 texture %u: mode %06X %06X image %06X address %06X",
+                                   map, gx.bp_state(static_cast<uint8_t>(0x80 + unit)), gx.bp_state(static_cast<uint8_t>(0x84 + unit)),
+                                   gx.bp_state(static_cast<uint8_t>(0x88 + unit)), gx.bp_state(static_cast<uint8_t>(0x94 + unit)));
+                }
+            }
             if (gx.bp_state(0) & 0x70000u) {
                 const auto indirect = gx.bp_state(0x27);
                 const auto map = indirect & 7u;
@@ -187,8 +268,12 @@ void write_boot_mmio(qilin::rt::Cpu& cpu, uint32_t address, uint32_t value, unsi
         }
         if (stop->list_address)
             qilin::rt::log("GX display list %08X at byte %u", *stop->list_address, stop->list_offset);
-        qilin::rt::log("Boot graphics: %u draws, %u XFB copies, %u texture copies, %u projected draws, %u invalid projections",
-                       gx_draws, xfb_copies, gx_texture_copies, gx_projected, gx_invalid_projection);
+        qilin::rt::log("Boot graphics: %u draws, %u XFB copies, %u texture copies, %u depth reads, %u indirect draws, %u projected draws, %u invalid projections, %llu Vulkan submissions",
+                       gx_draws, xfb_copies, gx_texture_copies, gx_depth_reads, gx_indirect, gx_projected, gx_invalid_projection,
+                       static_cast<unsigned long long>(gx_submissions));
+#ifdef QILIN_BOOT_VULKAN
+        capture_boot_frame();
+#endif
         qilin::rt::fatal(&cpu, "GX FIFO at byte %llu, opcode %02X, register %02X: %s",
                          static_cast<unsigned long long>(stop->stream_offset), unsigned(stop->opcode),
                          unsigned(stop->reg), stop->reason);
@@ -208,8 +293,12 @@ void check_deadline(qilin::rt::Cpu& cpu) {
         qilin::rt::log("Boot I/O: %u disc reads, %u SI IRQs, %u DI IRQs, %u VI IRQs, pending OS IRQs %08X",
                        disc_reads, interrupt_count[20], interrupt_count[21], interrupt_count[24],
                        boot_mmio.pending_os_interrupts());
-        qilin::rt::log("Boot graphics: %u draws, %u XFB copies, %u texture copies, %u projected draws, %u invalid projections",
-                       gx_draws, xfb_copies, gx_texture_copies, gx_projected, gx_invalid_projection);
+        qilin::rt::log("Boot graphics: %u draws, %u XFB copies, %u texture copies, %u depth reads, %u indirect draws, %u projected draws, %u invalid projections, %llu Vulkan submissions",
+                       gx_draws, xfb_copies, gx_texture_copies, gx_depth_reads, gx_indirect, gx_projected, gx_invalid_projection,
+                       static_cast<unsigned long long>(gx_submissions));
+#ifdef QILIN_BOOT_VULKAN
+        capture_boot_frame();
+#endif
         qilin::rt::fatal(&cpu, "boot probe reached its time limit");
     }
 }
@@ -319,7 +408,12 @@ std::vector<uint8_t> read_western_font(const std::filesystem::path& path) {
     return bytes;
 }
 
-int boot(const char* input, const char* western_font_path = nullptr) {
+int boot(const char* input, const char* western_font_path, unsigned seconds_to_run, bool xinput, const char* capture_path) {
+#ifdef _WIN32
+    if (xinput) boot_mmio.set_controller_reader(nullptr, read_xinput);
+#else
+    if (xinput) throw std::runtime_error("XInput controller support requires Windows");
+#endif
     using namespace qilin;
     const auto path = native_path(input);
     const auto western_font = western_font_path ? read_western_font(native_path(western_font_path)) : std::vector<uint8_t>{};
@@ -368,18 +462,42 @@ int boot(const char* input, const char* western_font_path = nullptr) {
     });
 #ifdef QILIN_BOOT_VULKAN
     BootVulkan graphics;
+    capture_renderer = &graphics;
+    capture_output = capture_path;
+    boot_mmio.set_efb_depth_reader(&graphics, [](void* context, uint32_t x, uint32_t y) {
+        auto& renderer = *static_cast<BootVulkan*>(context);
+        const auto depth = renderer.read_efb_depth(x, y);
+        gx_submissions = renderer.submissions();
+        if (++gx_depth_reads == 1)
+            rt::log("GX EFB depth read: %06X at %u,%u after %u draws, %u XFB copies and %u indirect draws",
+                    depth, x, y, gx_draws, xfb_copies, gx_indirect);
+        return depth;
+    });
     boot_mmio.gx().set_draw_backend(&graphics, [](void* context, const BootGx& gx, const BootGx::Draw& draw,
                                                   std::span<const uint8_t> vertices, std::span<const uint8_t> mem1) -> const char* {
         const auto quad = decode_boot_quads(gx, draw, vertices, mem1);
         if (!quad) return quad.error();
         try {
-            static_cast<BootVulkan*>(context)->draw(*quad);
+            auto& renderer = *static_cast<BootVulkan*>(context);
+            renderer.draw(*quad);
+            gx_submissions = renderer.submissions();
             if (++gx_draws == 1)
                 rt::log("GX Vulkan draw: %u vertices using a %ux%u CMPR texture",
                         unsigned(draw.count), quad->texture.width, quad->texture.height);
-            if (!quad->projected_texture.bytes.empty()) ++gx_projected;
-            if (quad->invalid_projected_texture && ++gx_invalid_projection == 1)
-                rt::log("GX draw %u: skipped projected stage with non-finite guest coordinates", gx_draws);
+            if (!quad->indirect.texture.bytes.empty()) ++gx_indirect;
+            else if (!quad->projected_texture.bytes.empty()) ++gx_projected;
+            if (quad->invalid_projected_texture && ++gx_invalid_projection == 1) {
+                const auto texmatrix = ((gx.cp_state(0x30) >> 12) & 63u) * 4u;
+                const auto dual = gx.xf_state(0x1012);
+                const auto post = (gx.xf_state(0x1051) & 63u) * 4u;
+                rt::log("GX draw %u: non-finite projection, XF matrix %03X, dual %08X, post %03X",
+                        gx_draws, texmatrix, dual, post);
+                for (unsigned row = 0; row < 3; ++row) {
+                    const auto field = texmatrix + row * 4u;
+                    rt::log("GX texture matrix row %u: %08X %08X %08X %08X", row, gx.xf_state(field),
+                            gx.xf_state(field + 1), gx.xf_state(field + 2), gx.xf_state(field + 3));
+                }
+            }
             if (quad->rgba6 && !gx_logged_rgba6) {
                 gx_logged_rgba6 = true;
                 rt::log("GX Vulkan RGBA6: draw %u after %u XFB copies, destination alpha %02X",
@@ -393,7 +511,9 @@ int boot(const char* input, const char* western_font_path = nullptr) {
     });
     boot_mmio.gx().set_copy_backend(&graphics, [](void* context, const BootGx::EfbCopy& copy, std::span<uint8_t> mem1) -> const char* {
         try {
-            if (const auto* error = static_cast<BootVulkan*>(context)->copy(copy, mem1)) return error;
+            auto& renderer = *static_cast<BootVulkan*>(context);
+            if (const auto* error = renderer.copy(copy, mem1)) return error;
+            gx_submissions = renderer.submissions();
             if (!copy.to_xfb) {
                 if (++gx_texture_copies <= 2)
                     rt::log("GX Vulkan texture copy: %ux%u to MEM1 %08X after %u draws",
@@ -409,6 +529,8 @@ int boot(const char* input, const char* western_font_path = nullptr) {
             return "Vulkan submission failed";
         }
     });
+#else
+    if (capture_path) throw std::runtime_error("XFB capture requires the Vulkan boot backend");
 #endif
     rt::set_mmio(read_boot_mmio, write_boot_mmio);
     rt::set_idle(dispatch_boot_interrupt);
@@ -418,12 +540,12 @@ int boot(const char* input, const char* western_font_path = nullptr) {
     });
     std::println("{}: entering lifted code at {:08X}.", build->disc_id, dol->entry);
     std::fflush(stdout);
-    std::jthread deadline([](std::stop_token stop) {
+    std::jthread deadline([seconds_to_run](std::stop_token stop) {
         std::condition_variable_any wake;
         std::mutex mutex;
         std::unique_lock lock(mutex);
         using namespace std::chrono;
-        const auto deadline = steady_clock::now() + seconds(20);
+        const auto deadline = steady_clock::now() + seconds(seconds_to_run);
         // This thread only publishes requests. The active guest thread owns
         // the device models and delivers callbacks at a safe point.
         while (!stop.stop_requested()) {
@@ -440,6 +562,9 @@ int boot(const char* input, const char* western_font_path = nullptr) {
         }
     });
     rt::call(cpu, dol->entry);
+#ifdef QILIN_BOOT_VULKAN
+    capture_boot_frame();
+#endif
     std::println("The lifted entry point returned.");
     return 0;
 }
@@ -448,11 +573,35 @@ int boot(const char* input, const char* western_font_path = nullptr) {
 int main(int argc, char** argv) {
     try {
         const qilin::CommandLine command(argc, argv);
-        if (command.count() == 2) return boot(command.values()[1]);
-        if (command.count() == 4 && std::string_view{command.values()[2]} == "--western-font")
-            return boot(command.values()[1], command.values()[3]);
-        std::println(stderr, "usage: billyhatcher_boot_probe <disc image | main.dol> [--western-font font_western.bin]");
-        return 2;
+        const auto usage = [] {
+            std::println(stderr, "usage: billyhatcher_boot_probe <disc image | main.dol> "
+                                 "[--western-font font_western.bin] [--seconds N] [--controller xinput] [--capture-xfb output.ppm]");
+            return 2;
+        };
+        if (command.count() < 2 || command.count() % 2 != 0) return usage();
+        const char* font = nullptr;
+        const char* capture_path = nullptr;
+        std::optional<unsigned> duration;
+        bool xinput = false;
+        for (int i = 2; i < command.count(); i += 2) {
+            const std::string_view option = command.values()[i];
+            const std::string_view value = command.values()[i + 1];
+            if (option == "--western-font" && !font && !value.empty()) {
+                font = command.values()[i + 1];
+            } else if (option == "--seconds" && !duration) {
+                unsigned seconds = 0;
+                const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), seconds);
+                if (error != std::errc{} || end != value.data() + value.size() || seconds == 0) return usage();
+                duration = seconds;
+            } else if (option == "--capture-xfb" && !capture_path && !value.empty()) {
+                capture_path = command.values()[i + 1];
+            } else if (option == "--controller" && value == "xinput" && !xinput) {
+                xinput = true;
+            } else {
+                return usage();
+            }
+        }
+        return boot(command.values()[1], font, duration.value_or(20), xinput, capture_path);
     } catch (const std::exception& e) {
         std::println(stderr, "{}", e.what());
         return 1;

@@ -1,6 +1,7 @@
 // Exercise the same offscreen framebuffer path used by the boot probe.
 #include "boot_vulkan.hpp"
 
+#include <cmath>
 #include <print>
 #include <stdexcept>
 
@@ -190,6 +191,141 @@ void check_indexed_draw_decoder() {
     if (!compared || compared->texture_alpha_reference != 64 || compared->texture_alpha_pass != 128 ||
         compared->cull != qilin::BootQuad::Cull::back)
         throw std::runtime_error("Texture alpha compare was decoded incorrectly across TEV banks");
+
+    cp(0x30, (3u << 6) | (6u << 12) | (3u << 18));
+    cp(0x50, 0x5400);
+    cp(0x60, 2);
+    bp(0, 0x10413);
+    bp(6, 0xC00200);
+    bp(7, 0xD00000);
+    bp(0x11, 0x270);
+    bp(0x27, 0x12);
+    bp(0x28, 0x3C9040);
+    bp(0x40, 3);
+    bp(0x88, 0x1C07);
+    bp(0x81, 0x90);
+    bp(0x89, 0x1C07);
+    bp(0x95, 0x19);
+    bp(0x82, 0x90);
+    bp(0x8A, 0x300000);
+    bp(0x96, 0x1A);
+    bp(0xC0, 0x08F8AF);
+    bp(0xC1, 0x08F2F0);
+    bp(0xC2, 0x0808EF);
+    bp(0xF6, 4u << 14);
+    xf(24, 0x3F800000);
+    xf(0x1009, 1);
+    xf(0x100E, 0x507);
+    xf(0x103F, 3);
+    xf(0x1042, 0x280);
+    submit();
+    for (auto opcode : {uint8_t{0x90}, uint8_t{0x98}}) {
+        const auto indirect = qilin::decode_boot_quads(gx, {3, 4, opcode}, lit_packet, mem);
+        if (!indirect) throw std::runtime_error(indirect.error());
+        if (indirect->indirect.texture.bytes.data() != mem.data() + 0x340 ||
+            indirect->indirect.texture.format != qilin::BootTexture::Format::ia8 ||
+            indirect->indirect.matrix != std::array{0xC00200u, 0xD00000u, 0u} ||
+            indirect->indirect.color_mix != 0x808080u ||
+            indirect->vertices[0].projected_texture != std::array{0.25f, 0.5f, 2.f} ||
+            indirect->vertices[0].indirect_texture != std::array{0.5f, 0.25f, 1.f})
+            throw std::runtime_error("GX indirect registers or independent texture coordinates were decoded incorrectly");
+    }
+
+    bp(0, 0x10813);
+    bp(0x29, 0x3D3);
+    bp(0x40, 0x13);
+    bp(0x41, 0x4BC);
+    bp(0x43, 0x41);
+    bp(0x83, 0x90);
+    bp(0x8B, 0x300000);
+    bp(0x97, 0x1B);
+    bp(0xC4, 0x0CEF90);
+    bp(0xC5, 0x08FF80);
+    bp(0xE2, 0x800020);
+    bp(0xF7, 17u << 4);
+    submit();
+    const auto masked = qilin::decode_boot_quads(gx, draw, lit_packet, mem);
+    if (!masked) throw std::runtime_error(masked.error());
+    if (masked->indirect.mask.bytes.data() != mem.data() + 0x360 ||
+        masked->indirect.mask_color != 0x202020u || !masked->early_depth || masked->blend)
+        throw std::runtime_error("GX indirect mask or early depth state was decoded incorrectly");
+
+    cp(0x50, 0x4400);
+    bp(0, 0x11);
+    bp(0x40, 3);
+    bp(0x41, 0x43D);
+    bp(0x43, 1);
+    xf(0x100A, 0x80);
+    xf(0x100E, 0x705);
+    xf(0x1010, 0x403);
+    xf(0x103F, 1);
+    submit();
+    constexpr std::array<uint8_t, 9> additive_packet{1, 3, 5, 1, 3, 5, 1, 3, 5};
+    const auto ambient_alpha = qilin::decode_boot_quads(gx, {3, 3, 0x98}, additive_packet, mem);
+    if (!ambient_alpha) throw std::runtime_error(ambient_alpha.error());
+    if (!ambient_alpha->additive || !ambient_alpha->depth_less || ambient_alpha->depth_write ||
+        ambient_alpha->vertices[0].color != std::array<uint8_t, 4>{200, 100, 50, 105})
+        throw std::runtime_error("Ambient-only alpha or read-only additive depth was decoded incorrectly");
+
+    cp(0x50, 0xA200);
+    cp(0x60, 1);
+    bp(0, 0x421);
+    bp(0x28, 0x080040);
+    bp(0xC2, 0x08FAC0);
+    xf(0x1009, 2);
+    xf(0x100E, 1);
+    xf(0x1010, 1);
+    submit();
+    const auto flare = qilin::decode_boot_quads(gx, {4, 28, 0x84}, direct_packet, mem);
+    if (!flare) throw std::runtime_error(flare.error());
+    if (!flare->additive || !flare->depth_test || !flare->depth_less || flare->depth_write)
+        throw std::runtime_error("Additive flare quad did not select a read-only strict depth test");
+    bp(0x40, 0xF);
+    submit();
+    const auto unoccluded = qilin::decode_boot_quads(gx, {4, 28, 0x84}, direct_packet, mem);
+    if (!unoccluded) throw std::runtime_error(unoccluded.error());
+    if (!unoccluded->additive || unoccluded->depth_test || unoccluded->depth_write)
+        throw std::runtime_error("Always-pass additive quad unexpectedly enabled a depth test");
+
+    cp(0x30, 9u << 6);
+    cp(0x50, 0x2201);
+    cp(0x60, 2);
+    cp(0x77, 0x41377009);
+    cp(0xB4, 8);
+    bp(0, 0x11);
+    bp(0x40, 3);
+    bp(0x41, 0x4AD);
+    bp(0xF3, 0x3F0000);
+    xf(0x1009, 1);
+    xf(0x101A, 0x43A00000);
+    xf(0x101D, 0x43A00000);
+    xf(0x1020, 0x3F800000);
+    for (auto reg : {15, 36, 41}) xf(static_cast<uint16_t>(reg), 0x3F800000);
+    submit();
+    const std::array<uint8_t, 8> float_uv{0x3F, 0, 0, 0, 0x3E, 0x80, 0, 0};
+    std::ranges::copy(float_uv, mem.begin() + 0x190);
+    std::array<uint8_t, 72> matrix_packet{};
+    matrix_packet[18] = 3;
+    for (std::size_t i = 17; i < matrix_packet.size(); i += 18) matrix_packet[i] = 2;
+    const auto per_vertex = qilin::decode_boot_quads(gx, {4, 18, 0x87}, matrix_packet, mem);
+    if (!per_vertex) throw std::runtime_error(per_vertex.error());
+    if (per_vertex->destination_alpha != 256 || !per_vertex->depth_test || per_vertex->depth_write ||
+        std::abs(per_vertex->vertices[1].position[0] - per_vertex->vertices[0].position[0] - 1.f) > 0.000001f ||
+        per_vertex->vertices[1].texture != std::array{0.5f, 0.25f, 1.f})
+        throw std::runtime_error("GX position-matrix and float UV indices did not select independent arrays");
+
+    cp(0x50, 0x2200);
+    cp(0x70, 0x41377009);
+    bp(0x41, 0x43D);
+    bp(0xF3, 0x3CFF08);
+    submit();
+    std::array<uint8_t, 68> uv_packet{};
+    for (std::size_t i = 16; i < uv_packet.size(); i += 17) uv_packet[i] = 2;
+    const auto indexed_uv = qilin::decode_boot_quads(gx, {4, 17, 0x80}, uv_packet, mem);
+    if (!indexed_uv) throw std::runtime_error(indexed_uv.error());
+    if (!indexed_uv->additive || indexed_uv->alpha_reference != 8 ||
+        indexed_uv->vertices[0].texture != std::array{0.5f, 0.25f, 1.f})
+        throw std::runtime_error("GX indexed UV without matrix or GREATER alpha reference was decoded incorrectly");
 }
 } // namespace
 
@@ -238,6 +374,9 @@ int main() {
             if (const auto* error = host.copy(copy, std::span{mem1}.first(4096))) throw std::runtime_error(error);
         };
         expect_copy();
+        if (host.read_efb_depth(3, 2) != 0x345678u || host.read_efb_depth(2, 2) != 0xFFFFFFu ||
+            host.read_efb_depth(640, 0) != 0)
+            throw std::runtime_error("EFB depth peek did not return the cleared, untouched or out-of-bounds value");
         if (host.read_xfb_pixel(0, 0) != std::array<uint8_t, 4>{0, 0, 0, 255})
             throw std::runtime_error("XFB should hold the EFB contents from before the clear");
 
@@ -427,6 +566,8 @@ int main() {
         for (auto& vertex : draw.vertices) vertex.position[2] = 0.25f;
         texel = {64, 0, 0, 128};
         host.draw(draw);
+        if (host.read_efb_depth(160, 220) != 0x400000u)
+            throw std::runtime_error("EFB depth peek did not return the rendered fragment depth");
 
         draw.destination_alpha = 192;
         texel = {0, 0, 64, 128};
@@ -582,8 +723,81 @@ int main() {
         if (host.read_xfb_pixel(160, 220) != std::array<uint8_t, 4>{32, 0, 127, 65})
             throw std::runtime_error("TEV alpha comparison or direct texture color did not reach the framebuffer");
 
+        draw.texture_alpha_reference = 256;
+        draw.destination_alpha = 256;
+        texel = {0, 80, 0, 255};
+        constexpr std::array<uint8_t, 16> captured{100, 0, 0, 255, 0, 0, 96, 255,
+                                                   20, 0, 10, 255, 40, 0, 160, 255};
+        draw.projected_texture = {.bytes = captured, .width = 2, .height = 2};
+        std::array<uint8_t, 32> displacement{};
+        displacement[0] = 136;
+        displacement[1] = 128;
+        draw.indirect.texture = {.bytes = displacement, .format = qilin::BootTexture::Format::ia8, .width = 1, .height = 1};
+        draw.indirect.matrix = {0xC00200u, 0xD00000u, 0};
+        draw.indirect.color_mix = 0x808080u;
+        for (auto& vertex : draw.vertices) {
+            vertex.color = {255, 255, 255, 255};
+            vertex.projected_texture = {0.5f, 0.5f, 2.f};
+            vertex.indirect_texture = {0.5f, 0.5f, 1.f};
+        }
+        host.draw(draw);
+        if (const auto* error = host.copy(copy, mem1)) throw std::runtime_error(error);
+        if (host.read_xfb_pixel(160, 220) != std::array<uint8_t, 4>{0, 40, 48, 65})
+            throw std::runtime_error("GX indirect alpha channel did not offset the horizontal framebuffer sample");
+
+        displacement[0] = 120;
+        displacement[1] = 136;
+        for (auto& vertex : draw.vertices) vertex.projected_texture[0] = 1.5f;
+        host.draw(draw);
+        if (const auto* error = host.copy(copy, mem1)) throw std::runtime_error(error);
+        if (host.read_xfb_pixel(160, 220) != std::array<uint8_t, 4>{10, 40, 5, 65})
+            throw std::runtime_error("GX signed horizontal or intensity-based vertical indirect offset was incorrect");
+
+        constexpr std::array<uint8_t, 16> mask_texels{0, 0, 0, 128, 0, 0, 0, 255,
+                                                      0, 0, 0, 255, 0, 0, 0, 255};
+        draw.indirect.mask = {.bytes = mask_texels, .width = 2, .height = 2};
+        draw.indirect.mask_color = 0x062814u;
+        host.draw(draw);
+        if (const auto* error = host.copy(copy, mem1)) throw std::runtime_error(error);
+        if (host.read_xfb_pixel(160, 220) != std::array<uint8_t, 4>{0, 20, 2, 65})
+            throw std::runtime_error("GX indirect mask did not rescale UVs or subtract the TEV constant");
+
+        draw.projected_texture = {};
+        draw.indirect = {};
+        draw.depth_test = true;
+        draw.depth_write = draw.depth_less = draw.blend = false;
+        draw.destination_alpha = 64;
+        const auto before_batch = host.submissions();
+        // Change image dimensions as well as bytes so recycled texture views
+        // remain alive until all previously recorded draws are submitted.
+        for (unsigned i = 0; i < 80; ++i) {
+            std::array<uint8_t, 20> frame_texture{};
+            const unsigned width = 1 + i % 5;
+            for (unsigned x = 0; x < width; ++x) {
+                frame_texture[x * 4] = static_cast<uint8_t>(i);
+                frame_texture[x * 4 + 1] = static_cast<uint8_t>(i + 1);
+                frame_texture[x * 4 + 2] = static_cast<uint8_t>(i + 2);
+                frame_texture[x * 4 + 3] = 255;
+            }
+            draw.texture = {.bytes = std::span{frame_texture}.first(width * 4), .width = width, .height = 1};
+            host.draw(draw);
+        }
+        if (host.submissions() != before_batch + 1)
+            throw std::runtime_error("The Vulkan renderer did not batch 64 consecutive draws");
+        if (const auto* error = host.copy(copy, mem1)) throw std::runtime_error(error);
+        if (host.submissions() != before_batch + 2 ||
+            host.read_xfb_pixel(160, 220) != std::array<uint8_t, 4>{79, 80, 81, 65})
+            throw std::runtime_error("Framebuffer copy did not flush the final batch in draw order");
+
+        const auto screenshot = host.capture_xfb();
+        const auto center = 4 * (220 * 640 + 160);
+        if (!screenshot || screenshot->width != 640 || screenshot->height != 528 ||
+            screenshot->rgba.size() != 640 * 528 * 4 ||
+            !std::ranges::equal(std::span{screenshot->rgba}.subspan(center, 4), std::array<uint8_t, 4>{79, 80, 81, 65}))
+            throw std::runtime_error("Full XFB capture did not preserve the batched frame");
+
         const auto& props = host.properties();
-        std::println("Vulkan {}.{}.{} on {}: RGBA6, triangle strip depth and fog, CMPR mips, projected I4, additive triangles, read-only and early depth, RGB5A3 copies, and XFB readback passed.",
+        std::println("Vulkan {}.{}.{} on {}: RGBA6, triangle strip depth and fog, CMPR mips, projected I4, additive triangles, read-only and early depth, RGB5A3 copies, IA8 indirect texturing, EFB depth, draw batching, and XFB readback passed.",
             VK_API_VERSION_MAJOR(props.apiVersion), VK_API_VERSION_MINOR(props.apiVersion),
             VK_API_VERSION_PATCH(props.apiVersion), props.deviceName);
         return 0;
