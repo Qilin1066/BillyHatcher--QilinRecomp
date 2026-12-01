@@ -203,6 +203,10 @@ bool apply_preset(Settings& s, const std::string& name) {
     if (name == "original" || name == "low-end") {  // the console's picture: 1x, its filtering (a Pi 4 does exactly this)
         s.scale = 1, s.anisotropy = 1, s.vsync = true, s.smaa = false, s.fsr = false;
         s.true_color = name == "low-end";  // original: the console's 18-bit colour and its dither; low-end: 24 bits (no cost)
+        if (name == "original") {  // and the console's shape and pace: no enhancement at all
+            s.aspect_w = 4, s.aspect_h = 3;
+            s.frame_rate = FrameRate::original;
+        }
     } else if (name == "desktop") {  // a desktop GPU: the window's resolution, 16x anisotropic
         s.scale = 0, s.anisotropy = 16, s.vsync = true;
         s.true_color = true;
@@ -501,7 +505,8 @@ std::string settings_text(const Settings& s) {
         "# quotes (device = \"Speakers #2\"), and a quote inside those twice.\n"
         "\n"
         "[display]\n"
-        "# A preset sets the enhancements below it: original (the console's picture), low-end (a Raspberry Pi\n"
+        "# A preset sets the enhancements below it: original (the console's picture: 1x, 4:3, its frame rate and\n"
+        "# colour), low-end (a Raspberry Pi\n"
         "# 4-class board), desktop (the window's resolution, 16x anisotropic filtering). Keys after it override it.\n"
         "preset = " + s.preset + "\n"
         "# Borderless full screen (F11 or Alt+Enter switch it), and on which display (its name; empty: the main one).\n"
