@@ -68,6 +68,8 @@ class BootVideo {
     }
 
 public:
+    uint32_t line_ticks() const { return samples_per_half_line() * ticks_per_sample(); }
+
     void advance(uint64_t now) {
         const auto before = last_tick_.value_or(now);
         last_tick_ = now;

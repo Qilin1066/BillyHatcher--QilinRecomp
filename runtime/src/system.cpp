@@ -95,8 +95,8 @@ void vreport(Cpu* c, const char* format, va_list args);
 
 // The uncached mirror of MEM1 is the same memory, and the locked cache is
 // 16 KB of memory of its own; hardware registers (the GameCube's, at
-// 0xCC000000-0xCC008FFF) go to the MMIO handlers; anything else stops the
-// runtime.
+// 0xCC000000-0xCC008FFF) and CPU reads from the EFB depth aperture go
+// to the MMIO handlers; anything else stops the runtime.
 uint8_t* slow_ptr(Cpu& c, uint32_t a, unsigned size) {
     if (a >= 0xC0000000u && a + size <= 0xC0000000u + kMem1Size)
         return c.mem + (a - 0x40000000u);
@@ -107,7 +107,8 @@ bool is_hardware(uint32_t a) { return a >= 0xCC000000u && a < 0xCC009000u; }
 uint32_t on_read(Cpu& c, uint32_t a, unsigned size) {
     if (const uint8_t* p = slow_ptr(c, a, size))
         return size == 1 ? p[0] : size == 2 ? uint32_t{p[0]} << 8 | p[1] : uint32_t{p[0]} << 24 | uint32_t{p[1]} << 16 | uint32_t{p[2]} << 8 | p[3];
-    if (is_hardware(a) && g->mmio_read) return g->mmio_read(c, a, size);
+    if ((is_hardware(a) || a - 0xC8400000u < 0x00400000u) && g->mmio_read)
+        return g->mmio_read(c, a, size);
     fatal(&c, "load of %u bytes from %08X: nothing is there", size, a);
 }
 void on_write(Cpu& c, uint32_t a, uint32_t v, unsigned size) {

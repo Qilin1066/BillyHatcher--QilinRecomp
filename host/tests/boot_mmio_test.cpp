@@ -21,6 +21,14 @@ int main() {
     constexpr uint32_t dsp_control = 0xCC00500Au;
     constexpr uint32_t ai_control = 0xCC006C00u;
 
+    constexpr uint32_t depth_xy = 0xC85222E0u;
+    check(!mmio.read(depth_xy, 4), "EFB depth needs a renderer");
+    mmio.set_efb_depth_reader(nullptr, [](void*, uint32_t x, uint32_t y) { return (y << 12) | x; });
+    check(mmio.read(depth_xy, 4) == 0x1220B8u, "EFB depth address decodes x and y");
+    check(!mmio.read(depth_xy + 1, 4) && !mmio.read(depth_xy, 2) &&
+          !mmio.read(depth_xy - 0x400000u, 4) && !mmio.write(depth_xy, 4, 0u),
+          "EFB depth readback accepts only aligned depth words");
+
     check(mmio.read(pi_cause, 4) == 0x10000u, "PI starts with reset released");
     check(mmio.write(pi_cause, 4, 0x10100u) && mmio.read(pi_cause, 4) == 0x10000u,
           "PI cause acknowledge clears VI and preserves reset-button state");
@@ -323,5 +331,35 @@ int main() {
     check(audio.read(audio_left, 2) == 1u && audio.pending_os_interrupts() == (0x80000000u >> 5) &&
               !audio.write(audio_control, 2, 0x8000u, audio_mem1),
           "DMA completion reloads the buffer and raises an interrupt at the configured sample rate");
+    qilin::BootMmio controller;
+    std::optional<qilin::BootPad> pad{
+        qilin::BootPad{.buttons = 0x1108, .stick_x = 135, .stick_y = 95,
+                       .c_x = 192, .c_y = 64, .trigger_l = 64, .trigger_r = 128}};
+    controller.set_controller_reader(&pad, [](void* context, unsigned port) -> std::optional<qilin::BootPad> {
+        return port == 0 ? *static_cast<std::optional<qilin::BootPad>*>(context) : std::nullopt;
+    });
+    const auto command = [&](uint32_t word, unsigned length) {
+        return controller.write(si_buffer, 4, word) && controller.write(si_control, 4, 0x00010001u | (length << 8));
+    };
+    check(command(0, 3) && controller.read(si_buffer, 4) == 0x09000000u &&
+          controller.read(si_control, 4) == 0x80010300u, "SI status identifies a standard controller");
+    check(command(0x41000000u, 10) && controller.read(si_buffer, 4) == 0x00008080u &&
+          controller.read(si_buffer + 4, 4) == 0x80800000u, "SI origin returns centered sticks");
+    check(command(0x40000000u, 8) && controller.read(si_buffer, 4) == 0x1188875Fu &&
+          controller.read(si_buffer + 4, 4) == 0xC0404080u, "SI direct reports buttons, sticks and full triggers");
+
+    constexpr uint32_t si_out0 = 0xCC006400u, si_hi0 = si_out0 + 4, si_lo0 = si_out0 + 8;
+    check(controller.write(si_out0, 4, 0x00400100u) && controller.write(si_status, 4, 0x80000000u) &&
+          controller.write(pi_mask, 4, 8u) && controller.write(si_control, 4, 0x88000000u) &&
+          controller.write(si_poll, 4, 0x01EC0180u), "configure SI buffered controller polling and response IRQ");
+    controller.tick(10);
+    check(controller.read(si_status, 4) == 0x20000000u && controller.pending_os_interrupts() == 0x800u &&
+          controller.read(si_hi0, 4) == 0x1188875Fu && controller.read(si_lo0, 4) == 0xC4408000u &&
+          controller.pending_os_interrupts() == 0, "SI polling latches packed mode-one data until the guest reads it");
+    pad.reset();
+    controller.tick(1'000'000);
+    check(controller.read(si_status, 4) == 0x08000000u && controller.read(si_hi0, 4) == 0xC0000000u,
+          "SI polling replaces stale input when a controller disconnects");
+
     return failures != 0;
 }

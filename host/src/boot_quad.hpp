@@ -7,7 +7,7 @@
 namespace qilin {
 
 struct BootTexture {
-    enum class Format : uint8_t { rgba8, cmpr, i4, rgb5a3 };
+    enum class Format : uint8_t { rgba8, cmpr, i4, rgb5a3, ia8 };
     enum class Wrap : uint8_t { clamp, repeat, mirror };
     std::span<const uint8_t> bytes;
     Format format = Format::rgba8;
@@ -21,9 +21,17 @@ struct BootQuad {
         std::array<float, 3> texture;
         std::array<uint8_t, 4> color, secondary;
         std::array<float, 3> projected_texture{};
+        std::array<float, 3> indirect_texture{};
     };
     std::vector<Vertex> vertices;
     BootTexture texture, projected_texture;
+    struct Indirect {
+        BootTexture texture, mask;
+        std::array<uint32_t, 3> matrix{};
+        uint32_t scale = 0;
+        uint32_t color_mix = 0;
+        uint32_t mask_color = 0;
+    } indirect;
     enum class Primitive { quads, triangles, strip };
     Primitive primitive = Primitive::quads;
     bool invalid_projected_texture = false;
@@ -50,6 +58,7 @@ std::size_t texture_size(BootTexture::Format format, uint32_t width, uint32_t he
 std::vector<uint8_t> decode_cmpr(std::span<const uint8_t>, uint32_t width, uint32_t height);
 std::vector<uint8_t> decode_i4(std::span<const uint8_t>, uint32_t width, uint32_t height);
 std::vector<uint8_t> decode_rgb5a3(std::span<const uint8_t>, uint32_t width, uint32_t height);
+std::vector<uint8_t> decode_ia8(std::span<const uint8_t>, uint32_t width, uint32_t height);
 
 std::expected<BootQuad, const char*> decode_boot_quads(
     const BootGx&, const BootGx::Draw&, std::span<const uint8_t> vertices,

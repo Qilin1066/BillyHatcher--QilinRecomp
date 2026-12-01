@@ -112,7 +112,7 @@ if(QILIN_DISC_IMAGE)
         target_compile_options(billyhatcher_boot_probe PRIVATE -ffp-contract=off)
     endif()
     if(WIN32)
-        target_link_libraries(billyhatcher_boot_probe PRIVATE shell32)
+        target_link_libraries(billyhatcher_boot_probe PRIVATE shell32 xinput9_1_0)
     endif()
     if(BUILD_TESTING)
         add_test(NAME billyhatcher_identify_usa COMMAND qilin identify "${QILIN_DISC_IMAGE}"

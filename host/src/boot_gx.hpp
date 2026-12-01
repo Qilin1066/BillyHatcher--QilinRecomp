@@ -209,8 +209,8 @@ private:
                     if (!copy_backend_) return fail("EFB copy needs a graphics backend", reg);
                     if (const char* error = copy_backend_(copy_context_, *copy_, mem1)) return fail(error, reg);
                 }
-                // Copies and draws complete synchronously before the following
-                // FIFO command is consumed, so PE events can latch here.
+                // FIFO state is consumed in order. The backend makes GPU
+                // results visible before any operation that reads them.
                 if (reg == 0x45 && (next & 0xFFu) == 2u) pe_events_ |= 8u;
                 if (reg == 0x47 || reg == 0x48) {
                     pe_io_[0x0E / 2] = static_cast<uint16_t>(next);
