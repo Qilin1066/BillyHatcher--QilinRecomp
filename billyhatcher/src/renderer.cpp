@@ -139,6 +139,8 @@ struct Slot {
     size_t readbacks_handed = 0;                // those of `readbacks` submitted
     std::vector<VkCommandBuffer> parts;         // a frame's command buffers after `cmd`, where it was split
     unsigned parts_used = 0;
+    int z_buffer = -1;     // the depth for the CPU this frame keeps (Impl::z_buffers), or -1
+    uint64_t z_frame = 0;  // ... and its frame (Impl::frames)
     VkDescriptorPool descriptors = VK_NULL_HANDLE;
     std::vector<Spare> garbage;  // images this frame stopped using: spare once its fence has passed
 };
@@ -257,6 +259,13 @@ struct Renderer::Impl {
     // value the last ticket passed) and the last ticket handed out.
     VkSemaphore cpu_timeline = VK_NULL_HANDLE;
     uint64_t cpu_ticket = 0;
+    // The EFB's depth for the CPU's peeks (Frame::z_at, texture.hpp's peek_z): the depth drawn at
+    // the console's 640x528 as copy.frag's depth bytes, read back into one of three buffers:
+    // the one the CPU reads (z_shown), and one for each slot's frame in flight.
+    Image z_image;
+    Buffer z_buffers[3];
+    int z_shown = -1;
+    uint64_t z_shown_frame = 0;
     // Pictures between frames (render_held, render_between): the two frames
     // held, how the newer one's draws were drawn (to draw them again), an EFB
     // of their own, command buffers and state buffers of their own, and three
@@ -1632,6 +1641,81 @@ struct Renderer::Impl {
             gx::cpu_copy_submitted(r.dest, cpu_ticket, static_cast<const uint8_t*>(s.readback.mapped) + r.at, r.width, r.height);
         }
     }
+    // The frame's depth at this point, for the CPU's peeks (Frame::z_at): drawn at the console's
+    // resolution through the copy shader (a depth copy as RGBA8: Z's bytes, high first; one
+    // sample a console pixel at any scale or widening), then read back into a buffer of its own.
+    // Nothing waits for it: the CPU reads it once the frame's fence has passed (publish_z).
+    // Inside the EFB's rendering, as a copy.
+    void keep_z(VkCommandBuffer cmd, Slot& s) {
+        vkCmdEndRendering(cmd);
+        barrier(cmd);
+        if (!z_image.image) z_image = Image::create(gpu, gx::kEfbZWidth, gx::kEfbZHeight, kColor, kCopied);
+        int k = 0;
+        while (k == z_shown || k == slots[0].z_buffer || k == slots[1].z_buffer) ++k;  // (of three, one is free)
+        Buffer& b = z_buffers[k];
+        if (!b.buffer) b = Buffer::host_visible(gpu, VkDeviceSize(gx::kEfbZWidth) * gx::kEfbZHeight * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        s.z_buffer = k, s.z_frame = frames;
+        host::transition(cmd, z_image.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        VkRenderingAttachmentInfo color{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+        color.imageView = z_image.view;
+        color.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        color.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+        ri.renderArea = {{0, 0}, {gx::kEfbZWidth, gx::kEfbZHeight}};
+        ri.layerCount = 1;
+        ri.colorAttachmentCount = 1;
+        ri.pColorAttachments = &color;
+        vkCmdBeginRendering(cmd, &ri);
+        bind_copy(cmd, s, VkDescriptorImageInfo{efb_depth_sampler, efb_depth.view, VK_IMAGE_LAYOUT_GENERAL});
+        const VkViewport vp{0, 0, float(gx::kEfbZWidth), float(gx::kEfbZHeight), 0, 1};
+        const VkRect2D sc{{0, 0}, {gx::kEfbZWidth, gx::kEfbZHeight}};
+        vkCmdSetViewport(cmd, 0, 1, &vp);
+        vkCmdSetScissor(cmd, 0, 1, &sc);
+        FullscreenPush p{};
+        p.src[2] = p.src[3] = 1.0f;
+        p.format = 6;  // RGBA8: the bytes as they are
+        p.flags = 2;   // of depth
+        p.gamma = 1.0f;
+        p.filter[1] = 64;
+        p.line = 1.0f / float(kEfbHeight);
+        p.clamp_top = 0.5f / float(kEfbHeight);
+        p.clamp_bottom = (float(kEfbHeight) - 0.5f) / float(kEfbHeight);
+        vkCmdPushConstants(cmd, copy_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof p, &p);
+        vkCmdDraw(cmd, 3, 1, 0, 0);
+        vkCmdEndRendering(cmd);
+        host::transition(cmd, z_image.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        VkBufferImageCopy r{};
+        r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        r.imageExtent = {gx::kEfbZWidth, gx::kEfbZHeight, 1};
+        vkCmdCopyImageToBuffer(cmd, z_image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, b.buffer, 1, &r);
+        VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};  // the buffer, for the host
+        mb.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+        mb.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        mb.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+        mb.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+        VkDependencyInfo d{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        d.memoryBarrierCount = 1;
+        d.pMemoryBarriers = &mb;
+        vkCmdPipelineBarrier2(cmd, &d);
+        barrier(cmd);
+        begin_efb(cmd);
+        static bool said = false;
+        if (!said) said = true, rt::log("render: keeping the EFB's depth for the CPU's peeks (from frame %llu)", static_cast<unsigned long long>(frames));
+    }
+    // Depth kept by frames the GPU has finished: the newest becomes the one the CPU reads.
+    void publish_z() {
+        const bool first_older = slots[0].z_frame <= slots[1].z_frame;
+        for (int pass = 0; pass < 2; ++pass) {  // (oldest first, so the newest is shown)
+            Slot& a = slots[first_older ? pass : 1 - pass];
+            if (a.z_buffer < 0 || vkGetFenceStatus(gpu.device, a.fence) != VK_SUCCESS) continue;
+            if (z_shown < 0 || a.z_frame >= z_shown_frame) {
+                gx::z_kept(static_cast<const uint8_t*>(z_buffers[a.z_buffer].mapped));
+                z_shown = a.z_buffer, z_shown_frame = a.z_frame;
+            }
+            a.z_buffer = -1;
+        }
+    }
     // Copies for the CPU the GPU has passed, without waiting for it: to guest memory (where the
     // game's thread hasn't put them already).
     void poll_readbacks() {
@@ -1759,6 +1843,7 @@ struct Renderer::Impl {
         apply_scale();
         collect_specialized();
         poll_readbacks();  // the last frame's, if the GPU is done with it
+        publish_z();       // (likewise)
         // Pictures between frames read the slots' buffers, sets and images: none may be left drawing.
         if (held) {
             const VkFence fences[2] = {between[0].fence, between[1].fence};
@@ -1770,6 +1855,7 @@ struct Renderer::Impl {
         const uint64_t w0 = gx::now_ns();  // the GPU finishing the frame before last
         check(vkWaitForFences(gpu.device, 1, &s.fence, VK_TRUE, UINT64_MAX), "vkWaitForFences");
         poll_readbacks();  // (the slot's are all passed: its buffer is free again)
+        publish_z();
         s.readbacks.clear(), s.readbacks_handed = 0, s.parts_used = 0;
         gx::recorder_stats().gpu_wait_ns.fetch_add(gx::now_ns() - w0, std::memory_order_relaxed);
         if (timed[slot]) {  // the frame this slot drew last: done (its fence passed)
@@ -1892,6 +1978,13 @@ struct Renderer::Impl {
             const gx::Packet& pk = f.packets[pi];
             if (probing && probe_i > 0) probe(probe_i);
             if (probing) ++probe_i;
+            if (f.z_at == int32_t(pi)) {
+                keep_z(cmd, s);
+                bound = VK_NULL_HANDLE;
+                blend_set = same_valid = topology_valid = false;
+                bound_textures = VK_NULL_HANDLE;
+                need_bind = true;
+            }
             if (pk.kind != gx::Packet::kDraw) {
                 if (pk.kind == gx::Packet::kCopy) {
                     copy(cmd, s, f.copies[pk.index]);
@@ -2035,6 +2128,7 @@ struct Renderer::Impl {
             }
         }
         if (probing) probe(probe_i);
+        if (f.z_at >= 0 && size_t(f.z_at) >= f.packets.size()) keep_z(cmd, s);
         vkCmdEndRendering(cmd);
         if (timestamps) {
             vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, timestamps, slot * 2 + 1);
@@ -2291,6 +2385,10 @@ struct Renderer::Impl {
         vkDeviceWaitIdle(gpu.device);
         poll_readbacks();
         gx::set_ticket_wait(nullptr, nullptr);
+        gx::z_kept(nullptr);
+        for (Buffer& b : z_buffers)
+            if (b.buffer) b.destroy(gpu);
+        if (z_image.image) z_image.destroy(gpu);
         vkDestroySemaphore(gpu.device, cpu_timeline, nullptr);
         for (Slot* each : {&slots[0], &slots[1], &between[0], &between[1]}) {
             Slot& s = *each;
@@ -2368,6 +2466,7 @@ double Renderer::between_gpu_ms() const {
 void Renderer::finish_copies() {
     vkDeviceWaitIdle(impl_->gpu.device);
     impl_->poll_readbacks();
+    impl_->publish_z();
 }
 void Renderer::render(gx::Frame& frame) {
     const uint64_t t0 = gx::now_ns();

@@ -40,6 +40,9 @@ void bp_written(uint32_t reg, uint32_t value, bool changed = true);
 // BP 0x52: an EFB copy (to a texture, or to the external frame buffer, which
 // ends the frame).
 void record_copy(const Registers& r, uint32_t command);
+// BP 0x47/0x48: a draw sync token (GXSetDrawSync). While the game peeks at the EFB's depth
+// (texture.hpp's peek_z), the frame keeps its depth at the last of them (Frame::z_at).
+void record_draw_sync();
 // BP 0x43 changed the EFB's pixel format (its low three bits, `from` to `to`).
 void record_pixel_format(uint32_t from, uint32_t to);
 // BP 0x65: a palette load.

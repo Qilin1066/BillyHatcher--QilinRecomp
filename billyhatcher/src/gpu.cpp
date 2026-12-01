@@ -39,6 +39,7 @@
 #include "os.hpp"
 #include "gx.hpp"
 #include "recorder.hpp"
+#include "texture.hpp"
 #include "video.hpp"
 #include "qilin/rt/report.hpp"
 
@@ -259,8 +260,11 @@ void on_bp(Cpu& c, uint32_t reg, uint32_t value) {
         if ((before & 7) != (g_bp[reg] & 7)) gx::record_pixel_format(before & 7, g_bp[reg] & 7);
         break;
     case 0x45: pe_finish(); break;                                  // draw done
-    case 0x47: pe_token(static_cast<uint16_t>(value), false); break;  // token
-    case 0x48: pe_token(static_cast<uint16_t>(value), true); break;   // token with interrupt
+    case 0x47:                                                      // token
+    case 0x48:                                                      // token with interrupt
+        pe_token(static_cast<uint16_t>(value), reg == 0x48);
+        gx::record_draw_sync();
+        break;
     case 0x52:                                                      // EFB copy
         if (value & (1u << 14)) {
             ++g_stats.xfb_copies, g_xfb_copied = true;
@@ -997,17 +1001,19 @@ void dff_note_memory(uint32_t physical, uint32_t size) {
     const uint32_t at = uint32_t(g_dl_address != 0 ? g_dl_call_at : d.bytes.size());
     d.updates.push_back({at, a + lo, std::vector<uint8_t>(now + lo, now + hi)});
 }
-// CPU reads of the EFB's depth (GXPeekZ: 0xC8400000 | y << 12 | x << 2). Billy Hatcher
-// tests the sun's flare against the depth this way. TEMPORARY: every peek answers
-// "far" (nothing in front), so the flare always shows, until the renderer keeps the
-// last frame's depth where the CPU can read it.
+// CPU reads of the EFB's depth (GXPeekZ: 0xC8400000 | y << 12 | x << 2, console pixels).
+// Billy Hatcher tests the sun's flare against the depth this way (800D3708: after a draw
+// sync, the Z at the sun's projected point; far, at least 0xFFEC77, shows the flare). The
+// answer is the depth of a frame the renderer has kept, a frame or two old (texture.hpp's
+// peek_z). Until one is kept (the first peek starts the keeping), or with nothing rendering
+// (--headless), "far": nothing in front (logged).
 uint32_t peek_z_read(Cpu& c, uint32_t a, unsigned size) {
     if (size != 4) rt::fatal(&c, "a %u-byte read of the EFB's depth at %08X", size, a);
-    static bool said = false;
-    if (!said) {
-        said = true;
-        rt::log("gpu: the game reads the EFB's depth (first at %u,%u): answered as far for now", (a >> 2) & 0x3FFu, (a >> 12) & 0x3FFu);
-    }
+    const uint32_t x = (a >> 2) & 0x3FFu, y = (a >> 12) & 0x3FFu;
+    uint32_t z = 0;
+    if (gx::peek_z(x, y, z)) return z;
+    static unsigned said = 0;
+    if (said++ == 0) rt::log("gpu: the game reads the EFB's depth (first at %u,%u): far until the renderer keeps a frame's depth", x, y);
     return 0x00FFFFFFu;
 }
 void peek_z_write(Cpu& c, uint32_t a, uint32_t v, unsigned size) {
