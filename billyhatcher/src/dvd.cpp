@@ -12,14 +12,18 @@
 // on the disc in bytes at +0x30, its length at +0x34 and the callback for
 // asynchronous reads at +0x38.
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
-#include <thread>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "boot.hpp"
@@ -90,6 +94,76 @@ constexpr uint32_t kFileStart = 0x30, kFileLength = 0x34, kFileCallback = 0x38;
 enum : uint32_t { kEnd = 0, kBusy = 1, kWaiting = 2, kCancelled = 10, kFatal = 0xFFFFFFFFu };
 constexpr uint32_t kSyncQueue = 0x00000200u;  // threads in DVDReadPrio (a key of our own)
 
+// The host's side of a read: the disc's bytes, fetched by the reader thread while the drive's
+// time passes, into a buffer of their own. They reach guest memory only when the read
+// completes, so a read cancelled meanwhile leaves nothing behind; its fetch is dropped.
+struct Fetch {
+    uint64_t offset;
+    uint32_t length;
+    std::vector<uint8_t> data;
+    std::string error;  // empty: read
+    std::atomic<bool> dropped{false};
+    std::mutex lock;
+    std::condition_variable ready;
+    bool done = false;  // under lock
+};
+
+// One reader thread, one fetch at a time in the order the drive starts them. A read that
+// fails is tried again for a few seconds: a disc image on a network or USB drive can stop
+// answering for a moment (a drive spinning up, a network hiccup). The game waits, as the
+// console's drive retries a bad sector; only then does it stop, saying why (complete()).
+// Never destroyed: the thread is detached and may be waiting at exit (see os.cpp's clock).
+struct Reader {
+    std::mutex lock;
+    std::condition_variable wake;
+    std::deque<std::shared_ptr<Fetch>> queue;  // under lock
+};
+Reader& reader() {
+    static Reader& r = [] () -> Reader& {
+        Reader& made = *new Reader;
+        std::thread([&made] {
+            for (;;) {
+                std::shared_ptr<Fetch> f;
+                {
+                    std::unique_lock l(made.lock);
+                    made.wake.wait(l, [&] { return !made.queue.empty(); });
+                    f = std::move(made.queue.front());
+                    made.queue.pop_front();
+                }
+                if (!f->dropped.load(std::memory_order_relaxed)) {
+                    f->data.resize(f->length);
+                    auto read = game_disc().read(f->offset, std::span(f->data));
+                    for (unsigned attempt = 0; !read && attempt < 6 && !f->dropped.load(std::memory_order_relaxed); ++attempt) {
+                        rt::log("DVD read of %u bytes at %08llX failed (%s): trying again", f->length,
+                                static_cast<unsigned long long>(f->offset), read.error().c_str());
+                        std::this_thread::sleep_for(std::chrono::milliseconds(100u << attempt));  // 0.1 s, then twice as long: 6.3 s in all
+                        read = game_disc().read(f->offset, std::span(f->data));
+                    }
+                    if (!read) f->error = read.error();
+                }
+                {
+                    std::lock_guard l(f->lock);
+                    f->done = true;
+                }
+                f->ready.notify_all();
+            }
+        }).detach();
+        return made;
+    }();
+    return r;
+}
+std::shared_ptr<Fetch> fetch(uint64_t offset, uint32_t length) {
+    auto f = std::make_shared<Fetch>();
+    f->offset = offset, f->length = length;
+    Reader& r = reader();
+    {
+        std::lock_guard l(r.lock);
+        r.queue.push_back(f);
+    }
+    r.wake.notify_one();
+    return f;
+}
+
 struct Command {
     uint32_t block;
     uint32_t callback;  // guest (result, block), or 0
@@ -97,6 +171,7 @@ struct Command {
 };
 std::deque<Command> g_waiting;
 Command g_executing{};
+std::shared_ptr<Fetch> g_fetch;  // the executing command's bytes
 bool g_busy = false, g_completion_posted = false;
 uint64_t g_serial = 0;   // of the command running: a completion posted for one cancelled since finds another
 uint64_t g_done_at = 0;  // time base
@@ -133,6 +208,7 @@ void start_next() {
     ++g_serial;
     const uint32_t b = g_executing.block;
     rt::poke32(b + kState, kBusy);
+    g_fetch = fetch(rt::peek32(b + kOffset), rt::peek32(b + kLength));
     g_done_at = time_base() + read_ticks(rt::peek32(b + kOffset), rt::peek32(b + kLength));
     note_deadline(g_done_at);  // the poll clock
     wake_idle();
@@ -158,18 +234,20 @@ void complete(Cpu& c, uint64_t serial) {  // as an interrupt
     const Command cmd = g_executing;
     const uint32_t b = cmd.block, offset = rt::peek32(b + kOffset), length = rt::peek32(b + kLength), addr = rt::peek32(b + kAddr);
     if (addr < 0x80000000u || uint64_t{addr} + length > 0x81800000u) rt::fatal(&c, "DVD read of %u bytes to %08X, outside memory", length, addr);
-    // A read that fails is tried again for a few seconds: a disc image on a network or USB drive
-    // can stop answering for a moment (a drive spinning up, a network hiccup). The game waits, as
-    // the console's drive retries a bad sector; only then does it stop, saying why.
-    auto read = game_disc().read(offset, std::span(rt::guest_ptr(addr), length));
-    for (unsigned attempt = 0; !read && attempt < 6; ++attempt) {
-        rt::log("DVD read of %u bytes at %08X failed (%s): trying again", length, offset, read.error().c_str());
-        std::this_thread::sleep_for(std::chrono::milliseconds(100u << attempt));  // 0.1 s, then twice as long: 6.3 s in all
-        read = game_disc().read(offset, std::span(rt::guest_ptr(addr), length));
+    // The bytes, which the reader thread has had the drive's time to fetch: waited for only if
+    // the host's disc is slower than the drive (or BILLY_DVD_SPEED makes the drive instant).
+    const std::shared_ptr<Fetch> f = std::move(g_fetch);
+    {
+        std::unique_lock l(f->lock);
+        f->ready.wait(l, [&] { return f->done; });
     }
-    if (!read)
+    if (f->offset != offset || f->length != length)
+        rt::fatal(&c, "DVD read: its block (%08X) changed in flight, from %u bytes at %08llX to %u at %08X", b, f->length,
+                  static_cast<unsigned long long>(f->offset), length, offset);
+    if (!f->error.empty())
         rt::fatal(&c, "DVD read of %u bytes at %08X: %s (the disc image or folder was removed, or the drive it is on stopped "
-                      "answering)", length, offset, read.error().c_str());
+                      "answering)", length, offset, f->error.c_str());
+    std::memcpy(rt::guest_ptr(addr), f->data.data(), length);
     g_head = uint64_t{offset} + length;
     rt::poke32(b + kTransferred, length);
     g_busy = false;
@@ -257,6 +335,8 @@ void cancel(Cpu& c, uint32_t block) {
     } else if (state == kBusy && g_busy && g_executing.block == block) {
         const Command cmd = g_executing;
         g_busy = false;
+        g_fetch->dropped.store(true, std::memory_order_relaxed);  // its bytes never reach the guest
+        g_fetch.reset();
         start_next();
         finish(c, cmd, kCancelled, -3);
     }
