@@ -34,5 +34,6 @@ std::span<const qilin::rt::Provided> pad_replacements();
 std::span<const qilin::rt::Provided> card_replacements();
 std::span<const qilin::rt::Provided> exi_replacements();
 std::span<const qilin::rt::Provided> ar_replacements();
+std::span<const qilin::rt::Provided> rel_replacements();  // rel_module.cpp: OSLink, OSUnlink
 
 }  // namespace billy

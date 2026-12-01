@@ -164,6 +164,11 @@ QILIN_INLINE bool is_slow(uint32_t a) { return a - kSlowFrom < kSlowSize; }
 // bytes at a time. Only the stores' slow branch looks at it.
 using PipeWrite = void (*)(Cpu&, uint32_t value, unsigned size);
 inline PipeWrite g_pipe_write = nullptr;
+
+// A relocatable module lifted at one placement and linked by the game at another: how far
+// its own sections (0) and its BSS (1) moved. Lifted code adds them where it forms those
+// addresses (rel.hpp's ha_relocations); the host sets them when the game links the module.
+inline uint32_t g_rel_delta[2] = {0, 0};
 inline bool is_pipe(uint32_t a) { return (a & ~31u) == 0xCC008000u; }
 
 // Plain memory in the slow range, for an access wholly inside it: the uncached

@@ -84,6 +84,9 @@ GuestFn wrapped(uint32_t address);
 
 // Call the guest function at `address` (lifted, or replaced): fatal if there's none.
 void call(Cpu& c, uint32_t address);
+// Calls to [actual, actual + size) go to the function lifted at lifted + (address - actual):
+// a module the game linked elsewhere than its code was lifted for. size 0 removes it.
+void set_code_alias(uint32_t actual, uint32_t size, uint32_t lifted);
 // The start of the function holding `address`, or 0.
 uint32_t function_containing(uint32_t address);
 

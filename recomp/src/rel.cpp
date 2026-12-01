@@ -55,6 +55,7 @@ std::expected<RelImage, std::string> RelImage::link(std::span<const uint8_t> byt
             (text && (!offset || size % 4)))
             return std::unexpected("REL section has invalid file bounds or alignment");
         if (!offset) {
+            image.bss_section = static_cast<uint8_t>(i);
             if (found_bss || (bytes[0x33] && i != bytes[0x33]) || size != bss_size)
                 return std::unexpected("unsupported REL BSS layout");
             found_bss = true;
@@ -117,7 +118,12 @@ std::expected<RelImage, std::string> RelImage::link(std::span<const uint8_t> byt
             switch (type) {
             case addr32: put_be(out, target, 4); break;
             case addr16_lo: put_be(out, target, 2); break;
-            case addr16_ha: put_be(out, (target + 0x8000u) >> 16, 2); break;
+            case addr16_ha:
+                put_be(out, (target + 0x8000u) >> 16, 2);
+                if (module && patch_section->text)
+                    image.ha_relocations[(patch_section->address + static_cast<uint32_t>(offset)) & ~3u] =
+                        image.sections[index].offset ? 0 : 1;
+                break;
             case rel24: {
                 const auto delta = int64_t{target} - (int64_t{patch_section->address} + static_cast<int64_t>(offset));
                 const auto insn = read_be32(out);

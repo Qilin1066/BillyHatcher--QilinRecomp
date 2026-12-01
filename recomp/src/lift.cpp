@@ -1079,6 +1079,17 @@ private:
     }
 
     bool insn(uint32_t pc, const Insn& in, std::string& out) {
+        if (f_.rel_ha) {
+            if (const int k = f_.rel_ha(pc); k >= 0) {
+                if (in.op != Op::addis) {
+                    out = "    " + trap(pc, "a REL high-half relocation on an instruction other than addis") + "\n";
+                    return true;
+                }
+                out = std::format("    {} = {} + {}u + ::qilin::rt::g_rel_delta[{}];\n", R(in.rd()), RA0(in.ra()),
+                                  static_cast<uint32_t>(in.simm()) << 16, k);
+                return true;
+            }
+        }
         if (single_ && mixed()) return mixed_insn(in, out);
         if (single_ && single_insn(in, out)) return true;
         const unsigned d = in.rd(), a = in.ra(), b = in.rb();

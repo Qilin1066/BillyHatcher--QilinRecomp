@@ -41,9 +41,12 @@ inline constexpr uint32_t kPadSpec = kSdaBase - 23060;          // __PADSpec, fr
 inline constexpr uint32_t kFpscrEnableBits = kSdaBase - 28640;  // __OSFpscrEnableBits (OSCreateThread, 800EB880)
 inline constexpr uint32_t kErrorTable = 0x80286DD0u;            // __OSErrorTable[17] (OSCreateThread reads [16], 800EB848)
 
-// The arena starts after the debugger's stack, as the linker placed it, when
-// low memory gives no arena and no debugger is attached (OSInit, 800E5C9C).
-inline constexpr uint32_t kArenaLoValue = 0x802DF380u;
+// Where the arena starts when low memory gives none. OSInit (801D2258) takes the
+// linker's __ArenaLo (802DF380), then, with BI2's debug flag below 2 (a retail console:
+// no debugger attached), moves it down over the debugger's unused stack to
+// (_db_stack_end + 31) & ~31 (801D229C). The heap, and with it where the game links its
+// movie module, starts there.
+inline constexpr uint32_t kArenaLoValue = 0x802DD380u;
 
 // OSThread.c's own data (__OSThreadInit, 801D8624).
 inline constexpr uint32_t kDefaultThread = 0x802872B0u;  // DefaultThread
