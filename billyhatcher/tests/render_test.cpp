@@ -1241,6 +1241,38 @@ void between_four_views(Target& t, Stream& st) {
                                                     "(145.9 139.8 60.8 158.1)");
 }
 
+// Copies of one model (one tag, one id) drawn in another order in the newer frame, as when one is
+// culled or comes into view: each pairs with its own nearest in the frame before, not with the
+// one drawn in its place. And the game's 2D through the perspective (its screen-space matrix's
+// tag) stays where the newer frame has it while the camera moves.
+void between_copies_and_screen(Target& t, Stream& st) {
+    const auto frame = [&](int n) {
+        stream_begin(st);
+        perspective(st);
+        const Mat cam = camera_at(n ? 0.4f : 0.0f);
+        const Mat left = model_at(n ? -1.8f : -2.0f, 2.0f), right = model_at(n ? 2.2f : 2.0f, 2.0f);
+        object(st, cam, n ? right : left, 0x80300000u);
+        object(st, cam, n ? left : right, 0x80300000u);
+        object(st, cam, model_at(n ? 0.6f : 0.0f, -3.0f), billy::mtxtag::kScreenSpaceTag);  // (on the screen: no camera to take off)
+        st.end_frame();
+        st.send();
+        return t.shown(true);
+    };
+    frame(0);
+    const auto b = frame(1);
+    const auto& pc = t.renderer.pairing();
+    check(pc.paired == 2 && pc.jumped == 0, "copies of one model drawn in another order pair with their own: " + std::to_string(pc.paired) +
+                                                " paired, " + std::to_string(pc.jumped) + " jumped (2, 0)");
+    const auto half = t.between(0.5f);
+    if (half.empty()) return check(false, "no picture between the two frames");
+    // At 0.5 the camera is at 0.2 and the copies at -1.9 and 2.1: x 320 + 64 * (-2.1, 1.9) = 185.6, 441.6.
+    const Blob l = blob(half, 100, 20, 320, 200), r = blob(half, 320, 20, 560, 200);
+    check(std::abs(l.x - 185.6) < 1.0 && std::abs(r.x - 441.6) < 1.0, "each copy half way: x " + num(l.x) + " " + num(r.x) + " (185.6 441.6)");
+    const Blob s1 = blob(b, 0, 300, 640, 528), s = blob(half, 0, 300, 640, 528);
+    check(s.n > 800 && s.n == s1.n && s.x == s1.x, "the game's 2D drawn through the perspective stays where the newer frame has it: x " +
+                                                       num(s.x) + " (" + num(s1.x) + ")");
+}
+
 // Between frames, a frame ended early whose foretold copy was wrong (a movie's start or end
 // changes the copy filter after endRender): once the real copy comes, the held frame's own
 // picture and its pictures between are drawn with the real one. White over black, the edge at
@@ -1541,7 +1573,7 @@ int mtxtag_bytes() {
     for (uint32_t k = 0; k < 4; ++k)
         for (uint32_t i = 0; i < 12; ++i) rt::poke32(kMatrix + 64 * k + 4 * i, 0x3F800000u + 0x00010203u * (k * 12 + i + 1));
     for (const rt::Provided& p : billy::mtxtag::replacements())
-        for (uint32_t k = 0; k < 4; ++k) {
+        for (uint32_t k = 0; k < 4 && p.address == 0x801F7A6Cu; ++k) {  // (the loader; the look-at is a wrapper)
             c.r[3] = kMatrix + 64 * k, c.r[4] = kSlots[k], c.lr = 0x80001234u;
             p.fn(c);
         }
@@ -1553,10 +1585,10 @@ int mtxtag_bytes() {
 }
 
 // billy_render_test --mtxtag-check: the tagging GXLoadPosMtxImm (mtxtag.cpp) writes the original's bytes,
-// both before the game's matrix library has made its stack (its bottom pointer, 802C61FC, still 0: GXInit's
-// own loads, before any frame, recorder or renderer) and after.
+// from a model's draw (802132DC's call, the model kept in r30) and from elsewhere. (The look-at's wrapper,
+// which only reads the view the original leaves, needs the lifted original: not here.)
 int mtxtag_check() {
-    constexpr uint32_t kMatrix = 0x80600000u, kView = 0x80601000u, kFifo = 0x00700000u, kBottom = 0x802C61FCu;
+    constexpr uint32_t kMatrix = 0x80600000u, kFifo = 0x00700000u;
     billy::init_gpu();
     rt::Cpu c = rt::new_cpu();
     const auto reg = [&](uint32_t address, uint32_t value) {
@@ -1565,15 +1597,16 @@ int mtxtag_check() {
         rt::fatal(nullptr, "render_test: register %08X isn't mapped", address);
     };
     reg(0xCC00300Cu, kFifo), reg(0xCC003010u, kFifo + 0xFFE0u), reg(0xCC003014u, kFifo);
-    for (uint32_t i = 0; i < 12; ++i) rt::poke32(kMatrix + 4 * i, 0x3F800000u + i), rt::poke32(kView + 4 * i, 0x40000000u + i);
+    for (uint32_t i = 0; i < 12; ++i) rt::poke32(kMatrix + 4 * i, 0x3F800000u + i);
     const auto replacements = billy::mtxtag::replacements();
-    if (replacements.size() != 1 || replacements[0].address != 0x801F7A6Cu) return std::puts("FAIL mtxtag: one replacement, GXLoadPosMtxImm"), 1;
-    rt::poke32(kBottom, 0);  // no stack yet
+    const rt::Provided* loader = nullptr;
+    for (const rt::Provided& p : replacements)
+        if (p.address == 0x801F7A6Cu) loader = &p;
+    if (!loader || replacements.size() != 2) return std::puts("FAIL mtxtag: GXLoadPosMtxImm and the look-at's wrapper"), 1;
     c.r[3] = kMatrix, c.r[4] = 0, c.lr = 0x801F0650u;
-    replacements[0].fn(c);
-    rt::poke32(kBottom, kView);  // and with one
+    loader->fn(c);
     c.r[3] = kMatrix, c.r[4] = 3, c.lr = 0x80213304u, c.r[30] = 0x80700000u;
-    replacements[0].fn(c);
+    loader->fn(c);
     for (int i = 0; i < 32; ++i) rt::g_pipe_write(c, 0, 1);  // the last burst out
     int failures = 0;
     for (uint32_t k = 0; k < 2; ++k) {
@@ -1584,9 +1617,9 @@ int mtxtag_check() {
             const uint8_t* w = b + 5 + 4 * i;
             ok = (uint32_t(w[0]) << 24 | uint32_t(w[1]) << 16 | uint32_t(w[2]) << 8 | w[3]) == 0x3F800000u + i;
         }
-        if (!ok) ++failures, std::printf("FAIL mtxtag: load %u (%s) isn't GXLoadPosMtxImm's bytes\n", k, k ? "with a stack" : "before the stack");
+        if (!ok) ++failures, std::printf("FAIL mtxtag: load %u (%s) isn't GXLoadPosMtxImm's bytes\n", k, k ? "a model's" : "another caller's");
     }
-    if (!failures) std::puts("mtxtag: the tagging loader writes the original's bytes, before the matrix stack exists and after");
+    if (!failures) std::puts("mtxtag: the tagging loader writes the original's bytes");
     return failures ? 1 : 0;
 }
 
@@ -1897,6 +1930,7 @@ int main(int argc, char** argv) {
         address_bits(t, st);
         between_frames(t, st);
         between_four_views(t, st);
+        between_copies_and_screen(t, st);
         between_textures(t, st);
         between_real_copy(t, st);
         widened(t, st);

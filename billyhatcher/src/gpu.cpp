@@ -1048,13 +1048,14 @@ void sync_decoder() {
 }
 
 void load_position_matrix(Cpu& c, uint32_t matrix, uint32_t xf_address, uint32_t tag, uint32_t view, uint32_t id) {
+    float v[12];
+    for (unsigned i = 0; i < 12; ++i) v[i] = std::bit_cast<float>(rt::peek32(view + 4 * i));
+    load_position_matrix(c, matrix, xf_address, tag, v, id);
+}
+void load_position_matrix(Cpu& c, uint32_t matrix, uint32_t xf_address, uint32_t tag, const float view[12], uint32_t id) {
     // Where the command will start in the decoder's stream: the bursts sent on so far and the
     // bytes gathered since. (Unlinked, nothing reaches the decoder and there is nothing to tag.)
-    if (linked()) {
-        float v[12];
-        for (unsigned i = 0; i < 12; ++i) v[i] = std::bit_cast<float>(rt::peek32(view + 4 * i));
-        push_tag(g_forwarded.load(std::memory_order_relaxed) + g_gathered, tag, v, id, g_matrix_context);
-    }
+    if (linked()) push_tag(g_forwarded.load(std::memory_order_relaxed) + g_gathered, tag, view, id, g_matrix_context);
     pipe_write(c, 0x10, 1);
     pipe_write(c, (11u << 16) | (xf_address & 0xFFFFu), 4);
     for (unsigned i = 0; i < 12; ++i) pipe_write(c, rt::peek32(matrix + 4 * i), 4);
