@@ -73,7 +73,8 @@ private:
     static constexpr uint32_t texture_slots = 4;
     static constexpr uint32_t batch_draw_limit = 256;
     std::array<VkDescriptorSet, batch_draw_limit> texture_sets_{};
-    std::array<VkDescriptorImageInfo, texture_slots> last_textures_{};
+    static constexpr uint32_t binding_history = 16;
+    std::array<std::array<VkDescriptorImageInfo, texture_slots>, binding_history> recent_bindings_{};
     VkDescriptorSet bound_textures_ = VK_NULL_HANDLE;
     VkPipeline bound_pipeline_ = VK_NULL_HANDLE;
     uint32_t batch_draws_ = 0, batch_texture_sets_ = 0, batch_xfb_copies_ = 0;
