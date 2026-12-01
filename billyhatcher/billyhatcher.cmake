@@ -140,6 +140,9 @@ if(BUILD_TESTING)
     target_link_libraries(billyhatcher_render_test PRIVATE qilin_host qilin_rt qilin_warnings)
     add_test(NAME billyhatcher_render_test COMMAND billyhatcher_render_test)
     set_tests_properties(billyhatcher_render_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1500)
+    if(NOT MSVC)  # (Vulkan structures written {sType}, the rest zeroed, as the renderer's)
+        set_source_files_properties(billyhatcher/tests/render_test.cpp PROPERTIES COMPILE_OPTIONS -Wno-missing-field-initializers)
+    endif()
 
     add_executable(billyhatcher_threads_test billyhatcher/tests/threads_test.cpp ${billy_src}/threads.cpp ${billy_src}/os.cpp
                    ${billy_src}/restart.cpp ${billy_src}/priority.cpp ${ipl_font_dir}/ipl_font.cpp)  # (os.cpp's __OSReadROM)

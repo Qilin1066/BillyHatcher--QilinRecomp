@@ -272,6 +272,10 @@ const rt::Provided kReplacements[] = {
     {0x8023C5B8u, "SIProbe", SIProbe},
 };
 
+// Seeded with the rest and not registered for Billy Hatcher: kept, and listed so that GCC and
+// Clang see them used.
+[[maybe_unused]] const rt::Replacement kUnregistered[] = {PADSetAnalogMode, SIResetSteeringAsync, SIReadSteering, SISetSteeringSamplingCallback, SIControlSteering};
+
 }  // namespace
 
 std::span<const rt::Provided> pad_replacements() { return kReplacements; }
