@@ -1,6 +1,7 @@
 // Stands in for the code qilin lift makes from main.dol (empty tables), so
 // the player kit can be linked without it: CI builds this to show that
-// libmkdd_kit.a and its system libraries are complete.
+// libbilly_kit.a and its system libraries are complete (kit.cmake), and
+// billyhatcher_runtime_check that the runtime links without game data.
 #include "qilin/rt/system.hpp"
 
 namespace qilin::gen {

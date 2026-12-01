@@ -1,0 +1,103 @@
+#!/bin/sh
+# Checks the macOS download as a player's Mac would see it (CI's smoke test,
+# on Apple silicon and on Intel), as Toy Commander's:
+#   tools/player-kit/check-macos.sh <download.dmg>
+# Mounts the disk image; checks the app's layout, that its programs and
+# libraries are universal, its signature and files.txt; and builds a program
+# as the launcher builds the game, with the kit's build-flags.txt and Apple's
+# /usr/bin/clang++ (link_check.cpp and dsp_no_ucode.cpp, the lifted code's
+# stand-ins, linked with the kit's library), then runs it.
+set -eu
+dmg=$1
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$here/../.." && pwd)
+. "$here/game.sh"
+EXE=${EXE%.exe}
+fail() { echo "check-macos: $*" >&2; exit 1; }
+
+mnt=$(mktemp -d)
+scratch=$(mktemp -d)
+hdiutil attach -nobrowse -readonly -noautoopen -mountpoint "$mnt" "$dmg" >/dev/null
+trap 'hdiutil detach "$mnt" -force >/dev/null 2>&1 || true; rm -rf "$scratch"' EXIT
+app="$mnt/$TITLE.app"
+contents="$app/Contents"
+kit="$contents/Resources/kit"
+
+# The layout.
+for f in "$mnt/README.txt" "$contents/Info.plist" "$contents/MacOS/Play $TITLE" "$contents/Frameworks/libMoltenVK.dylib" \
+         "$contents/Resources/AppIcon.icns" "$kit/qilin" "$kit/qilin-disc" "$kit/qilin-dsp" "$kit/lib/libbilly_kit.a" \
+         "$kit/include/qilin/rt/system.hpp" "$kit/include/dsp_core.hpp" "$kit/plan.tsv" \
+         "$kit/build-flags.txt" "$kit/game.txt" "$kit/files.txt" "$kit/VERSION" \
+         "$contents/Resources/LICENSES/$PACKAGE/LICENSE.txt" "$contents/Resources/LICENSES/SDL3/LICENSE.txt" \
+         "$contents/Resources/LICENSES/Western font/font-licenses.txt" \
+         "$contents/Resources/LICENSES/MoltenVK/LICENSE.txt" "$contents/Resources/LICENSES/MoltenVK/SPIRV-Cross-LICENSE.txt" \
+         "$contents/Resources/LICENSES/MoltenVK/cereal-LICENSE.txt"; do
+    [ -f "$f" ] || fail "missing: ${f#"$mnt/"}"
+done
+[ -L "$mnt/Applications" ] && [ "$(readlink "$mnt/Applications")" = /Applications ] || fail "no link to /Applications"
+for f in "$contents/MacOS/Play $TITLE" "$kit/qilin" "$kit/qilin-disc" "$kit/qilin-dsp"; do [ -x "$f" ] || fail "$f isn't executable"; done
+plutil -lint "$contents/Info.plist" >/dev/null
+[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$contents/Info.plist")" = "Play $TITLE" ] || fail "CFBundleExecutable"
+grep -qx "game=$game" "$kit/game.txt" || fail "game.txt: game"
+grep -qx "exe=$EXE" "$kit/game.txt" || fail "game.txt: exe"
+grep -qx "compiler=/usr/bin/clang++" "$kit/game.txt" || fail "game.txt: compiler"
+if grep -q '^compiler_args' "$kit/game.txt"; then fail "game.txt has compiler_args"; fi
+
+# Universal: Apple silicon and Intel.
+for f in "$contents/MacOS/Play $TITLE" "$kit/qilin" "$kit/qilin-disc" "$kit/qilin-dsp" "$kit/lib/libbilly_kit.a" \
+         "$contents/Frameworks/libMoltenVK.dylib"; do
+    archs=$(lipo -archs "$f")
+    echo "$(basename "$f"): $archs"
+    case " $archs " in *" arm64 "*) ;; *) fail "$f has no arm64";; esac
+    case " $archs " in *" x86_64 "*) ;; *) fail "$f has no x86_64";; esac
+done
+
+# Signed (ad hoc), every file sealed as it was packaged.
+codesign --verify --deep --strict --verbose=2 "$app"
+codesign -dv "$app" 2>&1 | grep -q 'Signature=adhoc' || fail "the app isn't signed ad hoc"
+
+# files.txt names every file the release holds, and nothing else, in the kit and the licences.
+(cd "$app" && while IFS= read -r f; do [ -f "$f" ] || fail "files.txt names $f, which isn't there"; done < "$kit/files.txt")
+(cd "$app" && find Contents/Resources/kit Contents/Resources/LICENSES -type f | LC_ALL=C sort) > "$scratch/found.txt"
+grep -E '^Contents/Resources/(kit|LICENSES)/' "$kit/files.txt" > "$scratch/listed.txt"
+diff "$scratch/listed.txt" "$scratch/found.txt" || fail "files.txt and the app disagree"
+
+"$kit/qilin" --version
+
+# The game's build, as the launcher does it (build.cpp): from work/, the
+# flags with $kit for the kit's folder, this Mac's own `<name>.<arch>`.
+arch=x86_64
+[ "$(sysctl -n hw.optional.arm64 2>/dev/null || echo 0)" = 1 ] && arch=arm64
+flags() {
+    for key in "$1" "$1.$arch"; do
+        sed -n "s/^$key = //p" "$kit/build-flags.txt"
+    done
+}
+cp "$here/link_check.cpp" "$scratch/link_check.cpp"
+cp "$root/billyhatcher/src/dsp_no_ucode.cpp" "$scratch/dsp_ucode.cpp"
+for s in link_check dsp_ucode; do
+    # Arguments one by one, $kit made the kit's path after splitting (paths have spaces).
+    set --
+    for f in $(flags cxxflags) $(flags native); do set -- "$@" "$(printf '%s' "$f" | sed "s|\\\$kit|$kit|g")"; done
+    [ $# -gt 3 ] || fail "build-flags.txt has no cxxflags or native.$arch"
+    echo "> /usr/bin/clang++ $* -c $s.cpp"
+    (cd "$scratch" && /usr/bin/clang++ "$@" -c "$s.cpp" -o "$s.o")
+done
+set --
+for f in $(flags ldflags); do set -- "$@" "$f"; done
+set -- "$@" -o "$EXE" link_check.o dsp_ucode.o
+for f in $(flags libs); do set -- "$@" "$(printf '%s' "$f" | sed "s|\\\$kit|$kit|g")"; done
+echo "> /usr/bin/clang++ $*"
+(cd "$scratch" && /usr/bin/clang++ "$@")
+file "$scratch/$EXE"
+lipo -archs "$scratch/$EXE" | grep -qx "$arch" || fail "the game isn't built for $arch only"
+otool -L "$scratch/$EXE"
+# Started with no disc it stops at once with its usage (exit 2,
+# billyhatcher/src/main.cpp), having loaded every library it links.
+set +e
+(cd "$scratch" && "./$EXE") > "$scratch/run.txt" 2>&1
+code=$?
+set -e
+cat "$scratch/run.txt"
+[ "$code" = 2 ] && grep -q '^usage: ' "$scratch/run.txt" || fail "the stand-in game ended with $code, not its usage"
+echo "check-macos: $dmg is good for $arch"
