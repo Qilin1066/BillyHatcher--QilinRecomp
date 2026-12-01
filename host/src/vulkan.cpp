@@ -1,6 +1,7 @@
 // Vulkan 1.3 device setup (vulkan.hpp).
 #include "qilin/host/vulkan.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdarg>
 #include <cstdio>
@@ -8,6 +9,10 @@
 #include <cstring>
 
 namespace qilin::host {
+
+#if defined(QILIN_IOS)
+PFN_vkGetInstanceProcAddr moltenvk_loader();  // moltenvk.cpp
+#endif
 
 namespace {
 std::atomic<void (*)(const char*)> g_fatal{nullptr};
@@ -101,8 +106,12 @@ void Gpu::prefer(const std::string& name) { g_preferred = name; }
 
 Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swapchain,
                 VkSurfaceKHR (*make_surface)(VkInstance, void*), void* surface_arg, VkSurfaceKHR* surface_out) {
+#if defined(QILIN_IOS)
+    volkInitializeCustom(moltenvk_loader());  // MoltenVK, linked in: nothing to look for
+#else
     if (volkInitialize() != VK_SUCCESS)
         die("no Vulkan loader was found: install your GPU's Vulkan 1.3 driver (on macOS, MoltenVK)");
+#endif
     if (volkGetInstanceVersion() < VK_API_VERSION_1_3)
         die("the Vulkan loader is older than 1.3: update your GPU driver");
 
@@ -112,7 +121,29 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
     app.apiVersion = VK_API_VERSION_1_3;
     std::vector<const char*> ext(instance_extensions.begin(), instance_extensions.end());
     VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
-#if defined(__APPLE__)
+#if defined(QILIN_IOS)
+    // MoltenVK on its own (linked in, no Vulkan loader): the loader's
+    // VK_KHR_portability_enumeration is asked for only if offered (Toy
+    // Commander's Simulator check found MoltenVK refusing the instance
+    // otherwise), and an extension the window needs but MoltenVK lacks is
+    // named rather than a bare VK_ERROR_EXTENSION_NOT_PRESENT.
+    {
+        uint32_t count = 0;
+        vkEnumerateInstanceExtensionProperties(nullptr, &count, nullptr);
+        std::vector<VkExtensionProperties> offered(count);
+        vkEnumerateInstanceExtensionProperties(nullptr, &count, offered.data());
+        offered.resize(count);
+        const auto offers = [&](const char* name) {
+            return std::any_of(offered.begin(), offered.end(), [&](const VkExtensionProperties& e) { return std::strcmp(e.extensionName, name) == 0; });
+        };
+        for (const char* name : ext)
+            if (!offers(name)) die("Vulkan: MoltenVK has no %s, which the window needs", name);
+        if (offers(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME)) {
+            ext.push_back(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
+            ici.flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+        }
+    }
+#elif defined(__APPLE__)
     // MoltenVK is a portability implementation: it's only listed if asked for.
     ext.push_back(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
     ici.flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;

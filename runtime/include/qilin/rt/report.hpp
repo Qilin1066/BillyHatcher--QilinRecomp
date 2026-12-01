@@ -33,5 +33,9 @@ void install_crash_handler();
 // overflow is reported too (the handler can't run on the stack that ran out).
 // Each thread that may overflow calls it once; elsewhere it does nothing.
 void prepare_crash_stack();
+// Also given fatal's message, after it is written and before the program
+// ends: where nobody sees stderr or the log (an iPad app), the host shows it.
+// Unset (the desktops), nothing more happens.
+void on_fatal(void (*show)(const char* message));
 
 }  // namespace qilin::rt

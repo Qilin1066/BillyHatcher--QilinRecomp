@@ -14,7 +14,8 @@
   "targets": [
     "Windows",
     "Linux",
-    "macOS"
+    "macOS",
+    "iOS"
   ],
   "maintainers": [
     {
@@ -42,5 +43,5 @@
   "tags": [
     "in-progress"
   ],
-  "notes": "Not yet playable: the game boots, makes a save and reaches the start of the first stage, tested so far without a window on Windows. The downloads (Windows, Linux x86-64 and ARM64 for the Raspberry Pi, macOS) build the game on the player's computer from their own disc image. iPad support (through the Mac download) needs the runtime ported to iPadOS first."
+  "notes": "Not yet playable: the game boots, makes a save and reaches the start of the first stage, tested so far without a window on Windows. The downloads (Windows, Linux x86-64 and ARM64 for the Raspberry Pi, macOS) build the game on the player's computer from their own disc image. The Mac download can also build it for an iPad (Play on iPad, with the player's own Apple ID); untested on a real iPad so far."
 }
