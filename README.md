@@ -1,6 +1,6 @@
 # BillyHatcher--QilinRecomp
 
-A static recompilation of **Billy Hatcher and the Giant Egg** (SEGA, GameCube, 2003) into portable C++23 with a Vulkan 1.3 renderer, for 64-bit Windows, Linux and macOS on x86-64 or ARM64. The game's own PowerPC code is translated ahead of time; there is no interpreter, JIT or emulator underneath.
+A static recompilation of **Billy Hatcher and the Giant Egg** (SEGA, GameCube, 2003) into portable C++23 with a Vulkan 1.3 renderer, for 64-bit Windows, Linux and macOS on x86-64 or ARM64, and for the iPad through the Mac download. The game's own PowerPC code is translated ahead of time; there is no interpreter, JIT or emulator underneath.
 
 > **No game data is included, and none ever will be.** You need your own copy of the game: the USA release, disc `GEZE8P`, revision 0, as an `.iso`, `.gcm` or `.ciso` image or a folder extracted from one. The game's code is generated from it on your own computer and stays in your build folder.
 
@@ -39,8 +39,9 @@ Each tagged release (`vX.Y.Z`) is to have these attached, built by `.github/work
 | Linux x86-64 | `BillyHatcher--QilinRecomp-<version>-linux-x86_64.tar.gz` | unpack, double-click **Play Billy Hatcher** |
 | Linux ARM64 (Raspberry Pi 4 or 5, 64-bit Raspberry Pi OS) | `BillyHatcher--QilinRecomp-<version>-linux-arm64.tar.gz` | the same |
 | macOS 14.5 or newer, Apple silicon or Intel | `BillyHatcher--QilinRecomp-<version>-macos.dmg` | drag **Billy Hatcher.app** to Applications, open it |
+| iPad or iPhone, iOS 16 or newer | through the Mac download | build the game on the Mac, then **Play on iPad** |
 
-The launcher asks for your disc (or takes it dropped onto its window), checks it with `qilin identify`, and the first time builds the game from it with the bundled compiler (LLVM-MinGW on Windows, zig on Linux; on a Mac, Apple's own, which it offers to install): it copies out `main.dol`, lifts it and the movie module to C++, lifts the DSP microcode, and compiles that against the prebuilt rest. That takes a few minutes, much longer on a Raspberry Pi. After that Play starts the game at once, and Check for updates fetches a newer release. The download holds nothing made from the game. Each download's `README.txt` has the details, and `tools/player-kit/` how they are made (the launcher in `tools/player-kit/launcher` is the shared one from Toy Commander QilinRecomp). iPad (Play on iPad, from the Mac download) isn't offered yet: the runtime has to be ported to iPadOS first.
+The launcher asks for your disc (or takes it dropped onto its window), checks it with `qilin identify`, and the first time builds the game from it with the bundled compiler (LLVM-MinGW on Windows, zig on Linux; on a Mac, Apple's own, which it offers to install): it copies out `main.dol`, lifts it and the movie module to C++, lifts the DSP microcode, and compiles that against the prebuilt rest. That takes a few minutes, much longer on a Raspberry Pi. After that Play starts the game at once, and Check for updates fetches a newer release. The download holds nothing made from the game. Each download's `README.txt` has the details, and `tools/player-kit/` how they are made (the launcher in `tools/player-kit/launcher` is the shared one from Toy Commander QilinRecomp). On a Mac with Xcode, the app can also build the game for an iPad and install it there (**Play on iPad**, with your own Apple ID, a free one included; it copies your disc image across), as Toy Commander QilinRecomp's does: the Mac app carries the runtime built for iPadOS (`tools/player-kit/package-ios-kit.sh`, `ios.cmake`, `ios/`). It is untested on a real iPad so far.
 
 ### From the source on Windows
 

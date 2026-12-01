@@ -14,7 +14,9 @@
 #
 # Windows: cross-compiled on Linux with llvm-mingw (package.sh). Linux: built with
 # the zig the download bundles (package-linux.sh). macOS: universal, merged with
-# Apple's libtool (package-macos.sh).
+# Apple's libtool (package-macos.sh). iPadOS and iOS (CMAKE_SYSTEM_NAME=iOS): the
+# iOS kit the Mac download carries, libbilly_ios_kit.a (ios.cmake,
+# package-ios-kit.sh).
 if(QILIN_DISC_IMAGE)
     message(FATAL_ERROR "the player kit holds no game code: configure it without QILIN_DISC_IMAGE")
 endif()
@@ -42,6 +44,10 @@ set(kit_archive "${kit_dir}/libbilly_kit.a")
 # How the lifted code is compiled: the guest's fused multiply-adds are explicit,
 # so ordinary multiplies and adds are never fused (as qilin_warnings).
 set(kit_cxxflags "-O2 -DNDEBUG -std=c++23 -w -ffp-contract=off -I$kit/include")
+if(QILIN_IOS)
+    include(${CMAKE_SOURCE_DIR}/tools/player-kit/ios.cmake)  # billy_ios_kit; the rest is the desktops'
+    return()
+endif()
 
 if(APPLE)
     if(NOT "arm64" IN_LIST CMAKE_OSX_ARCHITECTURES OR NOT "x86_64" IN_LIST CMAKE_OSX_ARCHITECTURES)

@@ -52,9 +52,20 @@ Needs: macOS 14.5 (Sonoma) or newer, on an Apple silicon or Intel Mac, and
 Apple's command line tools from Xcode 16 or newer (the app checks). Graphics
 go through MoltenVK, Vulkan over Apple's Metal.
 
-iPad: not yet. The Mac downloads of some Qilin recomps can build their game
-for an iPad ("Play on iPad"); this one can't until the game's runtime is
-ported to iPadOS.
+
+Playing on an iPad
+------------------
+Once the game is built for your Mac, "Play on iPad" builds it for an iPad
+(or iPhone, iOS 16 or newer) too, from the same compiled game, and installs
+it there with a copy of your disc image. It needs Xcode (the full one, free
+from the App Store), your Apple ID added in Xcode (Settings, Accounts: a free
+one works) and the iPad connected and trusted, with Developer Mode on
+(Settings, Privacy & Security); the app says what's missing. With a free
+Apple ID the game stops opening after 7 days: "Reinstall on iPad" signs it
+again without rebuilding. On the iPad, play with a controller (MFi, Xbox,
+PlayStation); Back + Start opens the settings. Saves, settings and billy.log
+are in the Files app: On My iPad, @TITLE@, qilin, @GAME@. Not yet tried on a
+real iPad: reports are welcome.
 
 
 Controls
@@ -92,6 +103,9 @@ What's in the app
 Contents/MacOS/Play @TITLE@   chooses your disc, builds the game and starts it
 Contents/Resources/kit        the recompilers (qilin, qilin-disc, qilin-dsp),
                               the plan, and the prebuilt rest of the game
+Contents/Resources/ios-kit    the same prebuilt rest of the game for iPadOS
+                              and iOS, with an Xcode project: what "Play on
+                              iPad" builds from (README-ios.txt there)
 Contents/Frameworks           MoltenVK, Vulkan over Metal
 Contents/Resources/LICENSES   the licences of everything included
 
