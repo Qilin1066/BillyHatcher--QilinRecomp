@@ -1,0 +1,229 @@
+name: Downloads
+
+# Builds the player downloads (tools/player-kit) and, on a version tag
+# (vX.Y.Z), attaches them to that tag's GitHub Release:
+#   BillyHatcher--QilinRecomp-X.Y.Z-windows-x64.zip      (package.sh: cross-compiled with llvm-mingw)
+#   BillyHatcher--QilinRecomp-X.Y.Z-linux-x86_64.tar.gz  (package-linux.sh: built with the zig it bundles)
+#   BillyHatcher--QilinRecomp-X.Y.Z-linux-arm64.tar.gz   (the same on ARM64: the Raspberry Pi's)
+#   BillyHatcher--QilinRecomp-X.Y.Z-macos.dmg            (package-macos.sh: universal, Apple's clang)
+# Each is checked as a player gets it (smoke-linux.sh, check-macos.sh on both
+# kinds of Mac). By hand (workflow_dispatch), as artifacts to check. No game
+# data is used or included: players lift the code from their own disc with
+# the bundled tools (the launcher, tools/player-kit/launcher).
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write   # to create the release and attach the downloads
+
+env:
+  PACKAGE: BillyHatcher--QilinRecomp
+  # Windows: llvm-mingw, the cross compiler and the one the download bundles.
+  LLVM_MINGW: "20261104"
+  LLVM_MINGW_CROSS_SHA256: 919380403de87dca3c581c2053230cd298af5e891286628ba0613b7fed370926
+  LLVM_MINGW_WINDOWS_SHA256: 552191b5754c49a5a20723276a6fc56541ea1922c4c50b7b669022333fc1b40f
+  # Linux: the compiler the downloads bundle (MIT), checked against ziglang.org's index.
+  ZIG_VERSION: "0.17.1"
+  ZIG_X86_64_SHA256: 3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
+  ZIG_AARCH64_SHA256: a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795
+  GLIBC_FLOOR: "2.35"     # Ubuntu 22.04's: the smoke test fails anything that needs newer
+  # macOS: MoltenVK (Apache-2.0, KhronosGroup), its macOS release, and the
+  # licences of what its library contains, at the revisions MoltenVK v1.4.2
+  # names (its ExternalRevisions folder).
+  MOLTENVK_VERSION: v1.4.2
+  MOLTENVK_SHA256: f95765a6229cb7b915990a2890ce12ebe36a730b021545d3d52ae69ce4c4024e
+  SPIRV_CROSS_REV: 6c09849fe88c48eaed08413aa022aaa136a3a057
+  SPIRV_CROSS_LICENSE_SHA256: cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30
+  SPIRV_TOOLS_REV: 0d6fd73ca73830ccab5fa1f00ed5ed40124e2c55
+  SPIRV_TOOLS_LICENSE_SHA256: cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30
+  SPIRV_HEADERS_REV: 29981f65241605e08b0ede4cfeb999fe3b723c6a
+  SPIRV_HEADERS_LICENSE_SHA256: ea43b1de38a6f90c488800d66dec1ed671e68cda530266bc96951fb5b6307613
+  CEREAL_REV: a56bad8bbb770ee266e930c95d37fff2a5be7fea
+  CEREAL_LICENSE_SHA256: 58604a126af6a671ea390ee3d5b3e42228aa59b2858fb7af1d5b20b31739ccbb
+
+jobs:
+  windows:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0   # the tags, for the version of an untagged build
+      - name: Ninja and zip (Linux, for the cross build)
+        run: sudo apt-get update -q && sudo apt-get install -y -q ninja-build zip
+      - name: Get the toolchains (pinned, checked)
+        run: |
+          mkdir -p "$RUNNER_TEMP/tools" && cd "$RUNNER_TEMP/tools"
+          base=https://github.com/mstorsjo/llvm-mingw/releases/download/$LLVM_MINGW
+          curl -sSfL -o cross.tar.xz "$base/llvm-mingw-$LLVM_MINGW-ucrt-ubuntu-22.04-x86_64.tar.xz"
+          curl -sSfL -o windows.zip "$base/llvm-mingw-$LLVM_MINGW-ucrt-x86_64.zip"
+          echo "$LLVM_MINGW_CROSS_SHA256  cross.tar.xz" | sha256sum -c
+          echo "$LLVM_MINGW_WINDOWS_SHA256  windows.zip" | sha256sum -c
+          mkdir cross windows
+          tar xJf cross.tar.xz -C cross
+          unzip -q windows.zip -d windows
+          echo "LLVM_MINGW_CROSS=$PWD/cross/llvm-mingw-$LLVM_MINGW-ucrt-ubuntu-22.04-x86_64" >> "$GITHUB_ENV"
+          echo "LLVM_MINGW_WINDOWS=$PWD/windows/llvm-mingw-$LLVM_MINGW-ucrt-x86_64" >> "$GITHUB_ENV"
+      - name: Package
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then version="${GITHUB_REF_NAME#v}"; else version="$(git describe --tags --always --match 'v*')"; version="${version#v}"; fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          tools/player-kit/package.sh "$version" "$PWD/$PACKAGE-$version-windows-x64.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.PACKAGE }}-${{ env.VERSION }}-windows-x64
+          path: ${{ env.PACKAGE }}-${{ env.VERSION }}-windows-x64.zip
+          retention-days: 14
+
+  linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - { arch: x86_64, zig: x86_64, runner: ubuntu-22.04 }
+          - { arch: arm64, zig: aarch64, runner: ubuntu-22.04-arm }
+    name: linux-${{ matrix.target.arch }}
+    runs-on: ${{ matrix.target.runner }}
+    env:
+      ZIG_GLOBAL_CACHE_DIR: ${{ github.workspace }}/../zig-cache
+      ZIG_LOCAL_CACHE_DIR: ${{ github.workspace }}/../zig-cache
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Build tools and SDL3's headers
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ninja-build python3-pip binutils
+          # What SDL3 builds against (it loads them at run time): without X11 or Wayland it refuses to configure.
+          sudo apt-get install -y -qq libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxss-dev \
+            libxtst-dev libxfixes-dev libxkbcommon-dev libwayland-dev libdecor-0-dev libegl-dev libdrm-dev libgbm-dev \
+            libasound2-dev libpulse-dev libudev-dev libdbus-1-dev
+          # CMake 3.25 or later (22.04's own is 3.22), the same on both processors.
+          python3 -m pip install --user --quiet cmake==3.31.6
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Get zig (pinned, checked)
+        env:
+          ZIG_ARCH: ${{ matrix.target.zig }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/tools" && cd "$RUNNER_TEMP/tools"
+          name="zig-$ZIG_ARCH-linux-$ZIG_VERSION"
+          curl -sSfL --retry 3 -o zig.tar.xz "https://ziglang.org/download/$ZIG_VERSION/$name.tar.xz"
+          if [ "$ZIG_ARCH" = x86_64 ]; then sum=$ZIG_X86_64_SHA256; else sum=$ZIG_AARCH64_SHA256; fi
+          echo "$sum  zig.tar.xz" | sha256sum -c
+          tar xJf zig.tar.xz
+          echo "ZIG_DIR=$PWD/$name" >> "$GITHUB_ENV"
+          "$PWD/$name/zig" version
+          ldd --version | head -1
+      - name: Package
+        env:
+          ARCH: ${{ matrix.target.arch }}
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then version="${GITHUB_REF_NAME#v}"; else version="$(git describe --tags --always --match 'v*')"; version="${version#v}"; fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          tarball="$PACKAGE-$version-linux-$ARCH.tar.gz"
+          echo "TARBALL=$tarball" >> "$GITHUB_ENV"
+          BUILD_DIR="$PWD/build-player-kit-linux" tools/player-kit/package-linux.sh "$version" "$PWD/$tarball"
+      # The launcher's build test and its portable parts, built with the bundled zig.
+      - name: Launcher tests (zig)
+        run: |
+          cmake --build build-player-kit-linux --target qilin_launcher_test qilin_launcher_build_test qilin_launcher_stub --parallel
+          ctest --test-dir build-player-kit-linux -R qilin_launcher --output-on-failure
+      - name: Smoke test (the unpacked download)
+        run: tools/player-kit/smoke-linux.sh "$TARBALL" "$GLIBC_FLOOR"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.PACKAGE }}-${{ env.VERSION }}-linux-${{ matrix.target.arch }}
+          path: ${{ env.TARBALL }}
+          retention-days: 14
+
+  macos:
+    runs-on: macos-15   # Apple silicon, Xcode 16
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Get MoltenVK and the licences (pinned, checked)
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/tools/moltenvk" "$RUNNER_TEMP/tools/notices" && cd "$RUNNER_TEMP/tools"
+          curl -sSfL -o MoltenVK-macos.tar "https://github.com/KhronosGroup/MoltenVK/releases/download/$MOLTENVK_VERSION/MoltenVK-macos.tar"
+          echo "$MOLTENVK_SHA256  MoltenVK-macos.tar" | shasum -a 256 -c
+          tar xf MoltenVK-macos.tar -C moltenvk MoltenVK/LICENSE MoltenVK/MoltenVK/dynamic/dylib/macOS/libMoltenVK.dylib
+          get() {  # <name> <url> <sha256>
+            curl -sSfL -o "notices/$1-LICENSE" "$2"
+            echo "$3  notices/$1-LICENSE" | shasum -a 256 -c
+          }
+          raw=https://raw.githubusercontent.com
+          get SPIRV-Cross "$raw/KhronosGroup/SPIRV-Cross/$SPIRV_CROSS_REV/LICENSE" "$SPIRV_CROSS_LICENSE_SHA256"
+          get SPIRV-Tools "$raw/KhronosGroup/SPIRV-Tools/$SPIRV_TOOLS_REV/LICENSE" "$SPIRV_TOOLS_LICENSE_SHA256"
+          get SPIRV-Headers "$raw/KhronosGroup/SPIRV-Headers/$SPIRV_HEADERS_REV/LICENSE" "$SPIRV_HEADERS_LICENSE_SHA256"
+          get cereal "$raw/USCiLab/cereal/$CEREAL_REV/LICENSE" "$CEREAL_LICENSE_SHA256"
+          echo "MOLTENVK=$PWD/moltenvk" >> "$GITHUB_ENV"
+          echo "MOLTENVK_NOTICES=$PWD/notices" >> "$GITHUB_ENV"
+      - name: Package
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then version="${GITHUB_REF_NAME#v}"; else version="$(git describe --tags --always --match 'v*')"; version="${version#v}"; fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          clang++ --version
+          tools/player-kit/package-macos.sh "$version" "$PWD/$PACKAGE-$version-macos.dmg"
+      - name: Check (Apple silicon)
+        run: tools/player-kit/check-macos.sh "$PWD/$PACKAGE-$VERSION-macos.dmg"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.PACKAGE }}-${{ env.VERSION }}-macos
+          path: ${{ env.PACKAGE }}-${{ env.VERSION }}-macos.dmg
+          retention-days: 14
+
+  # The same download on an Intel Mac: the x86_64 half, and Apple clang's -march=native there.
+  macos-intel:
+    needs: macos
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ${{ env.PACKAGE }}-*-macos
+          merge-multiple: true
+      - name: Check (Intel)
+        run: |
+          set -- "$PACKAGE"-*-macos.dmg
+          [ $# = 1 ] && [ -f "$1" ] || { echo "expected one dmg, found: $*" >&2; exit 1; }
+          clang++ --version
+          tools/player-kit/check-macos.sh "$PWD/$1"
+
+  # On a version tag: every download attached to its release, once all are built and checked.
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, linux, macos, macos-intel]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ${{ env.PACKAGE }}-*
+          merge-multiple: true
+      - name: Attach to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          files="$PACKAGE-$version-windows-x64.zip $PACKAGE-$version-linux-x86_64.tar.gz $PACKAGE-$version-linux-arm64.tar.gz $PACKAGE-$version-macos.dmg"
+          for f in $files; do [ -f "$f" ] || { echo "missing: $f" >&2; exit 1; }; done
+          notes="Not yet playable: the game boots and reaches the start of the first stage (see the README).
+
+          You need your own disc: Billy Hatcher and the Giant Egg for the USA, GEZE8P, revision 0, as an .iso, .gcm or .ciso image. Choose it in the launcher (or drag it onto the window); the first start builds the game from it in a few minutes. Nothing from the game is in these downloads.
+
+          - Windows: $PACKAGE-$version-windows-x64.zip. Unzip it, open the folder and double-click Play Billy Hatcher.exe.
+          - Linux: $PACKAGE-$version-linux-x86_64.tar.gz, or -linux-arm64.tar.gz for ARM computers such as a Raspberry Pi 4 or 5 (64-bit Raspberry Pi OS only). Unpack it and double-click Play Billy Hatcher.
+          - macOS 14.5 or newer, Apple silicon or Intel: $PACKAGE-$version-macos.dmg. Open it and drag Billy Hatcher.app onto Applications, then open it. The app isn't signed by an Apple developer account, so the first time macOS stops it: open System Settings, Privacy & Security, click Open Anyway beside \"Billy Hatcher was blocked\" and confirm. The game is compiled with Apple's own compiler: if the Mac doesn't have Apple's command line tools yet, the app offers Apple's installer.
+
+          Changes: CHANGELOG.md."
+          notes=$(printf '%s\n' "$notes" | sed 's/^          //')
+          # shellcheck disable=SC2086
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" $files --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" $files --title "Billy Hatcher QilinRecomp $version" --notes "$notes"
+          fi

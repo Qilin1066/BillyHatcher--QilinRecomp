@@ -1,0 +1,5 @@
+// The game's manifest (long paths, UTF-8, as billyhatcher/res/billyhatcher.rc)
+// and icon (the launcher's, launcher/make_icon.py): compiled into kit\lib\game.o
+// and linked into the game on the player's PC (build-flags.txt's libs).
+1 24 "../../billyhatcher/res/billyhatcher.manifest"
+1 ICON "launcher/launcher.ico"

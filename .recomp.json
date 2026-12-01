@@ -1,0 +1,46 @@
+{
+  "$schema": "https://recomp.fyi/schema/v1.json",
+  "game": "Billy Hatcher and the Giant Egg",
+  "wikidata": "Q2330052",
+  "system": "GameCube",
+  "type": "recomp",
+  "original": {
+    "region": "USA",
+    "revision": "0",
+    "serial": "GEZE8P"
+  },
+  "project": "BillyHatcher--QilinRecomp",
+  "status": "in-progress",
+  "targets": [
+    "Windows",
+    "Linux",
+    "macOS"
+  ],
+  "maintainers": [
+    {
+      "name": "Qilin1066",
+      "link": "https://github.com/Qilin1066"
+    }
+  ],
+  "links": [
+    {
+      "label": "Downloads",
+      "url": "https://github.com/Qilin1066/BillyHatcher--QilinRecomp/releases"
+    }
+  ],
+  "launchers": [
+    {
+      "path": "BillyHatcher--QilinRecomp/kit/game.txt",
+      "in": "release",
+      "format": "qilin-game.txt"
+    }
+  ],
+  "help": [
+    "Raspberry Pi testing",
+    "iPad testing"
+  ],
+  "tags": [
+    "in-progress"
+  ],
+  "notes": "Not yet playable: the game boots, makes a save and reaches the start of the first stage, tested so far without a window on Windows. The downloads (Windows, Linux x86-64 and ARM64 for the Raspberry Pi, macOS) build the game on the player's computer from their own disc image. iPad support (through the Mac download) needs the runtime ported to iPadOS first."
+}

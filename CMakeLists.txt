@@ -112,8 +112,22 @@ if(QILIN_VULKAN)
     target_link_libraries(qilin_volk PUBLIC Vulkan::Headers ${CMAKE_DL_LIBS})
 endif()
 
+# The downloads' launcher (tools/player-kit/launcher, the same files in every Qilin
+# project: ADOPTING.md there): its core and tests here, its program in
+# billyhatcher.cmake (qilin_launcher_program, where SDL3 and Dear ImGui are known).
+# Before the game: it enables the resource compiler on Windows.
+set(QILIN_LAUNCHER_QILIN qilin)
+include(tools/player-kit/launcher/launcher.cmake)
+target_link_libraries(qilin_launcher_core PRIVATE Threads::Threads)
+if(TARGET qilin_launcher_build_test)
+    add_dependencies(qilin_launcher_build_test qilin qilin_launcher_stub)
+endif()
+
+option(QILIN_PLAYER_KIT "Build the player kit (tools/player-kit/kit.cmake): the downloads' prebuilt runtime" OFF)
 if(QILIN_VULKAN)
     include(billyhatcher/billyhatcher.cmake)
+elseif(QILIN_PLAYER_KIT)
+    message(FATAL_ERROR "the player kit needs the game's runtime: QILIN_VULKAN=ON")
 endif()
 
 if(BUILD_TESTING)
@@ -164,9 +178,20 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME qilin_difftest COMMAND qilin_difftest)
 
-    include(tools/player-kit/launcher/launcher.cmake)
-    target_link_libraries(qilin_launcher_core PRIVATE Threads::Threads)
-    if(TARGET qilin_launcher_build_test)
-        add_dependencies(qilin_launcher_build_test qilin qilin_launcher_stub)
+    # The source tree's scripts (Play and Update Billy Hatcher.bat run build-billy.ps1;
+    # billy.sh and the player kit's packaging scripts are POSIX sh): they parse.
+    find_program(QILIN_POWERSHELL NAMES pwsh powershell)
+    if(QILIN_POWERSHELL)
+        add_test(NAME billyhatcher_powershell_syntax_test COMMAND ${QILIN_POWERSHELL} -NoProfile -ExecutionPolicy Bypass
+                 -File ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/powershell_syntax_test.ps1)
+    endif()
+    find_program(QILIN_SH NAMES sh)
+    if(QILIN_SH)
+        foreach(script billy.sh tools/player-kit/package.sh tools/player-kit/package-linux.sh tools/player-kit/package-macos.sh
+                       tools/player-kit/smoke-linux.sh tools/player-kit/check-macos.sh tools/player-kit/licences.sh
+                       tools/player-kit/game.sh tools/player-kit/trim-toolchain.sh)
+            get_filename_component(name ${script} NAME_WE)
+            add_test(NAME billyhatcher_sh_syntax_test_${name} COMMAND ${QILIN_SH} -n ${CMAKE_CURRENT_SOURCE_DIR}/${script})
+        endforeach()
     endif()
 endif()
