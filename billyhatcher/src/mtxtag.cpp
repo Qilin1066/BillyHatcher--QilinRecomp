@@ -13,31 +13,29 @@
 // after the call. The paired-single copy would quieten a signalling NaN where
 // this copies the bits; a matrix holds none.
 //
-// The view. Sega's matrix library keeps a stack of 3x4 matrices: the current
-// one at [802C6200] (r13-0x5700), the stack's bottom at [802C61FC]; push
-// (802104C0) copies the current one up a level, pop (8021050C) goes back down
-// but never below the bottom. A camera (80007D28) builds its look-at matrix
-// into the current level (8020CC6C) and leaves it there, at the bottom, for
-// everything drawn under it: each model pushes, multiplies its own matrix in
-// and loads the current one (802132DC and its kin). So the bottom of the
-// stack, when a matrix is loaded, is the view it was loaded under.
+// The view: the camera's. Sega's matrix library keeps a stack of 3x4
+// matrices, the current one at [802C6200] (r13-0x5700). A camera's per-frame
+// setup (80007D28) builds its look-at matrix into the current level (8020CC6C,
+// whose only caller it is) and everything drawn under that camera multiplies
+// its own matrix into it, so the look-at, as the wrapper below copies it after
+// the original, is the view of every load until the next camera. (The stack's
+// bottom, [802C61FC], was tried first: models set their matrices at that level
+// too, so a frame found 50-64 "views", past the recorder's 64 a frame, and the
+// loads beyond went without one: the 100-255 "untagged" loads a stage frame
+// seemed to have. All of them do come through this loader; none are in display
+// lists, none indexed.) Measured in stage 1 at 120 Hz (BILLY_INTERP_LOG,
+// 2026-12-01): one view a frame, 120-210 loads, 93-99% paired.
+//
+// Drawn under the main camera but not of the scene: the shadows' pass (80041F70
+// builds its own view without the look-at; its loads pair like any other, and
+// the copy it makes isn't made again between frames), and the game's 2D through
+// the perspective (80217248), whose screen-space matrix is not blended
+// (interp.hpp's on_screen).
 //
 // The tags also tell the game's screen-space 2D apart (enhance.cpp), which the
 // wider picture needs; so this is always in.
-//
-// Not enough yet for pictures between frames (interp::supported() is false
-// unless BILLY_INTERP_TRY=1). Measured offscreen in stage 1 at 120 Hz
-// (BILLY_INTERP_LOG, 2026-12-01): a frame records 180-310 position-matrix loads
-// (for 8,000 draws) from only four tags, and 100-255 of them arrive untagged:
-// they don't come through GXLoadPosMtxImm (nothing else in the CPU's code
-// writes one, so presumably XF loads inside the models' display lists, to be
-// confirmed with a capture). And the stack's bottom is not one view: a frame
-// finds about 50-64 different ones (models are seemingly drawn with their
-// matrix set at the bottom level, not pushed), so views never pair. Next: find
-// where the untagged loads come from, and take the view from the camera
-// (80007D28 keeps it at camera +0x68) through whichever pointer names the
-// camera being drawn.
 #include <atomic>
+#include <bit>
 #include <cstdint>
 #include <span>
 
@@ -51,15 +49,20 @@ using rt::Cpu;
 
 namespace {
 
-constexpr uint32_t kStackBottom = 0x802C61FCu;  // the matrix stack's bottom level (its address): the view
+constexpr uint32_t kLookAt = 0x8020CC6Cu;   // the camera's look-at, into the current matrix
+constexpr uint32_t kCurrent = 0x802C6200u;  // the matrix stack's current level (its address)
+
+// The view: the camera's look-at as it last made it (the game's thread). Identity until a camera
+// has been set up (GXInit's own loads, the boot's 2D): the matrix loaded is then the model's own.
+float g_view[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
 
 std::atomic<bool> g_installed{false};
 
 // Call sites of GXLoadPosMtxImm that draw many things of a kind, one call each: which thing it
 // is stands in a register the caller keeps across the call (read from each function's code: set
 // once, from an argument, and not written again before the call). With it a model pairs with
-// itself in the frame before; without it only the n-th load of the site with the n-th, which
-// fails for all of them when one appears or goes.
+// itself in the frame before; loads that share a tag and id (copies of one model, the other
+// call sites' many things) pair by where they are (interp.cpp).
 struct Site {
     uint32_t lr;  // the return address
     uint8_t reg;  // the register that tells
@@ -74,15 +77,20 @@ void GXLoadPosMtxImm(Cpu& c) {
     uint32_t id = 0;
     for (const Site& s : kSites)
         if (s.lr == c.lr) id = c.r[s.reg];
-    // Before the library has made its stack (GXInit's own loads) the bottom is 0: the matrix itself
-    // stands in as its view (an identity model; nothing is drawn then).
-    const uint32_t bottom = rt::peek32(kStackBottom);
-    const bool in_ram = bottom >= 0x80000000u && bottom <= 0x81800000u - 48;
-    load_position_matrix(c, c.r[3], c.r[4] << 2, (c.lr & ~3u) | 2u, in_ram ? bottom : c.r[3], id);
+    load_position_matrix(c, c.r[3], c.r[4] << 2, (c.lr & ~3u) | 2u, g_view, id);
+}
+
+// The camera's look-at (8020CC6C, a camera's per-frame setup at 80007D28 its only caller): the
+// view it leaves in the current level is what everything drawn under that camera is loaded with.
+void look_at(Cpu& c) {
+    rt::wrapped(kLookAt)(c);
+    const uint32_t m = rt::peek32(kCurrent);
+    for (unsigned i = 0; i < 12; ++i) g_view[i] = std::bit_cast<float>(rt::peek32(m + 4 * i));
 }
 
 const rt::Provided kReplacements[] = {
     {0x801F7A6Cu, "GXLoadPosMtxImm", GXLoadPosMtxImm},
+    {kLookAt, "the camera's look-at (the view)", look_at},
 };
 
 }  // namespace
