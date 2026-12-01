@@ -44,7 +44,8 @@ constexpr uint32_t kCreateThread = 0x801D8CD4u, kResumeThread = 0x801D915Cu, kSu
                    kTicksToCalendarTime = 0x801D9AD8u, kResetSystem = 0x801D7274u, kRegisterResetFunction = 0x801D7138u,
                    kSetInterruptHandler = 0x801D5888u, kMaskInterrupts = 0x801D5C04u, kUnmaskInterrupts = 0x801D5C8Cu,
                    kDisableInterrupts = 0x801D583Cu, kRestoreInterrupts = 0x801D5864u, kGetSoundMode = 0x801D810Cu,
-                   kSetSoundMode = 0x801D818Cu, kLockSram = 0x801D7B9Cu, kUnlockSram = 0x801D7F90u;
+                   kSetSoundMode = 0x801D818Cu, kLockSram = 0x801D7B9Cu, kUnlockSram = 0x801D7F90u,
+                   kReschedule = 0x801D8CA4u;
 constexpr uint32_t kOSInit = billy::build::kOSInit, kEXIInit = billy::build::kEXIInit, kSIInit = billy::build::kSIInit,
                    kDVDInit = billy::build::kDVDInit, kInitAudioSystem = billy::build::kInitAudioSystem;
 struct Named {
@@ -63,7 +64,7 @@ constexpr Named kNamed[] = {
     {kMaskInterrupts, "__OSMaskInterrupts"}, {kUnmaskInterrupts, "__OSUnmaskInterrupts"},
     {kDisableInterrupts, "OSDisableInterrupts"}, {kRestoreInterrupts, "OSRestoreInterrupts"},
     {kGetSoundMode, "OSGetSoundMode"}, {kSetSoundMode, "OSSetSoundMode"}, {kLockSram, "__OSLockSram"},
-    {kUnlockSram, "__OSUnlockSram"}, {kOSInit, "OSInit"},
+    {kUnlockSram, "__OSUnlockSram"}, {kReschedule, "__OSReschedule"}, {kOSInit, "OSInit"},
 };
 
 // Guest memory the tests use (MEM1, clear of the addresses the OS fixes).
@@ -123,7 +124,7 @@ constexpr uint32_t kFnHigh = 0x80004000u, kFnLowWaker = 0x80004010u, kFnCounter 
                    kFnSelf = 0x80004060u, kFnCancelled = 0x800040A0u, kFnWake = 0x800040B0u, kFnInterrupt = 0x800040C0u,
                    kFnNothing = 0x800040F0u, kFnResumeA = 0x80004100u, kFnLoopingHandler = 0x80004110u,
                    kFnReset = 0x80004120u, kFnRanInReset = 0x80004130u, kFnCancelledAlarm = 0x80004140u,
-                   kFnRaiser = 0x80004150u;
+                   kFnRaiser = 0x80004150u, kFnRescheduler = 0x80004160u;
 
 // A lifted loop as qilin lift emits it: each time round its back edge tests
 // the poll flag and, when it's set, calls the poll hook (a safe point).
@@ -176,6 +177,11 @@ void fn_wake(Cpu& c) {  // an alarm handler that wakes the sleep queue's threads
     os(c, kWakeupThread, kSleepQueue);
 }
 void fn_cancelled_alarm(Cpu&) { note("FAIL a cancelled alarm fired"); }
+void fn_rescheduler(Cpu& c) {  // an interrupt's callback as the GBA library's: readies A, then asks for the switch
+    os(c, kResumeThread, kThreadA);
+    os(c, kReschedule);
+    note("handler-done");
+}
 void fn_interrupt(Cpu& c) {  // an interrupt handler: (interrupt, context)
     note("interrupt " + std::to_string(c.r[3]) + (billy::interrupts_enabled() ? " on" : " off"));
 }
@@ -227,6 +233,7 @@ const rt::FunctionEntry kFunctions[] = {  // sorted at start-up
     {kFnRanInReset, fn_ran_in_reset},
     {kFnCancelledAlarm, fn_cancelled_alarm},
     {kFnRaiser, fn_raiser},
+    {kFnRescheduler, fn_rescheduler},
     {kDVDInit, fn_nothing},  // OSInit calls these four: other libraries', or lifted
     {kInitAudioSystem, fn_nothing},
     {kEXIInit, fn_nothing},
@@ -262,6 +269,7 @@ const rt::FunctionEntry kFunctions[] = {  // sorted at start-up
     STUB(kSetSoundMode),
     STUB(kLockSram),
     STUB(kUnlockSram),
+    STUB(kReschedule),
 };
 #undef STUB
 
@@ -377,6 +385,31 @@ void test_scheduler_off(Cpu& c) {
     note("after");
     expect("OSDisableScheduler holds back a higher thread until the scheduler is on again",
            {"0", "still-main", "1", "enabled", "high 6", "after"});
+}
+
+// __OSReschedule: outside an interrupt it switches to a higher thread readied while the
+// scheduler was off; inside one (the GBA library's SI callback) it leaves the switch to the
+// interrupt's end.
+void test_reschedule(Cpu& c) {
+    create(c, kThreadA, kFnHigh, 7, kStackA, 8);
+    os(c, kDisableScheduler);
+    os(c, kResumeThread, kThreadA);
+    os(c, kEnableScheduler);
+    note("enabled");
+    os(c, kReschedule);
+    note("rescheduled");
+    join(c, kThreadA);
+    create(c, kThreadA, kFnHigh, 9, kStackA, 8);
+    os(c, kSetInterruptHandler, 19, kFnRescheduler);
+    os(c, kUnmaskInterrupts, 0x80000000u >> 19);
+    const uint32_t was = os(c, kDisableInterrupts);
+    billy::raise_interrupt(19);
+    os(c, kRestoreInterrupts, was);  // arrives here
+    note("back");
+    join(c, kThreadA);
+    os(c, kMaskInterrupts, 0x80000000u >> 19);
+    expect("__OSReschedule switches to a readied higher thread, and leaves it to an interrupt's end inside one",
+           {"enabled", "high 7", "rescheduled", "handler-done", "high 9", "back"});
 }
 
 void test_cancellation(Cpu& c) {
@@ -611,6 +644,7 @@ int main(int argc, char** argv) {
     test_suspend(c);
     test_exit(c);
     test_scheduler_off(c);
+    test_reschedule(c);
     test_cancellation(c);
     test_alarm_and_sleep(c);
     test_interrupts(c);
