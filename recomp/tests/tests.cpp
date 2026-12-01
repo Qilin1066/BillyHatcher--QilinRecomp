@@ -920,6 +920,9 @@ void test_fp_single_mode() {
     const Lifted gqr = fn({0x7C93E3A6u, 0xE0233000u, 0xF0233008u, 0x4E800020u});
     CHECK(gqr.ok && gqr.code.contains("uint32_t gqr3 = c.gqr[3];") && gqr.code.contains("c.gqr[3] = r4; gqr3 = r4;"));
     CHECK(gqr.code.contains("psq_load_s(m, ea, 3, gqr3, false, f1, p1);") && gqr.code.contains("psq_store_s(m, ea, 3, gqr3, false, f1, p1);"));
+    // mtspr GQR3,r4; blr (a setter): written to the Cpu, and no local that nothing reads.
+    const Lifted setter = fn({0x7C93E3A6u, 0x4E800020u});
+    CHECK(setter.ok && setter.code.contains("c.gqr[3] = r4;") && !setter.code.contains("gqr3"));
     // lwz r3,8(r1); stw r3,12(r1); lwz r5,-16(r1); lwz r4,0(r3); lwzx r6,r1,r4; blr: the stack's
     // accesses go without the slow range's test; through any other register, or indexed, with it.
     const Lifted stack = fn({0x80610008u, 0x9061000Cu, 0x80A1FFF0u, 0x80830000u, 0x7CC1202Eu, 0x4E800020u});
