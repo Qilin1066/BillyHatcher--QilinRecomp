@@ -131,8 +131,11 @@ Span span_of(const gx::Frame& f, size_t i) {
     const gx::Draw& d = f.draws[i];
     const gx::State st = f.states[d.state];  // (a copy: the frame keeps its states as blocks)
     const float* row = st.projection[0];
+    const float* wrow = st.projection[3];  // (1 for flat drawing; the depth for the game's screen-space 2D)
     const auto one = [&](const float* pos) {
-        const float px = d.viewport[0] + (row[0] * pos[0] + row[3] + 1) * 0.5f * d.viewport[2];
+        const float x = row[0] * pos[0] + row[1] * pos[1] + row[2] * pos[2] + row[3];
+        const float w = wrow[0] * pos[0] + wrow[1] * pos[1] + wrow[2] * pos[2] + wrow[3];
+        const float px = d.viewport[0] + (x / w + 1) * 0.5f * d.viewport[2];
         s.x0 = std::min(s.x0, px), s.x1 = std::max(s.x1, px);
     };
     for (uint32_t k = 0; k < d.index_count; ++k) {
@@ -333,6 +336,20 @@ void test_hud() {
               },
               {{0, 60, "a mark at the left"}}, 1);
         hud::set_follows_world(nullptr);
+
+        // The game's 2D: a perspective projection through a screen-space matrix (here the identity, at
+        // depth 1) is flat drawing, squeezed as such; and no scene.
+        hud::set_screen_space([](const gx::Draw& d) { return d.primitive == 888; });
+        scene("screen-space 2D", hud::Place::edges, aspect,
+              [](Gx& g) {
+                  g.perspective(1.3f);
+                  gx::set_primitive_serial(888);
+                  g.quad(-0.8f, -0.2f, -0.6f, 0.2f, true, -1);  // 0: pixels 64..128, the left third
+                  g.quad(0.6f, -0.2f, 0.8f, 0.2f, true, -1);    // 1: pixels 512..576, the right third
+                  gx::set_primitive_serial(0);
+              },
+              {{0, 0, "a screen-space part at the left"}, {1, 640, "a screen-space part at the right"}}, 2);
+        hud::set_screen_space(nullptr);
     }
     // At 4:3 nothing is touched at all.
     scene("4:3", hud::Place::edges, 4.0f / 3.0f, [](Gx& g) { g.quad(20, 20, 120, 60); }, {{0, kLeave, "a part"}}, 1);
@@ -391,6 +408,22 @@ void test_frames() {
             check(close(span_of(*f, 0).x0, 20) && close(span_of(*f, 0).x1, 120), "flat drawing is left alone");
         }
         if (f) gx::recycle_frame(std::move(f));
+    }
+    {
+        // A frame of the game's 2D alone (a menu through the screen-space matrix, its projection from
+        // the widened setter): no scene, and not narrowed (its matrix already makes up for the aspect).
+        hud::set_screen_space([](const gx::Draw& d) { return d.primitive == 888; });
+        Gx g;
+        g_told.clear();
+        g.setup(), g.perspective(4.0f / 3.0f * w);
+        gx::set_primitive_serial(888);
+        g.quad(-0.5f, -0.5f, 0.5f, 0.5f, true, -1);
+        gx::set_primitive_serial(0);
+        auto f = g.end();
+        check(f && !g_told.empty() && g_told.back().second == 1.0f, "a frame of screen-space 2D alone is shown 4:3");
+        check(f && close(x_scale(*f, 0), 1.3f / (4.0f / 3.0f * w), 1e-6f), "... and its projection isn't narrowed");
+        if (f) gx::recycle_frame(std::move(f));
+        hud::set_screen_space(nullptr);
     }
     {
         // Two views side by side, half the frame each: together a scene.
