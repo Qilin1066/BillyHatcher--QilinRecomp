@@ -237,6 +237,7 @@ std::expected<BootQuad, const char*> decode_boot_quads(
     const bool two_colors = vcd == 0xA200u;
     const bool vertex_matrix = !indexed && vcd == 0x2201u;
     const bool quad_indexed_uv = !indexed && (vertex_matrix || vcd == 0x2200u) && gx.cp_state(0x60) == 2u;
+    const bool color_quad = !indexed && vcd == 0x2200u && gx.cp_state(0x60) == 0u;
     const bool normal_material = indexed && vcd == 0x1400u;
     const bool fixed_xyz = normal_material && (vat & 15u) == 7u;
     const bool material_only = (strip && vcd == 0x600u) || normal_material;
@@ -257,6 +258,7 @@ std::expected<BootQuad, const char*> decode_boot_quads(
     const auto expected_indexed_vat = fixed_xyz ? 0x50E16007u : float_xyz_rgba8_s16_st;
     const bool supported_layout = indexed ?
         (index_layout && (vat & indexed_vat_fields) == (expected_indexed_vat & indexed_vat_fields)) :
+        color_quad ? (vat & 0x1E00Fu) == 0x16009u && draw.stride == 16u :
         ((two_colors || vcd == 0x2200u || vertex_matrix) &&
          (quad_indexed_uv || (!vertex_matrix && gx.cp_state(0x60) == 1u)) &&
          (vat & used_vat_fields) == float_xyz_rgba8_rgba8_float_st &&
@@ -296,6 +298,10 @@ std::expected<BootQuad, const char*> decode_boot_quads(
             gx.bp_state(0xC2) == 0x08FAC0u && gx.bp_state(0xC3) == 0x08FF80u;
         if ((!texture_alpha_compare && !add_secondary) || !alpha_greater)
             return std::unexpected("GX textured quad requires an unsupported TEV program");
+    } else if (color_quad) {
+        if ((gen_mode & ~0xC000u) != 0x10u || (order & 0x3FFu) != 0u ||
+            color_combine != 0x08FFFAu || alpha_combine != 0x08FFD0u || (!alpha_always && !alpha_greater))
+            return std::unexpected("GX color quad requires an unsupported TEV program");
     } else if (quad_indexed_uv) {
         if ((gen_mode & ~0xC000u) != 0x11u || (order & 0x3FFu) != 0x40u || !textured ||
             (!alpha_always && !alpha_greater))
@@ -318,7 +324,7 @@ std::expected<BootQuad, const char*> decode_boot_quads(
     const bool strict_blend = normal_indexed && z_mode == 0x13u && blend == 0x4BDu && pe == 1u && !alpha_always;
     const bool read_only_blend = blend == 0x4ADu && alpha_always &&
         ((strip && z_mode == 0x07u && pe == 0x41u) || (quad_indexed_uv && z_mode == 0x03u && pe == 1u));
-    const bool strict_read_only = (normal_material || (normal_indexed && indirect)) && z_mode == 0x03u && blend == 0x4BDu && pe == 1u && !alpha_always;
+    const bool strict_read_only = (color_quad || normal_material || (normal_indexed && indirect)) && z_mode == 0x03u && blend == 0x4BDu && pe == 1u && !alpha_always;
     const bool supported_pixel = early_depth || additive || strict_blend || read_only_blend || strict_read_only || (strip ?
         (z_mode == 0x17u &&
          (alpha_always ? blend == 0x4BCu && pe == 0x41u : blend == 0x4BDu && pe == 1u)) :
@@ -328,11 +334,12 @@ std::expected<BootQuad, const char*> decode_boot_quads(
         return std::unexpected("GX draw requires unsupported EFB, depth or blend state");
 
     const bool primary_stq = strip && !normal_indexed && !color8_indexed;
-    const auto texgen_count = indirect ? 3u : projected ? 2u : 1u;
+    const auto texgen_count = color_quad ? 0u : indirect ? 3u : projected ? 2u : 1u;
     if ((gx.xf_state(0x1009) & 3u) != (two_colors ? 2u : 1u) || (gx.xf_state(0x103F) & 15u) != texgen_count ||
         (second_texture && ((gx.xf_state(0x1041) & 0xFFEu) != 6u || (gx.xf_state(0x1051) & 0x100u))) ||
         (indirect && ((gx.xf_state(0x1042) & 0xFFEu) != 0x280u || (gx.xf_state(0x1052) & 0x100u))) ||
-        (gx.xf_state(0x1040) & 0xFFEu) != (primary_stq ? 0x282u : 0x280u) || (gx.xf_state(0x1050) & 0x100u) ||
+        (texgen_count && ((gx.xf_state(0x1040) & 0xFFEu) != (primary_stq ? 0x282u : 0x280u) ||
+                          (gx.xf_state(0x1050) & 0x100u))) ||
         gx.xf_state(0x1026) > 1u)
         return std::unexpected("GX quad requires unsupported XF state");
     const auto color_control = gx.xf_state(0x100E), alpha_control = gx.xf_state(0x1010);
@@ -360,7 +367,7 @@ std::expected<BootQuad, const char*> decode_boot_quads(
     result.cull = (indexed || texture_alpha_compare || quad_indexed_uv) ? indexed_cull[(gen_mode >> 14) & 3u] : (two_colors ? Cull::none : Cull::front);
     using Primitive = BootQuad::Primitive;
     result.primitive = strip ? Primitive::strip : triangles ? Primitive::triangles : Primitive::quads;
-    result.depth_test = indexed || (additive && z_mode != 0x0Fu) || quad_indexed_uv;
+    result.depth_test = indexed || color_quad || (additive && z_mode != 0x0Fu) || quad_indexed_uv;
     result.depth_write = (z_mode & 0x10u) != 0;
     result.early_depth = early_depth;
     result.depth_less = (z_mode & 0x0Eu) == 2u;
@@ -485,9 +492,9 @@ std::expected<BootQuad, const char*> decode_boot_quads(
         const auto* rgba = indexed ? nullptr : xyz + 12;
         if (indexed && needs_vertex_color) rgba = attribute(2, color_slot, 4);
         const unsigned texcoord_slot = material_only ? (normal_indexed ? 2u : 1u) : color_slot + 1u;
-        const auto* texcoord = indexed ? attribute(4, texcoord_slot, 4) :
+        const auto* texcoord = color_quad ? nullptr : indexed ? attribute(4, texcoord_slot, 4) :
             quad_indexed_uv ? indexed_attribute(gx, mem1, 4, xyz[16], 8) : raw + (two_colors ? 20 : 16);
-        if (!xyz || (rgb_lights && !normal) || (!rgba && needs_vertex_color) || !texcoord)
+        if (!xyz || (rgb_lights && !normal) || (!rgba && needs_vertex_color) || (!color_quad && !texcoord))
             return std::unexpected("GX indexed vertex attribute is outside MEM1");
         const auto object = read_xyz(xyz, fixed_xyz, position_scale);
         const std::array position{object[0], object[1], object[2], 1.f};
@@ -501,14 +508,15 @@ std::expected<BootQuad, const char*> decode_boot_quads(
         const auto fixed_st = [&](const uint8_t* p) {
             return float(std::bit_cast<int16_t>(be16(p))) / float(1u << ((vat >> 25) & 31u));
         };
-        const std::array uv{indexed ? fixed_st(texcoord) : be_float(texcoord),
+        const auto uv = color_quad ? std::array{0.f, 0.f, 1.f, 1.f} :
+            std::array{indexed ? fixed_st(texcoord) : be_float(texcoord),
                             indexed ? fixed_st(texcoord + 2) : be_float(texcoord + 4), 1.f, 1.f};
 
         BootQuad::Vertex vertex{
             {(2.f * vx / 640.f) * cx + (2.f * x_origin / 640.f - 1.f) * w,
              (2.f * vy / 528.f) * cy + (2.f * y_origin / 528.f - 1.f) * w,
              (far_z * w + zrange * cz) / 16777216.f, w},
-            texgen(tm, 0, uv, primary_stq, scale0), {}, {},
+            color_quad ? std::array{0.f, 0.f, 1.f} : texgen(tm, 0, uv, primary_stq, scale0), {}, {},
             second_texture ? texgen(tm1, 1, position, true, scale1) : std::array{0.f, 0.f, 1.f},
             indirect ? texgen(tm2, 2, uv, false, scale2) : std::array{0.f, 0.f, 1.f}};
         const auto finite = [](float v) { return std::isfinite(v); };

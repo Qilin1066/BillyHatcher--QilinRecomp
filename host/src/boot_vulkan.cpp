@@ -13,9 +13,9 @@ namespace {
 #include "../shaders/boot_quad_vert.inc"
 #include "../shaders/boot_quad_frag.inc"
 #include "../shaders/boot_quad_frag_early.inc"
+#include "../shaders/boot_quad_frag_dual.inc"
 constexpr VkExtent3D efb_size{640, 528, 1};
 constexpr VkFormat color_format = VK_FORMAT_R8G8B8A8_UNORM;
-constexpr uint32_t quad_texture_count = 4;
 
 struct PixelState {
     uint32_t alpha_reference, rgba6, alpha_write, alpha_only;
@@ -140,6 +140,7 @@ void BootVulkan::init() {
                 if (!present) continue;
             }
             selected = physical;
+            dual_source_ = permit_dual_source_ && features.features.dualSrcBlend;
             break;
         }
         if (selected) break;
@@ -156,8 +157,9 @@ void BootVulkan::init() {
     enabled.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
     enabled.synchronization2 = VK_TRUE;
     enabled.dynamicRendering = VK_TRUE;
+    const VkPhysicalDeviceFeatures core_features{.dualSrcBlend = dual_source_};
     VkDeviceCreateInfo device{.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-        .pNext = &enabled, .queueCreateInfoCount = 1, .pQueueCreateInfos = &queue};
+        .pNext = &enabled, .queueCreateInfoCount = 1, .pQueueCreateInfos = &queue, .pEnabledFeatures = &core_features};
     std::array<const char*, 2> device_extensions{};
     if (surface_) device_extensions[device.enabledExtensionCount++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
 #ifdef __APPLE__
@@ -363,6 +365,8 @@ void BootVulkan::begin() {
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     require(vkBeginCommandBuffer(command_, &info), "vkBeginCommandBuffer");
     recording_ = true;
+    bound_textures_ = VK_NULL_HANDLE;
+    bound_pipeline_ = VK_NULL_HANDLE;
 }
 
 void BootVulkan::end_draws() {
@@ -382,7 +386,7 @@ void BootVulkan::submit() {
     require(vkQueueSubmit2(queue_, 1, &info, VK_NULL_HANDLE), "vkQueueSubmit2");
     require(vkQueueWaitIdle(queue_), "vkQueueWaitIdle");
     recording_ = false;
-    batch_draws_ = 0;
+    batch_draws_ = batch_texture_sets_ = 0;
     upload_used_ = 0;
     ++submissions_;
     for (const auto& texture : retired_textures_) destroy_image(texture);
@@ -547,11 +551,11 @@ void BootVulkan::begin_draws() {
 
 void BootVulkan::create_quad_pipeline() {
     const VkDescriptorSetLayoutBinding binding{.binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                                               .descriptorCount = quad_texture_count, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT};
+                                               .descriptorCount = texture_slots, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT};
     const VkDescriptorSetLayoutCreateInfo layout{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
         .bindingCount = 1, .pBindings = &binding};
     require(vkCreateDescriptorSetLayout(device_, &layout, nullptr, &texture_layout_), "vkCreateDescriptorSetLayout");
-    const VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, quad_texture_count * batch_draw_limit};
+    const VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, texture_slots * batch_draw_limit};
     const VkDescriptorPoolCreateInfo pool{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
         .maxSets = batch_draw_limit, .poolSizeCount = 1, .pPoolSizes = &size};
     require(vkCreateDescriptorPool(device_, &pool, nullptr, &descriptors_), "vkCreateDescriptorPool");
@@ -567,11 +571,13 @@ void BootVulkan::create_quad_pipeline() {
 
     struct Modules {
         VkDevice device;
-        VkShaderModule vertex = VK_NULL_HANDLE, fragment = VK_NULL_HANDLE, fragment_early = VK_NULL_HANDLE;
+        VkShaderModule vertex = VK_NULL_HANDLE, fragment = VK_NULL_HANDLE;
+        VkShaderModule fragment_early = VK_NULL_HANDLE, fragment_dual = VK_NULL_HANDLE;
         ~Modules() {
             vkDestroyShaderModule(device, vertex, nullptr);
             vkDestroyShaderModule(device, fragment, nullptr);
             vkDestroyShaderModule(device, fragment_early, nullptr);
+            vkDestroyShaderModule(device, fragment_dual, nullptr);
         }
     } modules{device_};
     const VkShaderModuleCreateInfo vs{.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
@@ -669,6 +675,32 @@ void BootVulkan::create_quad_pipeline() {
     blend.blendEnable = VK_FALSE;
     blend.colorWriteMask = VK_COLOR_COMPONENT_A_BIT;
     create(alpha_marked, "vkCreateGraphicsPipelines (alpha from coverage)");
+
+    if (dual_source_) {
+        const VkShaderModuleCreateInfo fs_dual{.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+            .codeSize = sizeof kBootQuadFragmentDual, .pCode = kBootQuadFragmentDual};
+        require(vkCreateShaderModule(device_, &fs_dual, nullptr, &modules.fragment_dual), "vkCreateShaderModule (dual source)");
+        stages[1].module = modules.fragment_dual;
+        depth.stencilTestEnable = VK_FALSE;
+        blend.colorWriteMask |= rgb_mask;
+        blend.blendEnable = VK_TRUE;
+        blend.srcColorBlendFactor = VK_BLEND_FACTOR_SRC1_ALPHA;
+        blend.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA;
+        create(blended_dual, "vkCreateGraphicsPipelines (dual-source RGB and alpha)");
+        blend.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+        create(additive_dual, "vkCreateGraphicsPipelines (dual-source additive)");
+        depth.depthTestEnable = VK_TRUE;
+        create(additive_depth_dual, "vkCreateGraphicsPipelines (dual-source additive and depth)");
+        blend.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA;
+        create(blended_depth_dual, "vkCreateGraphicsPipelines (dual-source RGB, alpha and depth)");
+    }
+}
+
+void BootVulkan::bind_pipeline(Pipeline variant) {
+    const auto pipeline = quad_pipelines_[variant];
+    if (bound_pipeline_ == pipeline) return;
+    vkCmdBindPipeline(command_, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    bound_pipeline_ = pipeline;
 }
 
 void BootVulkan::destroy_upload() {
@@ -796,7 +828,7 @@ void BootVulkan::draw(const BootQuad& quad) {
     if (!device_) init();
     if (!quad_pipelines_[0]) create_quad_pipeline();
     VkDeviceSize vertex_offset = 0;
-    std::array<VkDescriptorImageInfo, quad_texture_count> images{};
+    std::array<VkDescriptorImageInfo, texture_slots> images{};
     for (std::size_t i = 0; i < bound.size(); ++i) {
         auto& entry = bound[i];
         const auto& src = *entry.source;
@@ -847,10 +879,19 @@ void BootVulkan::draw(const BootQuad& quad) {
             }
         }
     }
-    const auto texture_set = texture_sets_[batch_draws_];
-    const VkWriteDescriptorSet write{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = texture_set,
-        .descriptorCount = quad_texture_count, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = images.data()};
-    vkUpdateDescriptorSets(device_, 1, &write, 0, nullptr);
+    const auto same_binding = [](const VkDescriptorImageInfo& a, const VkDescriptorImageInfo& b) {
+        return a.imageView == b.imageView && a.sampler == b.sampler;
+    };
+    if (!batch_texture_sets_ || !std::ranges::equal(images, last_textures_, same_binding)) {
+        // A set already referenced by this command buffer cannot be rewritten.
+        const VkWriteDescriptorSet write{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = texture_sets_[batch_texture_sets_++], .descriptorCount = texture_slots,
+            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = images.data()};
+        vkUpdateDescriptorSets(device_, 1, &write, 0, nullptr);
+        last_textures_ = images;
+        ++descriptor_updates_;
+    }
+    const auto texture_set = texture_sets_[batch_texture_sets_ - 1];
     std::memcpy(upload_data_ + vertex_offset, quad.vertices.data(), count * sizeof(BootQuad::Vertex));
     if (strip) {
         for (uint32_t i = 0; i < count - 2; ++i) {
@@ -878,7 +919,9 @@ void BootVulkan::draw(const BootQuad& quad) {
         transition(image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     }
     begin_draws();
-    const bool marked_blend = quad.blend && quad.depth_less && quad.destination_alpha < 256;
+    const bool constant_alpha_blend = quad.blend && quad.destination_alpha < 256;
+    const bool dual = dual_source_ && constant_alpha_blend;
+    const bool marked_blend = !dual && constant_alpha_blend && quad.depth_less;
     const VkRect2D scissor{{left, top}, {uint32_t(right - left), uint32_t(bottom - top)}};
     vkCmdSetScissor(command_, 0, 1, &scissor);
     if (marked_blend) {
@@ -886,7 +929,7 @@ void BootVulkan::draw(const BootQuad& quad) {
         const VkClearRect area{.rect = scissor, .layerCount = 1};
         vkCmdClearAttachments(command_, 1, &stencil, 1, &area);
     }
-    PixelState state{quad.alpha_reference, quad.rgba6, quad.blend ? 256u : quad.destination_alpha, 0,
+    PixelState state{quad.alpha_reference, quad.rgba6, quad.blend && !dual ? 256u : quad.destination_alpha, 0,
                      quad.fog_color, quad.fog_b, quad.fog_shift, quad.perspective_fog, quad.fog_a, quad.fog_c, projected,
                      quad.texture_alpha_reference, quad.texture_alpha_pass,
                      indirect, quad.indirect.scale, quad.indirect.color_mix, indirect_mask,
@@ -900,11 +943,18 @@ void BootVulkan::draw(const BootQuad& quad) {
     if (quad.early_depth) pipeline = opaque_early_depth;
     if (quad.additive) pipeline = quad.depth_test ? additive_mark : additive_color;
     else if (marked_blend) pipeline = blended_mark;
-    vkCmdBindPipeline(command_, VK_PIPELINE_BIND_POINT_GRAPHICS, quad_pipelines_[pipeline]);
+    if (dual) {
+        if (quad.depth_test) pipeline = quad.additive ? additive_depth_dual : blended_depth_dual;
+        else pipeline = quad.additive ? additive_dual : blended_dual;
+    }
+    bind_pipeline(pipeline);
     vkCmdSetDepthWriteEnable(command_, quad.depth_test && quad.depth_write);
     vkCmdSetDepthCompareOp(command_, quad.depth_less ? VK_COMPARE_OP_LESS : VK_COMPARE_OP_LESS_OR_EQUAL);
     vkCmdPushConstants(command_, quad_layout_, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(state), &state);
-    vkCmdBindDescriptorSets(command_, VK_PIPELINE_BIND_POINT_GRAPHICS, quad_layout_, 0, 1, &texture_set, 0, nullptr);
+    if (bound_textures_ != texture_set) {
+        vkCmdBindDescriptorSets(command_, VK_PIPELINE_BIND_POINT_GRAPHICS, quad_layout_, 0, 1, &texture_set, 0, nullptr);
+        bound_textures_ = texture_set;
+    }
     vkCmdBindVertexBuffers(command_, 0, 1, &upload_, &vertex_offset);
     if (!triangles) vkCmdBindIndexBuffer(command_, upload_, index_offset, VK_INDEX_TYPE_UINT16);
     const auto draw = [&] {
@@ -912,14 +962,14 @@ void BootVulkan::draw(const BootQuad& quad) {
         else vkCmdDrawIndexed(command_, index_count, 1, 0, 0, 0);
     };
     draw();
-    if (quad.blend && quad.destination_alpha < 256) {
+    if (constant_alpha_blend && !dual) {
         // The RGB pass needs the TEV alpha for blending. Replay the same
         // coverage and alpha test with an alpha-only color mask. Strict-less
         // draws use the stencil coverage recorded during the RGB pass.
         state.alpha_write = quad.destination_alpha;
         state.alpha_only = 1;
         const auto alpha_pipeline = marked_blend ? alpha_marked : quad.depth_test ? alpha_depth : alpha_only;
-        vkCmdBindPipeline(command_, VK_PIPELINE_BIND_POINT_GRAPHICS, quad_pipelines_[alpha_pipeline]);
+        bind_pipeline(alpha_pipeline);
         vkCmdSetDepthWriteEnable(command_, VK_FALSE);
         vkCmdPushConstants(command_, quad_layout_, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(state), &state);
         draw();

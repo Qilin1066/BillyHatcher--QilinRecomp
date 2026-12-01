@@ -4,6 +4,7 @@
 #include <cmath>
 #include <print>
 #include <stdexcept>
+#include <string_view>
 
 namespace {
 void check_indexed_draw_decoder() {
@@ -326,11 +327,40 @@ void check_indexed_draw_decoder() {
     if (!indexed_uv->additive || indexed_uv->alpha_reference != 8 ||
         indexed_uv->vertices[0].texture != std::array{0.5f, 0.25f, 1.f})
         throw std::runtime_error("GX indexed UV without matrix or GREATER alpha reference was decoded incorrectly");
+
+    cp(0x60, 0);
+    cp(0x74, 0x41377009);
+    bp(0, 0x4010);
+    bp(0x28, 0x080000);
+    bp(0x40, 0x03);
+    bp(0x41, 0x4BD);
+    bp(0x42, 0x110);
+    bp(0xC0, 0x08FFFA);
+    bp(0xC1, 0x08FFD0);
+    bp(0xF3, 0x3C0000);
+    xf(0x103F, 0);
+    submit();
+    std::array<uint8_t, 64> color_packet{};
+    color_packet[12] = 0x20;
+    color_packet[13] = 0x40;
+    color_packet[14] = 0x60;
+    color_packet[15] = 0x80;
+    const auto color = qilin::decode_boot_quads(gx, {4, 16, 0x84}, color_packet, mem);
+    if (!color) throw std::runtime_error(color.error());
+    if (!color->depth_test || !color->depth_less || color->depth_write || !color->blend ||
+        color->destination_alpha != 16 || color->texture.width != 1 ||
+        color->vertices[0].color != std::array<uint8_t, 4>{0x20, 0x40, 0x60, 0x80})
+        throw std::runtime_error("GX untextured color quad lost vertex color or read-only depth state");
 }
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     try {
+        const bool stencil_fallback = argc == 2 && std::string_view{argv[1]} == "--stencil-fallback";
+        if (argc != 1 && !stencil_fallback) {
+            std::println(stderr, "usage: qilin-vulkan [--stencil-fallback]");
+            return 2;
+        }
         check_indexed_draw_decoder();
         constexpr std::array<uint8_t, 32> cmpr_tile{
             0xF8, 0, 0, 0x1F, 0x1B, 0, 0, 0,
@@ -365,7 +395,7 @@ int main() {
             pixel_5a3(4, 4) != std::array<uint8_t, 4>{0, 0, 255, 255})
             throw std::runtime_error("RGB5A3 tile packing, opacity or mip sizing was incorrect");
 
-        qilin::BootVulkan host;
+        qilin::BootVulkan host({}, !stencil_fallback);
         std::vector<uint8_t> mem1(1024 * 1024);
         qilin::BootGx::EfbCopy copy{.x = 3, .y = 2, .width = 8, .height = 4, .destination = 32, .stride = 32,
             .to_xfb = true, .clear = true, .control = 0x4800, .y_scale = 256, .pixel_format = 0,
@@ -799,17 +829,19 @@ int main() {
         texel = {33, 66, 99, 255};
         draw.texture = {.bytes = texel, .width = 1, .height = 1};
         const auto passes = host.draw_passes();
+        const auto updates = host.descriptor_updates();
         for (unsigned i = 0; i < 24; ++i) host.draw(draw);
-        if (host.draw_passes() != passes + 1)
-            throw std::runtime_error("Consecutive draws with cached textures need only one render pass");
+        if (host.draw_passes() != passes + 1 || host.descriptor_updates() != updates + 1)
+            throw std::runtime_error("Consecutive draws with cached textures should share one pass and descriptor set");
         if (const auto* error = host.copy(copy, mem1)) throw std::runtime_error(error);
         if (host.read_xfb_pixel(160, 220) != std::array<uint8_t, 4>{33, 66, 99, 65})
             throw std::runtime_error("Persistent render pass was not completed before the framebuffer copy");
 
         const auto& props = host.properties();
-        std::println("Vulkan {}.{}.{} on {}: RGBA6, triangle strip depth and fog, CMPR mips, projected I4, additive triangles, read-only and early depth, RGB5A3 copies, IA8 indirect texturing, EFB depth, draw batching, and XFB readback passed.",
+        std::println("Vulkan {}.{}.{} on {} ({}): RGBA6, triangle strip depth and fog, CMPR mips, projected I4, additive triangles, read-only and early depth, RGB5A3 copies, IA8 indirect texturing, EFB depth, draw batching, and XFB readback passed.",
             VK_API_VERSION_MAJOR(props.apiVersion), VK_API_VERSION_MINOR(props.apiVersion),
-            VK_API_VERSION_PATCH(props.apiVersion), props.deviceName);
+            VK_API_VERSION_PATCH(props.apiVersion), props.deviceName,
+            host.uses_dual_source() ? "dual-source blending" : "stencil fallback");
         return 0;
     } catch (const std::exception& error) {
         std::println(stderr, "{}", error.what());

@@ -52,9 +52,15 @@ bool gx_logged_rgba6 = false, gx_logged_nonfinite_write = false;
 uint64_t gx_submissions = 0, gx_presented_frames = 0, host_audio_frames = 0;
 unsigned gx_projected = 0, gx_invalid_projection = 0;
 struct BootInput {
+    struct Press {
+        unsigned frame;
+        uint16_t buttons;
+        const char* name;
+        bool logged = false;
+    };
+
     bool xinput = false;
-    std::optional<unsigned> start_at;
-    bool logged_start = false;
+    std::vector<Press> presses;
 };
 std::array<unsigned, 32> interrupt_count{};
 std::atomic<bool> boot_deadline_expired{false};
@@ -534,16 +540,17 @@ int boot(const char* input, const char* western_font_path, unsigned seconds_to_r
     if (controls.xinput) throw std::runtime_error("XInput controller support requires Windows");
     if (audio) throw std::runtime_error("Host audio for the boot probe requires Windows");
 #endif
-    if (controls.xinput || controls.start_at) {
+    if (controls.xinput || !controls.presses.empty()) {
         boot_mmio.set_controller_reader(&controls, [](void* context, unsigned port) -> std::optional<qilin::BootPad> {
             auto& source = *static_cast<BootInput*>(context);
-            if (port == 0 && source.start_at) {
+            if (port == 0 && !source.presses.empty()) {
                 qilin::BootPad pad;
-                if (xfb_copies >= *source.start_at && xfb_copies - *source.start_at < 2u) {
-                    pad.buttons = 0x1000;
-                    if (!source.logged_start) {
-                        qilin::rt::log("Controller Start pressed at XFB %u", xfb_copies);
-                        source.logged_start = true;
+                for (auto& press : source.presses) {
+                    if (xfb_copies < press.frame || xfb_copies - press.frame >= 2u) continue;
+                    pad.buttons |= press.buttons;
+                    if (!press.logged) {
+                        qilin::rt::log("Controller %s pressed at XFB %u", press.name, xfb_copies);
+                        press.logged = true;
                     }
                 }
                 return pad;
@@ -639,8 +646,8 @@ int boot(const char* input, const char* western_font_path, unsigned seconds_to_r
                 const auto texmatrix = ((gx.cp_state(0x30) >> 12) & 63u) * 4u;
                 const auto dual = gx.xf_state(0x1012);
                 const auto post = (gx.xf_state(0x1051) & 63u) * 4u;
-                rt::log("GX draw %u: non-finite projection, XF matrix %03X, dual %08X, post %03X",
-                        gx_draws, texmatrix, dual, post);
+                rt::log("GX draw %u: non-finite projection, CP/XF indices %08X/%08X, matrix %03X, dual %08X, post %03X",
+                        gx_draws, gx.cp_state(0x30), gx.xf_state(0x1018), texmatrix, dual, post);
                 for (unsigned row = 0; row < 3; ++row) {
                     const auto field = texmatrix + row * 4u;
                     rt::log("GX texture matrix row %u: %08X %08X %08X %08X", row, gx.xf_state(field),
@@ -728,7 +735,7 @@ int main(int argc, char** argv) {
         const auto usage = [] {
             std::println(stderr, "usage: billyhatcher_boot_probe <disc image | main.dol> "
                                  "[--western-font font_western.bin] [--seconds N] "
-                                 "[--controller xinput] [--capture-xfb output.ppm] [--display window] [--audio on] [--press-start-at XFB_COUNT]");
+                                 "[--controller xinput] [--capture-xfb output.ppm] [--display window] [--audio on] [--press-at XFB:BUTTON]");
             return 2;
         };
         if (command.count() < 2 || command.count() % 2 != 0) return usage();
@@ -743,12 +750,22 @@ int main(int argc, char** argv) {
             const std::string_view value = command.values()[i + 1];
             if (option == "--western-font" && !font && !value.empty()) {
                 font = command.values()[i + 1];
-            } else if ((option == "--seconds" && !duration) || (option == "--press-start-at" && !controls.start_at)) {
+            } else if ((option == "--seconds" && !duration) || option == "--press-start-at" || option == "--press-at") {
+                const auto colon = value.find(':');
+                if (option == "--press-at" && colon == std::string_view::npos) return usage();
+                const auto digits = option == "--press-at" ? value.substr(0, colon) : value;
                 unsigned number = 0;
-                const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), number);
-                if (error != std::errc{} || end != value.data() + value.size() || number == 0) return usage();
-                if (option == "--seconds") duration = number;
-                else controls.start_at = number;
+                const auto [end, error] = std::from_chars(digits.data(), digits.data() + digits.size(), number);
+                if (error != std::errc{} || end != digits.data() + digits.size() || number == 0) return usage();
+                if (option == "--seconds") {
+                    duration = number;
+                } else {
+                    const auto button = option == "--press-at" ? value.substr(colon + 1) : std::string_view{"Start"};
+                    if (button == "Start") controls.presses.push_back({number, 0x1000, "Start"});
+                    else if (button == "A") controls.presses.push_back({number, 0x0100, "A"});
+                    else if (button == "B") controls.presses.push_back({number, 0x0200, "B"});
+                    else return usage();
+                }
             } else if (option == "--capture-xfb" && !capture_path && !value.empty()) {
                 capture_path = command.values()[i + 1];
             } else if (option == "--controller" && value == "xinput" && !controls.xinput) {

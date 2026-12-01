@@ -9,6 +9,9 @@ layout(location = 2) in vec4 color1;
 layout(location = 3) in vec3 projected_texcoord;
 layout(location = 4) in vec3 indirect_texcoord;
 layout(location = 0) out vec4 pixel;
+#ifdef QILIN_DUAL_SOURCE
+layout(location = 0, index = 1) out vec4 blend_source;
+#endif
 layout(push_constant) uniform PixelState {
     uint alpha_reference;
     uint rgba6;
@@ -90,6 +93,9 @@ void main() {
         }
     }
     if (state.alpha_reference < 256u && uint(prev.a) <= state.alpha_reference) discard;
+#ifdef QILIN_DUAL_SOURCE
+    blend_source = vec4(float(prev.a) / 255.0);
+#endif
     if (state.alpha_write < 256u) {
         uint alpha6 = state.alpha_write >> 2;
         prev.a = int((alpha6 << 2) | (alpha6 >> 4));
