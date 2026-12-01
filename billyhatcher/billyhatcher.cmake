@@ -25,6 +25,8 @@ target_include_directories(qilin_imgui PUBLIC ${imgui_SOURCE_DIR} ${imgui_SOURCE
 target_compile_definitions(qilin_imgui PUBLIC IMGUI_IMPL_VULKAN_NO_PROTOTYPES VK_NO_PROTOTYPES IMGUI_DISABLE_OBSOLETE_FUNCTIONS)
 target_link_libraries(qilin_imgui PUBLIC SDL3::SDL3-static Vulkan::Headers)
 target_compile_options(qilin_imgui PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/W0,-w>)
+# The downloads' launcher, `Play Billy Hatcher` (tools/player-kit/launcher/launcher.cmake).
+qilin_launcher_program(IMGUI_DIR ${imgui_SOURCE_DIR} LIBRARIES qilin_imgui qilin_volk SDL3::SDL3-static Threads::Threads)
 
 # SMAA's tables and AMD FSR 1's constants (both MIT), pinned in host/shaders/post/third_party.txt.
 set(QILIN_POST_SOURCES ${CMAKE_BINARY_DIR}/_deps/qilin_post)
@@ -98,6 +100,9 @@ function(billy_game_target target)
     endif()
 endfunction()
 
+if(QILIN_PLAYER_KIT)
+    include(tools/player-kit/kit.cmake)  # the downloads' prebuilt runtime (billy_kit)
+endif()
 if(QILIN_DISC_IMAGE)
     # A plan of its own (data/GEZE8P/plan.tsv): the OS, DVD, VI, PAD, CARD, SI and EXI
     # libraries are replaced by the native code in billyhatcher/src.

@@ -1,0 +1,122 @@
+@TITLE@ QilinRecomp for Linux (64-bit)
+=======================================
+
+Raspberry Pi: this needs the 64-bit Raspberry Pi OS. On the 32-bit one,
+"Play @TITLE@" can't start (the system says it can't execute it, or that
+the file isn't found). In a terminal, "getconf LONG_BIT" says 64 on a
+64-bit system.
+
+@FULL_TITLE@ (@STUDIO@), recompiled to run natively: the game's
+own program translated into C++ and compiled for your computer, drawn with Vulkan.
+
+IN DEVELOPMENT: the game boots and reaches the start of the first stage, but
+it is not yet playable, and it has only been tried without a window. See the
+project's README for what works.
+
+No game data is included. You need your own copy of the game: @RELEASE@,
+as a disc image: .iso, .gcm or .ciso. Compressed images don't work: convert
+an .rvz or .gcz to ISO in Dolphin first (right-click the game, Convert
+File), and an NKit image back to the original with NKit.
+
+
+Playing
+-------
+1. Unpack the download anywhere you can write to (your home folder is
+   fine): double-click it in your file manager, or in a terminal
+   "tar xzf @PACKAGE@-*.tar.gz". Building the game needs about 2 GB free.
+2. Open the @PACKAGE@ folder and double-click "Play @TITLE@" (if your file
+   manager asks, choose Execute or Run). From a terminal: ./"Play @TITLE@"
+3. Click "Choose your disc" and pick your disc image, or drag the file onto
+   the window. (Where the desktop has no file chooser, type or paste the
+   file's path.) It tells you straight away if the disc is the wrong game or
+   another revision.
+4. Wait for the first build: a few minutes on a desktop PC. Your game files
+   never leave your computer.
+5. Click Play. The window hides while the game runs. "Add to the
+   applications menu" puts @TITLE@ in your desktop's menu.
+
+After that, Play @TITLE@ remembers your disc (even in a new download
+folder), and Play starts the game straight away. After an update it builds
+the game again first, recompiling only what changed.
+
+The game's output is in work/run.log and work/run-errors.log, and the
+build's in work/build.log. Send them, with billy.log (below), when reporting
+a problem.
+
+Needs: a 64-bit Linux on x86-64 (the linux-x86_64 download) or ARM64 (the
+linux-arm64 download) with glibc 2.35 or later (Ubuntu 22.04, Debian 12,
+Fedora 36, Raspberry Pi OS Bookworm or later), and a graphics driver with
+Vulkan 1.3: Mesa's Vulkan drivers (on Debian and Ubuntu, the
+mesa-vulkan-drivers package) or NVIDIA's. Before building, Play @TITLE@
+checks that there is one and says what to install if not. Updates use
+curl (or wget) and tar, which nearly every Linux has.
+
+
+Raspberry Pi
+------------
+- The 64-bit Raspberry Pi OS (see the top of this file), on a Raspberry Pi
+  4 or 5 with 2 GB of memory or more. Use the linux-arm64 download.
+- Vulkan 1.3 for the Pi's graphics arrived with Mesa 24.3: Raspberry Pi OS
+  Trixie (October 2025) or later has it. On an older Raspberry Pi OS, Play
+  @TITLE@ says so before building: update Raspberry Pi OS.
+- The first build compiles the whole game on the Pi itself, so it takes a
+  while (about an hour on a Pi 4), and longer on a 2 GB Pi, which compiles
+  one file at a time. Leave it running. Later builds take compiled files
+  from the cache.
+- Not yet tried on a Pi: reports are welcome.
+
+
+Controls
+--------
+GameCube controllers. Controllers take the ports in the order each first has
+a button pressed; the keyboard plays the first.
+
+  GameCube controller   Xbox controller      Keyboard (player 1)
+  A                     A (bottom)           X
+  B                     X (left)             Z
+  X                     B (right)            C
+  Y                     Y (top)              S
+  Z                     RB or LB             D
+  L, R                  LT, RT               A, Space
+  Start                 Start                Enter
+  Control stick         left stick           arrows
+  C-stick               right stick          I K J L
+  D-pad                 D-pad                T G F H
+
+Back + Start together, or F1 or Esc: the settings menu (the game pauses):
+controls for each player (set by pressing them), the picture (size, render
+resolution, SMAA, FSR 1, a CRT look), full screen, sound.
+F3: frame times. F9: capture frames for a bug report. Alt+Enter or F11:
+full screen.
+
+Settings, memory card saves and billy.log are kept in
+~/.local/share/qilin/@GAME@ (or $XDG_DATA_HOME/qilin/@GAME@), with the disc
+you chose and the build's cache of compiled files (build-cache).
+
+
+What's in here
+--------------
+Play @TITLE@        chooses your disc, builds the game (once) and starts it
+kit/qilin-disc      reads your disc: copies its main.dol out
+kit/qilin           the recompiler: turns main.dol and the disc's movie module
+                    into C++, and says whether a disc is the right one
+kit/qilin-dsp       the same for the sound processor's program inside main.dol
+kit/plan.tsv        which parts of the game are recompiled, and which run natively
+kit/lib, include    the prebuilt rest of the game: its runtime, the renderer,
+                    sound, the window and controls (SDL3), the menu (Dear ImGui)
+kit/toolchain/zig   zig, which compiles the game's C++ (Clang inside)
+kit/files.txt       every file this release holds
+work/               made when building: the game (@EXE_LINUX@), built from your
+                    disc, the recompiled code, the build's files and the logs
+LICENSES/           the licences of everything included
+
+Source, changes and issues: https://github.com/@REPO@
+
+
+Updates
+-------
+"Check for updates" in Play @TITLE@ asks GitHub for a newer release (it
+sends nothing about you or your computer), downloads it and swaps in the new
+kit and launcher, then builds the game for the new version. If anything
+fails on the way, the old version is left as it was. Your saves and
+settings are never in this folder.

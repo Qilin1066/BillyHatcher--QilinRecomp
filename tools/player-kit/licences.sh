@@ -1,0 +1,34 @@
+#!/bin/sh
+# Copies the licences of everything the downloads' kit contains, by component:
+#   tools/player-kit/licences.sh <source root> <kit build folder> <LICENSES folder> [crlf]
+# (crlf: the project's own licence with Windows line ends.) The packaging
+# scripts add their compiler's and anything else of their own.
+set -eu
+root=$1
+build=$2
+lic=$3
+. "$(cd "$(dirname "$0")" && pwd)/game.sh"
+mkdir -p "$lic/$PACKAGE" "$lic/SDL3" "$lic/Dear ImGui" "$lic/Vulkan-Headers" "$lic/volk" "$lic/SMAA" "$lic/FidelityFX-FSR" \
+         "$lic/Western font"
+if [ "${4:-}" = crlf ]; then sed 's/$/\r/' "$root/LICENSE" > "$lic/$PACKAGE/LICENSE.txt"; else cp "$root/LICENSE" "$lic/$PACKAGE/LICENSE.txt"; fi  # GPL-3.0
+cp "$build/_deps/sdl3-src/LICENSE.txt" "$lic/SDL3/"
+imgui=$(sed -n 's/^FETCHCONTENT_SOURCE_DIR_IMGUI:PATH=//p' "$build/CMakeCache.txt")
+[ -n "$imgui" ] || imgui="$build/_deps/imgui-src"
+cp "$imgui/LICENSE.txt" "$lic/Dear ImGui/"
+cp "$build/_deps/vulkanheaders-src/LICENSE.md" "$lic/Vulkan-Headers/" 2>/dev/null || cp "$build/_deps/vulkanheaders-src/LICENSE"* "$lic/Vulkan-Headers/"
+cp "$build/_deps/volk-src/LICENSE.md" "$lic/volk/"
+# Compiled in: SMAA's tables and shaders, FSR 1's shaders and constants.
+cp "$build/_deps/qilin_post/smaa/LICENSE.txt" "$lic/SMAA/"
+cp "$build/_deps/qilin_post/fsr1/license.txt" "$lic/FidelityFX-FSR/"
+# Compiled in as bytes: Dolphin's replacement for the console's Western ROM font,
+# which the game draws its memory card messages with (billyhatcher.cmake).
+cp "$build/_deps/ipl_font/font-licenses.txt" "$lic/Western font/"
+cat > "$lic/Western font/ABOUT.txt" <<'EOF'
+The game draws its memory card messages with the console's ROM font. In place of
+Nintendo's, this download carries Dolphin's replacement Western font
+(Data/Sys/GC/font_western.bin, Dolphin commit 0f1ce0e1f42ae6f149405778457116abba87af72),
+made from Droid Sans and under the Apache License 2.0, compiled into the kit's
+library unchanged: font-licenses.txt is Dolphin's notice for it, with the
+licence's text.
+EOF
+for f in "$lic"/*/*; do [ -s "$f" ] || { echo "licences.sh: $f is empty" >&2; exit 1; }; done
