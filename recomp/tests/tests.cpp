@@ -920,6 +920,12 @@ void test_fp_single_mode() {
     const Lifted gqr = fn({0x7C93E3A6u, 0xE0233000u, 0xF0233008u, 0x4E800020u});
     CHECK(gqr.ok && gqr.code.contains("uint32_t gqr3 = c.gqr[3];") && gqr.code.contains("c.gqr[3] = r4; gqr3 = r4;"));
     CHECK(gqr.code.contains("psq_load_s(m, ea, 3, gqr3, false, f1, p1);") && gqr.code.contains("psq_store_s(m, ea, 3, gqr3, false, f1, p1);"));
+    // lwz r3,8(r1); stw r3,12(r1); lwz r5,-16(r1); lwz r4,0(r3); lwzx r6,r1,r4; blr: the stack's
+    // accesses go without the slow range's test; through any other register, or indexed, with it.
+    const Lifted stack = fn({0x80610008u, 0x9061000Cu, 0x80A1FFF0u, 0x80830000u, 0x7CC1202Eu, 0x4E800020u});
+    CHECK(stack.ok && stack.code.contains("r3 = read32_stack(m, r1 + 8u);") && stack.code.contains("write32_stack(m, r1 + 12u, r3);"));
+    CHECK(stack.code.contains("r5 = read32_stack(m, r1 - 16u);") && stack.code.contains("r4 = read32(m, r3") &&
+          stack.code.contains("r6 = read32(m, r1 + r4);"));
     // fadds f1,f1,f2; blr: f1 and f2 are read first, so the double version stays behind a check.
     const Lifted args = fn({0xEC21102Au, 0x4E800020u});
     CHECK(args.ok && args.code.contains("static void fn_80003000_d(Cpu& c)") && args.code.contains("fp::single(fp::add(f1, f2))"));

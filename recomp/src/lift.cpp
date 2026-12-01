@@ -2,6 +2,7 @@
 #include "idle.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <format>
 #include <map>
 #include <string_view>
@@ -105,6 +106,32 @@ bool in_slice(const Insn& in, std::string* why) {
 }
 
 namespace {
+
+// Accesses through the stack pointer, r1 plus a displacement, as the stack's (cpu.hpp, read32_stack
+// and the rest): plain memory without the test for the slow range. In an instruction's text, a
+// "read32(m, r1 + 8u)" (or "r1 - 16u", or "r1" alone) becomes "read32_stack(m, r1 + 8u)".
+std::string stack_accesses(std::string s) {
+    static constexpr std::string_view kNames[] = {"read8", "read16", "read32", "read64", "write8", "write16", "write32", "write64"};
+    for (size_t at = s.find("(m, r1"); at != std::string::npos; at = s.find("(m, r1", at + 1)) {
+        const size_t after = at + 6;
+        if (after >= s.size()) break;
+        bool plain = s[after] == ')' || s[after] == ',';
+        if (!plain && (s.compare(after, 3, " + ") == 0 || s.compare(after, 3, " - ") == 0)) {
+            size_t k = after + 3;
+            while (k < s.size() && s[k] >= '0' && s[k] <= '9') ++k;
+            plain = k > after + 3 && k + 1 < s.size() && s[k] == 'u' && (s[k + 1] == ')' || s[k + 1] == ',');
+        }
+        if (!plain) continue;
+        for (std::string_view n : kNames)
+            if (at >= n.size() && std::string_view(s).substr(at - n.size(), n.size()) == n &&
+                (at == n.size() || !(std::isalnum(static_cast<unsigned char>(s[at - n.size() - 1])) || s[at - n.size() - 1] == '_'))) {
+                s.insert(at, "_stack");
+                at += 6;
+                break;
+            }
+    }
+    return s;
+}
 
 // ---- single mode (cpu.hpp, "single mode"): a function whose floating point
 // is all single precision keeps its FPR halves as floats. Halves are bits of
@@ -497,6 +524,7 @@ public:
                 out.why_at = a;
                 return out;
             }
+            line = stack_accesses(std::move(line));
             uses_memory_ = uses_memory_ || line.contains("(m, ");
             defs_[k] |= assigned(line);
             body += line;
