@@ -370,9 +370,8 @@ int main(int argc, char** argv) {
     rt::provide(billy::exi_replacements());
     rt::provide(billy::ar_replacements());
     rt::provide(billy::rel_replacements());  // the movie module, wherever the game links it
-    // Mario Kart's hooks into its own game code (enhance.cpp: the aspect getters; mtxtag.cpp: the
-    // tagged matrix loads and the HUD's marks) have no Billy Hatcher counterparts yet: not registered.
-    billy::hud::set_follows_world(billy::mtxtag::follows_world);
+    rt::provide(billy::enhance::replacements());  // the cameras' aspect (a wider picture)
+    rt::provide(billy::mtxtag::replacements());   // tagged matrix loads (pictures between frames)
     billy::init_hardware();
     if (bench_dff) {  // then out at once: the GPU thread is waiting, and exit's destructors would wait for it
         const int code = billy::bench_recording(bench_dff, bench_times);
@@ -740,6 +739,7 @@ int main(int argc, char** argv) {
                     return input_due > now && input_due - now < 4'000'000 ? (input_due - now) / 1000 : 4000;
                 }() : 0)) {
                 if (!f->confirming) ++taken;  // (BILLY_LATENCY numbers the passes' frames)
+                billy::enhance::frame_taken(f->serial);  // (its shape: 4:3, or wide with a scene in it)
                 for (const auto& c : f->copies)
                     if (c.to_xfb) xfb_frame[c.dest & 0x1FFFFFFFu] = taken, newest_xfb = c.dest, newest_foretold = f->foretold;
                 if (between) {  // drawn as ever, and kept: the pictures until the next one are blended towards it
