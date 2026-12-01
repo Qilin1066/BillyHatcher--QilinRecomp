@@ -40,6 +40,9 @@ void bp_written(uint32_t reg, uint32_t value, bool changed = true);
 // BP 0x52: an EFB copy (to a texture, or to the external frame buffer, which
 // ends the frame).
 void record_copy(const Registers& r, uint32_t command);
+// BP 0x47/0x48: a draw sync token (GXSetDrawSync). While the game peeks at the EFB's depth
+// (texture.hpp's peek_z), the frame keeps its depth at the last of them (Frame::z_at).
+void record_draw_sync();
 // BP 0x43 changed the EFB's pixel format (its low three bits, `from` to `to`).
 void record_pixel_format(uint32_t from, uint32_t to);
 // BP 0x65: a palette load.
@@ -62,8 +65,11 @@ struct RecorderStats {
     std::atomic<uint64_t> images_made{0};             // images created since boot (the rest are reused)
 };
 RecorderStats& recorder_stats();
-// The game's thread is in JFWDisplay::endRender (vi.cpp): the frame ends at the draw done
-// it issues, with the copy to the frame buffer the next pass will make (BILLY_EARLY_END=0: not).
+// The game's thread has ended its drawing ahead of its copy to the frame buffer: the frame ends at
+// the draw done it issues, with the copy the next pass will make foretold (BILLY_EARLY_END=0: not).
+// Mario Kart's JFWDisplay::endRender asked for it (its copy came a pass later, in beginRender).
+// Billy Hatcher has no such gap and doesn't call it: its frame end (80214E2C) copies to the frame
+// buffer and then waits with GXDrawDone, so the recorder's frame ends at that copy as drawing does.
 // `vfilter`: the copy filter the next copy will use, its three weights (above, the line,
 // below) a byte each from the lowest; -1 if unknown (the one set now is foretold).
 void request_frame_end(int vfilter = -1);

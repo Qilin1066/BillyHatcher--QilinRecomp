@@ -623,7 +623,8 @@ struct Stream {
     }
 };
 
-// A frame shaped like one of this game's races, from what its models hold (the
+// A frame shaped like one of Mario Kart: Double Dash!!'s races (the renderer was written for it
+// and seeded here; a Billy Hatcher scene is lighter), from what its models hold (the
 // disc's course and kart models: every attribute by a 16-bit index, positions
 // as floats, normals and texture coordinates as 16-bit fractions, triangle
 // strips of five vertices on average, a display list a shape): per player a
@@ -720,7 +721,8 @@ double median(std::vector<double> v) {
     return v[v.size() / 2];
 }
 
-// ---- scenarios through the decoder: what this game's code and models do (docs/graphics.md)
+// ---- scenarios through the decoder: what GX games' code and models do, most of them first met in
+// Mario Kart: Double Dash!! (whose renderer this is; its docs/graphics.md)
 
 // Direct vertices as Gx's draw(): position xyz f32, colour RGBA8, and with `tex` s,t f32.
 void stream_format(Stream& st, bool tex) {
@@ -799,7 +801,7 @@ void joined_primitives(Target& t, Stream& st) {
                        std::to_string(shown[2]));
 }
 
-// JFWDisplay::clearEfb, each frame of this game: a quad with a 4x4 Z24X8 texture of 0x00FFFFFF as a
+// JFWDisplay::clearEfb, each frame of Mario Kart: a quad with a 4x4 Z24X8 texture of 0x00FFFFFF as a
 // Z texture (replace), the Z test after texturing and always passing, a constant destination alpha.
 // It must reset the depth to far whatever its own vertices' depth is.
 void clear_by_z_texture(Target& t, Stream& st) {
@@ -817,7 +819,7 @@ void clear_by_z_texture(Target& t, Stream& st) {
     st.bp(0xF5, 0), st.bp(0x42, 0), st.bp(0x40, 1u | (3u << 1) | (1u << 4));
     st.xf(0x103F, {0}), st.bp(0x28, 0);
     stream_quad(st, 0, 0, 320, 528, -0.9f, 0x00FF00FFu);          // green, far: shows only if the depth was reset
-    // The EFB's alpha, as this game's shadows and ghosts read it: an A8 copy at half scale, drawn as a texture.
+    // The EFB's alpha, as Mario Kart's shadows and ghosts read it: an A8 copy at half scale, drawn as a texture.
     st.bp(0x49, 0), st.bp(0x4A, 63u | (63u << 10)), st.bp(0x4B, kCopyTex >> 5), st.bp(0x4D, 32 / 32);
     st.bp(0x49, 400u | (100u << 10));
     st.bp(0x52, (14u << 3) | (1u << 9));
@@ -833,7 +835,7 @@ void clear_by_z_texture(Target& t, Stream& st) {
     check(near(at(px, 450, 350), 0x41, 0x41, 0x41, 3), "a constant destination alpha reaches an A8 copy at half scale (0x41): " + rgb(at(px, 450, 350)));
 }
 
-// Depth copies with the game's deflicker weights set, as they are all frame
+// Depth copies with Mario Kart's deflicker weights set, as they are all frame
 // (half the line above, half the line): Z16 at half scale, sampled as IA8
 // (the heat shimmer), and 2x2 pixels as Z24X8 that the CPU reads (the
 // players' marks, the lens flare). The top of the picture is at depth
@@ -907,6 +909,36 @@ void z_on_time(Target& t, Stream& st) {
     stop.store(true);
     drawer.join();
     check(gx::await_cpu_copy(kZTile), "... and a read with nothing on its way doesn't wait");
+}
+
+// The EFB's depth as the CPU peeks it (GXPeekZ, texture.hpp's peek_z): once the game has peeked,
+// a frame keeps its depth at its draw sync token (what was drawn after it isn't in it), and the
+// CPU reads it at console pixels whatever the scale and widening, in GX's 24 bits.
+void z_peeks(Target& t, Stream& st) {
+    uint32_t z = 0;
+    gx::peek_z(0, 0, z);  // (the first peek: frames keep their depth from now on)
+    struct Case { unsigned scale; float times; };
+    for (const Case k : {Case{1, 1.0f}, Case{2, 1.5f}}) {
+        t.renderer.request_scale(k.scale), t.renderer.request_widening(k.times);
+        stream_begin(st);
+        stream_quad(st, 0, 0, 320, 528, -0.3f, 0x000000FFu);       // depth 0x4CCCCC
+        stream_quad(st, 320, 0, 640, 528, -0.6f, 0x000000FFu);     // 0x999999
+        st.bp(0x48, 0x1234);                                       // GXSetDrawSync
+        st.bp(0x47, 0x1234);
+        stream_quad(st, 0, 0, 640, 528, -0.1f, 0x000000FFu);       // after the token: not kept
+        st.end_frame();
+        st.send();
+        t.shown();
+        t.renderer.finish_copies();
+        uint32_t left = 0, right = 0, edge = 0, past = 0;
+        const bool kept = gx::peek_z(160, 264, left) && gx::peek_z(480, 264, right) && gx::peek_z(319, 527, edge) && gx::peek_z(320, 0, past);
+        char got[96];
+        std::snprintf(got, sizeof got, "%06X %06X %06X %06X at %ux, %.1f wide", left, right, edge, past, k.scale, double(k.times));
+        const auto close = [](uint32_t v, uint32_t want) { return std::abs(int(v) - int(want)) <= 2; };
+        check(kept && close(left, 0x4CCCCC) && close(right, 0x999999) && close(edge, 0x4CCCCC) && close(past, 0x999999),
+              std::string("the CPU peeks the depth a frame kept at its draw sync (4CCCCC 999999 4CCCCC 999999): ") + got);
+    }
+    t.renderer.request_scale(1), t.renderer.request_widening(1.0f);
 }
 
 // GX's constant destination alpha (BP 0x42) beside a blend by the pixel's own alpha: the colour
@@ -1023,7 +1055,7 @@ void indexed_matrices(Target& t, Stream& st) {
 }
 
 // GXSetZCompLoc: with Z compared before texturing a pixel the alpha test drops
-// has written its depth all the same (24 of this game's alpha-tested materials
+// has written its depth all the same (24 of Mario Kart's alpha-tested materials
 // are set so); compared after, it hasn't. A green quad that fails its alpha
 // test, nearer than the red one drawn next.
 void z_before_alpha_test(Target& t, Stream& st) {
@@ -1045,7 +1077,7 @@ void z_before_alpha_test(Target& t, Stream& st) {
                                             std::to_string(red[0]) + " after, " + std::to_string(red[1]) + " before");
 }
 
-// A texture's LOD bias (a fifth of this game's course textures have one): drawn one texel a
+// A texture's LOD bias (a fifth of Mario Kart's course textures have one): drawn one texel a
 // pixel, a bias of +1 takes the second level (black here; the first is white).
 void lod_bias(Target& t, Stream& st) {
     constexpr uint32_t kMip = 0x00960000u;
@@ -1385,7 +1417,8 @@ void address_bits(Target& t, Stream& st) {
 
 // The HUD on a picture shown wider than drawn for (16:9, the HUD at the edges): a flat part
 // near a side is squeezed towards that side, but one whose matrix was loaded under the
-// "follows the 3D scene" context (Race2D's marks over karts: mtxtag.cpp's wrappers) is squeezed
+// "follows the 3D scene" context (Mario Kart's Race2D marks over karts: mtxtag.cpp's wrappers, not
+// registered for Billy Hatcher; the context is the renderer's own) is squeezed
 // about its own middle and stays over what it marks.
 void marks_follow(Target& t, Stream& st) {
     billy::hud::set_place(billy::hud::Place::edges);
@@ -1404,7 +1437,7 @@ void marks_follow(Target& t, Stream& st) {
     const Blob plain = blob(px, 0, 100, 200, 140), mark = blob(px, 0, 300, 200, 340);
     check(std::abs(plain.x - 45.0) < 1.0 && plain.w == 30, "a flat part near the left of a 16:9 picture is squeezed towards the edge: x " +
                                                                num(plain.x) + ", " + std::to_string(plain.w) + " wide (45, 30)");
-    check(std::abs(mark.x - 60.0) < 1.0 && mark.w == 30, "a mark that follows a kart is squeezed where it is: x " + num(mark.x) + ", " +
+    check(std::abs(mark.x - 60.0) < 1.0 && mark.w == 30, "a mark that follows the 3D scene is squeezed where it is: x " + num(mark.x) + ", " +
                                                              std::to_string(mark.w) + " wide (60, 30)");
 }
 
@@ -1813,6 +1846,7 @@ int main(int argc, char** argv) {
         clear_by_z_texture(t, st);
         depth_copies(t, st);
         z_on_time(t, st);
+        z_peeks(t, st);
         cpu_frame_buffer(t, st);
         if (gpu.dual_src_blend) constant_alpha(t, st, "dual-source blending");
         split_screen(t, st);

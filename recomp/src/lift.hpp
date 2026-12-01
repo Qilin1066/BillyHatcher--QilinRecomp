@@ -59,6 +59,9 @@ struct LiftInput {
     // A relocatable module's addis with a high-half relocation into the module (0) or its
     // BSS (1), else -1: the register gets the run-time distance from the lifted placement too.
     std::function<int(uint32_t)> rel_ha;
+    // In a relocatable module: its jump tables hold the addresses the game linked it at,
+    // so a switch takes off the module's distance (g_rel_delta[0]) before matching.
+    bool relocatable = false;
 };
 
 struct Lifted {

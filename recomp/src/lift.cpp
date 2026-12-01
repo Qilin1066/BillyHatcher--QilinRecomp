@@ -1354,8 +1354,9 @@ private:
         case Op::b: {
             const uint32_t t = in.branch_target(pc);
             if (in.lk()) {
-                if (f_.not_calls.contains(pc)) {
-                    line(std::format("{} = {};", LR(), hex(pc + 4)));
+                if (f_.not_calls.contains(pc)) {  // reads the PC: where the code runs, in a module that moved
+                    line(f_.relocatable ? std::format("{} = {} + ::qilin::rt::g_rel_delta[0];", LR(), hex(pc + 4))
+                                        : std::format("{} = {};", LR(), hex(pc + 4)));
                     return true;
                 }
                 if (in.aa() && f_.outside_image && f_.outside_image(t)) {
@@ -1423,7 +1424,8 @@ private:
         }
         case Op::bcctr: {
             if (auto it = tables_.find(pc); it != tables_.end()) {
-                std::string s = std::format("switch ({}) {{", CTR());
+                std::string s = f_.relocatable ? std::format("switch ({} - ::qilin::rt::g_rel_delta[0]) {{", CTR())
+                                               : std::format("switch ({}) {{", CTR());
                 for (uint32_t t : it->second->targets) s += std::format(" case {}: goto L_{:08X};", hex(t), t);
                 s += std::format(" default: {} }}", trap(pc, "switch to an address outside its table"));
                 line(s);

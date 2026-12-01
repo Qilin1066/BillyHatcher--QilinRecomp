@@ -99,7 +99,7 @@ struct Entry {
 struct Card {
     bool mounted = false, busy = false;
     int32_t result = kReady;  // what CARDGetResultCode answers: BUSY while a call is under way
-    uint64_t mount_ends = 0;  // while it mounts, a probe says BUSY; busy with anything else, it answers
+    uint64_t probe_busy_until = 0;  // a probe says BUSY until the mount has read the card's ID; then it answers
     uint32_t detach = 0;
     std::array<std::optional<Entry>, kMaxFiles> dir;
 };
@@ -359,7 +359,7 @@ Outcome do_probe(uint32_t slot, uint32_t mem_size, uint32_t sector_size) {
         if (g_cards[slot].mounted) detach(slot);
         return refuse(kNoCard);
     }
-    if (g_cards[slot].busy && time_base() < g_cards[slot].mount_ends) return refuse(kBusy);
+    if (g_cards[slot].busy && time_base() < g_cards[slot].probe_busy_until) return refuse(kBusy);
     if (mem_size) rt::poke32(mem_size, kCardMegabits);
     if (sector_size) rt::poke32(sector_size, kCardSectorSize);
     return refuse(kReady);
@@ -375,7 +375,10 @@ Outcome do_mount(uint32_t slot, uint32_t detach_cb) {
     scan(slot);
     k.mounted = true;
     k.detach = detach_cb;
-    k.mount_ends = time_base() + mount_ticks();
+    // The SDK's probe is BUSY only until the mount's first step has read the card's ID (a
+    // fraction of a millisecond); Billy Hatcher probes in a tight loop of 1,000 tries after a
+    // mount and takes a BUSY that outlasts it for a missing card (801A1620).
+    k.probe_busy_until = time_base() + ms(1);
     return after(mount_ticks());
 }
 Outcome do_unmount(uint32_t slot) {
@@ -701,7 +704,8 @@ void finish(Cpu& c, uint32_t slot, const Outcome& o, const char* who) {
         while (k.busy) wait_on(c, kWaitKey + slot);
     }
     if (o.transfer) result = settle(slot, o);
-    if (slot < kSlots) g_cards[slot].result = result;
+    // CARDGetResultCode's answer: what the SDK keeps in the control block, which CARDProbeEx leaves alone.
+    if (slot < kSlots && std::strcmp(who, "CARDProbeEx") != 0) g_cards[slot].result = result;
     if (devices_log()) {
         // (The game probes both slots every frame: only a change of answer is worth a line.)
         static int32_t probed[kSlots] = {1, 1};
