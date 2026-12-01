@@ -51,19 +51,28 @@ private:
 
     Image color_, depth_, xfb_;
     VkFormat depth_format_ = VK_FORMAT_UNDEFINED;
+    bool permit_dual_source_ = true, dual_source_ = false;
     std::array<Texture, 16> textures_;
     std::vector<Image> retired_textures_;
     uint64_t draw_serial_ = 0;
     std::array<VkSampler, 18> samplers_{};
     VkDescriptorSetLayout texture_layout_ = VK_NULL_HANDLE;
     VkDescriptorPool descriptors_ = VK_NULL_HANDLE;
+    static constexpr uint32_t texture_slots = 4;
     static constexpr uint32_t batch_draw_limit = 64;
     std::array<VkDescriptorSet, batch_draw_limit> texture_sets_{};
-    uint32_t batch_draws_ = 0;
+    std::array<VkDescriptorImageInfo, texture_slots> last_textures_{};
+    VkDescriptorSet bound_textures_ = VK_NULL_HANDLE;
+    VkPipeline bound_pipeline_ = VK_NULL_HANDLE;
+    uint32_t batch_draws_ = 0, batch_texture_sets_ = 0;
     bool recording_ = false, drawing_ = false;
-    uint64_t submissions_ = 0, draw_passes_ = 0;
+    uint64_t submissions_ = 0, draw_passes_ = 0, descriptor_updates_ = 0;
     VkPipelineLayout quad_layout_ = VK_NULL_HANDLE;
-    enum Pipeline { blended, additive_color, alpha_only, opaque_depth, opaque_early_depth, blended_depth, alpha_depth, blended_mark, additive_mark, alpha_marked, pipeline_count };
+    enum Pipeline {
+        blended, additive_color, alpha_only, opaque_depth, opaque_early_depth, blended_depth, alpha_depth,
+        blended_mark, additive_mark, alpha_marked, blended_dual, additive_dual, blended_depth_dual, additive_depth_dual,
+        pipeline_count
+    };
     std::array<VkPipeline, pipeline_count> quad_pipelines_{};
     VkBuffer upload_ = VK_NULL_HANDLE;
     VkDeviceMemory upload_memory_ = VK_NULL_HANDLE;
@@ -79,6 +88,7 @@ private:
     uint32_t memory_type(uint32_t bits, VkMemoryPropertyFlags required) const;
     void create_image(Image&, VkExtent3D, VkFormat, VkImageAspectFlags, VkImageUsageFlags, uint32_t levels = 1);
     void create_quad_pipeline();
+    void bind_pipeline(Pipeline);
     Texture& choose_texture(const BootTexture&);
     VkSampler choose_sampler(const BootTexture&);
     void ensure_upload(VkDeviceSize);
@@ -97,7 +107,8 @@ private:
 
 public:
     BootVulkan() = default;
-    explicit BootVulkan(Output output) : output_(output) {}
+    explicit BootVulkan(Output output, bool permit_dual_source = true)
+        : output_(output), permit_dual_source_(permit_dual_source) {}
     BootVulkan(const BootVulkan&) = delete;
     BootVulkan& operator=(const BootVulkan&) = delete;
     ~BootVulkan();
@@ -111,6 +122,8 @@ public:
     std::optional<Frame> capture_xfb();
     uint32_t read_efb_depth(uint32_t x, uint32_t y);
     std::array<uint8_t, 4> read_xfb_pixel(uint32_t x, uint32_t y);
+    bool uses_dual_source() const { return dual_source_; }
+    uint64_t descriptor_updates() const { return descriptor_updates_; }
     uint64_t draw_passes() const { return draw_passes_; }
     uint64_t submissions() const { return submissions_; }
     uint64_t presented_frames() const { return presented_frames_; }
