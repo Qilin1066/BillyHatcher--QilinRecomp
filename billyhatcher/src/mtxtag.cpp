@@ -22,10 +22,21 @@
 // and loads the current one (802132DC and its kin). So the bottom of the
 // stack, when a matrix is loaded, is the view it was loaded under.
 //
-// Not active until the plan (data/GEZE8P/plan.tsv) marks 801F7A6C-801F7ABC
-// replaced and main.cpp gives replacements() to rt::provide: until then the
-// lifted original runs, nothing is tagged, and pictures between frames are
-// not offered (interp::supported()).
+// The tags also tell the game's screen-space 2D apart (enhance.cpp), which the
+// wider picture needs; so this is always in.
+//
+// Not enough yet for pictures between frames (interp::supported() is false
+// unless BILLY_INTERP_TRY=1). Measured offscreen in stage 1 at 120 Hz
+// (BILLY_INTERP_LOG, 2026-12-01): a frame records 180-310 position-matrix loads
+// (for 8,000 draws) from only four tags, and 100-255 of them arrive untagged:
+// they don't come through GXLoadPosMtxImm (nothing else in the CPU's code
+// writes one, so presumably XF loads inside the models' display lists, to be
+// confirmed with a capture). And the stack's bottom is not one view: a frame
+// finds about 50-64 different ones (models are seemingly drawn with their
+// matrix set at the bottom level, not pushed), so views never pair. Next: find
+// where the untagged loads come from, and take the view from the camera
+// (80007D28 keeps it at camera +0x68) through whichever pointer names the
+// camera being drawn.
 #include <atomic>
 #include <cstdint>
 #include <span>

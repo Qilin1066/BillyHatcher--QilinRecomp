@@ -43,8 +43,8 @@ namespace billy::interp {
 
 // ---- pacing (main.cpp; enhance.hpp's frame-rate pair forwards here)
 
-// Pictures between frames can be offered: the tagged matrix loaders are in the
-// build (mtxtag::replacements() was given to the runtime).
+// Pictures between frames can be offered: the tagged matrix loader is in the
+// build and its tags pair enough of a frame (not yet: mtxtag.cpp).
 bool supported();
 // The frame-rate setting, with the display's refresh in Hz (0: not known).
 // original and sixty: every frame is shown as it comes, nothing is held back
