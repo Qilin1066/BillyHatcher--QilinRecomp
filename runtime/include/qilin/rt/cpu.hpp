@@ -327,6 +327,25 @@ QILIN_OUTLINE void store_words_slow(Cpu& c, uint32_t a, unsigned first) {
     const Mem m{c.mem, c};
     for (unsigned r = first; r < 32; ++r) write32(m, a + 4 * (r - first), c.r[r]);
 }
+// Through the stack pointer (r1 plus a displacement, as the lifter emits them): plain memory,
+// without the test for the slow range. The stack is in MEM1 (or the locked cache); were r1
+// ever in the slow range, the access would fault on the unbacked mirror, as loudly as the hooks
+// would stop there, and the crash report names it.
+QILIN_INLINE uint32_t read8_stack(Mem m, uint32_t a) { return m.base[a]; }
+QILIN_INLINE uint32_t read16_stack(Mem m, uint32_t a) { return read16_plain(m, a); }
+QILIN_INLINE uint32_t read32_stack(Mem m, uint32_t a) { return get32(m, a); }
+QILIN_INLINE uint64_t read64_stack(Mem m, uint32_t a) {
+    uint64_t v;
+    std::memcpy(&v, m.base + a, 8);
+    return std::byteswap(v);
+}
+QILIN_INLINE void write8_stack(Mem m, uint32_t a, uint32_t v) { m.base[a] = static_cast<uint8_t>(v); }
+QILIN_INLINE void write16_stack(Mem m, uint32_t a, uint32_t v) { write16_plain(m, a, v); }
+QILIN_INLINE void write32_stack(Mem m, uint32_t a, uint32_t v) { put32(m, a, v); }
+QILIN_INLINE void write64_stack(Mem m, uint32_t a, uint64_t v) {
+    const uint64_t s = std::byteswap(v);
+    std::memcpy(m.base + a, &s, 8);
+}
 // The same from the Cpu, for native code.
 QILIN_INLINE uint32_t read8(Cpu& c, uint32_t a) { return read8(Mem{c.mem, c}, a); }
 QILIN_INLINE uint32_t read16(Cpu& c, uint32_t a) { return read16(Mem{c.mem, c}, a); }
@@ -838,6 +857,9 @@ QILIN_INLINE uint32_t compare_s(float a, float b) {
 }  // namespace fp
 
 // psq_l / psq_st over guest memory, with GQR i. w: one element (ps1 = 1.0 on load).
+// The inline forms below take the GQR's value too, `g` (c.gqr[i]): lifted code keeps the GQRs
+// it uses in locals, so that a store's possible write to the Cpu doesn't make the compiler load
+// the GQR again at every psq_l and psq_st, and the tests of its type fold together.
 // The quantised types, and invalid GQRs (out of line: the float type is the common one).
 QILIN_OUTLINE void psq_load_quantized(Cpu& c, uint32_t ea, unsigned i, bool w, double& ps0, double& ps1) {
     const uint32_t g = c.gqr[i];
@@ -859,8 +881,8 @@ QILIN_OUTLINE void psq_store_quantized(Cpu& c, uint32_t ea, unsigned i, bool w, 
     write(ea, fp::quantize(type, scale, ps0));
     if (!w) write(ea + n, fp::quantize(type, scale, ps1));
 }
-QILIN_INLINE void psq_load(Mem m, uint32_t ea, unsigned i, bool w, double& ps0, double& ps1) {
-    if (((m.c.gqr[i] >> 16) & 7) == 0) [[likely]] {  // floats: lfs's conversion, two at a time
+QILIN_INLINE void psq_load(Mem m, uint32_t ea, unsigned i, uint32_t g, bool w, double& ps0, double& ps1) {
+    if (((g >> 16) & 7) == 0) [[likely]] {  // floats: lfs's conversion, two at a time
         if (w) {
             ps0 = fp::load_single(read32(m, ea)), ps1 = 1.0;
             return;
@@ -871,8 +893,8 @@ QILIN_INLINE void psq_load(Mem m, uint32_t ea, unsigned i, bool w, double& ps0, 
     }
     psq_load_quantized(m.c, ea, i, w, ps0, ps1);
 }
-QILIN_INLINE void psq_store(Mem m, uint32_t ea, unsigned i, bool w, double ps0, double ps1) {
-    if ((m.c.gqr[i] & 7) == 0) [[likely]] {
+QILIN_INLINE void psq_store(Mem m, uint32_t ea, unsigned i, uint32_t g, bool w, double ps0, double ps1) {
+    if ((g & 7) == 0) [[likely]] {
         if (w) return write32(m, ea, fp::store_single_ftz(ps0));
         return write64(m, ea, uint64_t{fp::store_single_ftz(ps0)} << 32 | fp::store_single_ftz(ps1));
     }
@@ -930,8 +952,8 @@ QILIN_INLINE bool psq_load_ints(Mem m, uint32_t ea, float k, bool w, float& ps0,
     ps0 = dequantize_at<T>(m, ea, k);
     return true;
 }
-QILIN_INLINE void psq_load_s(Mem m, uint32_t ea, unsigned i, bool w, float& ps0, float& ps1) {
-    if (((m.c.gqr[i] >> 16) & 7) == 0) [[likely]] {
+QILIN_INLINE void psq_load_s(Mem m, uint32_t ea, unsigned i, uint32_t g, bool w, float& ps0, float& ps1) {
+    if (((g >> 16) & 7) == 0) [[likely]] {
         if (w) {
             ps0 = fp::ffrom(read32(m, ea)), ps1 = 1.0f;
             return;
@@ -945,7 +967,6 @@ QILIN_INLINE void psq_load_s(Mem m, uint32_t ea, unsigned i, bool w, float& ps0,
     // decoder's coefficients (s16) and pixels (u8). A pair is one check of the range and one
     // load; the slow range and the invalid types go the general way.
     if (i != 0) {
-        const uint32_t g = m.c.gqr[i];
         const float k = fp::pow2f(-fp::signed_scale((g >> 24) & 63));
         switch ((g >> 16) & 7) {
         case 4: if (psq_load_ints<uint8_t>(m, ea, k, w, ps0, ps1)) return; break;
@@ -1019,8 +1040,7 @@ QILIN_INLINE bool psq_store_ints(Mem m, uint32_t ea, float k, bool w, float ps0,
     }
     return true;
 }
-QILIN_INLINE void psq_store_s(Mem m, uint32_t ea, unsigned i, bool w, float ps0, float ps1) {
-    const uint32_t g = m.c.gqr[i];
+QILIN_INLINE void psq_store_s(Mem m, uint32_t ea, unsigned i, uint32_t g, bool w, float ps0, float ps1) {
     if ((g & 7) == 0) [[likely]] {
         if (w) return write32(m, ea, psq_bits_s(ps0));
         return write64(m, ea, uint64_t{psq_bits_s(ps0)} << 32 | psq_bits_s(ps1));
