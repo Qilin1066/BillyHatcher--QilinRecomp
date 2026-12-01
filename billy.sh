@@ -34,6 +34,9 @@ while [ $# -gt 0 ]; do
     shift
 done
 stop() { printf '\nStopped: %s\n' "$1" >&2; exit 1; }
+# The "message" of qilin identify's JSON, unescaped. A function of its own: macOS's bash 3.2
+# misreads a double quote inside single quotes within $( ... ).
+json_message() { tr -d '\r' | sed -n 's/.*"message": *"\(.*\)".*/\1/p' | sed 's/\\\(.\)/\1/g'; }
 
 # The disc: given, or the one used last.
 if [ -z "$disc" ] && [ -f "$disc_file" ]; then disc=$(cat "$disc_file"); fi
@@ -103,7 +106,7 @@ cmake -S "$root" -B "$build" -DCMAKE_BUILD_TYPE=Release -DQILIN_NATIVE=ON >/dev/
     stop "CMake couldn't configure the build (its messages are above)"
 cmake --build "$build" --target qilin --parallel "$jobs" >/dev/null || stop "the recompiler didn't build (run cmake --build $build --target qilin to see why)"
 if ! answer=$("$build/qilin" identify "$disc" --json --build "$wanted" 2>/dev/null); then
-    message=$(printf '%s\n' "$answer" | tr -d '\r' | sed -n 's/.*"message": *"\(.*\)".*/\1/p' | sed 's/\\"/"/g')
+    message=$(printf '%s\n' "$answer" | json_message)
     stop "${message:-qilin identify couldn't read $disc}"
 fi
 # The build reads main.dol and the movie module from the image (CMakeLists.txt's QILIN_DISC_IMAGE).
