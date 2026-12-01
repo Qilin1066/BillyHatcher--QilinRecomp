@@ -63,6 +63,10 @@ struct BootInput {
     bool xinput = false;
     std::vector<Press> presses;
 };
+struct ScheduledCapture {
+    unsigned frame;
+    const char* path;
+};
 bool trace_scripted_si = false;
 uint16_t last_scripted_buttons = 0;
 std::array<unsigned, 32> interrupt_count{};
@@ -72,6 +76,7 @@ qilin::BootThreads* boot_threads = nullptr;
 #ifdef QILIN_BOOT_VULKAN
 qilin::BootVulkan* capture_renderer = nullptr;
 const char* capture_output = nullptr;
+std::span<const ScheduledCapture> scheduled_captures;
 
 void record_vulkan_progress(const qilin::BootVulkan& renderer) {
     gx_submissions = renderer.submissions();
@@ -80,8 +85,8 @@ void record_vulkan_progress(const qilin::BootVulkan& renderer) {
     gx_presented_frames = renderer.presented_frames();
 }
 
-bool capture_boot_frame() {
-    if (!capture_output) return true;
+bool capture_boot_frame(const char* path) {
+    if (!path) return true;
     if (!capture_renderer) return false;
     try {
         const auto frame = capture_renderer->capture_xfb();
@@ -89,7 +94,7 @@ bool capture_boot_frame() {
             qilin::rt::log("No completed XFB frame is available to capture");
             return false;
         }
-        std::ofstream output(qilin::native_path(capture_output), std::ios::binary | std::ios::noreplace);
+        std::ofstream output(qilin::native_path(path), std::ios::binary | std::ios::noreplace);
         if (!output) throw std::runtime_error("Could not create the requested capture file");
         output << "P6\n" << frame->width << ' ' << frame->height << "\n255\n";
         std::vector<char> rgb(std::size_t{frame->width} * frame->height * 3);
@@ -98,7 +103,7 @@ bool capture_boot_frame() {
         output.write(rgb.data(), static_cast<std::streamsize>(rgb.size()));
         output.close();
         if (!output) throw std::runtime_error("Could not finish writing the capture file");
-        qilin::rt::log("Captured the last complete %ux%u XFB to %s", frame->width, frame->height, capture_output);
+        qilin::rt::log("Captured the last complete %ux%u XFB to %s", frame->width, frame->height, path);
         return true;
     } catch (const std::exception& error) {
         qilin::rt::log("XFB capture: %s", error.what());
@@ -393,7 +398,7 @@ void write_boot_mmio(qilin::rt::Cpu& cpu, uint32_t address, uint32_t value, unsi
                        gx_draws, xfb_copies, gx_texture_copies, gx_depth_reads, gx_indirect, gx_projected, gx_invalid_projection,
                        static_cast<unsigned long long>(gx_submissions), static_cast<unsigned long long>(gx_presented_frames));
 #ifdef QILIN_BOOT_VULKAN
-        capture_boot_frame();
+        capture_boot_frame(capture_output);
 #endif
         qilin::rt::fatal(&cpu, "GX FIFO at byte %llu, opcode %02X, register %02X: %s",
                          static_cast<unsigned long long>(stop->stream_offset), unsigned(stop->opcode),
@@ -412,7 +417,7 @@ void write_boot_mmio(qilin::rt::Cpu& cpu, uint32_t address, uint32_t value, unsi
 void check_deadline(qilin::rt::Cpu& cpu) {
 #if defined(_WIN32) && defined(QILIN_BOOT_VULKAN)
     if (boot_window && boot_window->closed()) {
-        std::exit(capture_boot_frame() ? EXIT_SUCCESS : EXIT_FAILURE);
+        std::exit(capture_boot_frame(capture_output) ? EXIT_SUCCESS : EXIT_FAILURE);
     }
 #endif
     const bool xfb_limit_reached = boot_xfb_limit && xfb_copies >= boot_xfb_limit;
@@ -424,7 +429,7 @@ void check_deadline(qilin::rt::Cpu& cpu) {
                        gx_draws, xfb_copies, gx_texture_copies, gx_depth_reads, gx_indirect, gx_projected, gx_invalid_projection,
                        static_cast<unsigned long long>(gx_submissions), static_cast<unsigned long long>(gx_presented_frames));
 #ifdef QILIN_BOOT_VULKAN
-        const bool captured = capture_boot_frame();
+        const bool captured = capture_boot_frame(capture_output);
         if (xfb_limit_reached) {
             qilin::rt::log("Boot probe reached XFB %u", boot_xfb_limit);
             std::exit(captured ? EXIT_SUCCESS : EXIT_FAILURE);
@@ -555,7 +560,8 @@ std::vector<uint8_t> read_western_font(const std::filesystem::path& path) {
 }
 
 int boot(const char* input, const char* western_font_path, unsigned seconds_to_run, unsigned xfb_limit,
-         BootInput controls, const char* capture_path, bool display, bool audio) {
+         BootInput controls, const char* capture_path, std::span<const ScheduledCapture> captures,
+         bool display, bool audio) {
     boot_xfb_limit = xfb_limit;
 #if !defined(_WIN32) || !defined(QILIN_BOOT_VULKAN)
     if (display) throw std::runtime_error("The windowed probe requires Windows and Vulkan");
@@ -662,6 +668,7 @@ int boot(const char* input, const char* western_font_path, unsigned seconds_to_r
     BootVulkan graphics(output);
     capture_renderer = &graphics;
     capture_output = capture_path;
+    scheduled_captures = captures;
     boot_mmio.set_efb_depth_reader(&graphics, [](void* context, uint32_t x, uint32_t y) {
         auto& renderer = *static_cast<BootVulkan*>(context);
         const auto depth = renderer.read_efb_depth(x, y);
@@ -725,6 +732,10 @@ int boot(const char* input, const char* western_font_path, unsigned seconds_to_r
             if (++xfb_copies <= 2)
                 rt::log("GX Vulkan copy: %ux%u to XFB %08X after %u draws",
                         copy.width, copy.height, copy.destination, gx_draws);
+            for (const auto& request : scheduled_captures) {
+                if (request.frame == xfb_copies && !capture_boot_frame(request.path))
+                    return "Scheduled XFB capture failed";
+            }
             return nullptr;
         } catch (const std::exception& error) {
             rt::log("%s", error.what());
@@ -732,7 +743,7 @@ int boot(const char* input, const char* western_font_path, unsigned seconds_to_r
         }
     });
 #else
-    if (capture_path || xfb_limit) throw std::runtime_error("XFB capture and limits require the Vulkan boot backend");
+    if (capture_path || !captures.empty() || xfb_limit) throw std::runtime_error("XFB capture and limits require the Vulkan boot backend");
 #endif
     rt::set_mmio(read_boot_mmio, write_boot_mmio);
     rt::set_idle(dispatch_boot_interrupt);
@@ -765,7 +776,7 @@ int boot(const char* input, const char* western_font_path, unsigned seconds_to_r
     });
     rt::call(cpu, dol->entry);
 #ifdef QILIN_BOOT_VULKAN
-    capture_boot_frame();
+    capture_boot_frame(capture_output);
 #endif
     std::println("The lifted entry point returned.");
     return 0;
@@ -778,7 +789,8 @@ int main(int argc, char** argv) {
         const auto usage = [] {
             std::println(stderr, "usage: billyhatcher_boot_probe <disc image | main.dol> "
                                  "[--western-font font_western.bin] [--seconds N] [--stop-after-xfb N] "
-                                 "[--controller xinput] [--capture-xfb output.ppm] [--display window] [--audio on] [--press-at XFB:BUTTON[:FRAMES]]");
+                                 "[--controller xinput] [--capture-xfb output.ppm] [--capture-at XFB:FILE] "
+                                 "[--display window] [--audio on] [--press-at XFB:BUTTON[:FRAMES]]");
             return 2;
         };
         if (command.count() < 2 || command.count() % 2 != 0) return usage();
@@ -787,6 +799,7 @@ int main(int argc, char** argv) {
         std::optional<unsigned> duration;
         unsigned xfb_limit = 0;
         BootInput controls;
+        std::vector<ScheduledCapture> captures;
         bool display = false;
         bool audio = false;
         for (int i = 2; i < command.count(); i += 2) {
@@ -824,6 +837,13 @@ int main(int argc, char** argv) {
                     if (found == std::end(buttons)) return usage();
                     controls.presses.push_back({number, length, found->second, found->first.data()});
                 }
+            } else if (option == "--capture-at") {
+                const auto colon = value.find(':');
+                if (colon == std::string_view::npos || colon + 1 == value.size()) return usage();
+                unsigned frame = 0;
+                const auto [end, error] = std::from_chars(value.data(), value.data() + colon, frame);
+                if (error != std::errc{} || end != value.data() + colon || frame == 0) return usage();
+                captures.push_back({frame, value.data() + colon + 1});
             } else if (option == "--capture-xfb" && !capture_path && !value.empty()) {
                 capture_path = command.values()[i + 1];
             } else if (option == "--controller" && value == "xinput" && !controls.xinput) {
@@ -836,7 +856,7 @@ int main(int argc, char** argv) {
                 return usage();
             }
         }
-        return boot(command.values()[1], font, duration.value_or(20), xfb_limit, controls, capture_path, display, audio);
+        return boot(command.values()[1], font, duration.value_or(20), xfb_limit, controls, capture_path, captures, display, audio);
     } catch (const std::exception& e) {
         std::println(stderr, "{}", e.what());
         return 1;
