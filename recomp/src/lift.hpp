@@ -30,7 +30,8 @@ namespace qilin {
 // where nothing the callee reaches can see or change them.
 struct RegSet {
     uint32_t gpr = 0, fpr0 = 0, fpr1 = 0;  // bit n: rn, ps0 of FPR n, ps1 of FPR n
-    uint32_t other = 0;                    // bits 0-7: CR fields 0-7; 8 LR, 9 CTR, 10-12 XER's SO, OV, CA
+    uint32_t other = 0;                    // bits 0-7: CR fields 0-7; 8 LR, 9 CTR, 10-12 XER's SO, OV, CA; kWritesGqr
+    static constexpr uint32_t kWritesGqr = 1u << 13;  // writes a GQR (mtspr): a caller reads its GQR locals again
     bool all = false;                      // everything: it calls through a pointer, or isn't lifted code
     void add(const RegSet& o) { gpr |= o.gpr, fpr0 |= o.fpr0, fpr1 |= o.fpr1, other |= o.other, all |= o.all; }
     bool operator==(const RegSet&) const = default;
