@@ -54,6 +54,7 @@ unsigned gx_projected = 0, gx_invalid_projection = 0;
 struct BootInput {
     struct Press {
         unsigned frame;
+        unsigned length;
         uint16_t buttons;
         const char* name;
         bool logged = false;
@@ -62,20 +63,24 @@ struct BootInput {
     bool xinput = false;
     std::vector<Press> presses;
 };
+bool trace_scripted_si = false;
+uint16_t last_scripted_buttons = 0;
 std::array<unsigned, 32> interrupt_count{};
 std::atomic<bool> boot_deadline_expired{false};
+unsigned boot_xfb_limit = 0;
 qilin::BootThreads* boot_threads = nullptr;
 #ifdef QILIN_BOOT_VULKAN
 qilin::BootVulkan* capture_renderer = nullptr;
 const char* capture_output = nullptr;
 
-void capture_boot_frame() {
-    if (!capture_output || !capture_renderer) return;
+bool capture_boot_frame() {
+    if (!capture_output) return true;
+    if (!capture_renderer) return false;
     try {
         const auto frame = capture_renderer->capture_xfb();
         if (!frame) {
             qilin::rt::log("No completed XFB frame is available to capture");
-            return;
+            return false;
         }
         std::ofstream output(qilin::native_path(capture_output), std::ios::binary | std::ios::noreplace);
         if (!output) throw std::runtime_error("Could not create the requested capture file");
@@ -87,8 +92,10 @@ void capture_boot_frame() {
         output.close();
         if (!output) throw std::runtime_error("Could not finish writing the capture file");
         qilin::rt::log("Captured the last complete %ux%u XFB to %s", frame->width, frame->height, capture_output);
+        return true;
     } catch (const std::exception& error) {
         qilin::rt::log("XFB capture: %s", error.what());
+        return false;
     }
 }
 #endif
@@ -287,6 +294,13 @@ void advance_boot_mmio(uint32_t address) {
 uint32_t read_boot_mmio(qilin::rt::Cpu& cpu, uint32_t address, unsigned size) {
     advance_boot_mmio(address);
     if (const auto value = boot_mmio.read(address, size)) {
+        if (trace_scripted_si && address == 0xCC006404u && size == 4u) {
+            const auto buttons = static_cast<uint16_t>((*value >> 16) & 0x1300u);
+            if (buttons != last_scripted_buttons) {
+                last_scripted_buttons = buttons;
+                qilin::rt::log("Guest read SI port 1 buttons %04X at XFB %u", unsigned(buttons), xfb_copies);
+            }
+        }
         check_deadline(cpu);
         return *value;
     }
@@ -391,11 +405,11 @@ void write_boot_mmio(qilin::rt::Cpu& cpu, uint32_t address, uint32_t value, unsi
 void check_deadline(qilin::rt::Cpu& cpu) {
 #if defined(_WIN32) && defined(QILIN_BOOT_VULKAN)
     if (boot_window && boot_window->closed()) {
-        capture_boot_frame();
-        std::exit(EXIT_SUCCESS);
+        std::exit(capture_boot_frame() ? EXIT_SUCCESS : EXIT_FAILURE);
     }
 #endif
-    if (boot_deadline_expired.load(std::memory_order_relaxed)) {
+    const bool xfb_limit_reached = boot_xfb_limit && xfb_copies >= boot_xfb_limit;
+    if (xfb_limit_reached || boot_deadline_expired.load(std::memory_order_relaxed)) {
         qilin::rt::log("Boot I/O: %u disc reads, %u SI IRQs, %u DI IRQs, %u VI IRQs, pending OS IRQs %08X, %llu host audio frames",
                        disc_reads, interrupt_count[20], interrupt_count[21], interrupt_count[24],
                        boot_mmio.pending_os_interrupts(), static_cast<unsigned long long>(host_audio_frames));
@@ -403,7 +417,11 @@ void check_deadline(qilin::rt::Cpu& cpu) {
                        gx_draws, xfb_copies, gx_texture_copies, gx_depth_reads, gx_indirect, gx_projected, gx_invalid_projection,
                        static_cast<unsigned long long>(gx_submissions), static_cast<unsigned long long>(gx_presented_frames));
 #ifdef QILIN_BOOT_VULKAN
-        capture_boot_frame();
+        const bool captured = capture_boot_frame();
+        if (xfb_limit_reached) {
+            qilin::rt::log("Boot probe reached XFB %u", boot_xfb_limit);
+            std::exit(captured ? EXIT_SUCCESS : EXIT_FAILURE);
+        }
 #endif
         qilin::rt::fatal(&cpu, "boot probe reached its time limit");
     }
@@ -514,8 +532,9 @@ std::vector<uint8_t> read_western_font(const std::filesystem::path& path) {
     return bytes;
 }
 
-int boot(const char* input, const char* western_font_path, unsigned seconds_to_run, BootInput controls,
-         const char* capture_path, bool display, bool audio) {
+int boot(const char* input, const char* western_font_path, unsigned seconds_to_run, unsigned xfb_limit,
+         BootInput controls, const char* capture_path, bool display, bool audio) {
+    boot_xfb_limit = xfb_limit;
 #if !defined(_WIN32) || !defined(QILIN_BOOT_VULKAN)
     if (display) throw std::runtime_error("The windowed probe requires Windows and Vulkan");
 #endif
@@ -540,13 +559,14 @@ int boot(const char* input, const char* western_font_path, unsigned seconds_to_r
     if (controls.xinput) throw std::runtime_error("XInput controller support requires Windows");
     if (audio) throw std::runtime_error("Host audio for the boot probe requires Windows");
 #endif
-    if (controls.xinput || !controls.presses.empty()) {
+    trace_scripted_si = !controls.presses.empty();
+    if (controls.xinput || trace_scripted_si) {
         boot_mmio.set_controller_reader(&controls, [](void* context, unsigned port) -> std::optional<qilin::BootPad> {
             auto& source = *static_cast<BootInput*>(context);
             if (port == 0 && !source.presses.empty()) {
                 qilin::BootPad pad;
                 for (auto& press : source.presses) {
-                    if (xfb_copies < press.frame || xfb_copies - press.frame >= 2u) continue;
+                    if (xfb_copies < press.frame || xfb_copies - press.frame >= press.length) continue;
                     pad.buttons |= press.buttons;
                     if (!press.logged) {
                         qilin::rt::log("Controller %s pressed at XFB %u", press.name, xfb_copies);
@@ -629,20 +649,24 @@ int boot(const char* input, const char* western_font_path, unsigned seconds_to_r
                     depth, x, y, gx_draws, xfb_copies, gx_indirect);
         return depth;
     });
-    boot_mmio.gx().set_draw_backend(&graphics, [](void* context, const BootGx& gx, const BootGx::Draw& draw,
-                                                  std::span<const uint8_t> vertices, std::span<const uint8_t> mem1) -> const char* {
-        const auto quad = decode_boot_quads(gx, draw, vertices, mem1);
-        if (!quad) return quad.error();
+    struct DrawContext {
+        BootVulkan& renderer;
+        BootQuad quad;
+    } draws{graphics, {}};
+    boot_mmio.gx().set_draw_backend(&draws, [](void* context, const BootGx& gx, const BootGx::Draw& draw,
+                                              std::span<const uint8_t> vertices, std::span<const uint8_t> mem1) -> const char* {
+        auto& [renderer, quad] = *static_cast<DrawContext*>(context);
+        if (const auto decoded = decode_boot_quads(gx, draw, vertices, mem1, quad); !decoded)
+            return decoded.error();
         try {
-            auto& renderer = *static_cast<BootVulkan*>(context);
-            renderer.draw(*quad);
+            renderer.draw(quad);
             gx_submissions = renderer.submissions();
             if (++gx_draws == 1)
                 rt::log("GX Vulkan draw: %u vertices using a %ux%u CMPR texture",
-                        unsigned(draw.count), quad->texture.width, quad->texture.height);
-            if (!quad->indirect.texture.bytes.empty()) ++gx_indirect;
-            else if (!quad->projected_texture.bytes.empty()) ++gx_projected;
-            if (quad->invalid_projected_texture && ++gx_invalid_projection == 1) {
+                        unsigned(draw.count), quad.texture.width, quad.texture.height);
+            if (!quad.indirect.texture.bytes.empty()) ++gx_indirect;
+            else if (!quad.projected_texture.bytes.empty()) ++gx_projected;
+            if (quad.invalid_projected_texture && ++gx_invalid_projection == 1) {
                 const auto texmatrix = ((gx.cp_state(0x30) >> 12) & 63u) * 4u;
                 const auto dual = gx.xf_state(0x1012);
                 const auto post = (gx.xf_state(0x1051) & 63u) * 4u;
@@ -654,10 +678,10 @@ int boot(const char* input, const char* western_font_path, unsigned seconds_to_r
                             gx.xf_state(field + 1), gx.xf_state(field + 2), gx.xf_state(field + 3));
                 }
             }
-            if (quad->rgba6 && !gx_logged_rgba6) {
+            if (quad.rgba6 && !gx_logged_rgba6) {
                 gx_logged_rgba6 = true;
                 rt::log("GX Vulkan RGBA6: draw %u after %u XFB copies, destination alpha %02X",
-                        gx_draws, xfb_copies, quad->destination_alpha);
+                        gx_draws, xfb_copies, quad.destination_alpha);
             }
             return nullptr;
         } catch (const std::exception& error) {
@@ -689,7 +713,7 @@ int boot(const char* input, const char* western_font_path, unsigned seconds_to_r
         }
     });
 #else
-    if (capture_path) throw std::runtime_error("XFB capture requires the Vulkan boot backend");
+    if (capture_path || xfb_limit) throw std::runtime_error("XFB capture and limits require the Vulkan boot backend");
 #endif
     rt::set_mmio(read_boot_mmio, write_boot_mmio);
     rt::set_idle(dispatch_boot_interrupt);
@@ -734,14 +758,15 @@ int main(int argc, char** argv) {
         const qilin::CommandLine command(argc, argv);
         const auto usage = [] {
             std::println(stderr, "usage: billyhatcher_boot_probe <disc image | main.dol> "
-                                 "[--western-font font_western.bin] [--seconds N] "
-                                 "[--controller xinput] [--capture-xfb output.ppm] [--display window] [--audio on] [--press-at XFB:BUTTON]");
+                                 "[--western-font font_western.bin] [--seconds N] [--stop-after-xfb N] "
+                                 "[--controller xinput] [--capture-xfb output.ppm] [--display window] [--audio on] [--press-at XFB:BUTTON[:FRAMES]]");
             return 2;
         };
         if (command.count() < 2 || command.count() % 2 != 0) return usage();
         const char* font = nullptr;
         const char* capture_path = nullptr;
         std::optional<unsigned> duration;
+        unsigned xfb_limit = 0;
         BootInput controls;
         bool display = false;
         bool audio = false;
@@ -750,7 +775,8 @@ int main(int argc, char** argv) {
             const std::string_view value = command.values()[i + 1];
             if (option == "--western-font" && !font && !value.empty()) {
                 font = command.values()[i + 1];
-            } else if ((option == "--seconds" && !duration) || option == "--press-start-at" || option == "--press-at") {
+            } else if ((option == "--seconds" && !duration) || (option == "--stop-after-xfb" && !xfb_limit) ||
+                       option == "--press-start-at" || option == "--press-at") {
                 const auto colon = value.find(':');
                 if (option == "--press-at" && colon == std::string_view::npos) return usage();
                 const auto digits = option == "--press-at" ? value.substr(0, colon) : value;
@@ -759,11 +785,21 @@ int main(int argc, char** argv) {
                 if (error != std::errc{} || end != digits.data() + digits.size() || number == 0) return usage();
                 if (option == "--seconds") {
                     duration = number;
+                } else if (option == "--stop-after-xfb") {
+                    xfb_limit = number;
                 } else {
-                    const auto button = option == "--press-at" ? value.substr(colon + 1) : std::string_view{"Start"};
-                    if (button == "Start") controls.presses.push_back({number, 0x1000, "Start"});
-                    else if (button == "A") controls.presses.push_back({number, 0x0100, "A"});
-                    else if (button == "B") controls.presses.push_back({number, 0x0200, "B"});
+                    const auto press = option == "--press-at" ? value.substr(colon + 1) : std::string_view{"Start"};
+                    const auto separator = press.find(':');
+                    const auto button = press.substr(0, separator);
+                    unsigned length = 2;
+                    if (separator != std::string_view::npos) {
+                        const auto frames = press.substr(separator + 1);
+                        const auto [last, code] = std::from_chars(frames.data(), frames.data() + frames.size(), length);
+                        if (code != std::errc{} || last != frames.data() + frames.size() || length == 0) return usage();
+                    }
+                    if (button == "Start") controls.presses.push_back({number, length, 0x1000, "Start"});
+                    else if (button == "A") controls.presses.push_back({number, length, 0x0100, "A"});
+                    else if (button == "B") controls.presses.push_back({number, length, 0x0200, "B"});
                     else return usage();
                 }
             } else if (option == "--capture-xfb" && !capture_path && !value.empty()) {
@@ -778,7 +814,7 @@ int main(int argc, char** argv) {
                 return usage();
             }
         }
-        return boot(command.values()[1], font, duration.value_or(20), controls, capture_path, display, audio);
+        return boot(command.values()[1], font, duration.value_or(20), xfb_limit, controls, capture_path, display, audio);
     } catch (const std::exception& e) {
         std::println(stderr, "{}", e.what());
         return 1;

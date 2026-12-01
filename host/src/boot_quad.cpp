@@ -221,9 +221,9 @@ std::expected<BootTexture, const char*> texture_at(const BootGx& gx, std::span<c
 }
 } // namespace
 
-std::expected<BootQuad, const char*> decode_boot_quads(
+std::expected<void, const char*> decode_boot_quads(
     const BootGx& gx, const BootGx::Draw& draw, std::span<const uint8_t> vertices,
-    std::span<const uint8_t> mem1) {
+    std::span<const uint8_t> mem1, BootQuad& result) {
     const bool strip = (draw.opcode & 0xF8u) == 0x98u;
     const bool triangles = (draw.opcode & 0xF8u) == 0x90u;
     const bool indexed = strip || triangles;
@@ -361,7 +361,9 @@ std::expected<BootQuad, const char*> decode_boot_quads(
         return std::unexpected("GX draw requires an unsupported material source");
     const auto material = gx.xf_state(0x100C);
 
-    BootQuad result;
+    auto vertex_buffer = std::move(result.vertices);
+    vertex_buffer.clear();
+    result = BootQuad{.vertices = std::move(vertex_buffer)};
     using Cull = BootQuad::Cull;
     constexpr std::array indexed_cull{Cull::none, Cull::back, Cull::front, Cull::both};
     result.cull = (indexed || texture_alpha_compare || quad_indexed_uv) ? indexed_cull[(gen_mode >> 14) & 3u] : (two_colors ? Cull::none : Cull::front);
@@ -457,6 +459,16 @@ std::expected<BootQuad, const char*> decode_boot_quads(
     const auto scale0 = scale(0, result.texture);
     const auto scale1 = second_texture ? scale(1, result.projected_texture) : std::array{1.f, 1.f};
     const auto scale2 = indirect ? scale(2, result.indirect.texture) : std::array{1.f, 1.f};
+    if (projected) {
+        // A non-finite matrix coefficient invalidates the projected coordinate
+        // for every vertex, including under a dual-texture transform.
+        for (unsigned i = 0; i < 12u; ++i) {
+            if (!std::isfinite(xf_float(gx, tm1 + i))) {
+                result.invalid_projected_texture = true;
+                break;
+            }
+        }
+    }
     const auto texgen = [&](unsigned matrix, unsigned coord, const std::array<float, 4>& source,
                             bool stq, const std::array<float, 2>& scale_st) {
         const std::array st{transform(gx, matrix, source), transform(gx, matrix + 4, source),
@@ -517,7 +529,8 @@ std::expected<BootQuad, const char*> decode_boot_quads(
              (2.f * vy / 528.f) * cy + (2.f * y_origin / 528.f - 1.f) * w,
              (far_z * w + zrange * cz) / 16777216.f, w},
             color_quad ? std::array{0.f, 0.f, 1.f} : texgen(tm, 0, uv, primary_stq, scale0), {}, {},
-            second_texture ? texgen(tm1, 1, position, true, scale1) : std::array{0.f, 0.f, 1.f},
+            second_texture && !result.invalid_projected_texture ? texgen(tm1, 1, position, true, scale1) :
+                std::array{0.f, 0.f, 1.f},
             indirect ? texgen(tm2, 2, uv, false, scale2) : std::array{0.f, 0.f, 1.f}};
         const auto finite = [](float v) { return std::isfinite(v); };
         if (!std::ranges::all_of(vertex.position, finite) || !std::ranges::all_of(vertex.texture, finite))
@@ -526,9 +539,7 @@ std::expected<BootQuad, const char*> decode_boot_quads(
         if (indirect && (!valid_projection || !std::ranges::all_of(vertex.indirect_texture, finite)))
             return std::unexpected("GX indirect draw contains non-finite texture coordinates");
         if (!valid_projection) {
-            // The title draws before initializing its light-view matrix.
-            // Use the base color for this diagnostic draw, since a Vulkan
-            // sampler cannot give a portable result for those coordinates.
+            // Use the base surface when Vulkan cannot sample the projected coordinates portably.
             result.invalid_projected_texture = true;
             vertex.projected_texture = {0.f, 0.f, 1.f};
         }
@@ -553,6 +564,15 @@ std::expected<BootQuad, const char*> decode_boot_quads(
         result.vertices.push_back(vertex);
     }
     if (result.invalid_projected_texture) result.projected_texture = {};
+    return {};
+}
+
+std::expected<BootQuad, const char*> decode_boot_quads(
+    const BootGx& gx, const BootGx::Draw& draw, std::span<const uint8_t> vertices,
+    std::span<const uint8_t> mem1) {
+    BootQuad result;
+    if (auto decoded = decode_boot_quads(gx, draw, vertices, mem1, result); !decoded)
+        return std::unexpected(decoded.error());
     return result;
 }
 

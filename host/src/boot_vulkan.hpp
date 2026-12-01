@@ -59,7 +59,7 @@ private:
     VkDescriptorSetLayout texture_layout_ = VK_NULL_HANDLE;
     VkDescriptorPool descriptors_ = VK_NULL_HANDLE;
     static constexpr uint32_t texture_slots = 4;
-    static constexpr uint32_t batch_draw_limit = 64;
+    static constexpr uint32_t batch_draw_limit = 256;
     std::array<VkDescriptorSet, batch_draw_limit> texture_sets_{};
     std::array<VkDescriptorImageInfo, texture_slots> last_textures_{};
     VkDescriptorSet bound_textures_ = VK_NULL_HANDLE;
