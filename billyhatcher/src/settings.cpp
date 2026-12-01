@@ -482,6 +482,8 @@ bool parse_settings(const std::string& text, Settings& out, std::string& error) 
     return true;
 }
 
+// (Billy Hatcher asks about progressive scan with a component cable and either SRAM's flag set or B
+// held: 8000F59C.)
 std::string settings_text(const Settings& s) {
     const auto b = [](bool v) { return v ? "true" : "false"; };
     // A value as the file holds it: in quotes where it has a # (else a comment), opens with a
@@ -493,7 +495,7 @@ std::string settings_text(const Settings& s) {
         return out + "\"";
     };
     std::string t =
-        "# Mario Kart: Double Dash!! QilinRecomp settings. The settings menu (F1 or Esc in the game) changes these and saves\n"
+        "# Billy Hatcher and the Giant Egg QilinRecomp settings. The settings menu (F1 or Esc in the game) changes these and saves\n"
         "# them here; any text editor works too. Delete the file to get the defaults back.\n"
         "# Each line is name = value; # starts a comment. A value with a # in it is written in double\n"
         "# quotes (device = \"Speakers #2\"), and a quote inside those twice.\n"
@@ -539,10 +541,10 @@ std::string settings_text(const Settings& s) {
         "# waiting for the display.\n"
         "vsync = " + b(s.vsync) + "\n"
         "low_latency = " + b(s.low_latency) + "\n"
-        "# Frames a second: original or 60 (the same for this game: it computes 59.94 a second, and each is\n"
-        "# shown as it comes), display (pictures drawn between the game's frames, one for each refresh of a\n"
-        "# faster display) or unlimited (as fast as they draw, without vsync). The last two show the game\n"
-        "# one frame (17 ms) later.\n"
+        "# Frames a second: original or 60 (the same here: each of the game's frames is shown as it comes),\n"
+        "# display (pictures drawn between the game's frames, one for each refresh of a faster display) or\n"
+        "# unlimited (as fast as they draw, without vsync). The last two show the game one frame (17 ms)\n"
+        "# later. Not yet: they need the game's matrices tagged, and until then it is the game's own rate.\n"
         "frame_rate = " + kFrameRates[unsigned(s.frame_rate)] + "\n"
         "# The graphics device, by name (empty: the best one).\n"
         "gpu = " + q(s.gpu) + "\n"
@@ -559,8 +561,8 @@ std::string settings_text(const Settings& s) {
         "# Playback volume, 0 to 100, and optional muting while another window has the focus.\n"
         "volume = " + std::to_string(s.volume) + "\n"
         "mute_unfocused = " + b(s.mute_unfocused) + "\n"
-        "# output, from the next start: stereo; surround (5.1 from the game's Dolby Surround signal: choose\n"
-        "# Surround in the game's own sound options too); or device (surround where the device has six\n"
+        "# output, from the next start: stereo; surround (5.1 decoded from a Dolby Surround signal, where the\n"
+        "# game's sound carries one: not yet checked); or device (surround where the device has six\n"
         "# speakers or more, else stereo). device: the playback device by its name (empty: the system's\n"
         "# default, followed when it changes).\n"
         "output = " + kOutputs[unsigned(s.sound_output)] + "\n"
@@ -577,7 +579,7 @@ std::string settings_text(const Settings& s) {
         "rumble_strength = " + std::to_string(s.rumble_strength) + "\n"
         "# reset: the console's reset button, held while any of these inputs is (written as a player's controls\n"
         "# are, below; a pad's input on any controller). The game's own reset follows: back to its start. None\n"
-        "# by default, as a stray press loses the race or cup being played.\n"
+        "# by default, as a stray press loses anything not yet saved.\n"
         "reset =" + [&] {
             std::string list;
             for (size_t i = 0; i < s.reset.size(); ++i) list += (i ? ", " : "") + binding_text(s.reset[i]);
@@ -616,11 +618,11 @@ std::string settings_text(const Settings& s) {
          "# What the game reads as the GameCube's own settings, from the next start.\n"
          "# language: english (the only one on the USA disc).\n"
          "language = english\n"
-         "# sound: mono or stereo (the game's own sound options add Surround).\n"
+         "# sound: mono or stereo.\n"
          "sound = " + std::string(s.sound == 0 ? "mono" : "stereo") + "\n"
-         "# progressive: true, progressive scan (480p), set at start-up without the game's question (hold B\n"
-         "# then to be asked); false, interlaced, as on a television. The game saves the player's answer here,\n"
-         "# as the console keeps it in its SRAM.\n"
+         "# progressive: true, the game asks at start-up whether to use progressive scan (480p); false,\n"
+         "# interlaced, as on a television, unless B is held at start-up (then it asks). The game saves the\n"
+         "# player's answer here, as the console keeps it in its SRAM.\n"
          "progressive = " + b(s.progressive) + "\n"
          "# component_cable: whether the console has a component cable (its hardware, not a saved setting). The\n"
          "# game asks about progressive scan only with one; without one it stays interlaced.\n"
