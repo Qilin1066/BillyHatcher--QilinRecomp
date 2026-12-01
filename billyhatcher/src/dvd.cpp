@@ -337,6 +337,10 @@ const rt::Provided kReplacements[] = {
     {0x801DEB9Cu, "DVDCheckDisk", DVDCheckDisk},
 };
 
+// Seeded with the rest and not registered for Billy Hatcher: kept, and listed so that GCC and
+// Clang see them used.
+[[maybe_unused]] const rt::Replacement kUnregistered[] = {DVDFastOpen};
+
 }  // namespace
 
 std::span<const rt::Provided> dvd_replacements() { return kReplacements; }

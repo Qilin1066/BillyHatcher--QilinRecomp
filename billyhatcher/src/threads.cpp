@@ -708,6 +708,10 @@ const rt::Provided kReplacements[] = {
     {0x801D2CA0u, "OSCancelAlarm", OSCancelAlarm},
 };
 
+// Seeded with the rest and not registered for Billy Hatcher: kept, and listed so that GCC and
+// Clang see them used.
+[[maybe_unused]] const rt::Replacement kUnregistered[] = {OSYieldThread, OSDetachThread, OSIsThreadTerminated, OSInitMutex, OSLockMutex, OSUnlockMutex, OSInitMessageQueue, OSSendMessage, OSJamMessage, OSReceiveMessage, OSSetPeriodicAlarm};
+
 }  // namespace
 
 std::span<const rt::Provided> thread_replacements() { return kReplacements; }

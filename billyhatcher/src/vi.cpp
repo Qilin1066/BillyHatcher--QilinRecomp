@@ -300,6 +300,10 @@ const rt::Provided kReplacements[] = {
     {0x801E1000u, "VIGetDTVStatus", VIGetDTVStatus},
 };
 
+// Mario Kart's, kept from the seed and not registered: JFWDisplay_endRender and LogoApp_calc wrap
+// Mario Kart's code at Mario Kart's addresses. Listed so that GCC and Clang see them used.
+[[maybe_unused]] const rt::Replacement kUnregistered[] = {VISetPreRetraceCallback, VIGetNextFrameBuffer, VIGetCurrentFrameBuffer, JFWDisplay_endRender, LogoApp_calc};
+
 }  // namespace
 
 std::span<const rt::Provided> vi_replacements() { return kReplacements; }
