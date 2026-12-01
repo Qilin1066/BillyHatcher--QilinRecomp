@@ -127,6 +127,7 @@ else()
     add_executable(billyhatcher_runtime_check ${billy_runtime_sources} tools/player-kit/link_check.cpp
                    ${billy_src}/dsp_no_ucode.cpp)
     billy_game_target(billyhatcher_runtime_check)
+    target_link_libraries(billyhatcher_runtime_check PRIVATE qilin_warnings)  # (the game's own sources, without lifted code)
 endif()
 if(NOT MSVC)
     set_source_files_properties(${billy_src}/renderer.cpp ${billy_src}/menu.cpp PROPERTIES COMPILE_OPTIONS -Wno-missing-field-initializers)
