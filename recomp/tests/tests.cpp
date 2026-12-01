@@ -915,6 +915,11 @@ void test_fp_single_mode() {
     const Lifted leaf = fn({0xC0230000u, 0xC0430004u, 0xEC2100B2u, 0xD0230008u, 0x4E800020u});
     CHECK(leaf.ok && leaf.code.contains("float f1 = 0.0f;") && leaf.code.contains("fp::mul_s(f1, f2)") && !leaf.code.contains("_d(c)"));
     CHECK(leaf.code.contains("c.ps0[1] = fp::to_d(f1); c.ps0[2] = fp::to_d(f2);") && leaf.code.contains("c.ps1[2] = fp::to_d(p2);"));
+    // mtspr GQR3,r4; psq_l f1,0(r3),0,3; psq_st f1,8(r3),0,3; blr: the GQR in a local, read on
+    // entry, written through to the Cpu and the local, and passed to both.
+    const Lifted gqr = fn({0x7C93E3A6u, 0xE0233000u, 0xF0233008u, 0x4E800020u});
+    CHECK(gqr.ok && gqr.code.contains("uint32_t gqr3 = c.gqr[3];") && gqr.code.contains("c.gqr[3] = r4; gqr3 = r4;"));
+    CHECK(gqr.code.contains("psq_load_s(m, ea, 3, gqr3, false, f1, p1);") && gqr.code.contains("psq_store_s(m, ea, 3, gqr3, false, f1, p1);"));
     // fadds f1,f1,f2; blr: f1 and f2 are read first, so the double version stays behind a check.
     const Lifted args = fn({0xEC21102Au, 0x4E800020u});
     CHECK(args.ok && args.code.contains("static void fn_80003000_d(Cpu& c)") && args.code.contains("fp::single(fp::add(f1, f2))"));
@@ -1274,7 +1279,7 @@ void test_psq_single_mode() {
                 for (uint32_t k = 0; k < 8; ++k) c.mem[at + k] = static_cast<uint8_t>(rnd() >> 13);
                 // Loads: the double helper's values, from the same bytes.
                 float s0 = -7.0f, s1 = -7.0f;
-                qilin::rt::psq_load_s(m, ea, 3, w, s0, s1);
+                qilin::rt::psq_load_s(m, ea, 3, c.gqr[3], w, s0, s1);
                 double d0, d1;
                 qilin::rt::psq_load_quantized(c, at, 3, w, d0, d1);
                 bad += !same(s0, d0) || !same(s1, d1);
@@ -1283,7 +1288,7 @@ void test_psq_single_mode() {
                 const float sv[] = {fp::ffrom(rnd()), static_cast<float>(static_cast<int32_t>(rnd()) >> (rnd() % 31)) / 4.0f,
                                     std::numeric_limits<float>::quiet_NaN(), -std::numeric_limits<float>::infinity(), -0.0f};
                 const float v0 = sv[rnd() % 5], v1 = sv[rnd() % 5];
-                qilin::rt::psq_store_s(m, ea, 3, w, v0, w ? 0.0f : v1);
+                qilin::rt::psq_store_s(m, ea, 3, c.gqr[3], w, v0, w ? 0.0f : v1);
                 uint8_t got[8];
                 std::memcpy(got, c.mem + at, 8);
                 qilin::rt::psq_store_quantized(c, at, 3, w, fp::to_d(v0), w ? 0.0 : fp::to_d(v1));
