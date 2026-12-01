@@ -334,7 +334,8 @@ public:
     }
     // A new state, last. `changed`: a bit for each block that may differ from the state before's (the
     // others are taken as the same without looking); each of those is compared, and shared if it is.
-    void push(const State& s, uint32_t changed = (1u << kBlocks) - 1) {
+    // `known`: blocks that do differ, made anew without comparing.
+    void push(const State& s, uint32_t changed = (1u << kBlocks) - 1, uint32_t known = 0) {
         const auto* from = reinterpret_cast<const uint8_t*>(&s);
         const size_t n = index_.size();
         const bool first = n == 0;
@@ -343,7 +344,7 @@ public:
         const uint32_t* before = first ? nullptr : at - kBlocks;
         for (size_t b = 0; b < kBlocks; ++b) {
             const size_t bytes = b + 1 < kBlocks ? kBlock : sizeof(State) - b * kBlock;
-            if (!first) {
+            if (!first && !((known >> b) & 1)) {
                 if (!((changed >> b) & 1) || std::memcmp(blocks_[before[b]].bytes, from + b * kBlock, bytes) == 0) {
                     at[b] = before[b];
                     continue;

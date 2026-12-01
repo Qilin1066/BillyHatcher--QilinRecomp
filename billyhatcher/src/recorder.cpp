@@ -910,18 +910,45 @@ State g_built{};
 // and change a few colours).
 uint32_t g_pos_lo = 0, g_pos_hi = 256;
 uint64_t g_bp_dirty[4] = {~0ull, ~0ull, ~0ull, ~0ull};
-void build_bp_derived(const Registers& r, State& s);
+// The groups of build_bp_derived's results, by the registers they're made from; g_derived: those whose
+// registers changed since the last state was built.
+enum : uint32_t { kDerTexdims = 1, kDerTev = 2, kDerInd = 4, kDerFog = 8, kDerZtex = 16, kDerAll = 31 };
+uint32_t g_derived = kDerAll;
+constexpr uint32_t derived_of(unsigned reg) {
+    if ((reg >= 0x88 && reg <= 0x8B) || (reg >= 0xA8 && reg <= 0xAB) || (reg >= 0x30 && reg <= 0x3F)) return kDerTexdims;
+    if (reg >= 0xE0 && reg <= 0xE7) return kDerTev;
+    if (reg >= 0x06 && reg <= 0x0E) return kDerInd;
+    if (reg >= 0xE8 && reg <= 0xF2) return kDerFog;  // (and the viewport's width, XF 0x101A)
+    return reg == 0xF4 ? kDerZtex : 0;
+}
+void build_bp_derived(const Registers& r, State& s, uint32_t groups = ~0u);
 void build_whole(const Registers& r, State& s) {
     build_state(r, s, kPartAll);
     g_pos_lo = 256, g_pos_hi = 0;
     std::fill(std::begin(g_bp_dirty), std::end(g_bp_dirty), 0ull);
+    g_derived = 0;
 }
-// build_state(r, s, parts) on the state last built, copying only what was written; returns the blocks it may have changed.
-uint32_t build_changed(const Registers& r, State& s, uint32_t parts) {
-    uint32_t blocks = blocks_of(parts & (kPartNormal | kPartPost | kPartLights | kPartXfRegs));
-    if ((parts & kPartPos) && g_pos_lo < g_pos_hi) {
-        std::memcpy(&s.posmtx[0][0] + g_pos_lo, r.xf + g_pos_lo, (g_pos_hi - g_pos_lo) * 4);  // (floats by their bits)
-        blocks |= blocks_in(offsetof(State, posmtx) + 4 * g_pos_lo, offsetof(State, posmtx) + 4 * g_pos_hi);
+// The blocks `field` of `s` lies in if it differs from `before` (a copy of it), else none.
+template <class F>
+uint32_t blocks_if_changed(const State& s, const F& field, const F& before) {
+    if (std::memcmp(&field, &before, sizeof(F)) == 0) return 0;
+    const size_t at = size_t(reinterpret_cast<const uint8_t*>(&field) - reinterpret_cast<const uint8_t*>(&s));
+    return blocks_in(at, at + sizeof(F));
+}
+// build_state(r, s, parts) on the state last built, copying only what was written. Returns the blocks
+// that may have changed (to be compared) in `maybe`, and those that certainly did in the result.
+uint32_t build_changed(const Registers& r, State& s, uint32_t parts, uint32_t& maybe) {
+    maybe = blocks_of(parts & (kPartNormal | kPartPost | kPartLights | kPartXfRegs));
+    uint32_t known = 0;
+    if ((parts & kPartPos) && g_pos_lo < g_pos_hi) {  // (floats by their bits, a block's part at a time)
+        constexpr uint32_t kWords = States::kBlock / 4;
+        static_assert(offsetof(State, posmtx) == 0);
+        for (uint32_t lo = g_pos_lo; lo < g_pos_hi;) {
+            const uint32_t hi = std::min(g_pos_hi, (lo / kWords + 1) * kWords);
+            if (std::memcmp(&s.posmtx[0][0] + lo, r.xf + lo, (hi - lo) * 4) != 0)
+                std::memcpy(&s.posmtx[0][0] + lo, r.xf + lo, (hi - lo) * 4), known |= 1u << (lo / kWords);
+            lo = hi;
+        }
     }
     build_state(r, s, parts & (kPartNormal | kPartPost | kPartLights));
     if (parts & kPartXfRegs) build_xf_regs(r.xf, s);
@@ -929,18 +956,31 @@ uint32_t build_changed(const Registers& r, State& s, uint32_t parts) {
         for (unsigned w = 0; w < 4; ++w)
             for (uint64_t m = g_bp_dirty[w]; m; m &= m - 1) {
                 const unsigned reg = 64 * w + unsigned(std::countr_zero(m));
+                if (s.bp[reg / 4][reg % 4] == r.bp[reg]) continue;
                 s.bp[reg / 4][reg % 4] = r.bp[reg];
-                blocks |= blocks_in(offsetof(State, bp) + 4 * reg, offsetof(State, bp) + 4 * reg + 4);
+                known |= blocks_in(offsetof(State, bp) + 4 * reg, offsetof(State, bp) + 4 * reg + 4);
             }
     if (parts & (kPartBp | kPartXfRegs)) {
         // (The write mask, 0xFE, changes without a BP write's notice: set by its own write, cleared by the next.)
-        s.bp[0xFE / 4][0xFE % 4] = r.bp[0xFE];
-        build_bp_derived(r, s);
-        blocks |= blocks_in(offsetof(State, bp) + 4 * 0xFE, sizeof(State));
+        if (s.bp[0xFE / 4][0xFE % 4] != r.bp[0xFE])
+            s.bp[0xFE / 4][0xFE % 4] = r.bp[0xFE], known |= blocks_in(offsetof(State, bp) + 4 * 0xFE, offsetof(State, bp) + 4 * 0xFF);
+        // The derived values whose registers changed, each compared with what it was.
+        if (g_derived) {
+            int32_t texdims[8][4], tev[4][4], konst[4][4], ind[6][4], misc[4][4];
+            float fog[2][4], range[3][4];
+            std::memcpy(texdims, s.texdims, sizeof texdims), std::memcpy(tev, s.tev_regs, sizeof tev), std::memcpy(konst, s.konst, sizeof konst);
+            std::memcpy(ind, s.indmtx, sizeof ind), std::memcpy(misc, s.misc, sizeof misc), std::memcpy(fog, s.fog, sizeof fog);
+            std::memcpy(range, s.fog_range, sizeof range);
+            build_bp_derived(r, s, g_derived);
+            known |= blocks_if_changed(s, s.texdims, texdims) | blocks_if_changed(s, s.tev_regs, tev) | blocks_if_changed(s, s.konst, konst) |
+                     blocks_if_changed(s, s.indmtx, ind) | blocks_if_changed(s, s.misc, misc) | blocks_if_changed(s, s.fog, fog) |
+                     blocks_if_changed(s, s.fog_range, range);
+        }
     }
     g_pos_lo = 256, g_pos_hi = 0;
     std::fill(std::begin(g_bp_dirty), std::end(g_bp_dirty), 0ull);
-    return blocks;
+    g_derived = 0;
+    return known;
 }
 
 void build_lights(const uint32_t* xf, State& s) {
@@ -1006,8 +1046,9 @@ void build_bp(const Registers& r, State& s) {
     build_bp_derived(r, s);
 }
 // What the shaders take from BP registers worked out (and the fog's part of the viewport).
-void build_bp_derived(const Registers& r, State& s) {
+void build_bp_derived(const Registers& r, State& s, uint32_t groups) {
     const uint32_t* xf = r.xf;
+    if (groups & kDerTexdims)
     for (unsigned m2 = 0; m2 < 8; ++m2) {
         const uint32_t image0 = r.bp[(m2 < 4 ? 0x88 : 0xA8) + m2 % 4];
         s.texdims[m2][0] = int32_t((image0 & 0x3FF) + 1);
@@ -1015,9 +1056,9 @@ void build_bp_derived(const Registers& r, State& s) {
         s.texdims[m2][2] = int32_t((r.bp[0x30 + 2 * m2] & 0xFFFF) + 1);
         s.texdims[m2][3] = int32_t((r.bp[0x31 + 2 * m2] & 0xFFFF) + 1);
     }
-    std::memcpy(s.tev_regs, g_tev_regs, sizeof g_tev_regs);
-    std::memcpy(s.konst, g_konst, sizeof g_konst);
+    if (groups & kDerTev) std::memcpy(s.tev_regs, g_tev_regs, sizeof g_tev_regs), std::memcpy(s.konst, g_konst, sizeof g_konst);
     // Indirect matrices: 11-bit signed S0.10 entries; the scale is 2^(scale - 17).
+    if (groups & kDerInd)
     for (int i = 0; i < 3; ++i) {
         const uint32_t A = r.bp[0x06 + 3 * i], B = r.bp[0x07 + 3 * i], C = r.bp[0x08 + 3 * i];
         const auto s11 = [](uint32_t v) { return int32_t(v << 21) >> 21; };
@@ -1027,6 +1068,7 @@ void build_bp_derived(const Registers& r, State& s) {
         s.indmtx[2 * i][3] = 17 - scale;
     }
     // Fog: the shader's terms, as Dolphin's PixelShaderManager derives them.
+    if (groups & kDerFog) {
     const uint32_t f1 = r.bp[0xEE], f2 = r.bp[0xEF], f3 = r.bp[0xF0], f4 = r.bp[0xF1];
     const auto fog_float = [](uint32_t v) {  // 1 sign, 8 exponent, 11 mantissa: a float's top bits
         return std::bit_cast<float>(((v & 0xFFFFF) << 12));
@@ -1050,8 +1092,9 @@ void build_bp_derived(const Registers& r, State& s) {
         s.fog_range[(2 * i) / 4][(2 * i) % 4] = float(k & 0xFFF) / 64.0f;
         s.fog_range[(2 * i + 1) / 4][(2 * i + 1) % 4] = float((k >> 12) & 0xFFF) / 64.0f;
     }
+    }
     // Z texture bias.
-    s.misc[2][0] = int32_t(r.bp[0xF4] & 0xFFFFFF);
+    if (groups & kDerZtex) s.misc[2][0] = int32_t(r.bp[0xF4] & 0xFFFFFF);
 }
 
 // ---- pipeline state
@@ -1251,7 +1294,54 @@ std::unique_ptr<Frame> next_frame_us(uint64_t timeout_us) {
     return f;
 }
 
-void state_changed() { g_dirty = true, g_parts = kPartAll, cp_changed(); }
+// A draw's look: what it takes from the BP and XF registers and the texture cache, kept while
+// none of them changes (bp_written, xf_changed, state_changed and the cache's epoch make it again).
+static struct {
+    bool valid = false;
+    uint64_t epoch = 0;
+    PipelineKey pipeline;  // (topology and small_vertices are the draw's own)
+    bool alpha_target;
+    uint32_t shape;
+    uint8_t cull;  // for triangles
+    uint8_t depth_test, depth_write, depth_func, line_width, point_size;
+    float viewport[6];
+    int32_t scissor[4];
+    int32_t textures[8];
+    Sampler samplers[8];
+} g_look;
+static void make_look(const Registers& r) {
+    Draw d{};
+    bool alpha_target;
+    d.pipeline = pipeline_key(r.bp, alpha_target);
+    d.pipeline.no_clip = uint8_t(r.xf[0x1005] & 1);  // GXSetClipMode(GX_CLIP_DISABLE)
+    g_look.shape = shape_id(r.bp);
+    g_look.alpha_target = alpha_target;
+    g_look.line_width = uint8_t(r.bp[0x22] & 255);  // in sixths of a pixel
+    g_look.point_size = uint8_t((r.bp[0x22] >> 8) & 255);
+    static constexpr uint8_t kCull[4] = {0, 2, 1, 3};  // none, back, front, all as Vulkan's
+    g_look.cull = kCull[(r.bp[0x00] >> 14) & 3];
+    const uint32_t z = r.bp[0x40];
+    d.depth_test = z & 1;
+    d.depth_func = uint8_t((z >> 1) & 7);  // GX's and Vulkan's compare ops number alike
+    d.depth_write = (z >> 4) & 1;
+    if ((r.bp[0x43] & 7) >= 3) d.depth_test = 0, d.depth_write = 0;  // no Z in this pixel format
+    // Z textures change the depth written only when Z is compared after texturing
+    // (BP 0x43 bit 6 clear); then the shader writes depth.
+    if (((r.bp[0xF5] >> 2) & 3) != 0 && d.depth_test && !((r.bp[0x43] >> 6) & 1)) d.pipeline.depth_out = 1;
+    // Z compared before texturing: the depth is written whatever the alpha test
+    // then says. Only a test that can fail needs the pipeline that orders it so.
+    else if (d.depth_test && d.depth_write && ((r.bp[0x43] >> 6) & 1) && !alpha_test_passes(r.bp[0xF3])) d.pipeline.depth_out = 2;
+    g_look.depth_test = d.depth_test, g_look.depth_func = d.depth_func, g_look.depth_write = d.depth_write;
+    g_look.pipeline = d.pipeline;
+    viewport_and_scissor(r, d);
+    bind_textures(r, d);
+    std::memcpy(g_look.viewport, d.viewport, sizeof d.viewport), std::memcpy(g_look.scissor, d.scissor, sizeof d.scissor);
+    std::memcpy(g_look.textures, d.textures, sizeof d.textures), std::memcpy(g_look.samplers, d.samplers, sizeof d.samplers);
+    g_look.epoch = textures_epoch();
+    g_look.valid = true;
+}
+
+void state_changed() { g_dirty = true, g_parts = kPartAll, g_look.valid = false, cp_changed(); }
 void matrix_loaded(uint32_t address, const uint32_t* words, uint32_t tag, const float* view, uint32_t id, uint8_t context) {
     Frame& f = *g_frame;
     if (view) {
@@ -1286,6 +1376,7 @@ void xf_changed(uint32_t address, uint32_t count) {
     if (overlaps(0x600, 0x680)) parts |= kPartLights;
     if (overlaps(0x1000, 0x1060)) parts |= kPartXfRegs;
     if (parts) g_dirty = true, g_parts |= parts;  // the rest of XF memory isn't in the state
+    if (parts & kPartXfRegs) g_look.valid = false, g_derived |= kDerFog;  // (the fog reads the viewport's width)
 }
 
 static void record_primitive_timed(const Registers& r, uint8_t opcode, const uint8_t* data, uint32_t count);
@@ -1468,7 +1559,11 @@ static void record_primitive_timed(const Registers& r, uint8_t opcode, const uin
         // (Into the state last built, then into the frame: only the blocks that differ are copied.)
         const uint32_t parts = f.states.empty() ? uint32_t(kPartAll) : g_parts;
         if (parts == kPartAll) build_whole(r, g_built), f.states.push(g_built);
-        else f.states.push(g_built, build_changed(r, g_built, parts));
+        else {
+            uint32_t maybe;
+            const uint32_t known = build_changed(r, g_built, parts, maybe);
+            f.states.push(g_built, maybe & ~known, known);
+        }
         if (g_check_decode && parts != kPartAll) [[unlikely]] {  // BILLY_CHECK_DECODE: the same as built whole
             State whole, kept;
             build_state(r, whole, kPartAll);
@@ -1514,30 +1609,19 @@ static void record_primitive_timed(const Registers& r, uint8_t opcode, const uin
     }
     if (!d.direct) d.index_count = uint32_t(ix.size()) - d.first_index;
     if (d.index_count == 0) return;
-    bool alpha_target;
-    d.pipeline = pipeline_key(r.bp, alpha_target);
+    // What the BP and XF registers and the texture cache give the draw: made again only when one of
+    // them may have changed since (between most draws only matrices are loaded).
+    if (!g_look.valid || g_look.epoch != textures_epoch()) make_look(r);
+    d.pipeline = g_look.pipeline;
     d.pipeline.small_vertices = small;
-    d.pipeline.no_clip = uint8_t(r.xf[0x1005] & 1);  // GXSetClipMode(GX_CLIP_DISABLE)
-    d.shape = shape_id(r.bp);
-    f.alpha_target = alpha_target;
     d.pipeline.topology = type <= 4 ? 0 : type <= 6 ? 1 : 2;
-    d.line_width = uint8_t(r.bp[0x22] & 255);         // in sixths of a pixel
-    d.point_size = uint8_t((r.bp[0x22] >> 8) & 255);
-    static constexpr uint8_t kCull[4] = {0, 2, 1, 3};  // none, back, front, all as Vulkan's
-    d.cull = d.pipeline.topology == 0 ? kCull[(r.bp[0x00] >> 14) & 3] : 0;
-    const uint32_t z = r.bp[0x40];
-    d.depth_test = z & 1;
-    d.depth_func = uint8_t((z >> 1) & 7);  // GX's and Vulkan's compare ops number alike
-    d.depth_write = (z >> 4) & 1;
-    if ((r.bp[0x43] & 7) >= 3) d.depth_test = 0, d.depth_write = 0;  // no Z in this pixel format
-    // Z textures change the depth written only when Z is compared after texturing
-    // (BP 0x43 bit 6 clear); then the shader writes depth.
-    if (((r.bp[0xF5] >> 2) & 3) != 0 && d.depth_test && !((r.bp[0x43] >> 6) & 1)) d.pipeline.depth_out = 1;
-    // Z compared before texturing: the depth is written whatever the alpha test
-    // then says. Only a test that can fail needs the pipeline that orders it so.
-    else if (d.depth_test && d.depth_write && ((r.bp[0x43] >> 6) & 1) && !alpha_test_passes(r.bp[0xF3])) d.pipeline.depth_out = 2;
-    viewport_and_scissor(r, d);
-    bind_textures(r, d);
+    d.shape = g_look.shape;
+    f.alpha_target = g_look.alpha_target;
+    d.line_width = g_look.line_width, d.point_size = g_look.point_size;
+    d.cull = d.pipeline.topology == 0 ? g_look.cull : 0;
+    d.depth_test = g_look.depth_test, d.depth_func = g_look.depth_func, d.depth_write = g_look.depth_write;
+    std::memcpy(d.viewport, g_look.viewport, sizeof d.viewport), std::memcpy(d.scissor, g_look.scissor, sizeof d.scissor);
+    std::memcpy(d.textures, g_look.textures, sizeof d.textures), std::memcpy(d.samplers, g_look.samplers, sizeof d.samplers);
     d.primitive = g_primitive_serial;
     if (const uint32_t row = r.cp[0x30] & 63; row % 3 == 0 && row / 3 < kMatrixSlots && g_slot_load[row / 3] != kNoLoad)
         d.tag = f.loads[g_slot_load[row / 3]].tag, d.context = f.loads[g_slot_load[row / 3]].context;
@@ -1548,6 +1632,18 @@ static void record_primitive_timed(const Registers& r, uint8_t opcode, const uin
 
 static void draw_done();
 static uint32_t g_bp_now[256] = {};  // the BP registers as written since the last copy to the frame buffer (draw_done foretells from them)
+// The BP registers a draw's look reads (make_look): the stage and texture orders and indirect
+// stages (0x00, 0x10-0x2F), depth, blending and the pixel format (0x40-0x43), the scissor's offset
+// (0x59), the texture maps (0x80-0xBF), the combiners (0xC0-0xDF), the alpha test (0xF3), the Z
+// texture, konstant and swap selects (0xF5-0xFD).
+static constexpr std::array<uint64_t, 4> kLookRegs = [] {
+    std::array<uint64_t, 4> m{};
+    const auto set = [&](unsigned lo, unsigned hi) {
+        for (unsigned r = lo; r <= hi; ++r) m[r / 64] |= 1ull << (r % 64);
+    };
+    set(0x00, 0x00), set(0x10, 0x2F), set(0x40, 0x43), set(0x59, 0x59), set(0x80, 0xBF), set(0xC0, 0xDF), set(0xF3, 0xF3), set(0xF5, 0xFD);
+    return m;
+}();
 void bp_written(uint32_t reg, uint32_t value, bool changed) {
     g_bp_now[reg & 0xFF] = value;
     if (reg == 0x45) draw_done();  // (the early frame end, if asked for)
@@ -1555,6 +1651,8 @@ void bp_written(uint32_t reg, uint32_t value, bool changed) {
     if (!changed) return;  // the state is what it was (commands are acted on by gpu.cpp either way)
     g_parts |= kPartBp;
     g_bp_dirty[(reg & 0xFF) / 64] |= 1ull << (reg % 64);
+    if (kLookRegs[(reg & 0xFF) / 64] >> (reg % 64) & 1) g_look.valid = false;
+    g_derived |= derived_of(reg & 0xFF);
     if (reg >= 0xE0 && reg <= 0xE7) {  // TEV colour registers and konstants: 11-bit signed, the type bit says which
         const unsigned i = (reg - 0xE0) / 2;
         const bool konst = (value >> 23) & 1;
