@@ -1417,9 +1417,8 @@ void address_bits(Target& t, Stream& st) {
 
 // The HUD on a picture shown wider than drawn for (16:9, the HUD at the edges): a flat part
 // near a side is squeezed towards that side, but one whose matrix was loaded under the
-// "follows the 3D scene" context (Mario Kart's Race2D marks over karts: mtxtag.cpp's wrappers, not
-// registered for Billy Hatcher; the context is the renderer's own) is squeezed
-// about its own middle and stays over what it marks.
+// "follows the 3D scene" context (gx::kContextFollowsWorld; nothing in this game sets it yet) is
+// squeezed about its own middle and stays over what it marks.
 void marks_follow(Target& t, Stream& st) {
     billy::hud::set_place(billy::hud::Place::edges);
     billy::hud::set_widening_source([]() -> float { return 4.0f / 3.0f; });
@@ -1428,8 +1427,11 @@ void marks_follow(Target& t, Stream& st) {
     stream_begin(st);
     st.tagged(0, one, 0x80045686u, one);                               // a J2D picture's load, as any on the screen
     stream_quad(st, 40, 100, 80, 140, -0.5f, 0xFFFFFFFFu);
-    st.tagged(0, one, 0x80045686u, one, gx::kContextFollowsWorld);     // the same under Race2D::drawPlayerMark
+    st.tagged(0, one, 0x80045686u, one, gx::kContextFollowsWorld);     // the same with a marker's context
     stream_quad(st, 40, 300, 80, 340, -0.5f, 0xFFFFFFFFu);
+    // The scene that makes the frame wide (hud.cpp): a camera across the frame, its quad off the screen.
+    st.xff(0x1020, {1.0f, 0.0f, 1.3f, 0.0f, -1.0f, -1.0f}), st.xf(0x1026, {0});
+    stream_quad(st, 600, 500, 601, 501, -0.5f, 0xFFFFFFFFu);
     st.end_frame();
     st.send();
     const auto px = t.shown();

@@ -68,7 +68,7 @@ file(WRITE ${ipl_font_dir}/ipl_font.cpp.in
 configure_file(${ipl_font_dir}/ipl_font.cpp.in ${ipl_font_dir}/ipl_font.cpp COPYONLY)
 set(billy_runtime_sources
     save_history.cpp latency.cpp main.cpp boot.cpp os.cpp dvd.cpp vi.cpp threads.cpp gpu.cpp video.cpp pad.cpp
-    pilot.cpp card.cpp exi.cpp ar.cpp later.cpp hw.cpp dsp.cpp recorder.cpp texture.cpp renderer.cpp
+    card.cpp exi.cpp ar.cpp later.cpp hw.cpp dsp.cpp recorder.cpp texture.cpp renderer.cpp
     interp.cpp mtxtag.cpp settings.cpp restart.cpp profile.cpp menu.cpp priority.cpp dsp_trace.cpp input.cpp
     enhance.cpp hud.cpp rel_module.cpp)
 list(TRANSFORM billy_runtime_sources PREPEND ${billy_src}/)
@@ -208,5 +208,10 @@ if(BUILD_TESTING)
         billy_manifest(billyhatcher_utf8_paths_test)
         add_test(NAME billyhatcher_utf8_paths_test COMMAND billyhatcher_utf8_paths_test)
     endif()
-    # (No enhance_test: enhance.cpp and hud.cpp are Mario Kart's widescreen cameras and HUD, inactive here.)
+    # The widened picture without the game: the setter's wrapper, which frames are wide, the HUD's placing.
+    add_executable(billyhatcher_enhance_test billyhatcher/tests/enhance_test.cpp ${billy_src}/enhance.cpp ${billy_src}/hud.cpp
+                   ${billy_src}/recorder.cpp ${billy_src}/latency.cpp ${billy_src}/texture.cpp)
+    target_include_directories(billyhatcher_enhance_test PRIVATE ${billy_src} host/include)
+    target_link_libraries(billyhatcher_enhance_test PRIVATE qilin_rt qilin_warnings)
+    add_test(NAME billyhatcher_enhance_test COMMAND billyhatcher_enhance_test)
 endif()
