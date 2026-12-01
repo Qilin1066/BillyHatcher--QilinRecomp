@@ -8,6 +8,7 @@
 #include "texture.hpp"
 #include "recorder.hpp"
 
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <condition_variable>
@@ -218,6 +219,7 @@ std::map<Key, Entry> g_cache;
 struct CopyEntry {
     int32_t id;
     uint32_t width, height;
+    uint32_t bits;  // a texel's, in memory (copy_bits)
     uint64_t ram;  // a hash of the memory under it when it was made
     uint64_t used;
 };
@@ -239,6 +241,20 @@ void forget_memo() {
 }
 int32_t g_next_id = 1;
 uint64_t g_frame = 0;
+
+// The bits a texel a copy of format `format` (Copy::format) writes to memory: R4 4; R8, RA4,
+// A8, I8, G8, B8 8; RA8, RGB565, RGB5A3, RG8, GB8 16; RGBA8 32. 0: none known.
+uint32_t copy_bits(uint32_t format) {
+    switch (format & 0xFF) {
+        case 0: return 4;
+        case 1: case 2: case 7: case 8: case 9: case 10: return 8;
+        case 3: case 4: case 5: case 11: case 12: return 16;
+        case 6: return 32;
+        default: return 0;
+    }
+}
+// A texture format's bits a texel.
+uint32_t texture_bits(unsigned format) { return texture_bytes(format, 8, 8) / 8; }
 
 uint64_t ram_hash(uint32_t address, uint32_t w, uint32_t h) {
     const uint32_t n = std::min<uint32_t>(texture_bytes(6, w, h), 4096);  // its first 4 KB says enough
@@ -283,7 +299,10 @@ static int32_t texture_lookup(const uint32_t*, unsigned map, Frame& frame, uint3
     if (address == 0) return -1;
 
     if (auto c = g_copies.find(address); c != g_copies.end()) {  // an EFB copy, if memory still holds what it did
-        if (c->second.width == w && c->second.height == h && c->second.ram == ram_hash(address, w, h)) {
+        // Of the same depth too: memory the game reused (a heap's) for a texture of its own
+        // (a glyph sheet the CPU draws into) may hash as it did under a copy of the same size.
+        if (c->second.width == w && c->second.height == h && c->second.bits == texture_bits(format) &&
+            c->second.ram == ram_hash(address, w, h)) {
             c->second.used = g_frame;
             return c->second.id;
         }
@@ -343,11 +362,11 @@ static int32_t texture_lookup(const uint32_t*, unsigned map, Frame& frame, uint3
     return g_cache[key].id;
 }
 
-int32_t texture_from_copy(uint32_t address, uint32_t w, uint32_t h, Frame& frame) {
+int32_t texture_from_copy(uint32_t address, uint32_t w, uint32_t h, uint32_t format, Frame& frame) {
     forget_memo();
     auto& e = g_copies[address & 0x03FFFFFFu];
     if (e.id) frame.released.push_back(e.id);
-    e = {g_next_id++, w, h, ram_hash(address, w, h), g_frame};
+    e = {g_next_id++, w, h, copy_bits(format), ram_hash(address, w, h), g_frame};
     return e.id;
 }
 
@@ -457,6 +476,37 @@ bool await_cpu_copy(uint32_t dest) {
 void cpu_copy_waits(uint64_t& waits, uint64_t& ns) {
     std::lock_guard l(g_cpu_lock);
     waits = g_cpu_waits, ns = g_cpu_wait_ns;
+}
+
+// ---- the EFB's depth as the CPU peeks it (texture.hpp)
+//
+// A frame or two stale, on purpose: the console's game reads the Z the GPU has just drawn (it
+// waits on a draw sync token first), but waiting here for the renderer to reach that point
+// would stall the game's thread on the drawing thread and the GPU each frame. The flare test
+// this serves can't show the difference.
+namespace {
+std::mutex& g_z_lock = *new std::mutex;  // (never destroyed, as g_cpu_lock)
+const uint8_t* g_z = nullptr;            // the frame kept (texture.hpp's z_kept)
+std::atomic<uint64_t> g_last_peek_ns{0};
+constexpr uint64_t kPeeksWanted = 2'000'000'000ull;  // keep depth for two seconds after a peek
+}  // namespace
+
+bool peek_z(uint32_t x, uint32_t y, uint32_t& z) {
+    g_last_peek_ns.store(now_ns(), std::memory_order_relaxed);
+    if (x >= kEfbZWidth || y >= kEfbZHeight) return false;
+    std::lock_guard l(g_z_lock);
+    if (!g_z) return false;
+    const uint8_t* p = g_z + (size_t(y) * kEfbZWidth + x) * 4;
+    z = uint32_t(p[0]) << 16 | uint32_t(p[1]) << 8 | p[2];
+    return true;
+}
+bool z_peeks_wanted() {
+    const uint64_t last = g_last_peek_ns.load(std::memory_order_relaxed);
+    return last != 0 && now_ns() - last < kPeeksWanted;
+}
+void z_kept(const uint8_t* rgba) {
+    std::lock_guard l(g_z_lock);
+    g_z = rgba;
 }
 
 void textures_end_frame(Frame& frame) {
