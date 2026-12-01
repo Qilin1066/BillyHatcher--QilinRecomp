@@ -90,6 +90,11 @@ function(billy_game_target target)
     target_include_directories(${target} PRIVATE ${billy_src} ${CMAKE_CURRENT_SOURCE_DIR}/host/src ${CMAKE_CURRENT_SOURCE_DIR}/recomp/src)
     target_link_libraries(${target} PRIVATE qilin_rt qilin_dol qilin_disc qilin_host qilin_imgui SDL3::SDL3-static)
     target_compile_definitions(${target} PRIVATE BILLY_VERSION="${PROJECT_VERSION}")
+    # The lifted code's floating point is the guest's, operation by operation: never fused
+    # (GCC and Clang contract a*b+c into an FMA by default; MSVC's /fp:precise doesn't).
+    if(NOT MSVC)
+        target_compile_options(${target} PRIVATE -ffp-contract=off)
+    endif()
     if(WIN32)
         target_link_libraries(${target} PRIVATE winmm)
     endif()
