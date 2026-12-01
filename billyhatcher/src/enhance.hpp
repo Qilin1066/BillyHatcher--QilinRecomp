@@ -35,7 +35,7 @@ float widening();
 // in Hz for FrameRate::display (0: unknown). The game itself always runs at
 // its own 59.94; display and unlimited show pictures between its frames
 // (interp.hpp, which this forwards to; main.cpp's loop presents them).
-// Supported once mtxtag::replacements() has been given to the runtime.
+// Not supported yet for this game (interp.cpp's supported(), mtxtag.cpp).
 inline bool frame_rate_supported() { return interp::supported(); }
 inline void set_frame_rate(FrameRate rate, double display_hz) { interp::set_frame_rate(rate, display_hz); }
 

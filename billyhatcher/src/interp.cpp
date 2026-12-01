@@ -522,7 +522,12 @@ std::atomic<double> g_display_hz{0.0};
 constexpr double kTickNs = 1e9 * 1.001 / 60.0;  // the game's tick: NTSC's 59.94 a second
 }  // namespace
 
-bool supported() { return mtxtag::installed(); }
+// Not yet for this game: the tags pair too little of a frame (mtxtag.cpp, "Not enough yet"), so
+// the option stays off; BILLY_INTERP_TRY=1 offers it anyway, for that work.
+bool supported() {
+    static const bool tried = [] { const char* e = std::getenv("BILLY_INTERP_TRY"); return e && *e == '1'; }();
+    return mtxtag::installed() && tried;
+}
 void set_frame_rate(FrameRate rate, double display_hz) {
     g_rate.store(uint8_t(rate), std::memory_order_relaxed);
     g_display_hz.store(display_hz, std::memory_order_relaxed);
