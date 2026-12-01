@@ -456,6 +456,12 @@ int cmd_lift(const Args& a) {
             const auto it = relocations.find(pc);
             return it == relocations.end() ? -1 : int{it->second};
         };
+    const auto in_module = [&](uint32_t address) {
+        if (!movie) return false;
+        for (const auto& section : movie->sections)
+            if (section.text && address - section.address < section.size) return true;
+        return false;
+    };
     for (const auto& [start, f] : cfg.functions()) {
         header += std::format("void {}(::qilin::rt::Cpu& c);\n", fn_name(start));
         table += std::format("    {{0x{:08X}u, {}}},\n", start, fn_name(start));
@@ -465,6 +471,7 @@ int cmd_lift(const Args& a) {
             input.callee_regs = callee_regs;
             input.name = fn_name(start) + "_wrapped";
             input.rel_ha = rel_ha;
+            input.relocatable = in_module(start);
             const Lifted l = lift(input);
             if (!l.ok) throw Failure{std::format("can't wrap {:08X}: {} at {:08X}", start, l.why, l.why_at)};
             header += std::format("void {}(::qilin::rt::Cpu& c);\n", input.name);
@@ -490,6 +497,7 @@ int cmd_lift(const Args& a) {
         input.single_leaf_only = a.leaf_single;  // (single mode as it was, to measure against)
         input.callee_regs = callee_regs;         // (--full-sync: nothing known, everything goes back and forth)
         input.rel_ha = rel_ha;
+        input.relocatable = in_module(start);
         const Lifted l = lift(input);
         if (l.ok) {
             chunk += l.code + "\n";
