@@ -170,6 +170,11 @@ if(BUILD_TESTING)
     target_link_libraries(billyhatcher_card_test PRIVATE qilin_rt qilin_warnings)
     add_test(NAME billyhatcher_card_test COMMAND billyhatcher_card_test)
 
+    add_executable(billyhatcher_dsp_dma_test billyhatcher/tests/dsp_dma_test.cpp host/src/dsp_core.cpp)
+    target_include_directories(billyhatcher_dsp_dma_test PRIVATE host/src)
+    target_link_libraries(billyhatcher_dsp_dma_test PRIVATE qilin_warnings)
+    add_test(NAME billyhatcher_dsp_dma_test COMMAND billyhatcher_dsp_dma_test)
+
     add_executable(billyhatcher_dvd_test billyhatcher/tests/dvd_test.cpp ${billy_src}/dvd.cpp)
     target_include_directories(billyhatcher_dvd_test PRIVATE ${billy_src})
     target_link_libraries(billyhatcher_dvd_test PRIVATE qilin_rt qilin_disc qilin_warnings)
