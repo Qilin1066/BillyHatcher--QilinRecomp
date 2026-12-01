@@ -1,4 +1,4 @@
-// The settings file (billy/src/settings.cpp): what it writes reads back
+// The settings file (billyhatcher/src/settings.cpp): what it writes reads back
 // the same, edits are read, and mistakes are reported with their line.
 #include <cstdio>
 #include <filesystem>

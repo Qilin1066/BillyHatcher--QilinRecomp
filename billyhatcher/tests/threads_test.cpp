@@ -1,13 +1,14 @@
-// The thread model (billy/src/threads.cpp, os.cpp) without the game.
+// The thread model (billyhatcher/src/threads.cpp, os.cpp) without the game.
 //
 // The real scheduler and interrupt layer run "guest" functions written here
 // in C++, entered through a function table as lifted code would be. Each test
 // is a small program in the OS's API, and the order of events it records is
 // checked against what the GameCube's OS does: priorities and preemption,
-// blocking on message queues and mutexes, suspend counts, exit values and
-// detaching, the scheduler switched off, alarms, the interrupt mask, SRAM.
-// (This SDK has no OSJoinThread, conditions or OSSleepTicks in the game: the
-// tests wait as its code does, on a thread queue.)
+// sleeping on thread queues, priorities changed on the fly, suspend counts,
+// exit values, the scheduler switched off, alarms, the interrupt mask, SRAM.
+// (Billy Hatcher links no OSMutex, OSMessage, OSJoinThread, OSYieldThread,
+// OSDetachThread or OSIsThreadTerminated: the tests wait as its code does, on
+// a thread queue, and read a thread's state where the game would.)
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -19,6 +20,7 @@
 
 #include "audio.hpp"
 #include "boot.hpp"
+#include "build.hpp"
 #include "os.hpp"
 #include "threads.hpp"
 
@@ -31,26 +33,44 @@ void dsp_interrupt_enables(uint32_t) {}  // no DSP here
 
 namespace {
 
-// The OS functions, at their addresses in the supported build (threads.cpp).
-constexpr uint32_t kCreateThread = 0x800EB780u, kResumeThread = 0x800EBCA8u, kSuspendThread = 0x800EBF30u,
-                   kCancelThread = 0x800EBA4Cu, kYieldThread = 0x800EB744u, kExitThread = 0x800EB968u,
-                   kDetachThread = 0x800EBC08u, kIsThreadTerminated = 0x800EB184u, kSleepThread = 0x800EC0A0u,
-                   kWakeupThread = 0x800EC18Cu, kDisableScheduler = 0x800EB1B8u, kEnableScheduler = 0x800EB1F8u,
-                   kGetCurrentThread = 0x800EB178u, kInitMutex = 0x800E9680u, kLockMutex = 0x800E96B8u,
-                   kUnlockMutex = 0x800E9794u, kInitMessageQueue = 0x800E9000u, kSendMessage = 0x800E9060u,
-                   kReceiveMessage = 0x800E9128u, kJamMessage = 0x800E9204u, kCreateAlarm = 0x800E641Cu,
-                   kSetAlarm = 0x800E667Cu, kGetTime = 0x800EC33Cu, kTicksToCalendarTime = 0x800EC5B4u,
-                   kResetSystem = 0x800E9D64u, kSetInterruptHandler = 0x800E87C8u, kMaskInterrupts = 0x800E8B44u,
-                   kUnmaskInterrupts = 0x800E8BCCu, kDisableInterrupts = 0x800E877Cu, kRestoreInterrupts = 0x800E87A4u,
-                   kGetSoundMode = 0x800EAAF8u, kSetSoundMode = 0x800EAB78u, kLockSram = 0x800EA6ACu, kUnlockSram = 0x800EAAA0u,
-                   kOSInit = 0x800E5B8Cu, kEXIInit = 0x800C4B00u, kSIInit = 0x800EEFF4u, kDVDInit = 0x800ABE14u,
-                   kInitAudioSystem = 0x800E6DD0u, kRegisterResetFunction = 0x800E9C28u;
+// The OS functions, at their addresses in the supported build (threads.cpp, os.cpp, build.hpp;
+// main checks each against its replacement's name).
+constexpr uint32_t kCreateThread = 0x801D8CD4u, kResumeThread = 0x801D915Cu, kSuspendThread = 0x801D93E4u,
+                   kCancelThread = 0x801D8FA0u, kExitThread = 0x801D8EBCu, kSleepThread = 0x801D9554u,
+                   kWakeupThread = 0x801D9640u, kInitThreadQueue = 0x801D877Cu, kDisableScheduler = 0x801D8798u,
+                   kEnableScheduler = 0x801D87D8u, kGetCurrentThread = 0x801D878Cu, kSetThreadPriority = 0x801D9744u,
+                   kGetThreadPriority = 0x801D9804u, kInitAlarm = 0x801D298Cu, kCreateAlarm = 0x801D29D8u,
+                   kSetAlarm = 0x801D2C38u, kCancelAlarm = 0x801D2CA0u, kGetTime = 0x801D98B8u,
+                   kTicksToCalendarTime = 0x801D9AD8u, kResetSystem = 0x801D7274u, kRegisterResetFunction = 0x801D7138u,
+                   kSetInterruptHandler = 0x801D5888u, kMaskInterrupts = 0x801D5C04u, kUnmaskInterrupts = 0x801D5C8Cu,
+                   kDisableInterrupts = 0x801D583Cu, kRestoreInterrupts = 0x801D5864u, kGetSoundMode = 0x801D810Cu,
+                   kSetSoundMode = 0x801D818Cu, kLockSram = 0x801D7B9Cu, kUnlockSram = 0x801D7F90u;
+constexpr uint32_t kOSInit = billy::build::kOSInit, kEXIInit = billy::build::kEXIInit, kSIInit = billy::build::kSIInit,
+                   kDVDInit = billy::build::kDVDInit, kInitAudioSystem = billy::build::kInitAudioSystem;
+struct Named {
+    uint32_t address;
+    const char* name;
+};
+constexpr Named kNamed[] = {
+    {kCreateThread, "OSCreateThread"}, {kResumeThread, "OSResumeThread"}, {kSuspendThread, "OSSuspendThread"},
+    {kCancelThread, "OSCancelThread"}, {kExitThread, "OSExitThread"}, {kSleepThread, "OSSleepThread"},
+    {kWakeupThread, "OSWakeupThread"}, {kInitThreadQueue, "OSInitThreadQueue"}, {kDisableScheduler, "OSDisableScheduler"},
+    {kEnableScheduler, "OSEnableScheduler"}, {kGetCurrentThread, "OSGetCurrentThread"},
+    {kSetThreadPriority, "OSSetThreadPriority"}, {kGetThreadPriority, "OSGetThreadPriority"}, {kInitAlarm, "OSInitAlarm"},
+    {kCreateAlarm, "OSCreateAlarm"}, {kSetAlarm, "OSSetAlarm"}, {kCancelAlarm, "OSCancelAlarm"}, {kGetTime, "OSGetTime"},
+    {kTicksToCalendarTime, "OSTicksToCalendarTime"}, {kResetSystem, "OSResetSystem"},
+    {kRegisterResetFunction, "OSRegisterResetFunction"}, {kSetInterruptHandler, "__OSSetInterruptHandler"},
+    {kMaskInterrupts, "__OSMaskInterrupts"}, {kUnmaskInterrupts, "__OSUnmaskInterrupts"},
+    {kDisableInterrupts, "OSDisableInterrupts"}, {kRestoreInterrupts, "OSRestoreInterrupts"},
+    {kGetSoundMode, "OSGetSoundMode"}, {kSetSoundMode, "OSSetSoundMode"}, {kLockSram, "__OSLockSram"},
+    {kUnlockSram, "__OSUnlockSram"}, {kOSInit, "OSInit"},
+};
 
 // Guest memory the tests use (MEM1, clear of the addresses the OS fixes).
 constexpr uint32_t kThreadC = 0x80100800u, kStackC = 0x80128000u;
 constexpr uint32_t kThreadA = 0x80100000u, kThreadB = 0x80100400u, kStackA = 0x80110000u, kStackB = 0x80120000u,
-                   kStackSize = 0x8000u, kMutex = 0x80130000u, kQueue = 0x80130200u,
-                   kQueueArray = 0x80130300u, kAlarm = 0x80130400u, kOut = 0x80130500u, kCalendar = 0x80130600u,
+                   kStackSize = 0x8000u, kQueue = 0x80130200u, kAlarm = 0x80130400u, kAlarm2 = 0x80130440u,
+                   kCalendar = 0x80130600u,
                    kSleepQueue = 0x80130700u, kResetInfo = 0x80130800u, kBi2 = 0x80140000u;
 
 std::vector<std::string> g_log;
@@ -72,10 +92,16 @@ void create(Cpu& c, uint32_t thread, uint32_t entry, uint32_t param, uint32_t st
         rt::fatal(&c, "OSCreateThread failed");
 }
 
+// A thread's state (+0x2C8): moribund (8) once it has ended, 0 once it has
+// also left the list of active threads.
+bool terminated(uint32_t thread) {
+    const uint16_t state = rt::peek16(thread + 0x2C8);
+    return state == 8 || state == 0;
+}
 // Wait for a thread to end, as OSJoinThread would: asleep on its join queue
 // (+0x2E8), which its exit wakes; then its exit value (+0x2D8).
 uint32_t join(Cpu& c, uint32_t thread) {
-    while (!os(c, kIsThreadTerminated, thread)) os(c, kSleepThread, thread + 0x2E8);
+    while (!terminated(thread)) os(c, kSleepThread, thread + 0x2E8);
     return rt::peek32(thread + 0x2D8);
 }
 
@@ -94,12 +120,11 @@ void expect(const char* test, const std::vector<std::string>& want) {
 }
 
 // ---- the guest functions, at made-up addresses in the function table.
-constexpr uint32_t kFnHigh = 0x80004000u, kFnLowSender = 0x80004010u, kFnMutexTaker = 0x80004020u,
-                   kFnCounter = 0x80004030u, kFnExiter = 0x80004040u, kFnAlarm = 0x80004050u,
-                   kFnSelf = 0x80004060u, kFnHolder = 0x80004070u, kFnWanter = 0x80004080u, kFnMiddle = 0x80004090u,
-                   kFnCancelled = 0x800040A0u, kFnWake = 0x800040B0u, kFnInterrupt = 0x800040C0u, kFnChain = 0x800040D0u,
-                   kFnChainWaiter = 0x800040E0u, kFnNothing = 0x800040F0u, kFnResumeA = 0x80004100u,
-                   kFnLoopingHandler = 0x80004110u, kFnReset = 0x80004120u, kFnRanInReset = 0x80004130u;
+constexpr uint32_t kFnHigh = 0x80004000u, kFnLowWaker = 0x80004010u, kFnCounter = 0x80004030u, kFnExiter = 0x80004040u,
+                   kFnSelf = 0x80004060u, kFnCancelled = 0x800040A0u, kFnWake = 0x800040B0u, kFnInterrupt = 0x800040C0u,
+                   kFnNothing = 0x800040F0u, kFnResumeA = 0x80004100u, kFnLoopingHandler = 0x80004110u,
+                   kFnReset = 0x80004120u, kFnRanInReset = 0x80004130u, kFnCancelledAlarm = 0x80004140u,
+                   kFnRaiser = 0x80004150u;
 
 // A lifted loop as qilin lift emits it: each time round its back edge tests
 // the poll flag and, when it's set, calls the poll hook (a safe point).
@@ -113,36 +138,22 @@ void fn_high(Cpu& c) {  // runs as soon as it's resumed, and returns a value
     note("high " + std::to_string(c.r[3]));
     c.r[3] = 42;
 }
-void fn_low_sender(Cpu& c) {  // runs only when main blocks; main preempts it on the send
+void fn_low_waker(Cpu& c) {  // runs only when main sleeps; main preempts it on the wake-up
     note("low");
-    os(c, kSendMessage, kQueue, 7, 1);
+    os(c, kWakeupThread, kQueue);
     note("low-done");
     c.r[3] = 0;
 }
-void fn_mutex_taker(Cpu& c) {  // blocks on main's mutex
-    note("taker");
-    os(c, kLockMutex, kMutex);
-    note("taker-has-mutex");
-    os(c, kUnlockMutex, kMutex);
-    note("taker-done");
+void fn_counter(Cpu& c) {  // the sound library's way: a thread that raises another above itself
+    note("counter " + std::to_string(os(c, kGetThreadPriority, os(c, kGetCurrentThread))));
+    os(c, kSetThreadPriority, kThreadB, 10);  // B, ready at 20, now outranks it: runs at once
+    note("counter-done");
     c.r[3] = 0;
 }
-void fn_counter(Cpu& c) {  // counts each time it runs, yielding between
-    for (int i = 0; i < 3; ++i) {
-        note("count " + std::to_string(i));
-        os(c, kYieldThread);
-    }
-    c.r[3] = 0;
-}
-void fn_exiter(Cpu& c) {  // OSExitThread from deep inside, with a mutex held
-    os(c, kLockMutex, kMutex);
+void fn_exiter(Cpu& c) {  // OSExitThread from deep inside
     note("exiter");
     os(c, kExitThread, 99);
     note("not reached");
-}
-void fn_alarm(Cpu& c) {  // an alarm handler: (alarm, context)
-    note("alarm");
-    (void)c;
 }
 void fn_self(Cpu& c) {  // suspends itself; main resumes it
     note("self-suspend");
@@ -150,34 +161,14 @@ void fn_self(Cpu& c) {  // suspends itself; main resumes it
     note("self-resumed");
     c.r[3] = 0;
 }
-
-// Priority inversion: a low thread holds a mutex a high one wants, and a middle one is ready.
-void fn_holder(Cpu& c) {  // low
-    os(c, kLockMutex, kMutex);
-    note("low-locks");
-    os(c, kResumeThread, kThreadB);  // the high one: runs at once, and blocks on the mutex
-    note("low-goes-on");
-    os(c, kResumeThread, kThreadC);  // the middle one: must not run before the mutex is free
-    note("low-unlocks");
-    os(c, kUnlockMutex, kMutex);
-    note("low-done");
+void fn_raiser(Cpu& c) {  // lowers itself below main: main runs before it goes on
+    note("raiser");
+    os(c, kSetThreadPriority, os(c, kGetCurrentThread), 24);
+    note("raiser-done");
     c.r[3] = 0;
 }
-void fn_wanter(Cpu& c) {  // high
-    note("high-wants");
-    os(c, kLockMutex, kMutex);
-    note("high-has-mutex");
-    os(c, kUnlockMutex, kMutex);
-    c.r[3] = 0;
-}
-void fn_middle(Cpu& c) {
-    note("middle");
-    c.r[3] = 0;
-}
-
 void fn_cancelled(Cpu& c) {
-    os(c, kLockMutex, kMutex);
-    note("cancel-owner");
+    note("cancel-me");
     os(c, kSuspendThread, os(c, kGetCurrentThread));
     note("FAIL cancelled thread resumed");
 }
@@ -185,6 +176,7 @@ void fn_wake(Cpu& c) {  // an alarm handler that wakes the sleep queue's threads
     note("alarm-wakes");
     os(c, kWakeupThread, kSleepQueue);
 }
+void fn_cancelled_alarm(Cpu&) { note("FAIL a cancelled alarm fired"); }
 void fn_interrupt(Cpu& c) {  // an interrupt handler: (interrupt, context)
     note("interrupt " + std::to_string(c.r[3]) + (billy::interrupts_enabled() ? " on" : " off"));
 }
@@ -212,15 +204,6 @@ void fn_ran_in_reset(Cpu&) {
     std::fflush(nullptr);
 }
 
-void fn_chain(Cpu& c) {
-    os(c, kLockMutex, kMutex + 0x40);
-    os(c, kLockMutex, kMutex);
-    note("chain-runs");
-    os(c, kUnlockMutex, kMutex);
-    os(c, kUnlockMutex, kMutex + 0x40);
-}
-void fn_chain_waiter(Cpu& c) { os(c, kLockMutex, kMutex + 0x40); os(c, kUnlockMutex, kMutex + 0x40); }
-
 // What qilin lift generates for a replaced function: a stub in the function
 // table that hands the call to the runtime's registry.
 template <uint32_t A>
@@ -229,67 +212,57 @@ void replaced(Cpu& c) {
 }
 #define STUB(a) {a, replaced<a>}
 
-const rt::FunctionEntry kFunctions[] = {  // sorted by address
+const rt::FunctionEntry kFunctions[] = {  // sorted at start-up
     {kFnHigh, fn_high},
-    {kFnLowSender, fn_low_sender},
-    {kFnMutexTaker, fn_mutex_taker},
+    {kFnLowWaker, fn_low_waker},
     {kFnCounter, fn_counter},
     {kFnExiter, fn_exiter},
-    {kFnAlarm, fn_alarm},
     {kFnSelf, fn_self},
-    {kFnHolder, fn_holder},
-    {kFnWanter, fn_wanter},
-    {kFnMiddle, fn_middle},
     {kFnCancelled, fn_cancelled},
     {kFnWake, fn_wake},
     {kFnInterrupt, fn_interrupt},
-    {kFnChain, fn_chain},
-    {kFnChainWaiter, fn_chain_waiter},
     {kFnNothing, fn_nothing},
     {kFnResumeA, fn_resume_a},
     {kFnLoopingHandler, fn_looping_handler},
     {kFnReset, fn_reset},
     {kFnRanInReset, fn_ran_in_reset},
+    {kFnCancelledAlarm, fn_cancelled_alarm},
+    {kFnRaiser, fn_raiser},
     {kDVDInit, fn_nothing},  // OSInit calls these four: other libraries', or lifted
     {kInitAudioSystem, fn_nothing},
     {kEXIInit, fn_nothing},
+    {kSIInit, fn_nothing},
     STUB(kOSInit),
+    STUB(kCreateThread),
+    STUB(kResumeThread),
+    STUB(kSuspendThread),
+    STUB(kCancelThread),
+    STUB(kExitThread),
+    STUB(kSleepThread),
+    STUB(kWakeupThread),
+    STUB(kInitThreadQueue),
+    STUB(kDisableScheduler),
+    STUB(kEnableScheduler),
+    STUB(kGetCurrentThread),
+    STUB(kSetThreadPriority),
+    STUB(kGetThreadPriority),
+    STUB(kInitAlarm),
     STUB(kCreateAlarm),
     STUB(kSetAlarm),
-    STUB(kDisableInterrupts),
-    STUB(kRestoreInterrupts),
+    STUB(kCancelAlarm),
+    STUB(kGetTime),
+    STUB(kTicksToCalendarTime),
+    STUB(kResetSystem),
+    STUB(kRegisterResetFunction),
     STUB(kSetInterruptHandler),
     STUB(kMaskInterrupts),
     STUB(kUnmaskInterrupts),
-    STUB(kInitMessageQueue),
-    STUB(kSendMessage),
-    STUB(kReceiveMessage),
-    STUB(kJamMessage),
-    STUB(kInitMutex),
-    STUB(kLockMutex),
-    STUB(kUnlockMutex),
-    STUB(kResetSystem),
-    STUB(kRegisterResetFunction),
-    STUB(kLockSram),
-    STUB(kUnlockSram),
+    STUB(kDisableInterrupts),
+    STUB(kRestoreInterrupts),
     STUB(kGetSoundMode),
     STUB(kSetSoundMode),
-    STUB(kGetCurrentThread),
-    STUB(kIsThreadTerminated),
-    STUB(kDisableScheduler),
-    STUB(kEnableScheduler),
-    STUB(kYieldThread),
-    STUB(kCreateThread),
-    STUB(kExitThread),
-    STUB(kCancelThread),
-    STUB(kDetachThread),
-    STUB(kResumeThread),
-    STUB(kSuspendThread),
-    STUB(kSleepThread),
-    STUB(kWakeupThread),
-    STUB(kGetTime),
-    STUB(kTicksToCalendarTime),
-    {kSIInit, fn_nothing},
+    STUB(kLockSram),
+    STUB(kUnlockSram),
 };
 #undef STUB
 
@@ -303,76 +276,58 @@ void test_preemption(Cpu& c) {
     expect("a higher priority thread runs as soon as it is resumed", {"created", "high 1", "back", "joined 42"});
 }
 
-void test_message_queue(Cpu& c) {
-    os(c, kInitMessageQueue, kQueue, kQueueArray, 2);
-    create(c, kThreadA, kFnLowSender, 0, kStackA, 20);
+void test_thread_queue(Cpu& c) {
+    rt::poke32(kQueue, 0xDEADBEEFu), rt::poke32(kQueue + 4, 0xDEADBEEFu);
+    os(c, kInitThreadQueue, kQueue);
+    note(rt::peek32(kQueue) == 0 && rt::peek32(kQueue + 4) == 0 ? "empty" : "not empty");
+    create(c, kThreadA, kFnLowWaker, 0, kStackA, 20);
     os(c, kResumeThread, kThreadA);  // lower priority: main goes on
     note("main");
-    os(c, kReceiveMessage, kQueue, kOut, 1);  // blocks: the sender runs; its send readies main, which preempts it
-    note("got " + std::to_string(rt::peek32(kOut)));
+    os(c, kSleepThread, kQueue);  // the waker runs; its wake-up readies main, which preempts it
+    note("woken");
     join(c, kThreadA);
     note("joined");
-    expect("a blocking receive runs a lower thread, and the send preempts it", {"main", "low", "got 7", "low-done", "joined"});
-
-    // FIFO order, a full queue refuses a non-blocking send, a jam goes first.
-    os(c, kInitMessageQueue, kQueue, kQueueArray, 2);
-    note(std::to_string(os(c, kSendMessage, kQueue, 1, 0)));
-    note(std::to_string(os(c, kSendMessage, kQueue, 2, 0)));
-    note(std::to_string(os(c, kSendMessage, kQueue, 3, 0)));  // full
-    os(c, kReceiveMessage, kQueue, kOut, 0);
-    note("r" + std::to_string(rt::peek32(kOut)));
-    note(std::to_string(os(c, kJamMessage, kQueue, 9, 0)));
-    for (int i = 0; i < 2; ++i) {
-        os(c, kReceiveMessage, kQueue, kOut, 0);
-        note("r" + std::to_string(rt::peek32(kOut)));
-    }
-    note(std::to_string(os(c, kReceiveMessage, kQueue, kOut, 0)));  // empty
-    expect("message queues keep order, refuse when full, jam to the front",
-           {"1", "1", "0", "r1", "1", "r9", "r2", "0"});
+    expect("sleeping on a queue runs a lower thread, and the wake-up preempts it", {"empty", "main", "low", "woken", "low-done", "joined"});
 }
 
-void test_mutex(Cpu& c) {
-    os(c, kInitMutex, kMutex);
-    os(c, kLockMutex, kMutex);
-    os(c, kLockMutex, kMutex);  // recursive
-    create(c, kThreadA, kFnMutexTaker, 0, kStackA, 8);
-    os(c, kResumeThread, kThreadA);  // runs, blocks on the mutex, main goes on
-    os(c, kUnlockMutex, kMutex);     // still held once: nothing happens
-    note("main-holds count=" + std::to_string(rt::peek32(kMutex + 0xC)));
-    os(c, kUnlockMutex, kMutex);  // free: the taker outranks main and runs to the end
-    note("main-done owner=" + std::to_string(rt::peek32(kMutex + 8)));
+// OSSetThreadPriority and OSGetThreadPriority (Billy Hatcher's sound library uses them).
+void test_set_priority(Cpu& c) {
+    create(c, kThreadA, kFnHigh, 10, kStackA, 20);
+    os(c, kResumeThread, kThreadA);  // below main: waits
+    note(std::to_string(os(c, kGetThreadPriority, kThreadA)) + " " + std::to_string(os(c, kGetThreadPriority, os(c, kGetCurrentThread))));
+    note(std::to_string(os(c, kSetThreadPriority, kThreadA, 8)));  // now above main: runs before this returns
+    note("back " + std::to_string(rt::peek32(kThreadA + 0x2D4)));
     join(c, kThreadA);
-    expect("a mutex blocks its taker until the owner's last unlock, recursion included",
-           {"taker", "main-holds count=1", "taker-has-mutex", "taker-done", "main-done owner=0"});
-}
+    note(std::to_string(os(c, kSetThreadPriority, os(c, kGetCurrentThread), 32)) + " " +
+         std::to_string(os(c, kGetThreadPriority, os(c, kGetCurrentThread))));  // out of range: refused, unchanged
+    expect("raising a ready thread above the caller runs it at once; 32 is refused",
+           {"20 16", "high 10", "1", "back 8", "0 16"});
 
-void test_priority_inheritance(Cpu& c) {
-    os(c, kInitMutex, kMutex);
-    create(c, kThreadA, kFnHolder, 0, kStackA, 20);
-    create(c, kThreadB, kFnWanter, 0, kStackB, 8);
-    create(c, kThreadC, kFnMiddle, 0, kStackC, 12);
-    os(c, kResumeThread, kThreadA);  // below main: runs when main waits for it
-    join(c, kThreadA);
-    join(c, kThreadB);
-    join(c, kThreadC);
-    expect("a mutex's waiter lends its priority to the owner: no thread in between runs first",
-           {"low-locks", "high-wants", "low-goes-on", "low-unlocks", "high-has-mutex", "middle", "low-done"});
-}
-
-void test_yield_and_suspend(Cpu& c) {
-    // Yielding passes to threads of the same priority in turn, never to lower ones.
-    create(c, kThreadA, kFnCounter, 0, kStackA, 16);
-    create(c, kThreadB, kFnHigh, 2, kStackB, 30);
+    // A thread lowering itself below main gives way; one raising another above itself gives way to it.
+    create(c, kThreadA, kFnRaiser, 0, kStackA, 8);
     os(c, kResumeThread, kThreadA);
-    os(c, kResumeThread, kThreadB);
-    for (int i = 0; i < 2; ++i) {
-        note("main " + std::to_string(i));
-        os(c, kYieldThread);
-    }
-    join(c, kThreadA);  // blocks: the counter finishes, then the low one runs
+    note("main");
+    join(c, kThreadA);
+    create(c, kThreadA, kFnCounter, 0, kStackA, 12);
+    create(c, kThreadB, kFnHigh, 11, kStackB, 20);
+    os(c, kResumeThread, kThreadB);  // waits below main
+    os(c, kResumeThread, kThreadA);  // runs at once, and raises B above itself
+    note("main-again");
+    join(c, kThreadA);
     join(c, kThreadB);
-    expect("yield takes turns within a priority", {"main 0", "count 0", "main 1", "count 1", "count 2", "high 2"});
+    // Main lowering itself below a ready thread runs that thread.
+    create(c, kThreadA, kFnHigh, 12, kStackA, 20);
+    os(c, kResumeThread, kThreadA);
+    note("lowering");
+    os(c, kSetThreadPriority, os(c, kGetCurrentThread), 24);
+    note("main-lowered");
+    os(c, kSetThreadPriority, os(c, kGetCurrentThread), 16);
+    join(c, kThreadA);
+    expect("a thread's own priority change gives the CPU to whoever is now best",
+           {"raiser", "main", "raiser-done", "counter 12", "high 11", "counter-done", "main-again", "lowering", "high 12", "main-lowered"});
+}
 
+void test_suspend(Cpu& c) {
     // Suspend counts: a created thread starts at 1; two suspends need two more resumes.
     create(c, kThreadA, kFnHigh, 3, kStackA, 8);
     note(std::to_string(os(c, kSuspendThread, kThreadA)));
@@ -389,30 +344,26 @@ void test_yield_and_suspend(Cpu& c) {
 }
 
 void test_exit(Cpu& c) {
-    os(c, kInitMutex, kMutex);
     create(c, kThreadA, kFnExiter, 0, kStackA, 8);
     os(c, kResumeThread, kThreadA);
-    note("owner " + std::to_string(rt::peek32(kMutex + 8)));  // released by the exit
     note("state " + std::to_string(rt::peek16(kThreadA + 0x2C8)) + " value " + std::to_string(join(c, kThreadA)));
     // The list of active threads (0x800000DC, linked at +0x2FC): a finished
-    // thread stays on it until it's detached, and then reads as state 0.
-    const auto active = [] {
-        std::string out;
-        for (uint32_t t = rt::peek32(0x800000DCu); t; t = rt::peek32(t + 0x2FC)) out += t == kThreadA ? "A" : t == kThreadB ? "B" : t == kThreadC ? "C" : "m";
-        return out;
+    // thread stays on it, unless it was created detached.
+    const auto active = [](uint32_t thread) {
+        for (uint32_t t = rt::peek32(0x800000DCu); t; t = rt::peek32(t + 0x2FC))
+            if (t == thread) return true;
+        return false;
     };
-    note(active());  // main, then the earlier tests' finished threads in the order they were last created
-    os(c, kDetachThread, kThreadA);
-    note(active() + " state " + std::to_string(rt::peek16(kThreadA + 0x2C8)));
+    note(active(kThreadA) ? "listed" : "unlisted");
     create(c, kThreadA, kFnHigh, 4, kStackA, 8, true);  // detached from the start: gone as it ends
     create(c, kThreadB, kFnHigh, 5, kStackB, 20);
-    note(active());
+    note(active(kThreadA) && active(kThreadB) ? "both listed" : "missing");
     os(c, kResumeThread, kThreadA);
-    note(active() + " terminated " + std::to_string(os(c, kIsThreadTerminated, kThreadA)) + std::to_string(os(c, kIsThreadTerminated, kThreadB)));
-    os(c, kCancelThread, kThreadB);
-    os(c, kDetachThread, kThreadB);
-    expect("OSExitThread ends a thread with its value and releases its mutexes; detaching takes it off the active list",
-           {"exiter", "owner 0", "state 8 value 99", "mCBA", "mCB state 0", "mCAB", "high 4", "mCB terminated 10"});
+    note(std::string(active(kThreadA) ? "listed" : "unlisted") + " state " + std::to_string(rt::peek16(kThreadA + 0x2C8)));
+    os(c, kCancelThread, kThreadB);  // never run: ends where it stands
+    note("cancelled state " + std::to_string(rt::peek16(kThreadB + 0x2C8)) + (active(kThreadB) ? " listed" : " unlisted"));
+    expect("OSExitThread ends a thread with its value; a detached one leaves the active list as it ends",
+           {"exiter", "state 8 value 99", "listed", "both listed", "high 4", "unlisted state 0", "cancelled state 8 listed"});
 }
 
 // With the scheduler off, the running thread keeps the CPU whatever it readies.
@@ -423,75 +374,52 @@ void test_scheduler_off(Cpu& c) {
     note("still-main");
     note(std::to_string(os(c, kEnableScheduler)));
     note("enabled");  // enabling doesn't switch by itself, as on the OS
-    os(c, kYieldThread);
-    note("after");
     join(c, kThreadA);
+    note("after");
     expect("OSDisableScheduler holds back a higher thread until the scheduler is on again",
            {"0", "still-main", "1", "enabled", "high 6", "after"});
 }
 
 void test_cancellation(Cpu& c) {
-    // Cancellation must unlock held mutexes, and the native thread must keep
-    // its object alive while it unwinds even if the guest address is reused.
+    // The native thread must keep its object alive while it unwinds even if
+    // the guest address is reused at once.
     for (int i = 0; i < 64; ++i) {
-        os(c, kInitMutex, kMutex);
         create(c, kThreadA, kFnCancelled, 0, kStackA, 8);
         os(c, kResumeThread, kThreadA);
         os(c, kCancelThread, kThreadA);
-        if (rt::peek32(kMutex + 8) != 0 || rt::peek32(kMutex + 0xC) != 0)
-            note("FAIL cancelled owner kept mutex");
-        os(c, kLockMutex, kMutex);
-        os(c, kUnlockMutex, kMutex);
         create(c, kThreadA, kFnHigh, 5, kStackA, 8);
         os(c, kResumeThread, kThreadA);
         join(c, kThreadA);
     }
     std::vector<std::string> expected;
-    for (int i = 0; i < 64; ++i) { expected.push_back("cancel-owner"); expected.push_back("high 5"); }
-    expect("cancelled owners release mutexes and thread addresses can be reused immediately", expected);
-
-}
-
-void test_donation_withdrawal(Cpu& c) {
-    os(c, kInitMutex, kMutex);
-    os(c, kInitMutex, kMutex + 0x40);
-    os(c, kLockMutex, kMutex);
-    const uint32_t me = os(c, kGetCurrentThread);
-    create(c, kThreadA, kFnChain, 0, kStackA, 12);
-    os(c, kResumeThread, kThreadA);
-    note("base-donation " + std::to_string(rt::peek32(me + 0x2D0)));
-    create(c, kThreadB, kFnChainWaiter, 0, kStackB, 8);
-    os(c, kResumeThread, kThreadB);
-    note("chain-donation " + std::to_string(rt::peek32(me + 0x2D0)));
-    os(c, kSuspendThread, kThreadB);
-    note("suspended " + std::to_string(rt::peek32(me + 0x2D0)));
-    os(c, kResumeThread, kThreadB);
-    note("resumed " + std::to_string(rt::peek32(me + 0x2D0)));
-    os(c, kCancelThread, kThreadB);
-    note("cancelled " + std::to_string(rt::peek32(me + 0x2D0)));
-    os(c, kCancelThread, kThreadA);
-    note("restored " + std::to_string(rt::peek32(me + 0x2D0)));
-    os(c, kUnlockMutex, kMutex);
-    expect("priority donations propagate and withdraw across a chain",
-           {"base-donation 12", "chain-donation 8", "suspended 12", "resumed 8", "cancelled 12", "restored 16"});
+    for (int i = 0; i < 64; ++i) { expected.push_back("cancel-me"); expected.push_back("high 5"); }
+    expect("cancelled threads' addresses can be reused immediately", expected);
 }
 
 void test_alarm_and_sleep(Cpu& c) {
-    // An alarm in 5 ms wakes main, asleep on a thread queue with nothing else
-    // to run: its handler runs while every thread waits, as an interrupt.
+    // OSInitAlarm (Billy Hatcher's EXI code calls it again) leaves the alarms working. An
+    // alarm in 5 ms wakes main, asleep on a thread queue with nothing else to run: its
+    // handler runs while every thread waits, as an interrupt. One cancelled never fires.
     const uint64_t ms = billy::kTimerHz / 1000;
+    os(c, kInitAlarm);
     const auto t0 = std::chrono::steady_clock::now();
     os(c, kCreateAlarm, kAlarm);
+    os(c, kCreateAlarm, kAlarm2);
+    c.r[3] = kAlarm2, c.r[4] = 0, c.r[5] = 0, c.r[6] = static_cast<uint32_t>(2 * ms), c.r[7] = kFnCancelledAlarm;
+    rt::call(c, kSetAlarm);
     c.r[3] = kAlarm, c.r[4] = 0, c.r[5] = 0, c.r[6] = static_cast<uint32_t>(5 * ms), c.r[7] = kFnWake;
     rt::call(c, kSetAlarm);
     note(rt::peek32(kAlarm) == kFnWake ? "armed" : "not armed");
+    os(c, kCancelAlarm, kAlarm2);
+    note(rt::peek32(kAlarm2) == 0 ? "cancelled" : "still armed");
+    os(c, kInitAlarm);
     os(c, kSleepThread, kSleepQueue);
     const auto took = std::chrono::steady_clock::now() - t0;
     note("slept");
     note(took >= std::chrono::milliseconds(5) ? "on time" : "early");
     note(rt::peek32(kAlarm) == 0 ? "disarmed" : "armed");  // a one-shot alarm clears its handler
-    expect("an alarm fires while every thread waits, on time, and wakes the sleeper",
-           {"armed", "alarm-wakes", "slept", "on time", "disarmed"});
+    expect("an alarm fires while every thread waits, on time, and wakes the sleeper; a cancelled one doesn't",
+           {"armed", "cancelled", "alarm-wakes", "slept", "on time", "disarmed"});
 }
 
 // Interrupts by the OS's numbers: a handler runs with interrupts off at the
@@ -626,6 +554,16 @@ void test_memory_map(Cpu& c) {
 
 int main(int argc, char** argv) {
     billy::set_command_line(argc, argv);
+    // The addresses here are the replacements' own, by name.
+    for (const Named& n : kNamed) {
+        bool found = false;
+        for (auto list : {billy::thread_replacements(), billy::os_replacements()})
+            for (const auto& p : list) found |= p.address == n.address && std::strcmp(p.name, n.name) == 0;
+        if (!found) {
+            std::printf("FAIL %s isn't replaced at %08X\n", n.name, n.address);
+            ++g_failures;
+        }
+    }
     // Every OS function the tests call is a replacement in the real build.
     static std::vector<rt::ReplacedEntry> replaced;
     for (auto list : {billy::thread_replacements(), billy::os_replacements()})
@@ -669,14 +607,12 @@ int main(int argc, char** argv) {
         if (std::strcmp(mode, "restarted") == 0) std::printf("ok   OSResetSystem started the program again\n");
     }
     test_preemption(c);
-    test_message_queue(c);
-    test_mutex(c);
-    test_priority_inheritance(c);
-    test_yield_and_suspend(c);
+    test_thread_queue(c);
+    test_set_priority(c);
+    test_suspend(c);
     test_exit(c);
     test_scheduler_off(c);
     test_cancellation(c);
-    test_donation_withdrawal(c);
     test_alarm_and_sleep(c);
     test_interrupts(c);
     test_safe_points(c);
