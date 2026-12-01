@@ -1552,6 +1552,44 @@ int mtxtag_bytes() {
     return 0;
 }
 
+// billy_render_test --mtxtag-check: the tagging GXLoadPosMtxImm (mtxtag.cpp) writes the original's bytes,
+// both before the game's matrix library has made its stack (its bottom pointer, 802C61FC, still 0: GXInit's
+// own loads, before any frame, recorder or renderer) and after.
+int mtxtag_check() {
+    constexpr uint32_t kMatrix = 0x80600000u, kView = 0x80601000u, kFifo = 0x00700000u, kBottom = 0x802C61FCu;
+    billy::init_gpu();
+    rt::Cpu c = rt::new_cpu();
+    const auto reg = [&](uint32_t address, uint32_t value) {
+        for (const billy::MmioRange& r : billy::g_mapped)
+            if (address >= r.begin && address < r.end) return r.write(c, address, value, 4);
+        rt::fatal(nullptr, "render_test: register %08X isn't mapped", address);
+    };
+    reg(0xCC00300Cu, kFifo), reg(0xCC003010u, kFifo + 0xFFE0u), reg(0xCC003014u, kFifo);
+    for (uint32_t i = 0; i < 12; ++i) rt::poke32(kMatrix + 4 * i, 0x3F800000u + i), rt::poke32(kView + 4 * i, 0x40000000u + i);
+    const auto replacements = billy::mtxtag::replacements();
+    if (replacements.size() != 1 || replacements[0].address != 0x801F7A6Cu) return std::puts("FAIL mtxtag: one replacement, GXLoadPosMtxImm"), 1;
+    rt::poke32(kBottom, 0);  // no stack yet
+    c.r[3] = kMatrix, c.r[4] = 0, c.lr = 0x801F0650u;
+    replacements[0].fn(c);
+    rt::poke32(kBottom, kView);  // and with one
+    c.r[3] = kMatrix, c.r[4] = 3, c.lr = 0x80213304u, c.r[30] = 0x80700000u;
+    replacements[0].fn(c);
+    for (int i = 0; i < 32; ++i) rt::g_pipe_write(c, 0, 1);  // the last burst out
+    int failures = 0;
+    for (uint32_t k = 0; k < 2; ++k) {
+        const uint8_t* b = rt::guest_ptr(0x80000000u + kFifo + 53 * k);
+        const uint32_t head = uint32_t(b[1]) << 24 | uint32_t(b[2]) << 16 | uint32_t(b[3]) << 8 | b[4];
+        bool ok = b[0] == 0x10 && head == (0x000B0000u | (k ? 12u : 0u));
+        for (uint32_t i = 0; i < 12 && ok; ++i) {
+            const uint8_t* w = b + 5 + 4 * i;
+            ok = (uint32_t(w[0]) << 24 | uint32_t(w[1]) << 16 | uint32_t(w[2]) << 8 | w[3]) == 0x3F800000u + i;
+        }
+        if (!ok) ++failures, std::printf("FAIL mtxtag: load %u (%s) isn't GXLoadPosMtxImm's bytes\n", k, k ? "with a stack" : "before the stack");
+    }
+    if (!failures) std::puts("mtxtag: the tagging loader writes the original's bytes, before the matrix stack exists and after");
+    return failures ? 1 : 0;
+}
+
 // billy_render_test --bench-dff <file.dff> [times]: billy --bench-record without the game (the recorder's
 // cost on a captured frame). With BILLY_PROFILE=1 on Windows, a sampler (another thread stopping this one
 // every few hundred microseconds) prints where the time goes, by function (inlined ones too) and by line;
@@ -1794,6 +1832,7 @@ int main(int argc, char** argv) {
     }
     rt::init({kNoFunctions, {}});  // guest memory, for textures
     if (argc >= 2 && std::strcmp(argv[1], "--mtxtag") == 0) return mtxtag_bytes();
+    if (argc >= 2 && std::strcmp(argv[1], "--mtxtag-check") == 0) return mtxtag_check();
     if (argc >= 2 && std::strcmp(argv[1], "--pipe") == 0) return pipe_bytes(argc >= 3 && std::strcmp(argv[2], "bench") == 0);
     if (argc >= 3 && std::strcmp(argv[1], "--bench-dff") == 0) {
         gx::set_rendering(true);
