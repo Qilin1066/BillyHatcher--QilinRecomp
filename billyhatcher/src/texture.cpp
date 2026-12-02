@@ -176,6 +176,9 @@ void decode_texture(unsigned format, const uint8_t* src, uint32_t w, uint32_t h,
 // marks the page written, then makes it writable, both under the watch's spin lock, and the write
 // is retried. Marking first means no write can land unseen: a write that doesn't fault comes after
 // the mark. protect() takes the same lock, so a page is never protected between the two steps.
+// The whole run of pages one protect() call protected (a texture) goes with its first fault, each
+// page marked: a texture the CPU rewrites (a movie's frame, 140 pages) takes one fault, not one a
+// page, and is made again as it would be for any one of them.
 namespace {
 constexpr unsigned kWatches = 4;
 std::atomic<PageWatch*> g_watches[kWatches];
@@ -293,7 +296,8 @@ bool PageWatch::start(uint8_t* base, size_t bytes) {
     pages_ = bytes / page, page_ = page;
     written_ = std::make_unique<std::atomic<uint64_t>[]>(pages_);
     protected_ = std::make_unique<std::atomic<uint8_t>[]>(pages_);
-    for (size_t i = 0; i < pages_; ++i) written_[i].store(0), protected_[i].store(0);
+    run_ = std::make_unique<Run[]>(pages_);
+    for (size_t i = 0; i < pages_; ++i) written_[i].store(0), protected_[i].store(0), run_[i] = {uint32_t(i), uint32_t(i)};
     for (auto& w : g_watches) {
         PageWatch* none = nullptr;
         if (w.compare_exchange_strong(none, this)) {
@@ -327,7 +331,9 @@ uint64_t PageWatch::protect(const uint8_t* p, size_t bytes) {
             continue;
         }
         size_t end = i;
-        while (end <= last && end < pages_ && !protected_[end].load(std::memory_order_relaxed)) protected_[end++].store(1, std::memory_order_relaxed);
+        const Run run{uint32_t(first), uint32_t(std::min(last, pages_ - 1))};
+        while (end <= last && end < pages_ && !protected_[end].load(std::memory_order_relaxed))
+            protected_[end].store(1, std::memory_order_relaxed), run_[end++] = run;
         if (!os_protect(base_ + i * page_, (end - i) * page_, false))
             rt::fatal(nullptr, "the texture cache can't write-protect guest memory (pages %zu-%zu): BILLY_TEXTURE_WATCH=0 hashes instead", i, end - 1);
         i = end;
@@ -350,11 +356,14 @@ bool PageWatch::fault(const void* address) {
     const size_t i = size_t(a - base) / page_;
     while (lock_.test_and_set(std::memory_order_acquire)) {}
     if (protected_[i].load(std::memory_order_relaxed)) {
-        // Marked first, then writable (see above).
-        written_[i].store(ticks_.fetch_add(1, std::memory_order_relaxed) + 1, std::memory_order_release);
+        // Marked first, then writable (see above): the page's run, each page of it still protected.
+        const Run run = run_[i];
+        const uint64_t tick = ticks_.fetch_add(1, std::memory_order_relaxed) + 1;
+        for (size_t k = run.first; k <= run.last; ++k)
+            if (protected_[k].load(std::memory_order_relaxed)) written_[k].store(tick, std::memory_order_release);
         faults_.fetch_add(1, std::memory_order_relaxed);
-        protected_[i].store(0, std::memory_order_relaxed);
-        if (!os_protect(base + i * page_, page_, true)) {
+        for (size_t k = run.first; k <= run.last; ++k) protected_[k].store(0, std::memory_order_relaxed);
+        if (!os_protect(base + run.first * page_, (run.last - run.first + 1) * page_, true)) {
             lock_.clear(std::memory_order_release);
             return false;  // (the crash report then says where)
         }

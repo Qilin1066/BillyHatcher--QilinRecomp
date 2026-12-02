@@ -1879,7 +1879,8 @@ int watch_test() {
         return 77;
     }
     check(gx::PageWatch::page_size() % 4096 == 0, "watch: the page size is the system's (" + std::to_string(page) + " bytes)");
-    const uint64_t m = w.protect(base, kPages * page);
+    uint64_t m = 0;
+    for (size_t i = 0; i < kPages; ++i) m = w.protect(base + i * page, page);  // (a run each: a write marks its page alone)
     check(!w.written_since(base, kPages * page, m), "watch: nothing written, nothing seen");
     uint8_t sum = 0;
     for (size_t i = 0; i < kPages * page; i += 64) sum = uint8_t(sum + base[i]);  // (reading protected pages doesn't fault)
@@ -1954,10 +1955,19 @@ int watch_test() {
     const uint64_t a = w.protect(base + page - 8, 16), o = other.protect(base + 4 * page, 4 * page);  // (16 bytes across pages 0 and 1)
     reinterpret_cast<volatile uint8_t*>(base)[page + 3] = 9;
     reinterpret_cast<volatile uint8_t*>(base)[6 * page] = 9;
-    check(w.written_since(base + page - 8, 16, a) && w.written_since(base + page, 1, a) && !w.written_since(base, page, a),
-          "watch: a range across a page boundary protects both pages; the write to the second is seen there");
-    check(other.written_since(base + 6 * page, page, o) && !other.written_since(base + 4 * page, 2 * page, o) && other.faults() == 1,
-          "watch: the second watch sees its own write, and only that");
+    check(w.written_since(base + page - 8, 16, a) && w.written_since(base + page, 1, a) && w.written_since(base, page, a) &&
+              !w.written_since(base + 2 * page, page, a),
+          "watch: a range across a page boundary protects both pages, one run: a write to the second marks both");
+    check(other.written_since(base + 6 * page, page, o) && other.written_since(base + 4 * page, 4 * page, o) && other.faults() == 1,
+          "watch: the second watch sees its own write");
+    const uint64_t faults_before = other.faults();
+    for (size_t i = 4; i < 8; ++i) reinterpret_cast<volatile uint8_t*>(base)[i * page + 1] = 3;
+    check(other.faults() == faults_before, "watch: the run's first write made all of it writable: one fault for the run");
+    // A run whose pages were protected again one by one: a write marks the page's own run alone.
+    const uint64_t o2 = other.protect(base + 4 * page, 2 * page), o3 = other.protect(base + 6 * page, page);
+    reinterpret_cast<volatile uint8_t*>(base)[6 * page + 2] = 4;
+    check(other.written_since(base + 6 * page, page, o3) && !other.written_since(base + 4 * page, 2 * page, o2),
+          "watch: runs protected apart are marked apart");
     check(!w.fault(base + 4 * page) && !w.fault(base - 1) && !other.fault(base + 3 * page), "watch: a fault outside a watch isn't its");
     reinterpret_cast<volatile uint8_t*>(base)[2 * page] = 9;
     check(!w.written_since(base + 2 * page, page, a), "watch: a page never protected isn't marked when written");
