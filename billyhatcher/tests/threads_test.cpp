@@ -556,10 +556,19 @@ void test_calendar(Cpu& c) {
     rt::call(c, kGetTime);
     const int64_t now = static_cast<int64_t>(uint64_t(c.r[3]) << 32 | c.r[4]);
     const std::string got = calendar(c, now).substr(0, 16);  // to the minute
+    // To the minute, allowing the guest clock to trail the PC's by up to two
+    // (a slow runner, or a minute that turns between the two readings).
     const std::time_t t = std::time(nullptr);
     char want[32];
-    std::strftime(want, sizeof want, "%Y-%m-%d %H:%M", std::localtime(&t));
-    note(got == want ? "today" : got + " but it's " + want);
+    bool match = false;
+    for (std::time_t back = 0; back <= 120 && !match; back += 60) {
+        const std::time_t then = t - back;
+        char minute[32];
+        std::strftime(minute, sizeof minute, "%Y-%m-%d %H:%M", std::localtime(&then));
+        if (back == 0) std::memcpy(want, minute, sizeof want);
+        match = got == minute;
+    }
+    note(match ? "today" : got + " but it's " + want);
     expect("OSGetTime is the local date and time", {"today"});
 }
 
