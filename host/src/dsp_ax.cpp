@@ -167,12 +167,15 @@ struct Ax {
         m[kPbAccel + 6] = s.hw_read(0xFFD9);
         m[kPbAccel + 5] = s.hw_read(0xFFD8);
     }
-    // A sample, and the exception the accelerator raises at its end address (handler 0EB6):
-    // without the loop flag the voice stops (and the accelerator gives zeros from now on);
-    // with it, the loop's ADPCM context goes back in, or for a stream only its predictor.
-    uint16_t sample() {
-        const uint16_t v = s.accelerator_sample();
-        if (s.acc_sample_exception) [[unlikely]] {
+    // n samples, each followed (where it comes) by the exception the accelerator raises at its
+    // end address (handler 0EB6): without the loop flag the voice stops (and the accelerator
+    // gives zeros from then on); with it, the loop's ADPCM context goes back in, or for a stream
+    // only its predictor. The samples come in runs up to the exception (Core::accelerator_samples).
+    void samples(uint16_t* out, unsigned n) {
+        while (n) {
+            const unsigned got = s.accelerator_samples(out, n);
+            out += got, n -= got;
+            if (!s.acc_sample_exception) [[likely]] continue;
             s.acc_sample_exception = false;
             if (m[kPbLoop] != 1) {
                 m[kPbState] = 0;
@@ -187,7 +190,6 @@ struct Ax {
                 ++m[kPbLoops];
             }
         }
-        return v;
     }
     // The last four samples written before `end`, and the position's fraction.
     void keep_last(uint16_t end, uint16_t frac) {
@@ -202,8 +204,9 @@ struct Ax {
 
     void resample_none() {  // 0802
         accelerator_from_pb();
-        uint16_t out = m[kSrcAt];
-        for (unsigned i = 0; i < 32; ++i) at(out++) = sample();
+        uint16_t out = m[kSrcAt], v[32];
+        samples(v, 32);
+        for (unsigned i = 0; i < 32; ++i) at(out++) = v[i];
         m[kSrcAt] = out;
         keep_last(out, 0);  // (the fraction: the accumulator's low word, 0 here)
         accelerator_to_pb();
@@ -219,18 +222,16 @@ struct Ax {
         const uint16_t fours = acm(quarter), rest = static_cast<uint16_t>(acl(quarter) >> 14);
         const uint16_t tail = acl(neg(asr(add(quarter, -(int64_t(32) << 16)), 16)));
         if (fours > 32) die("an AX voice resamples by more than 4 (ratio %08X): its positions overrun", static_cast<uint32_t>(ratio));
+        // (The microcode reads the samples between the positions' steps: neither touches the other.)
+        const uint16_t out = static_cast<uint16_t>(kScratch + 2 + 4 * fours + rest);
+        samples(&m[kScratch + 2], 4u * fours + rest);
         int64_t pos = (int64_t(kScratch + 1) << 16) | frac;
-        uint16_t out = kScratch + 2, p = kPositions;
+        uint16_t p = kPositions;
         for (unsigned n = fours; n; --n) {
-            m[out++] = sample();
             pos = add(pos, ratio);
             m[p++] = acm(pos);
-            m[out++] = sample();
             m[p++] = acl(pos);
-            m[out++] = sample();
-            m[out++] = sample();
         }
-        for (unsigned n = rest; n; --n) m[out++] = sample();
         for (unsigned n = tail; n; --n) {
             pos = add(pos, ratio);
             at(p++) = acm(pos);
