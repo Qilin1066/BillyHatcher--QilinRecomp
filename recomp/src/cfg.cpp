@@ -907,7 +907,7 @@ void Cfg::validate() {
     for (const auto& [start, f] : funcs_) {
         for (uint32_t a : f.bad)
             suspects_.push_back({start, std::format("reaches {:08X}: {}", a,
-                                                    insn(a).valid() ? "the end of its section" : "an invalid word")});
+                                                    insn(a).valid() ? std::string("the end of its section") : std::format("an invalid word ({:08X})", insn(a).word))});
         for (uint32_t a : f.escapes)
             suspects_.push_back({start, std::format("branch at {:08X} to {:08X}, inside another function or not code", a,
                                                     insn(a).branch_target(a))});

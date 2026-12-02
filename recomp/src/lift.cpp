@@ -69,7 +69,7 @@ bool in_slice(const Insn& in, std::string* why) {
         if (why) *why = std::move(w);
         return false;
     };
-    if (!in.valid()) return no("an invalid word");
+    if (!in.valid()) return no(std::format("an invalid word ({:08X})", in.word));
     const ppc::Spec& s = ppc::spec(in.op);
     if (s.flags & ppc::kPaired) {
         if ((s.flags & ppc::kRc) && in.rc()) return no(std::format("paired-single record form ({}.)", s.name));
