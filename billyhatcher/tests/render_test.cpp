@@ -1520,7 +1520,7 @@ int bench(host::Gpu& gpu, unsigned players, unsigned frames, unsigned strip, uns
         const uint64_t t1 = gx::now_ns();
         double drawn = 0;
         while (auto f = gx::next_frame(0)) {
-            draws = f->draws.size(), vertices = f->vertices.size() + f->small.size() + f->tiny.size(), states = f->states.size();
+            draws = f->draws.size(), vertices = f->vertices.size() + f->small.size() + f->tiny.size() + f->ground.size(), states = f->states.size();
             const uint64_t r0 = gx::now_ns();
             if (pictures) {  // held, and that many pictures between it and the frame before
                 t.renderer.render_held(std::move(f));
@@ -1728,6 +1728,7 @@ int hash_dff(const char* path, unsigned loops) {
         v.bytes(f.vertices.data(), f.vertices.size() * sizeof(gx::Vertex));
         v.bytes(f.small.data(), f.small.size() * sizeof(gx::SmallVertex));
         v.bytes(f.tiny.data(), f.tiny.size() * sizeof(gx::TinyVertex));
+        v.bytes(f.ground.data(), f.ground.size() * sizeof(gx::GroundVertex));
         ix.bytes(f.indices.data(), f.indices.size() * 4);
         for (size_t i = 0; i < f.states.size(); ++i) {
             const gx::State s = f.states[i];
@@ -1747,6 +1748,7 @@ int hash_dff(const char* path, unsigned loops) {
                               int(s.max_lod), int(s.max_aniso)})
                     dr.value(b);
             dr.value(d.primitive), dr.value(d.tag), dr.value(d.context);
+            if (d.pipeline.small_vertices == gx::kLayoutGround) dr.value(d.constants);
         }
         for (const gx::Copy& c : f.copies) {
             rest.value(c.src), rest.value(c.dest), rest.value(c.dest_width), rest.value(c.dest_height), rest.value(c.format);
@@ -1761,8 +1763,10 @@ int hash_dff(const char* path, unsigned loops) {
         for (const gx::Load& l : f.loads) rest.value(l.tag), rest.value(l.id), rest.value(l.context), rest.value(l.slot), rest.value(l.view), rest.value(l.mv);
         for (const gx::View& w : f.views) rest.value(w.m), rest.value(w.projection), rest.value(w.has_projection);
         rest.value(f.alpha_target), rest.value(f.z_at);
-        std::printf("frame %u: vertices %016llX (%zu %zu %zu) indices %016llX (%zu) states %016llX (%zu) draws %016llX (%zu) rest %016llX\n", n++,
-                    static_cast<unsigned long long>(v.h), f.vertices.size(), f.small.size(), f.tiny.size(), static_cast<unsigned long long>(ix.h),
+        char ground[32] = "";  // (only where there are any: hashes of frames without stay as they were)
+        if (!f.ground.empty()) std::snprintf(ground, sizeof ground, " ground %zu", f.ground.size());
+        std::printf("frame %u: vertices %016llX (%zu %zu %zu%s) indices %016llX (%zu) states %016llX (%zu) draws %016llX (%zu) rest %016llX\n", n++,
+                    static_cast<unsigned long long>(v.h), f.vertices.size(), f.small.size(), f.tiny.size(), ground, static_cast<unsigned long long>(ix.h),
                     f.indices.size(), static_cast<unsigned long long>(st.h), f.states.size(), static_cast<unsigned long long>(dr.h), f.draws.size(),
                     static_cast<unsigned long long>(rest.h));
     });
