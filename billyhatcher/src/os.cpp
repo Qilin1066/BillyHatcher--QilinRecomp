@@ -233,11 +233,6 @@ void OSPanic(Cpu& c) {  // OSPanic(file, line, format, ...): the format isn't ex
               reinterpret_cast<const char*>(rt::guest_ptr(c.r[5])));
 }
 
-void OSGetPhysicalMemSize(Cpu& c) { c.r[3] = rt::peek32(0x80000028u); }
-// Memory protection (the MI's four ranges) traps nothing here: a stray access
-// isn't caught by it, on the console or in this port.
-void OSProtectRange(Cpu&) {}
-void OSGetFontEncode(Cpu& c) { c.r[3] = 0; }  // OS_FONT_ENCODE_ANSI: an NTSC console that isn't Japanese (801D5120)
 
 // ---- error handlers (crash screens for CPU exceptions): kept in the OS's
 // own table, never called; a fault in the guest stops the runtime with its
@@ -348,17 +343,6 @@ void OSClearContext(Cpu& c) {  // mode and state (+0x1A0, +0x1A2); it no longer 
     if (rt::peek32(kFpuContext) == c.r[3]) rt::poke32(kFpuContext, 0);
 }
 void OSGetStackPointer(Cpu& c) { c.r[3] = c.r[1]; }
-// The running thread's floating-point registers into a context: FPRs +0x90,
-// FPSCR +0x194, the paired singles' second halves +0x1C8 (the crash screen's use).
-void OSFillFPUContext(Cpu& c) {
-    const uint32_t context = c.r[3];
-    for (uint32_t i = 0; i < 32; ++i) {
-        const uint64_t a = std::bit_cast<uint64_t>(c.ps0[i]), b = std::bit_cast<uint64_t>(c.ps1[i]);
-        rt::poke32(context + 0x90 + 8 * i, static_cast<uint32_t>(a >> 32)), rt::poke32(context + 0x94 + 8 * i, static_cast<uint32_t>(a));
-        rt::poke32(context + 0x1C8 + 8 * i, static_cast<uint32_t>(b >> 32)), rt::poke32(context + 0x1CC + 8 * i, static_cast<uint32_t>(b));
-    }
-    rt::poke32(context + 0x194, c.fpscr);
-}
 
 // The write-gather pipe's address register: writing it resets the pipe, as on
 // the hardware (Dolphin: GPFifo::ResetGatherPipe).
@@ -367,11 +351,6 @@ void PPCMtwpar(Cpu&) {
     if (g_wpar_reset) g_wpar_reset();
 }
 
-// ---- caches: the host's are coherent, so only dcbz's zeroing is left to do.
-void DCZeroRange(Cpu& c) {
-    const uint32_t start = c.r[3] & ~31u, end = (c.r[3] + c.r[4] + 31) & ~31u;
-    if (c.r[4]) std::memset(rt::guest_ptr(start), 0, end - start);
-}
 
 // ---- the locked cache: 16 KB at 0xE0000000 (the runtime backs it). Its DMA
 // is a copy, done at once, so there's never a queue to wait for. Enabling it
@@ -383,13 +362,6 @@ void DCZeroRange(Cpu& c) {
 constexpr uint32_t kHid2Lce = 0x10000000u;
 void LCEnable(Cpu&) { g_hid2 |= kHid2Lce; }
 void LCDisable(Cpu&) { g_hid2 &= ~kHid2Lce; }
-uint32_t blocks(uint32_t n) { return n == 0 ? 128 : n; }  // 0 means 128 blocks of 32 bytes
-void LCStoreBlocks(Cpu& c) { std::memmove(rt::guest_ptr(c.r[3] | 0x80000000u), rt::guest_ptr(c.r[4]), 32 * blocks(c.r[5])); }
-void LCStoreData(Cpu& c) {  // (dest, srcLC, bytes) -> DMA transactions issued
-    const uint32_t n = (c.r[5] + 31) / 32;
-    std::memmove(rt::guest_ptr(c.r[3] | 0x80000000u), rt::guest_ptr(c.r[4]), 32 * n);
-    c.r[3] = (n + 127) / 128;
-}
 
 // ---- time: the time base counts at a quarter of the bus clock, from 1 January 2000 (time_base).
 void OSGetTime(Cpu& c) {
@@ -559,9 +531,8 @@ const rt::Provided kReplacements[] = {
     {0x801D9AD8u, "OSTicksToCalendarTime", OSTicksToCalendarTime},
 };
 
-// Seeded with the rest and not registered for Billy Hatcher: kept, and listed so that GCC and
-// Clang see them used.
-[[maybe_unused]] const rt::Replacement kUnregistered[] = {OSGetPhysicalMemSize, OSProtectRange, OSGetFontEncode, OSFillFPUContext, DCZeroRange, LCStoreBlocks, LCStoreData};
+// (Billy Hatcher links OSGetFontEncode, 801D5120, and leaves it lifted with the rest of OSFont: it reads
+// the TV format and VI's select register, which boot.cpp and hw.cpp answer as the console would.)
 
 }  // namespace
 

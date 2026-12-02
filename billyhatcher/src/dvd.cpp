@@ -314,9 +314,6 @@ bool open_entry(uint32_t n, uint32_t fi) {
     rt::poke32(fi + kState, kEnd);
     return true;
 }
-void DVDFastOpen(Cpu& c) {  // (entrynum, fileInfo) -> TRUE, or FALSE for a directory or a bad number
-    c.r[3] = static_cast<int32_t>(c.r[3]) >= 0 && open_entry(c.r[3], c.r[4]);
-}
 void DVDOpen(Cpu& c) {  // (path, fileInfo) -> TRUE, or FALSE if there's no such file
     const char* path = reinterpret_cast<const char*>(rt::guest_ptr(c.r[3]));
     const int32_t n = path_to_entry(path);
@@ -420,10 +417,6 @@ const rt::Provided kReplacements[] = {
     {0x801DEB94u, "DVDGetCurrentDiskID", DVDGetCurrentDiskID},
     {0x801DEB9Cu, "DVDCheckDisk", DVDCheckDisk},
 };
-
-// Seeded with the rest and not registered for Billy Hatcher: kept, and listed so that GCC and
-// Clang see them used.
-[[maybe_unused]] const rt::Replacement kUnregistered[] = {DVDFastOpen};
 
 }  // namespace
 
