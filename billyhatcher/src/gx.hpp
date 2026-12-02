@@ -78,8 +78,20 @@ struct TinyVertex {
 };
 static_assert(sizeof(TinyVertex) == 60);
 constexpr unsigned kTinyUvs = 2;
-// PipelineKey::small_vertices: which of the three a draw's vertices are.
-constexpr uint8_t kLayoutFull = 0, kLayoutSmall = 1, kLayoutTiny = 2;
+// The layouts with nothing but a position, colour 0 and texture coordinate 0 (a stage's ground: two
+// thirds of a stage-1 frame's vertices; sprites and text): 24 bytes, every attribute exact. What
+// TinyVertex would add is the same for every vertex of a draw: the normal (the last one sent),
+// the matrix indices (the CP's defaults) are the draw's (Draw::constants), colour 1 is colour 0, and
+// texture coordinate 1 is zero; the renderer feeds them from there.
+struct GroundVertex {
+    float pos[3];
+    uint8_t color0[4];
+    float uv[1][2];
+};
+static_assert(sizeof(GroundVertex) == 24);
+// PipelineKey::small_vertices: which of the four a draw's vertices are.
+constexpr uint8_t kLayoutFull = 0, kLayoutSmall = 1, kLayoutTiny = 2, kLayoutGround = 3;
+constexpr uint8_t kLayouts = 4;
 
 // Which attributes the vertex format had (the shaders' lighting and texgen
 // rules depend on it).
@@ -117,6 +129,13 @@ struct State {
     float fog[2][4];         // a, b magnitude, b shift; range: center, ... (see shader)
     float fog_range[3][4];
 };
+// Where state.glsl finds each member, in 16-byte vectors (its st_ functions).
+static_assert(sizeof(State) == 312 * 16 && offsetof(State, nrmmtx) == 64 * 16 && offsetof(State, postmtx) == 96 * 16 &&
+              offsetof(State, lights) == 160 * 16 && offsetof(State, projection) == 200 * 16 && offsetof(State, pixel_center) == 204 * 16 &&
+              offsetof(State, materials) == 205 * 16 && offsetof(State, xf) == 209 * 16 && offsetof(State, bp) == 217 * 16 &&
+              offsetof(State, texdims) == 281 * 16 && offsetof(State, tev_regs) == 289 * 16 && offsetof(State, konst) == 293 * 16 &&
+              offsetof(State, indmtx) == 297 * 16 && offsetof(State, misc) == 303 * 16 && offsetof(State, fog) == 307 * 16 &&
+              offsetof(State, fog_range) == 309 * 16);
 
 // What a pipeline is made from: everything Vulkan 1.3 can't change dynamically.
 struct PipelineKey {
@@ -131,7 +150,7 @@ struct PipelineKey {
     //    before texturing) and its alpha test can fail: a pixel the test drops has
     //    written its depth all the same, as on the console.
     uint8_t depth_out = 0;
-    uint8_t small_vertices = 0;  // the draw's vertices: kLayoutFull (Frame::vertices), kLayoutSmall (Frame::small), kLayoutTiny (Frame::tiny)
+    uint8_t small_vertices = 0;  // the draw's vertices: kLayoutFull (Frame::vertices), kLayoutSmall (Frame::small), kLayoutTiny (Frame::tiny), kLayoutGround (Frame::ground)
     // GX's clipping off (XF 0x1005 bit 0, GXSetClipMode: JPA's particles): nothing is cut at the near
     // and far planes, the depth is clamped instead, where the GPU can (renderer.cpp).
     uint8_t no_clip = 0;
@@ -232,7 +251,17 @@ struct Draw {
     uint32_t primitive = 0;  // the decoder's serial number of the primitive it came from (BILLY_DFF's .prims)
     uint32_t tag = 0;        // who loaded the position matrix it draws with (Load::tag; of a joined draw, its first primitive's)
     uint8_t context = 0;     // ... and under what (Load::context)
+    // kLayoutGround: what each of its vertices has besides a GroundVertex (as TinyVertex's members).
+    struct Constants {
+        float normal[3];
+        uint32_t matrices[3];
+        bool operator==(const Constants&) const = default;
+    } constants{};
 };
+// The matrix indices of a draw's vertex (TinyVertex::matrices[0] and so on; a GroundVertex's are the draw's).
+template <class V>
+const uint32_t* vertex_matrices(const Draw&, const V& v) { return v.matrices; }
+inline const uint32_t* vertex_matrices(const Draw& d, const GroundVertex&) { return d.constants.matrices; }
 // Who loaded a draw's position matrix: a J3D shape packet's address, the
 // address GXLoadPosMtxImm was called from with bit 1 set (0x800C....2), an
 // indexed load's source address with bit 0 set, or 0 when not known (no tagged
@@ -298,15 +327,31 @@ struct Unfilled : std::allocator<T> {
 };
 
 // A frame's states, kept as blocks of 256 bytes: a state shares each block whose bytes are the same as
-// the state before's (a draw mostly changes a matrix or a colour of the 5 KB; a four-view race frame has
-// 843 states). Read a state whole with resolve (or operator[], a copy), or all of them in order into the
-// renderer's buffer with resolve_all: the State layout the shaders read is unchanged.
+// the state before's (a draw mostly changes a matrix or a colour of the 5 KB; a stage-1 frame has 1,165
+// states in 572 KB of blocks where whole they would take 5.8 MB). The renderer hands the GPU the blocks
+// (put) and each draw where its state's blocks are (place: push constants), which state.glsl reads
+// through; read a state whole with resolve (or operator[], a copy), or a part of it with read.
 class States {
 public:
     static constexpr size_t kBlock = 256, kBlocks = (sizeof(State) + kBlock - 1) / kBlock;
+    static constexpr size_t kBlockVectors = kBlock / 16;  // (16-byte vectors, as state.glsl counts)
     size_t size() const { return index_.size() / kBlocks; }
     bool empty() const { return index_.empty(); }
     size_t blocks() const { return blocks_.size(); }  // made this frame (each kBlock bytes)
+    // For the GPU (state.glsl): the blocks, one after another (gpu_bytes of them), and where state i's
+    // are in them, in 16-byte vectors from the start.
+    size_t gpu_bytes() const { return blocks_.size() * kBlock; }
+    void put(void* out) const {
+        if (!blocks_.empty()) std::memcpy(out, blocks_.data(), blocks_.size() * kBlock);
+    }
+    void place(size_t i, uint32_t out[kBlocks]) const {
+        const uint32_t* at = index_.data() + i * kBlocks;
+        for (size_t b = 0; b < kBlocks; ++b) out[b] = uint32_t(at[b] * kBlockVectors);
+    }
+    // The same for state i of whole states one after another (pictures between frames: blended whole).
+    static void place_whole(size_t i, uint32_t out[kBlocks]) {
+        for (size_t b = 0; b < kBlocks; ++b) out[b] = uint32_t(i * (sizeof(State) / 16) + b * kBlockVectors);
+    }
     void clear() { blocks_.clear(), index_.clear(); }
     void resolve(size_t i, State& out) const {
         auto* to = reinterpret_cast<uint8_t*>(&out);
@@ -371,6 +416,7 @@ struct Frame {
     std::vector<Vertex, Unfilled<Vertex>> vertices;
     std::vector<SmallVertex, Unfilled<SmallVertex>> small;  // draws with PipelineKey::small_vertices kLayoutSmall index these
     std::vector<TinyVertex, Unfilled<TinyVertex>> tiny;     // ... kLayoutTiny
+    std::vector<GroundVertex, Unfilled<GroundVertex>> ground;  // ... kLayoutGround
     std::vector<uint32_t, Unfilled<uint32_t>> indices;
     States states;
     std::vector<StateInfo> state_info;  // one for each state
@@ -393,7 +439,7 @@ struct Frame {
     // Empty again, keeping the vectors' capacity (recycle_frame). A new
     // member must be reset here too.
     void clear() {
-        vertices.clear(), small.clear(), tiny.clear(), indices.clear(), states.clear(), draws.clear(), copies.clear(), packets.clear();
+        vertices.clear(), small.clear(), tiny.clear(), ground.clear(), indices.clear(), states.clear(), draws.clear(), copies.clear(), packets.clear();
         state_info.clear(), loads.clear(), views.clear();
         textures.clear(), released.clear();
         alpha_target = true;

@@ -500,7 +500,7 @@ int bench_recording(const char* dff_path, unsigned times) {
         decode(c, commands.data(), commands.size(), used, false);
         const uint64_t t1 = gx::now_ns();
         while (auto f = gx::next_frame(0)) {
-            if (i >= 5) draws += f->draws.size(), vertices += f->vertices.size() + f->small.size() + f->tiny.size(), states += f->states.size(), state_bytes += f->states.blocks() * gx::States::kBlock;
+            if (i >= 5) draws += f->draws.size(), vertices += f->vertices.size() + f->small.size() + f->tiny.size() + f->ground.size(), states += f->states.size(), state_bytes += f->states.blocks() * gx::States::kBlock;
             gx::recycle_frame(std::move(f));
         }
         if (i >= 5) ms.push_back(double(t1 - t0) / 1e6);
@@ -607,36 +607,57 @@ void dff_after(const uint8_t* p, size_t n) {
     }
 }
 
+// What each opcode is (decode's dispatch: one load and a dense switch; the opcodes that share a
+// kind's top five bits without being it are kBad, so no case checks them again).
+enum Command : uint8_t { kBad, kNop, kCp, kXf, kIndexed, kCall, kMetrics, kInvalidate, kBp, kPrimitive };
+constexpr std::array<uint8_t, 256> kCommands = [] {
+    std::array<uint8_t, 256> t{};  // (kBad)
+    t[0x00] = kNop, t[0x08] = kCp, t[0x10] = kXf;
+    t[0x20] = t[0x28] = t[0x30] = t[0x38] = kIndexed;
+    t[0x40] = kCall, t[0x44] = kMetrics, t[0x48] = kInvalidate, t[0x61] = kBp;
+    for (unsigned op = 0x80; op < 0xC0; ++op) t[op] = kPrimitive;
+    return t;
+}();
+
 void decode(Cpu& c, const uint8_t* data, size_t size, size_t& used, bool in_display_list) {
-    while (used < size) {
-        const uint8_t* p = data + used;
-        const size_t left = size - used;
+    // (Where it has got to, in a register: `used` is written when it stops.)
+    size_t at = used;
+    const auto stop = [&] { used = at; };
+    // BILLY_DFF: each top-level command is seen by dff_after until the capture is written.
+    const bool dff = g_dff && !in_display_list;
+    while (at < size) {
+        const uint8_t* p = data + at;
+        const size_t left = size - at;
         const uint8_t op = p[0];
         size_t n;
-        // By the opcode's top five bits: one jump through a table instead of a chain of compares (a race
-        // frame: 34,000 BP writes, 28,000 primitives, 21,000 CP writes, 9,000 XF loads, 2,000 NOP runs).
-        switch (op >> 3) {
-        case 0x00 >> 3:  // NOPs, in a run (display lists are padded to 32 bytes with them)
-            if (op != 0x00) bad_command(c, data, used, left, in_display_list);
+        // A race frame (Mario Kart's): 34,000 BP writes, 28,000 primitives, 21,000 CP writes, 9,000 XF loads,
+        // 2,000 NOP runs. BP and CP writes come in runs, each run one trip through the dispatch.
+        switch (kCommands[op]) {
+        case kNop:  // NOPs, in a run (display lists are padded to 32 bytes with them)
             n = 1;
+            for (uint64_t w; n + 8 <= left && (std::memcpy(&w, p + n, 8), w == 0);) n += 8;  // (padding: eight at a time)
             while (n < left && p[n] == 0x00) ++n;
             break;
-        case 0x08 >> 3: {  // LOAD_CP_REG: register, value
-            if (op != 0x08) bad_command(c, data, used, left, in_display_list);
-            if (left < 6) return;
-            const uint32_t v = be32(p + 2);
-            // Vertex formats and arrays: read by each primitive, not part of a draw's state. (The game writes
-            // the same values again nine times in ten.)
-            if (g_cpmem[p[1]] != v) g_cpmem[p[1]] = v, cp_register_written(p[1]);
-            g_cp_writes[g_cp_write_count++ % 8] = {p[1], v, in_display_list};
-            n = 6;
+        case kCp:  // LOAD_CP_REG: register, value
+            n = 0;
+            do {
+                if (left - n < 6) {
+                    if (n == 0) return stop();
+                    break;
+                }
+                const uint8_t reg = p[n + 1];
+                const uint32_t v = be32(p + n + 2);
+                // Vertex formats and arrays: read by each primitive, not part of a draw's state. (The game writes
+                // the same values again nine times in ten.)
+                if (g_cpmem[reg] != v) g_cpmem[reg] = v, cp_register_written(reg);
+                g_cp_writes[g_cp_write_count++ % 8] = {reg, v, in_display_list};
+                n += 6;
+            } while (!dff && n < left && p[n] == 0x08);
             break;
-        }
-        case 0x10 >> 3: {  // LOAD_XF_REG: (count - 1) << 16 | address, then the values
-            if (op != 0x10) bad_command(c, data, used, left, in_display_list);
-            if (left < 5) return;
+        case kXf: {  // LOAD_XF_REG: (count - 1) << 16 | address, then the values
+            if (left < 5) return stop();
             const uint32_t h = be32(p + 1), count = ((h >> 16) & 0xF) + 1, addr = h & 0xFFFF;
-            if (left < 5 + 4 * count) return;
+            if (left < 5 + 4 * count) return stop();
             bool changed = false;
             for (uint32_t i = 0; i < count; ++i)
                 if (addr + i < g_xf.size()) {
@@ -646,15 +667,14 @@ void decode(Cpu& c, const uint8_t* data, size_t size, size_t& used, bool in_disp
                 }
             if (changed) gx::xf_changed(addr, count);  // the same values again change nothing
             if (addr < 120 && count == 12) {  // a position matrix: with its tag, if the loader gave one
-                const MatrixTag* t = in_display_list || data != g_fifo.data() ? nullptr : take_tag(g_stream_base + used);
+                const MatrixTag* t = in_display_list || data != g_fifo.data() ? nullptr : take_tag(g_stream_base + at);
                 gx::matrix_loaded(addr, &g_xf[addr], t ? t->tag : 0, t ? t->view : nullptr, t ? t->id : 0, t ? t->context : uint8_t(0));
             }
             n = 5 + 4 * count;
             break;
         }
-        case 0x20 >> 3: case 0x28 >> 3: case 0x30 >> 3: case 0x38 >> 3: {  // LOAD_INDX_A-D
-            if (op & 7) bad_command(c, data, used, left, in_display_list);
-            if (left < 5) return;
+        case kIndexed: {  // LOAD_INDX_A-D
+            if (left < 5) return stop();
             ++g_stats.indexed_loads;
             // Matrices from CP arrays 12-15 into XF memory: index, then size - 1 and the address.
             const uint32_t v = be32(p + 1), index = v >> 16, words = ((v >> 12) & 15) + 1, addr = v & 0xFFF;
@@ -675,13 +695,8 @@ void decode(Cpu& c, const uint8_t* data, size_t size, size_t& used, bool in_disp
             n = 5;
             break;
         }
-        case 0x40 >> 3:  // CALL_DL: address, size; 0x44: metrics
-            if (op == 0x44) {
-                n = 1;
-                break;
-            }
-            if (op != 0x40) bad_command(c, data, used, left, in_display_list);
-            if (left < 9) return;
+        case kCall:  // CALL_DL: address, size
+            if (left < 9) return stop();
             if (in_display_list) rt::fatal(&c, "GX display list calls another display list");
             if (g_dff_recording) {
                 char line[96];
@@ -694,35 +709,39 @@ void decode(Cpu& c, const uint8_t* data, size_t size, size_t& used, bool in_disp
             call_display_list(c, be32(p + 1), be32(p + 5));
             n = 9;
             break;
-        case 0x48 >> 3:  // invalidate the vertex cache
-            if (op != 0x48) bad_command(c, data, used, left, in_display_list);
+        case kMetrics:     // 0x44
+        case kInvalidate:  // 0x48: the vertex cache
             n = 1;
             break;
-        case 0x60 >> 3:  // LOAD_BP_REG: register in the top byte, 24-bit value
-            if (op != 0x61) bad_command(c, data, used, left, in_display_list);
-            if (left < 5) return;
-            g_bp_from[p[1]] = in_display_list ? g_dl_address + uint32_t(used) : 0;
-            on_bp(c, p[1], be32(p + 1) & 0xFFFFFFu);
-            n = 5;
+        case kBp:  // LOAD_BP_REG: register in the top byte, 24-bit value
+            n = 0;
+            do {
+                if (left - n < 5) {
+                    if (n == 0) return stop();
+                    break;
+                }
+                g_bp_from[p[n + 1]] = in_display_list ? g_dl_address + uint32_t(at + n) : 0;
+                on_bp(c, p[n + 1], be32(p + n + 1) & 0xFFFFFFu);
+                n += 5;
+            } while (!dff && n < left && p[n] == 0x61);
             break;
-        case 0x80 >> 3: case 0x88 >> 3: case 0x90 >> 3: case 0x98 >> 3:
-        case 0xA0 >> 3: case 0xA8 >> 3: case 0xB0 >> 3: case 0xB8 >> 3: {  // a primitive: count, then the vertices
-            if (left < 3) return;
+        case kPrimitive: {  // count, then the vertices
+            if (left < 3) return stop();
             const uint32_t count = uint32_t{p[1]} << 8 | p[2];
             const unsigned vertex = vertex_size(op & 7);
             const size_t bytes = size_t{count} * vertex;
-            if (g_trace && !in_display_list && used == 0) [[unlikely]]
+            if (g_trace && !in_display_list && at == 0) [[unlikely]]
                 rt::log("GPU: primitive %02X, %u vertices of %u bytes (VCD %08X %08X, VAT %08X %08X %08X)", op, count,
                         vertex, g_cpmem[0x50], g_cpmem[0x60], g_cpmem[0x70 + (op & 7)], g_cpmem[0x80 + (op & 7)],
                         g_cpmem[0x90 + (op & 7)]);
-            if (left < 3 + bytes) return;
+            if (left < 3 + bytes) return stop();
             g_last_primitive = {op, count, vertex, g_cpmem[0x50], g_cpmem[0x60],
                                 {g_cpmem[0x70 + (op & 7)], g_cpmem[0x80 + (op & 7)], g_cpmem[0x90 + (op & 7)]}};
             ++g_primitive_serial;
             if (g_dff_recording) [[unlikely]] {
                 char line[96];
                 if (in_display_list)
-                    std::snprintf(line, sizeof line, "%u dl %08X %llu %llu\n", g_primitive_serial, unsigned(g_dl_address + used),
+                    std::snprintf(line, sizeof line, "%u dl %08X %llu %llu\n", g_primitive_serial, unsigned(g_dl_address + at),
                                   static_cast<unsigned long long>(3 + bytes), static_cast<unsigned long long>(g_dl_call_at));
                 else
                     std::snprintf(line, sizeof line, "%u fifo %llu %llu\n", g_primitive_serial,
@@ -736,11 +755,12 @@ void decode(Cpu& c, const uint8_t* data, size_t size, size_t& used, bool in_disp
             n = 3 + bytes;
             break;
         }
-        default: bad_command(c, data, used, left, in_display_list);
+        default: bad_command(c, data, at, left, in_display_list);
         }
-        used += n;
-        if (g_dff && !in_display_list && g_dff->state < 2) dff_after(p, n);
+        at += n;
+        if (dff && g_dff->state < 2) dff_after(p, n);
     }
+    used = at;
 }
 
 // The write-gather pipe collects 32 bytes before it sends them on, so the GPU

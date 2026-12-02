@@ -27,7 +27,7 @@ uint mtx_index(uint i) {  // 0: position, 1-8: texture matrices
 ivec4 lighting(uint index, uint attnfunc, uint diffusefunc, vec3 pos, vec3 normal) {
     vec3 ldir, cosAttn, distAttn;
     float dist, dist2, attn;
-    Light L = S.lights[index];
+    Light L = st_light(index);
     switch (attnfunc) {
     case 0u:  // none
     case 2u:  // directional
@@ -73,12 +73,12 @@ invariant gl_Position;
 void main() {
     vec4 rawpos = vec4(a_pos, 1.0);
     uint posidx = mtx_index(0u);
-    vec4 P0 = S.posmtx[posidx], P1 = S.posmtx[posidx + 1u], P2 = S.posmtx[posidx + 2u];
+    vec4 P0 = st_posmtx(posidx), P1 = st_posmtx(posidx + 1u), P2 = st_posmtx(posidx + 2u);
     uint normidx = posidx >= 32u ? posidx - 32u : posidx;
-    vec3 N0 = S.nrmmtx[normidx].xyz, N1 = S.nrmmtx[(normidx + 1u) & 31u].xyz, N2 = S.nrmmtx[(normidx + 2u) & 31u].xyz;
+    vec3 N0 = st_nrmmtx(normidx).xyz, N1 = st_nrmmtx((normidx + 1u) & 31u).xyz, N2 = st_nrmmtx((normidx + 2u) & 31u).xyz;
 
     vec4 pos = vec4(dot(P0, rawpos), dot(P1, rawpos), dot(P2, rawpos), 1.0);
-    vec4 o_pos = vec4(dot(S.projection[0], pos), dot(S.projection[1], pos), dot(S.projection[2], pos), dot(S.projection[3], pos));
+    vec4 o_pos = vec4(dot(st_projection(0), pos), dot(st_projection(1), pos), dot(st_projection(2), pos), dot(st_projection(3), pos));
 
     vec3 _normal = normalize(vec3(dot(N0, a_normal), dot(N1, a_normal), dot(N2, a_normal)));
     vec3 _tangent = vec3(dot(N0, a_tangent), dot(N1, a_tangent), dot(N2, a_tangent));
@@ -88,16 +88,16 @@ void main() {
     vec4 vertex_color[2] = vec4[2](a_color0, a_color1);
     vec4 lit[2];
     for (uint chan = 0u; chan < 2u; chan++) {
-        uint colorreg = chan == 0u ? S.xf[0].y : S.xf[0].z;
-        uint alphareg = chan == 0u ? S.xf[0].w : S.xf[1].x;
-        ivec4 mat = S.materials[chan + 2u];
+        uint colorreg = chan == 0u ? st_xf(0).y : st_xf(0).z;
+        uint alphareg = chan == 0u ? st_xf(0).w : st_xf(1).x;
+        ivec4 mat = st_materials(chan + 2u);
         ivec4 lacc = ivec4(255);
         if (bits(colorreg, 0u, 1u) != 0u) mat.xyz = ivec3(round(vertex_color[chan].xyz * 255.0));
         if (bits(alphareg, 0u, 1u) != 0u) mat.w = int(round(vertex_color[chan].w * 255.0));
-        else mat.w = S.materials[chan + 2u].w;
+        else mat.w = st_materials(chan + 2u).w;
         if (bits(colorreg, 1u, 1u) != 0u) {
             if (bits(colorreg, 6u, 1u) != 0u) lacc.xyz = ivec3(round(vertex_color[chan].xyz * 255.0));
-            else lacc.xyz = S.materials[chan].xyz;
+            else lacc.xyz = st_materials(chan).xyz;
             uint mask = bits(colorreg, 2u, 4u) | (bits(colorreg, 11u, 4u) << 4u);
             uint attn = bits(colorreg, 9u, 2u), diffuse = bits(colorreg, 7u, 2u);
             for (uint l = 0u; l < 8u; l++)
@@ -109,7 +109,7 @@ void main() {
                 else if ((pc.has & HAS_COL0) != 0u) lacc.w = int(round(vertex_color[0].w * 255.0));
                 else lacc.w = 255;
             } else {
-                lacc.w = S.materials[chan].w;
+                lacc.w = st_materials(chan).w;
             }
             uint mask = bits(alphareg, 2u, 4u) | (bits(alphareg, 11u, 4u) << 4u);
             uint attn = bits(alphareg, 9u, 2u), diffuse = bits(alphareg, 7u, 2u);
@@ -124,9 +124,9 @@ void main() {
     // Texture coordinate generation.
     vec3 o_tex[8];
     for (uint i = 0u; i < 8u; i++) o_tex[i] = vec3(0.0);
-    uint num_texgen = S.xf[1].z;
+    uint num_texgen = st_xf(1).z;
     for (uint texgen = 0u; texgen < num_texgen; texgen++) {
-        uint info = S.xf[2u + (texgen >> 2)][texgen & 3u];
+        uint info = st_xf(2u + (texgen >> 2))[texgen & 3u];
         vec4 coord = vec4(0.0, 0.0, 1.0, 1.0);
         uint source = bits(info, 7u, 5u);
         if (source == 0u) coord.xyz = rawpos.xyz;
@@ -147,7 +147,7 @@ void main() {
         if (type == 1u) {  // emboss
             uint light = bits(info, 15u, 3u), src = bits(info, 12u, 3u);
             out_tex = src < texgen ? o_tex[src] : vec3(0.0);
-            vec3 ldir = normalize(S.lights[light].pos.xyz - pos.xyz);
+            vec3 ldir = normalize(st_light(light).pos.xyz - pos.xyz);
             out_tex += vec3(dot(ldir, _tangent), dot(ldir, _binormal), 0.0);
         } else if (type == 2u) {
             out_tex = vec3(o_colors_0.x, o_colors_0.y, 1.0);
@@ -156,14 +156,14 @@ void main() {
         } else {
             uint m = mtx_index(1u + texgen);
             if (bits(info, 1u, 1u) != 0u)  // STQ
-                out_tex = vec3(dot(coord, S.posmtx[m]), dot(coord, S.posmtx[m + 1u]), dot(coord, S.posmtx[m + 2u]));
+                out_tex = vec3(dot(coord, st_posmtx(m)), dot(coord, st_posmtx(m + 1u)), dot(coord, st_posmtx(m + 2u)));
             else
-                out_tex = vec3(dot(coord, S.posmtx[m]), dot(coord, S.posmtx[m + 1u]), 1.0);
+                out_tex = vec3(dot(coord, st_posmtx(m)), dot(coord, st_posmtx(m + 1u)), 1.0);
         }
-        if (S.xf[1].y != 0u) {  // dual texture transform
-            uint post = S.xf[4u + (texgen >> 2)][texgen & 3u];
+        if (st_xf(1).y != 0u) {  // dual texture transform
+            uint post = st_xf(4u + (texgen >> 2))[texgen & 3u];
             uint base = bits(post, 0u, 6u);
-            vec4 Q0 = S.postmtx[base & 63u], Q1 = S.postmtx[(base + 1u) & 63u], Q2 = S.postmtx[(base + 2u) & 63u];
+            vec4 Q0 = st_postmtx(base & 63u), Q1 = st_postmtx((base + 1u) & 63u), Q2 = st_postmtx((base + 2u) & 63u);
             if (bits(post, 8u, 1u) != 0u) out_tex = normalize(out_tex);
             out_tex = vec3(dot(Q0.xyz, out_tex) + Q0.w, dot(Q1.xyz, out_tex) + Q1.w, dot(Q2.xyz, out_tex) + Q2.w);
         }
@@ -172,14 +172,14 @@ void main() {
         o_tex[texgen] = out_tex;
     }
 
-    uint num_chans = S.xf[0].x;
+    uint num_chans = st_xf(0).x;
     if (num_chans == 0u) o_colors_0 = vec4(0.0);
     if (num_chans <= 1u) o_colors_1 = vec4(0.0);
 
     // Depth into Vulkan's range, the half-pixel offset, Vulkan's y.
-    o_pos.z = o_pos.w * S.pixel_center.w - o_pos.z * S.pixel_center.z;
-    o_pos.xy *= sign(S.pixel_center.xy * vec2(1.0, -1.0));
-    o_pos.xy = o_pos.xy - o_pos.w * S.pixel_center.xy;
+    o_pos.z = o_pos.w * st_pixel_center().w - o_pos.z * st_pixel_center().z;
+    o_pos.xy *= sign(st_pixel_center().xy * vec2(1.0, -1.0));
+    o_pos.xy = o_pos.xy - o_pos.w * st_pixel_center().xy;
 
     colors_0 = o_colors_0;
     colors_1 = o_colors_1;
