@@ -22,6 +22,8 @@ void wake_all(qilin::rt::Cpu& c, uint32_t queue);
 // from the guest's running thread. BILLY_THREADS=<seconds>[,<seconds>...] does it at
 // that much game time (vi.cpp), to see what a game that stands still waits for.
 void log_threads();
+// How many times the guest CPU has gone from one thread's host thread to another's (the report's).
+uint64_t thread_switches();
 
 // Run fn(arg) on a new host thread with a stack big enough for lifted code
 // (16 MB), detached.
