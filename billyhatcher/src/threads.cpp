@@ -417,6 +417,9 @@ void OSExitThread(Cpu& c) {
 
 void OSCancelThread(Cpu& c) {
     Thread* t = thread_at(c, c.r[3]);
+    // One that has ended: nothing, as the OS's switch on the state does. (A detached one left the
+    // active list as it ended; unlinking it again would cut the list where its neighbours changed.)
+    if (t->state == kMoribund) return;
     if (t == g_current) throw ThreadExit{0};
     if (t->state == kReady) unready(t);
     if (t->waiting_on) {

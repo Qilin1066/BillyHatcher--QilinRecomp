@@ -43,12 +43,18 @@ namespace billy::hud {
 namespace {
 
 std::atomic<Place> g_place{Place::edges};
-float (*g_widening)() = nullptr;
-void (*g_shown)(uint64_t, float) = nullptr;
-bool (*g_follows)(const gx::Frame&, const gx::Draw&) = nullptr;
-bool (*g_screen)(const gx::Draw&) = nullptr;
+// Set on the main thread (enhance.cpp's set_aspect, whenever the settings change), read on the
+// recording thread at each frame's end: atomic.
+std::atomic<float (*)()> g_widening{nullptr};
+std::atomic<void (*)(uint64_t, float)> g_shown{nullptr};
+std::atomic<bool (*)(const gx::Frame&, const gx::Draw&)> g_follows{nullptr};
+std::atomic<bool (*)(const gx::Draw&)> g_screen{nullptr};
 // Drawn flat: an orthographic projection, or a perspective one through a screen-space matrix.
-bool flat(const gx::State& s, const gx::Draw& d) { return s.projection[3][3] == 1.0f || (g_screen && g_screen(d)); }
+bool flat(const gx::State& s, const gx::Draw& d) {
+    if (s.projection[3][3] == 1.0f) return true;
+    const auto screen = g_screen.load(std::memory_order_relaxed);
+    return screen && screen(d);
+}
 
 constexpr float kFills = 0.9f;     // of the view's width: not a part of the HUD
 constexpr float kLineGap = 0.03f;  // of the view's width: pieces of one line
@@ -123,10 +129,10 @@ void extent(const gx::Frame& f, const gx::Draw& d, const gx::State& s, const V* 
 }  // namespace
 
 void set_place(Place p) { g_place.store(p, std::memory_order_relaxed); }
-void set_widening_source(float (*source)()) { g_widening = source; }
-void set_shown_sink(void (*sink)(uint64_t, float)) { g_shown = sink; }
-void set_follows_world(bool (*source)(const gx::Frame&, const gx::Draw&)) { g_follows = source; }
-void set_screen_space(bool (*source)(const gx::Draw&)) { g_screen = source; }
+void set_widening_source(float (*source)()) { g_widening.store(source, std::memory_order_relaxed); }
+void set_shown_sink(void (*sink)(uint64_t, float)) { g_shown.store(sink, std::memory_order_relaxed); }
+void set_follows_world(bool (*source)(const gx::Frame&, const gx::Draw&)) { g_follows.store(source, std::memory_order_relaxed); }
+void set_screen_space(bool (*source)(const gx::Draw&)) { g_screen.store(source, std::memory_order_relaxed); }
 
 bool anchor_of(Place p, float left, float right, float x0, float x1, bool follows_world, float& anchor) {
     const float width = right - left;
@@ -278,7 +284,8 @@ void squeeze(gx::Frame& f, float w, Place p) {
                      float(c.src[1]) < fl.y1 && float(c.src[1] + c.src[3]) > fl.y0;
         }
         if (copied) continue;
-        fl.follows = g_follows && g_follows(f, d);
+        const auto follows = g_follows.load(std::memory_order_relaxed);
+        fl.follows = follows && follows(f, d);
         flats.push_back(fl);
     }
     if (flats.empty()) return;
@@ -346,7 +353,8 @@ void squeeze(gx::Frame& f, float w, Place p) {
 }  // namespace
 
 float place(gx::Frame& f) {
-    const float w = g_widening ? g_widening() : 1.0f;
+    const auto widening = g_widening.load(std::memory_order_relaxed);
+    const float w = widening ? widening() : 1.0f;
     float shown = 1.0f;
     if (w > 1.001f) {
         if (has_scene(f)) {
@@ -356,7 +364,7 @@ float place(gx::Frame& f) {
             narrow(f, w);
         }
     }
-    if (g_shown) g_shown(f.serial, shown);
+    if (const auto sink = g_shown.load(std::memory_order_relaxed)) sink(f.serial, shown);
     return shown;
 }
 
