@@ -346,6 +346,8 @@ QILIN_INLINE void write64_stack(Mem m, uint32_t a, uint64_t v) {
     const uint64_t s = std::byteswap(v);
     std::memcpy(m.base + a, &s, 8);
 }
+// lmw and stmw through the stack pointer: never the slow way.
+QILIN_INLINE constexpr bool is_slow_stack(uint32_t, uint32_t) { return false; }
 // The same from the Cpu, for native code.
 QILIN_INLINE uint32_t read8(Cpu& c, uint32_t a) { return read8(Mem{c.mem, c}, a); }
 QILIN_INLINE uint32_t read16(Cpu& c, uint32_t a) { return read16(Mem{c.mem, c}, a); }
@@ -749,24 +751,36 @@ QILIN_INLINE bool to_f_exact(double d, float& f) {
     f = static_cast<float>(d);
     return static_cast<double>(f) == d;
 }
+// ordinary(), below, split in two for the common path: a normal number well inside the range (one comparison,
+// taken almost always), then the rest of ordinary (zero, and on ARM64 the lowest exponent's
+// tail), tested only where the first fails. As one expression the compiler computes both
+// with flags and an OR at every check; so the first gets a branch of its own. (Plain code
+// at each, not a helper taking the rare path as a lambda: MSVC takes many minutes over a large
+// lifted function with thousands of those.)
+QILIN_INLINE bool ordinary_normal(float r) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    // ARM64 can't take the constants below as immediates, and in a large function rebuilds
+    // both at every check (four instructions): the exponent field instead, from 2 to 254.
+    return ((fbits(r) >> 23) & 0xFFu) - 2u < 253u;
+#else
+    // The bits without the sign: 0x00800001 to 0x7F7FFFFF. One compare.
+    return (fbits(r) << 1) - 0x01000002u <= 0xFDFFFFFCu;
+#endif
+}
+QILIN_INLINE bool ordinary_rest(float r) {
+    const uint32_t u = fbits(r) << 1;
+#if defined(__aarch64__) || defined(_M_ARM64)
+    // Exponent 1 above its smallest value (0x00800001 to 0x00FFFFFF) is ordinary as well, so the
+    // answer is exactly the x86 form's.
+    return u == 0 || u - 0x01000002u < 0x00FFFFFEu;
+#else
+    return u == 0;
+#endif
+}
 // A result the host's arithmetic gave as Broadway would: zero, or a normal
 // number above the smallest normal single (at it, the value before rounding
 // may have been below it: a zero in NI mode).
-QILIN_INLINE bool ordinary(float r) {
-#if defined(__aarch64__) || defined(_M_ARM64)
-    // ARM64 can't take the constants below as immediates, and in a large function rebuilds
-    // both at every check (four instructions): the exponent field instead, from 2 to 254, or
-    // a zero. An exponent of 1 (below 2^-125) goes the careful way too, which gives the same.
-    const uint32_t b = fbits(r);
-    // Exponent 1 above its smallest value (0x00800001 to 0x00FFFFFF) is ordinary as well, so the
-    // answer is exactly the x86 form's; that rare case is tested only after the common one.
-    return ((b >> 23) & 0xFFu) - 2u < 253u || (b << 1) == 0 || (b << 1) - 0x01000002u < 0x00FFFFFEu;
-#else
-    // The bits without the sign: 0x00800001 to 0x7F7FFFFF, or 0. One compare on the common path.
-    const uint32_t u = fbits(r) << 1;
-    return u - 0x01000002u <= 0xFDFFFFFCu || u == 0;
-#endif
-}
+QILIN_INLINE bool ordinary(float r) { return ordinary_normal(r) || ordinary_rest(r); }
 QILIN_RARE float add_s_rare(float a, float b) { return to_f(single(add(to_d(a), to_d(b)))); }
 QILIN_RARE float sub_s_rare(float a, float b) { return to_f(single(sub(to_d(a), to_d(b)))); }
 QILIN_RARE float mul_s_rare(float a, float c) { return to_f(single(mul(to_d(a), round25(to_d(c))))); }
@@ -776,19 +790,23 @@ QILIN_RARE float madd_s_rare(float a, float c, float b, bool subtract) {
 }
 QILIN_INLINE float add_s(float a, float b) {
     const float r = a + b;
-    return ordinary(r) ? r : add_s_rare(a, b);
+    if (ordinary_normal(r)) [[likely]] return r;
+    return ordinary_rest(r) ? r : add_s_rare(a, b);
 }
 QILIN_INLINE float sub_s(float a, float b) {
     const float r = a - b;
-    return ordinary(r) ? r : sub_s_rare(a, b);
+    if (ordinary_normal(r)) [[likely]] return r;
+    return ordinary_rest(r) ? r : sub_s_rare(a, b);
 }
 QILIN_INLINE float mul_s(float a, float c) {  // (a single frC is its own 25-bit rounding)
     const float r = a * c;
-    return ordinary(r) ? r : mul_s_rare(a, c);
+    if (ordinary_normal(r)) [[likely]] return r;
+    return ordinary_rest(r) ? r : mul_s_rare(a, c);
 }
 QILIN_INLINE float div_s(float a, float b) {
     const float r = a / b;
-    return ordinary(r) ? r : div_s_rare(a, b);
+    if (ordinary_normal(r)) [[likely]] return r;
+    return ordinary_rest(r) ? r : div_s_rare(a, b);
 }
 // a * c + b (or - b), rounded once. Without a fused multiply-add: the product
 // is exact as a double and the sum rounds once to double; rounding that to
@@ -810,21 +828,22 @@ QILIN_INLINE float madd_by_double(float a, float c, float b, bool subtract, bool
 }
 #if defined(__FMA__) || defined(__aarch64__) || defined(_M_ARM64) || (defined(_MSC_VER) && !defined(__clang__) && defined(__AVX2__))
 #define QILIN_FUSED_FLOAT 1
-QILIN_INLINE float madd_fused(float a, float c, float b, bool subtract, bool& fast) {
+QILIN_INLINE float madd_fused(float a, float c, float b, bool subtract) {
 #if defined(_MSC_VER) && !defined(__clang__) && defined(__AVX2__)
-    const float r = _mm_cvtss_f32(_mm_fmadd_ss(_mm_set_ss(a), _mm_set_ss(c), _mm_set_ss(subtract ? -b : b)));
+    return _mm_cvtss_f32(_mm_fmadd_ss(_mm_set_ss(a), _mm_set_ss(c), _mm_set_ss(subtract ? -b : b)));
 #else
-    const float r = std::fma(a, c, subtract ? -b : b);
+    return std::fma(a, c, subtract ? -b : b);
 #endif
-    fast = ordinary(r);
-    return r;
 }
 #endif
 QILIN_INLINE float madd_s(float a, float c, float b, bool subtract) {
-    bool fast;
 #if defined(QILIN_FUSED_FLOAT)
-    const float r = madd_fused(a, c, b, subtract, fast);
-#elif defined(QILIN_FMA_AT_RUN_TIME)
+    const float r = madd_fused(a, c, b, subtract);
+    if (ordinary_normal(r)) [[likely]] return r;
+    return ordinary_rest(r) ? r : madd_s_rare(a, c, b, subtract);
+#else
+    bool fast;
+#if defined(QILIN_FMA_AT_RUN_TIME)
     // (One fused operation where the CPU has it, in place of a double product, a sum and the tie's check.)
     float r;
     if (g_fma) {
@@ -837,6 +856,7 @@ QILIN_INLINE float madd_s(float a, float c, float b, bool subtract) {
     const float r = madd_by_double(a, c, b, subtract, fast);
 #endif
     return fast ? r : madd_s_rare(a, c, b, subtract);
+#endif
 }
 QILIN_INLINE float neg_s(float f) { return ffrom(fbits(f) ^ 0x80000000u); }
 QILIN_INLINE float abs_s(float f) { return ffrom(fbits(f) & 0x7FFFFFFFu); }
@@ -1060,6 +1080,34 @@ QILIN_INLINE void psq_store_s(Mem m, uint32_t ea, unsigned i, uint32_t g, bool w
         }
     }
     psq_store_quantized_s(m.c, ea, i, w, ps0, ps1);
+}
+
+// psq_l and psq_st through the stack pointer (a prologue saving the halves it uses, the
+// epilogue restoring them, with the SDK's GQR0 of floats): the float pairs as plain stack
+// memory, anything else the general way.
+QILIN_INLINE void psq_load_stack(Mem m, uint32_t ea, unsigned i, uint32_t g, bool w, double& ps0, double& ps1) {
+    if (((g >> 16) & 7) == 0 && !w) [[likely]] {
+        const uint64_t v = read64_stack(m, ea);
+        ps0 = fp::load_single(static_cast<uint32_t>(v >> 32)), ps1 = fp::load_single(static_cast<uint32_t>(v));
+        return;
+    }
+    psq_load(m, ea, i, g, w, ps0, ps1);
+}
+QILIN_INLINE void psq_store_stack(Mem m, uint32_t ea, unsigned i, uint32_t g, bool w, double ps0, double ps1) {
+    if ((g & 7) == 0 && !w) [[likely]] return write64_stack(m, ea, uint64_t{fp::store_single_ftz(ps0)} << 32 | fp::store_single_ftz(ps1));
+    psq_store(m, ea, i, g, w, ps0, ps1);
+}
+QILIN_INLINE void psq_load_s_stack(Mem m, uint32_t ea, unsigned i, uint32_t g, bool w, float& ps0, float& ps1) {
+    if (((g >> 16) & 7) == 0 && !w) [[likely]] {
+        const uint64_t v = read64_stack(m, ea);
+        ps0 = fp::ffrom(static_cast<uint32_t>(v >> 32)), ps1 = fp::ffrom(static_cast<uint32_t>(v));
+        return;
+    }
+    psq_load_s(m, ea, i, g, w, ps0, ps1);
+}
+QILIN_INLINE void psq_store_s_stack(Mem m, uint32_t ea, unsigned i, uint32_t g, bool w, float ps0, float ps1) {
+    if ((g & 7) == 0 && !w) [[likely]] return write64_stack(m, ea, uint64_t{psq_bits_s(ps0)} << 32 | psq_bits_s(ps1));
+    psq_store_s(m, ea, i, g, w, ps0, ps1);
 }
 
 }  // namespace qilin::rt

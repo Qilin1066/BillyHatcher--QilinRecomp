@@ -228,12 +228,13 @@ void block(Cpu& c, bool leaving = false) {
             return;
         }
         if (deliver_interrupts_idle(c)) continue;
-        const uint64_t deadline = next_timer_deadline();
+        bool exact;
+        const uint64_t deadline = next_timer_deadline(exact);
         if (deadline == UINT64_MAX && !has_pending_interrupts())
             rt::fatal(&c, "every guest thread is waiting, and nothing is left to wake one (deadlock)");
         const uint64_t now = time_base();
         if (deadline > now)  // (a second at most: no deadline, only an interrupt pending, mustn't overflow the product)
-            idle_sleep(std::min<uint64_t>(deadline - now, kTimerHz) * 1000000000 / kTimerHz);
+            idle_sleep(std::min<uint64_t>(deadline - now, kTimerHz) * 1000000000 / kTimerHz, exact && deadline - now <= kTimerHz);
     }
 }
 
@@ -750,7 +751,7 @@ void init_threads(Cpu& main_cpu) {
     active_add(t);
     store(th.get());
     g_threads[t] = std::move(th);
-    add_timer_source(poll_alarms, alarm_deadline);
+    add_timer_source(poll_alarms, alarm_deadline, true);  // (a thread sleeping until then)
 }
 
 void log_threads() {

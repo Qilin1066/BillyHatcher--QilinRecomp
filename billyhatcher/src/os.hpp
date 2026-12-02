@@ -33,9 +33,15 @@ void post_interrupt(std::function<void(qilin::rt::Cpu&)> work);
 // A source of timed interrupts (the retrace, alarms): `poll` is called at
 // every safe point to post whatever has come due by the host clock;
 // `deadline` says when the next one is due (UINT64_MAX: none), so a wait with
-// every thread blocked knows how long to sleep.
-void add_timer_source(std::function<void()> poll, std::function<uint64_t()> deadline);
+// every thread blocked knows how long to sleep. `exact`: with every thread
+// blocked, its deadline is met to within tens of microseconds (idle_sleep's
+// on_time: the retrace that paces frames, the game's alarms); the others (a
+// DMA's end, a sample of the pads) may then come as late as the OS's timer
+// slack, which spares a core the yielding before each. (A lifted loop polling
+// the hardware, poll_loop, meets every deadline on time: it may be timing it.)
+void add_timer_source(std::function<void()> poll, std::function<uint64_t()> deadline, bool exact = false);
 uint64_t next_timer_deadline();
+uint64_t next_timer_deadline(bool& exact);  // and whether the soonest is an exact one's
 // (It also publishes that deadline to the poll clock: start_poll_clock.)
 // Sleep up to `ns` while every guest thread waits, or until another host
 // thread calls wake_idle because it has something for a timer source to
@@ -47,6 +53,8 @@ void idle_sleep(uint64_t ns, bool on_time = true);
 void wake_idle();
 // The time spent in idle_sleep so far (the guest with nothing to run), for the report: the rest is work.
 uint64_t idle_time_ns();
+// Of that, the time spent yielding just before exact deadlines (a core kept busy), for the report.
+uint64_t idle_spin_ns();
 
 // Called when the guest writes WPAR (PPCMtwpar), which resets the write-gather
 // pipe; the GPU (gpu.cpp) installs it.
@@ -99,6 +107,11 @@ bool has_pending_interrupts();
 // The back edge of a lifted poll loop (rt::set_idle): deliver what's due, or
 // sleep until the next timed event (a millisecond at most).
 void poll_loop(qilin::rt::Cpu& c);
+// A status the game polls (DVDGetDriveStatus, DVDGetCommandBlockStatus): a safe
+// point, and where the same caller asks the same again within a millisecond (`what`:
+// the block asked about, or 0), a loop of the game's own waiting on it: poll_loop's
+// wait then, not a spin.
+void status_poll(qilin::rt::Cpu& c, uint32_t what = 0);
 // The back edge of any other lifted loop, when rt::g_poll_due is set
 // (rt::set_poll): a safe point like the others, so a loop that calls nothing
 // (a file being decompressed, a movie frame decoded) can't hold the sound's

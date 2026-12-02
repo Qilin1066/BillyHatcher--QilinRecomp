@@ -30,6 +30,7 @@
 #include "qilin/disc/disc.hpp"
 #include "later.hpp"
 #include "os.hpp"
+#include "priority.hpp"
 #include "threads.hpp"
 
 namespace billy {
@@ -122,6 +123,9 @@ Reader& reader() {
     static Reader& r = [] () -> Reader& {
         Reader& made = *new Reader;
         std::thread([&made] {
+            // Ahead of background work: on a loaded machine (shader compiles on every core) a
+            // fetch behind them would make complete() wait, and the game's thread with it.
+            set_this_thread_priority(Priority::high);
             for (;;) {
                 std::shared_ptr<Fetch> f;
                 {
@@ -387,13 +391,13 @@ void DVDReadPrio(Cpu& c) {  // (fileInfo, addr, length, offset, prio) -> bytes r
 }
 
 void DVDGetCommandBlockStatus(Cpu& c) {
-    deliver_interrupts(c);  // a polling loop: let a pending completion arrive
+    status_poll(c, c.r[3]);  // a polling loop: let a pending completion arrive, or wait for it
     const uint32_t s = rt::peek32(c.r[3] + kState);
     c.r[3] = s == 3 ? 1 : s;  // DVD_STATE_COVER_CLOSED reads as busy
 }
 
 void DVDGetDriveStatus(Cpu& c) {
-    deliver_interrupts(c);
+    status_poll(c);
     c.r[3] = g_busy ? kBusy : kEnd;
 }
 void DVDCheckDisk(Cpu& c) { c.r[3] = 1; }  // the game's disc is in the drive

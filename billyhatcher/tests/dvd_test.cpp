@@ -36,6 +36,7 @@ void set_interrupts_enabled(bool on) {
     g_enabled = on;
 }
 void deliver_interrupts(rt::Cpu& c) { harness::deliver(c); }
+void status_poll(rt::Cpu& c, uint32_t) { harness::deliver(c); }
 }  // namespace billy
 
 namespace {
