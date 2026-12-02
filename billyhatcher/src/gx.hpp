@@ -219,7 +219,7 @@ struct Load {
     uint16_t slot, view;  // view: index into the frame's views (kNoView: not known)
     float mv[12];         // the matrix loaded (model and view), three rows of four
 };
-// A camera's view matrix (j3dSys's when a tagged matrix was loaded), and the
+// A camera's view matrix (the look-at current when a tagged matrix was loaded: mtxtag.cpp), and the
 // perspective projection first drawn with under it (XF 0x1020-0x1025).
 struct View {
     float m[12];
