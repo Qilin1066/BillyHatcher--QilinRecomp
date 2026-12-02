@@ -133,6 +133,7 @@ bool parse_input_script(const std::string& text, std::vector<ScriptStep>& out, s
                   {"Up", kGcUp}, {"Down", kGcDown}, {"Left", kGcLeft}, {"Right", kGcRight}};
     out.clear();
     size_t at = 0;
+    int mark = -1;  // the last Mark read
     while (at < text.size()) {
         const size_t end = std::min(text.find(',', at), text.size());
         const std::string item = text.substr(at, end - at);
@@ -177,7 +178,21 @@ bool parse_input_script(const std::string& text, std::vector<ScriptStep>& out, s
         };
         const size_t colon = what.find(':');
         const std::string head = what.substr(0, colon);
-        if (head == "Walk") {
+        if (head == "Mark") {
+            const std::string rest_text = what.substr(colon == std::string::npos ? what.size() : colon + 1);
+            const size_t eq = rest_text.find('=');
+            const bool unequal = eq != std::string::npos && eq > 0 && rest_text[eq - 1] == '!';
+            char* stop = nullptr;
+            const std::string address = eq == std::string::npos ? "" : rest_text.substr(0, unequal ? eq - 1 : eq);
+            const std::string value = eq == std::string::npos ? "" : rest_text.substr(eq + 1);
+            if (address.empty() || value.empty()) return fail("a mark is Mark:address=value or Mark:address!=value, in hexadecimal");
+            step.mark_address = uint32_t(std::strtoul(address.c_str(), &stop, 16));
+            if (*stop) return fail("a mark is Mark:address=value or Mark:address!=value, in hexadecimal");
+            step.mark_value = uint32_t(std::strtoul(value.c_str(), &stop, 16));
+            if (*stop) return fail("a mark is Mark:address=value or Mark:address!=value, in hexadecimal");
+            step.mark = true, step.mark_unequal = unequal;
+            step.duration = 0;
+        } else if (head == "Walk") {
             long deg = 0, n = 100;
             size_t next = 0;
             if (!number(colon + 1, -360, 360, deg, next) || (next != what.size() && (what[next] != ':' || !number(next + 1, 0, 127, n, next) ||
@@ -186,12 +201,21 @@ bool parse_input_script(const std::string& text, std::vector<ScriptStep>& out, s
             step.walk = true;
             step.yaw = float(deg) * 0.017453292f;
             step.x = int8_t(n);
+        } else if (head == "Goto") {
+            long gx = 0, gz = 0, r = 15;
+            size_t next = 0;
+            if (!number(colon + 1, -100000, 100000, gx, next) || next >= what.size() || what[next] != ':' ||
+                !number(next + 1, -100000, 100000, gz, next) ||
+                (next != what.size() && (what[next] != ':' || !number(next + 1, 1, 100000, r, next) || next != what.size())))
+                return fail("a goto is Goto:x:z or Goto:x:z:within, whole numbers");
+            step.go = true;
+            step.to[0] = float(gx), step.to[1] = float(gz), step.near = float(r);
         } else if (what == "Reset") {
             step.reset = true;
         } else if (colon == std::string::npos) {
             for (const auto& n : kNames)
                 if (what == n.name) step.buttons = n.bit;
-            if (!step.buttons) return fail("isn't a button (A B X Y Z L R Start Up Down Left Right), Stick:x:y, C:x:y, LT:n, RT:n, Walk:deg or Reset");
+            if (!step.buttons) return fail("isn't a button (A B X Y Z L R Start Up Down Left Right), Stick:x:y, C:x:y, LT:n, RT:n, Walk:deg, Goto:x:z, Mark:address=value or Reset");
         } else if (head == "Stick" || head == "C") {
             long x = 0, y = 0;
             size_t next = 0;
@@ -207,7 +231,12 @@ bool parse_input_script(const std::string& text, std::vector<ScriptStep>& out, s
             (head == "LT" ? step.lt : step.rt) = true;
             step.trigger = uint8_t(n);
         } else {
-            return fail("isn't a button (A B X Y Z L R Start Up Down Left Right), Stick:x:y, C:x:y, LT:n, RT:n, Walk:deg or Reset");
+            return fail("isn't a button (A B X Y Z L R Start Up Down Left Right), Stick:x:y, C:x:y, LT:n, RT:n, Walk:deg, Goto:x:z, Mark:address=value or Reset");
+        }
+        step.after = mark;  // (a Mark's own time counts from the Mark before it)
+        if (step.mark) {
+            if (repeats != 1) return fail("a mark can't repeat");
+            mark = int(out.size());
         }
         for (unsigned i = 0; i < repeats; ++i, step.at += gap) out.push_back(step);
     }
@@ -215,20 +244,47 @@ bool parse_input_script(const std::string& text, std::vector<ScriptStep>& out, s
     return true;
 }
 
-void apply_input_script(const std::vector<ScriptStep>& script, double now, GcPad& pad, const float* heading) {
+namespace {
+// When a step starts, its Mark's time added; false while its Mark hasn't come.
+bool step_start(const std::vector<ScriptStep>& script, const ScriptStep& s, double& start) {
+    start = s.at;
+    if (s.after < 0) return true;
+    const double came = script[size_t(s.after)].came;
+    start += came;
+    return came >= 0;
+}
+}  // namespace
+
+bool update_script_marks(std::vector<ScriptStep>& script, double now, uint32_t (*peek)(uint32_t)) {
+    bool any = false;
+    for (ScriptStep& s : script) {
+        double start;
+        if (!s.mark || s.came >= 0 || !step_start(script, s, start) || now < start) continue;
+        if ((peek(s.mark_address) != s.mark_value) == s.mark_unequal) s.came = now, any = true;
+    }
+    return any;
+}
+
+void apply_input_script(const std::vector<ScriptStep>& script, double now, GcPad& pad, const ScriptWorld* world) {
+    // A direction in the world (x, z, normalised) against the camera's: ahead is the heading,
+    // right is it turned a quarter clockwise seen from above (y up, x right, z toward the viewer).
+    const auto steer = [&](float dx, float dz, float how_far) {
+        const float* h = world->heading;
+        const float ahead = dx * h[0] + dz * h[1], right = dz * h[0] - dx * h[1];
+        pad.stick_x = int8_t(std::lround(std::clamp(right * how_far, -128.0f, 127.0f)));
+        pad.stick_y = int8_t(std::lround(std::clamp(ahead * how_far, -128.0f, 127.0f)));
+    };
     for (const ScriptStep& s : script) {
-        if (now < s.at || now >= s.at + s.duration) continue;
+        double start;
+        if (!step_start(script, s, start) || now < start || now >= start + s.duration) continue;
         pad.buttons |= s.buttons;
         if (s.buttons & kGcL) pad.l = 255;
         if (s.buttons & kGcR) pad.r = 255;
         if (s.stick) pad.stick_x = s.x, pad.stick_y = s.y;
-        if (s.walk && heading) {
-            // The direction against the camera's: ahead is the heading, right is it turned a
-            // quarter clockwise seen from above (y up, x right, z toward the viewer).
-            const float dx = std::sin(s.yaw), dz = std::cos(s.yaw);
-            const float ahead = dx * heading[0] + dz * heading[1], right = dz * heading[0] - dx * heading[1];
-            pad.stick_x = int8_t(std::lround(std::clamp(right * s.x, -128.0f, 127.0f)));
-            pad.stick_y = int8_t(std::lround(std::clamp(ahead * s.x, -128.0f, 127.0f)));
+        if (s.walk && world && world->camera) steer(std::sin(s.yaw), std::cos(s.yaw), float(s.x));
+        if (s.go && world && world->camera && world->player) {
+            const float dx = s.to[0] - world->at[0], dz = s.to[1] - world->at[1], d = std::sqrt(dx * dx + dz * dz);
+            if (d > s.near) steer(dx / d, dz / d, 100.0f);
         }
         if (s.c) pad.c_x = s.x, pad.c_y = s.y;
         if (s.lt) pad.l = s.trigger;
@@ -237,8 +293,10 @@ void apply_input_script(const std::vector<ScriptStep>& script, double now, GcPad
 }
 
 bool script_reset(const std::vector<ScriptStep>& script, double now) {
-    for (const ScriptStep& s : script)
-        if (s.reset && now >= s.at && now < s.at + s.duration) return true;
+    for (const ScriptStep& s : script) {
+        double start;
+        if (s.reset && step_start(script, s, start) && now >= start && now < start + s.duration) return true;
+    }
     return false;
 }
 
