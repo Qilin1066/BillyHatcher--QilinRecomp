@@ -206,19 +206,62 @@ int main() {
               "a repeat needs a count and a gap");
         check(billy::parse_input_script("Walk:90@1+1,Walk:180:50@3+1,Walk:-45@5+1", script, e) && script.size() == 3, "walks read");
         {
-            const float into_screen[2] = {0, -1};  // the camera looking toward -z: +x is to its right
-            const auto walk = [&](double now, const float* heading) {
+            billy::ScriptWorld into_screen;  // the camera looking toward -z: +x is to its right
+            into_screen.camera = true, into_screen.heading[1] = -1;
+            const auto walk = [&](double now, const billy::ScriptWorld* world) {
                 GcPad g{};
-                billy::apply_input_script(script, now, g, heading);
+                billy::apply_input_script(script, now, g, world);
                 return g;
             };
-            const GcPad east = walk(1.5, into_screen), south = walk(3.5, into_screen), blind = walk(1.5, nullptr);
+            const GcPad east = walk(1.5, &into_screen), south = walk(3.5, &into_screen), blind = walk(1.5, nullptr);
             check(east.stick_x == 100 && east.stick_y == 0 && south.stick_x == 0 && south.stick_y == 50 && blind.stick_x == 0 && blind.stick_y == 0,
                   "a walk turns a world direction into the camera's");
-            const float east_cam[2] = {1, 0};  // looking toward +x (+z to its right): -45 (toward +z and -x) is back and right
-            const GcPad back_right = walk(5.5, east_cam);
+            billy::ScriptWorld east_cam;  // looking toward +x (+z to its right): -45 (toward +z and -x) is back and right
+            east_cam.camera = true, east_cam.heading[0] = 1;
+            const GcPad back_right = walk(5.5, &east_cam);
             check(back_right.stick_x == 71 && back_right.stick_y == -71, "a walk at an angle to the camera");
         }
+        check(billy::parse_input_script("Goto:100:-50@1+5,Goto:0:0:40@7+1", script, e) && script.size() == 2, "gotos read");
+        {
+            billy::ScriptWorld w;
+            w.camera = true, w.heading[1] = -1;  // looking toward -z
+            w.player = true, w.at[0] = 100, w.at[1] = 50;
+            const auto go = [&](double now) {
+                GcPad g{};
+                billy::apply_input_script(script, now, g, &w);
+                return g;
+            };
+            check(go(2).stick_x == 0 && go(2).stick_y == 100, "a goto heads for the place: ahead of a camera looking that way");
+            w.at[1] = -40;
+            check(go(2).stick_x == 0 && go(2).stick_y == 0, "a goto lets go within 15 of the place");
+            w.at[0] = 30, w.at[1] = 0;
+            check(go(7.5).stick_x == 0 && go(7.5).stick_y == 0, "a goto's own nearness");
+            w.player = false, w.at[1] = 300;
+            check(go(2).stick_y == 0, "a goto without the player does nothing");
+        }
+        check(billy::parse_input_script("A@1,Mark:80001000!=0@5,B@2,Mark:80001004=7@0,Reset@1+1", script, e) && script.size() == 5, "marks read");
+        {
+            static uint32_t words[2];
+            const auto peek = [](uint32_t a) { return words[(a - 0x80001000u) / 4]; };
+            words[0] = 0, words[1] = 7;
+            const auto tick = [&](double now) {
+                GcPad g{};
+                billy::update_script_marks(script, now, peek);
+                billy::apply_input_script(script, now, g);
+                return g;
+            };
+            check(tick(1.1).buttons == billy::kGcA && tick(6).buttons == 0 && tick(8).buttons == 0, "a step after a mark waits for it");
+            words[0] = 3;
+            check(tick(9).buttons == 0 && tick(11.1).buttons == billy::kGcB && tick(12).buttons == 0, "and counts from when it came");
+            check(!billy::script_reset(script, 9.5) && billy::script_reset(script, 10.5) && !billy::script_reset(script, 11.0),
+                  "a mark after a mark is due from the one before (here at once)");
+        }
+        check(!billy::parse_input_script("Mark:80001000@1", script, e) && !billy::parse_input_script("Mark:xyz=1@1", script, e) &&
+                  !billy::parse_input_script("Mark:80001000=1*2/1@1", script, e) && !billy::parse_input_script("Mark:=1@1", script, e),
+              "marks misshapen are refused");
+        check(!billy::parse_input_script("Goto:1@1", script, e) && !billy::parse_input_script("Goto:1:2:0@1", script, e) &&
+                  !billy::parse_input_script("Goto:1:x@1", script, e),
+              "gotos misshapen are refused");
         check(!billy::parse_input_script("Walk:400@1", script, e) && !billy::parse_input_script("Walk:90:200@1", script, e) &&
                   !billy::parse_input_script("Walk:90:@1", script, e) && !billy::parse_input_script("Walk@1", script, e),
               "walks out of range or misshapen are refused");

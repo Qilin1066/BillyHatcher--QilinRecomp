@@ -119,6 +119,12 @@ bool camera_heading(float& x, float& z) {
     return true;
 }
 
+// The first player's position (x, y, z at 80279800), as a stage's objects and camera follow it.
+bool player_position(float& x, float& z) {
+    x = std::bit_cast<float>(rt::peek32(0x80279800u)), z = std::bit_cast<float>(rt::peek32(0x80279808u));
+    return std::isfinite(x) && std::isfinite(z) && (x != 0 || z != 0);
+}
+
 // No call site is known to draw marks that follow the 3D scene; a load made under the
 // follows-world context (gpu.hpp's set_matrix_context) would say so.
 bool follows_world(const gx::Frame&, const gx::Draw& d) { return gx::draw_context(d) == gx::kContextFollowsWorld; }
