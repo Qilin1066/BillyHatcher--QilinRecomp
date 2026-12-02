@@ -153,6 +153,18 @@ bool parse_input_script(const std::string& text, std::vector<ScriptStep>& out, s
             step.duration = std::strtod(from, &rest);
             if (rest == from || step.duration <= 0) return fail("expected a duration in seconds after +");
         }
+        // A repeat: *n/gap, n presses `gap` seconds apart, the first at the time given.
+        unsigned repeats = 1;
+        double gap = 0;
+        if (*rest == '*') {
+            const char* from = rest + 1;
+            const long n = std::strtol(from, &rest, 10);
+            if (rest == from || n < 1 || n > 10000 || *rest != '/') return fail("a repeat is *count/seconds apart");
+            from = rest + 1;
+            gap = std::strtod(from, &rest);
+            if (rest == from || gap <= 0) return fail("a repeat is *count/seconds apart");
+            repeats = unsigned(n);
+        }
         if (*rest) return fail("unexpected text after the time");
         const std::string what = item.substr(0, sep);
         // A whole number in a range, from `from` up to a ':' or the end.
@@ -188,7 +200,7 @@ bool parse_input_script(const std::string& text, std::vector<ScriptStep>& out, s
         } else {
             return fail("isn't a button (A B X Y Z L R Start Up Down Left Right), Stick:x:y, C:x:y, LT:n, RT:n or Reset");
         }
-        out.push_back(step);
+        for (unsigned i = 0; i < repeats; ++i, step.at += gap) out.push_back(step);
     }
     error.clear();
     return true;

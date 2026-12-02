@@ -394,6 +394,8 @@ int main(int argc, char** argv) {
     rt::provide(billy::rel_replacements());  // the movie module, wherever the game links it
     rt::provide(billy::enhance::replacements());  // the cameras' aspect (a wider picture)
     rt::provide(billy::mtxtag::replacements());   // tagged matrix loads (pictures between frames)
+    // BILLY_SPEED=n: the game's clock at n times the host's, for scripted test runs (os.hpp); never with a window or sound.
+    if (const char* e = std::getenv("BILLY_SPEED"); e && (headless || offscreen) && !std::getenv("BILLY_AUDIO")) billy::set_clock_speed(std::atof(e));
     billy::init_hardware();
     if (bench_dff) {  // then out at once: the GPU thread is waiting, and exit's destructors would wait for it
         const int code = billy::bench_recording(bench_dff, bench_times);

@@ -54,12 +54,13 @@ bool reset_held(const std::vector<BoundInput>& bound, const qilin::host::PadStat
 
 // A script for one port (BILLY_INPUT for the first, BILLY_INPUT2 to BILLY_INPUT4):
 // items separated by commas, each `what@seconds` or `what@seconds+duration`
-// (0.2 s without one), in seconds of game time:
+// (0.2 s without one), in seconds of game time, either followed by *count/gap
+// for that many presses `gap` seconds apart:
 //   A B X Y Z L R Start Up Down Left Right   a button (L and R: the trigger all the way, with its click)
 //   Stick:x:y   C:x:y                        a stick held there, -128 to 127 each way (y up)
 //   LT:n   RT:n                              a trigger at n, 0 to 255, without its click
 //   Reset                                    the console's reset button (script_reset), whichever port's script
-// "Start@12,A@14.5,Stick:-100:0@20+3,R@20+3".
+// "Start@12,A@14.5,Stick:-100:0@20+3,R@20+3,B@30*5/1.5".
 struct ScriptStep {
     double at = 0, duration = 0.2;
     uint16_t buttons = 0;
