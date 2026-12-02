@@ -177,12 +177,21 @@ bool parse_input_script(const std::string& text, std::vector<ScriptStep>& out, s
         };
         const size_t colon = what.find(':');
         const std::string head = what.substr(0, colon);
-        if (what == "Reset") {
+        if (head == "Walk") {
+            long deg = 0, n = 100;
+            size_t next = 0;
+            if (!number(colon + 1, -360, 360, deg, next) || (next != what.size() && (what[next] != ':' || !number(next + 1, 0, 127, n, next) ||
+                                                                                      next != what.size())))
+                return fail("a walk is Walk:degrees or Walk:degrees:how-far, -360 to 360 and 0 to 127");
+            step.walk = true;
+            step.yaw = float(deg) * 0.017453292f;
+            step.x = int8_t(n);
+        } else if (what == "Reset") {
             step.reset = true;
         } else if (colon == std::string::npos) {
             for (const auto& n : kNames)
                 if (what == n.name) step.buttons = n.bit;
-            if (!step.buttons) return fail("isn't a button (A B X Y Z L R Start Up Down Left Right), Stick:x:y, C:x:y, LT:n, RT:n or Reset");
+            if (!step.buttons) return fail("isn't a button (A B X Y Z L R Start Up Down Left Right), Stick:x:y, C:x:y, LT:n, RT:n, Walk:deg or Reset");
         } else if (head == "Stick" || head == "C") {
             long x = 0, y = 0;
             size_t next = 0;
@@ -198,7 +207,7 @@ bool parse_input_script(const std::string& text, std::vector<ScriptStep>& out, s
             (head == "LT" ? step.lt : step.rt) = true;
             step.trigger = uint8_t(n);
         } else {
-            return fail("isn't a button (A B X Y Z L R Start Up Down Left Right), Stick:x:y, C:x:y, LT:n, RT:n or Reset");
+            return fail("isn't a button (A B X Y Z L R Start Up Down Left Right), Stick:x:y, C:x:y, LT:n, RT:n, Walk:deg or Reset");
         }
         for (unsigned i = 0; i < repeats; ++i, step.at += gap) out.push_back(step);
     }
@@ -206,13 +215,21 @@ bool parse_input_script(const std::string& text, std::vector<ScriptStep>& out, s
     return true;
 }
 
-void apply_input_script(const std::vector<ScriptStep>& script, double now, GcPad& pad) {
+void apply_input_script(const std::vector<ScriptStep>& script, double now, GcPad& pad, const float* heading) {
     for (const ScriptStep& s : script) {
         if (now < s.at || now >= s.at + s.duration) continue;
         pad.buttons |= s.buttons;
         if (s.buttons & kGcL) pad.l = 255;
         if (s.buttons & kGcR) pad.r = 255;
         if (s.stick) pad.stick_x = s.x, pad.stick_y = s.y;
+        if (s.walk && heading) {
+            // The direction against the camera's: ahead is the heading, right is it turned a
+            // quarter clockwise seen from above (y up, x right, z toward the viewer).
+            const float dx = std::sin(s.yaw), dz = std::cos(s.yaw);
+            const float ahead = dx * heading[0] + dz * heading[1], right = dz * heading[0] - dx * heading[1];
+            pad.stick_x = int8_t(std::lround(std::clamp(right * s.x, -128.0f, 127.0f)));
+            pad.stick_y = int8_t(std::lround(std::clamp(ahead * s.x, -128.0f, 127.0f)));
+        }
         if (s.c) pad.c_x = s.x, pad.c_y = s.y;
         if (s.lt) pad.l = s.trigger;
         if (s.rt) pad.r = s.trigger;
