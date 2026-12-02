@@ -135,6 +135,49 @@ uint32_t random_insn(bool callee) {
     }
 }
 
+// A D-form instruction: primary opcode, the register in bits 6-10, rA and a displacement.
+uint32_t d_form(unsigned opcode, unsigned rd, unsigned ra, int32_t d) {
+    return opcode << 26 | (rd & 31u) << 21 | (ra & 31u) << 16 | (static_cast<uint32_t>(d) & 0xFFFFu);
+}
+// The int-to-float idiom (lift.cpp, find_forwards): two stw of a stack slot's words, in either
+// order, then lfd of the slot, with what may stand in the way between: other instructions, a
+// store into the slot's bytes or next to them, the stored register changed after its stw, a
+// word stored twice. The high word is any register's value (not only 0x43300000), the slot
+// sometimes not 8-aligned; the caller's forward branches sometimes land in the middle.
+std::vector<uint32_t> int_to_float_idiom() {
+    const int32_t slot = 4 * static_cast<int32_t>(below(33)) - 64;
+    const unsigned hi = any_gpr(), lo = any_gpr(), f = any_fpr();
+    std::vector<uint32_t> w;
+    auto between = [&] {
+        for (unsigned n = below(3); n; --n) {
+            switch (below(6)) {
+            case 0: w.push_back(random_insn(false)); break;
+            case 1: {  // a store near or into the slot: stb, sth, stw, stfs, stfd, or psq_st (W=1, I=0)
+                const int32_t at = slot - 8 + static_cast<int32_t>(below(20));
+                static const unsigned ops[] = {38, 44, 36, 52, 54};
+                const unsigned op = ops[below(5)];
+                if (below(6) == 0) w.push_back(60u << 26 | any_fpr() << 21 | 1u << 16 | 1u << 15 | (static_cast<uint32_t>(at) & 0xFFFu));
+                else w.push_back(d_form(op, op >= 52 ? any_fpr() : any_gpr(), 1, at));
+                break;
+            }
+            case 2: w.push_back(d_form(14, below(2) ? hi : lo, below(2) ? hi : lo, static_cast<int32_t>(below(65)) - 32)); break;  // addi: a stored register changes
+            case 3: w.push_back(d_form(36, any_gpr(), 1, slot + 4 * static_cast<int32_t>(below(2)))); break;  // a word stored again
+            default: w.push_back(d_form(32, any_gpr(), 1, slot + 4 * static_cast<int32_t>(below(3)) - 4)); break;  // lwz near or of it
+            }
+        }
+    };
+    if (below(2)) w.push_back(d_form(15, hi, 0, 0x4330));  // lis hi, 0x4330 (else whatever hi holds)
+    between();
+    const bool high_first = below(2);
+    w.push_back(d_form(36, high_first ? hi : lo, 1, high_first ? slot : slot + 4));
+    between();
+    w.push_back(d_form(36, high_first ? lo : hi, 1, high_first ? slot + 4 : slot));
+    between();
+    w.push_back(d_form(50, f, 1, slot));                                                     // lfd f, slot(r1)
+    if (below(2)) w.push_back(63u << 26 | f << 21 | f << 16 | any_fpr() << 11 | 20u << 1);  // fsub f, f, any
+    return w;
+}
+
 constexpr uint32_t kBlr = 0x4E800020u;
 uint32_t branch(uint32_t from, uint32_t to, bool link) { return 0x48000000u | ((to - from) & 0x03FFFFFCu) | (link ? 1u : 0u); }
 uint32_t bc(unsigned bo, unsigned bi, int32_t words) { return 0x40000000u | (bo << 21) | (bi << 16) | (static_cast<uint32_t>(words * 4) & 0xFFFCu); }
@@ -174,6 +217,7 @@ std::vector<uint32_t> make_caller(uint32_t start, bool has_callee, uint32_t call
             const unsigned pick = below(16);
             if (pick == 0 && has_callee) e.push_back({kCall, 0, region});
             else if (pick == 1) e.push_back({kPlain, 0x4C000020u | (cond_bo() & 12u) << 21 | below(32) << 16, region});
+            else if (pick == 2) for (uint32_t x : int_to_float_idiom()) e.push_back({kPlain, x, region});
             else e.push_back({kPlain, random_insn(false), region});
         }
     };
