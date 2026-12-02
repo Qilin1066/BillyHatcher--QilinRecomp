@@ -67,7 +67,7 @@ inline uint64_t ms(uint64_t n) { return n * billy::kTimerHz / 1000; }
 
 namespace billy {
 void post_interrupt(std::function<void(qilin::rt::Cpu&)> work) { harness::pending.push_back(std::move(work)); }
-void add_timer_source(std::function<void()> poll, std::function<uint64_t()> deadline) {
+void add_timer_source(std::function<void()> poll, std::function<uint64_t()> deadline, bool) {
     harness::sources.emplace_back(std::move(poll), std::move(deadline));
 }
 uint64_t time_base() { return harness::now; }
