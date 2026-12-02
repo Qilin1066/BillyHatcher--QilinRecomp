@@ -437,6 +437,7 @@ struct Renderer::Impl {
     bool between_timed[2] = {};
     uint64_t between_gpu_ns = 0, between_gpu_timed = 0;
     uint64_t cost_frames = 0, cost_pictures = 0, cost_cpu_ns = 0, cost_gpu_ns = 0, cost_gpu_timed = 0;  // BILLY_INTERP_LOG
+    uint64_t cost_wait_ns = 0, cost_place_ns = 0;  // of cost_cpu_ns: the fence waited for, Blender::place
     // GPU time per frame: two timestamps a slot, where the queue has them.
     VkQueryPool timestamps = VK_NULL_HANDLE;
     double ns_per_tick = 0;
@@ -2876,11 +2877,13 @@ struct Renderer::Impl {
         // BILLY_INTERP_LOG: what the pictures between cost, every 600 frames (with interp.cpp's lines in its file).
         static const bool costs = [] { const char* e = std::getenv("BILLY_INTERP_LOG"); return e && *e; }();
         if (costs && ++cost_frames >= 600) {
-            rt::log("render: pictures between frames, the last 600 frames: %llu pictures, %.3f ms each on this thread, %.3f ms on the GPU (%u views, %llu draws in the newest frame)",
-                    static_cast<unsigned long long>(cost_pictures), cost_pictures ? double(cost_cpu_ns) / 1e6 / double(cost_pictures) : 0.0,
+            const double each = cost_pictures ? 1e6 * double(cost_pictures) : 1.0;
+            rt::log("render: pictures between frames, the last 600 frames: %llu pictures, %.3f ms each on this thread (waiting for the GPU %.3f, "
+                    "blending %.3f), %.3f ms on the GPU (%u views, %llu draws in the newest frame)",
+                    static_cast<unsigned long long>(cost_pictures), double(cost_cpu_ns) / each, double(cost_wait_ns) / each, double(cost_place_ns) / each,
                     cost_gpu_timed ? double(cost_gpu_ns) / 1e6 / double(cost_gpu_timed) : 0.0, blender.counts().views,
                     static_cast<unsigned long long>(held ? held->draws.size() : 0));
-            cost_frames = cost_pictures = cost_cpu_ns = cost_gpu_ns = cost_gpu_timed = 0;
+            cost_frames = cost_pictures = cost_cpu_ns = cost_gpu_ns = cost_gpu_timed = cost_wait_ns = cost_place_ns = 0;
         }
         // A foretold copy already known to be wrong: the frame is drawn with the real one.
         if (const gx::RealCopy r = gx::real_copy(); f->foretold && !f->copies.empty() && r.serial == f->serial)
@@ -2967,6 +2970,8 @@ struct Renderer::Impl {
         between_slot ^= 1u;
         Slot& s = between[between_slot];
         check(vkWaitForFences(gpu.device, 1, &s.fence, VK_TRUE, UINT64_MAX), "vkWaitForFences");
+        const uint64_t waited = gx::now_ns();
+        cost_wait_ns += waited - cost0;
         recycle(s);  // (a picture made again at a new size left its old image here)
         const unsigned q = 4 + 2 * between_slot;
         if (between_timed[between_slot]) {
@@ -2977,7 +2982,9 @@ struct Renderer::Impl {
             between_timed[between_slot] = false;
         }
         check(vkResetDescriptorPool(gpu.device, s.descriptors, 0), "vkResetDescriptorPool");
+        const uint64_t place0 = gx::now_ns();
         blender.place(f, phase);
+        cost_place_ns += gx::now_ns() - place0;
         const size_t own_bytes = f.states.gpu_bytes(), made_bytes = blender.made().size() * gx::States::kBlock;
         const size_t table_bytes = 16 + f.states.size() * kTableRow;
         if (made_bytes > drawn.between_room)
