@@ -99,7 +99,7 @@ struct Flat {
 template <class V>
 void extent(const gx::Frame& f, const gx::Draw& d, const gx::State& s, const V* v, float lo[2], float hi[2]) {
     const auto one = [&](const V& p) {
-        const uint32_t row = p.matrices[0] & 63u;
+        const uint32_t row = gx::vertex_matrices(d, p)[0] & 63u;
         float view[4] = {0, 0, 0, 1};
         for (unsigned k = 0; k < 3; ++k) {
             const float* m = s.posmtx[std::min(row + k, 63u)];
@@ -235,7 +235,8 @@ void squeeze(gx::Frame& f, float w, Place p) {
         if (d.state != s_at) f.states.resolve(d.state, s), s_at = d.state;
         if (!flat(s, d) || d.index_count == 0) continue;  // perspective: the cameras' business
         float lo[2] = {1e30f, 1e30f}, hi[2] = {-1e30f, -1e30f};
-        if (d.pipeline.small_vertices == gx::kLayoutTiny) extent(f, d, s, f.tiny.data(), lo, hi);
+        if (d.pipeline.small_vertices == gx::kLayoutGround) extent(f, d, s, f.ground.data(), lo, hi);
+        else if (d.pipeline.small_vertices == gx::kLayoutTiny) extent(f, d, s, f.tiny.data(), lo, hi);
         else if (d.pipeline.small_vertices) extent(f, d, s, f.small.data(), lo, hi);
         else extent(f, d, s, f.vertices.data(), lo, hi);
         if (!std::isfinite(lo[0]) || !std::isfinite(hi[0])) continue;

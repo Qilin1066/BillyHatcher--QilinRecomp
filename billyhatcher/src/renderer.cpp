@@ -53,6 +53,14 @@ namespace {
 constexpr uint32_t kEfbWidth = 640, kEfbHeight = 528;
 constexpr VkFormat kColor = VK_FORMAT_R8G8B8A8_UNORM;
 
+// What a ground draw's vertices have besides their gx::GroundVertex (gx::Draw::Constants), and zeros
+// for the attributes none of them has: binding 1, one an instance.
+struct GroundConstants {
+    float normal[3];
+    uint32_t matrices[3];
+    float zeros[3];
+};
+
 struct Push {
     uint32_t blocks[gx::States::kBlocks];  // where the draw's state's blocks are in the states' buffer (state.glsl)
     uint32_t has, flags;
@@ -363,8 +371,14 @@ struct Renderer::Impl {
     std::filesystem::path cache_path;
     size_t cache_saved_at = 0;  // pipelines (both kinds) when the cache was last written
     uint64_t draws_specialized = 0, draws_total = 0;
-    VkDeviceSize small_at = 0, tiny_at = 0, zeros_at = 0;  // this frame's compact vertices of each kind and zeros, in the vertex buffer
-    VkDeviceSize vertices_at(uint8_t layout) const { return layout == gx::kLayoutTiny ? tiny_at : layout == gx::kLayoutSmall ? small_at : 0; }
+    // This frame's compact vertices of each kind, zeros, and the ground draws' constants, in the vertex buffer.
+    VkDeviceSize small_at = 0, tiny_at = 0, ground_at = 0, zeros_at = 0, constants_at = 0;
+    VkDeviceSize vertices_at(uint8_t layout) const {
+        return layout == gx::kLayoutGround ? ground_at : layout == gx::kLayoutTiny ? tiny_at : layout == gx::kLayoutSmall ? small_at : 0;
+    }
+    // What binding 1 reads: zeros, or for ground draws their constants (by instance: the draw's firstInstance, ground_instance).
+    VkDeviceSize second_at(uint8_t layout) const { return layout == gx::kLayoutGround ? constants_at : zeros_at; }
+    std::vector<uint32_t> ground_instance;  // this frame's draws': their constants' place (ground draws; 0 for the rest)
     double spec_ms = 0;      // time the worker spent compiling (under spec_lock)
     uint64_t spec_count = 0;
     std::map<unsigned, VkPipeline> clear_pipelines;  // colour mask | depth write << 4
@@ -689,6 +703,23 @@ struct Renderer::Impl {
         };
         if (vertex_layout == gx::kLayoutSmall) compact(static_cast<const gx::SmallVertex*>(nullptr));
         else if (vertex_layout == gx::kLayoutTiny) compact(static_cast<const gx::TinyVertex*>(nullptr));
+        if (vertex_layout == gx::kLayoutGround) {
+            // gx::GroundVertex, colour 1 being colour 0; the rest is the draw's (GroundConstants, one an
+            // instance: each ground draw is drawn as instance n of one).
+            binds[0].stride = sizeof(gx::GroundVertex);
+            binds[1] = {1, sizeof(GroundConstants), VK_VERTEX_INPUT_RATE_INSTANCE};
+            attrs = {
+                {0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(gx::GroundVertex, pos)},
+                {1, 1, VK_FORMAT_R32G32B32_SFLOAT, offsetof(GroundConstants, normal)},
+                {2, 1, VK_FORMAT_R32G32B32_SFLOAT, offsetof(GroundConstants, zeros)},
+                {3, 1, VK_FORMAT_R32G32B32_SFLOAT, offsetof(GroundConstants, zeros)},
+                {4, 0, VK_FORMAT_R8G8B8A8_UNORM, offsetof(gx::GroundVertex, color0)},
+                {5, 0, VK_FORMAT_R8G8B8A8_UNORM, offsetof(gx::GroundVertex, color0)},
+                {6, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(gx::GroundVertex, uv)},
+            };
+            for (uint32_t i = 1; i < 8; ++i) attrs.push_back({6 + i, 1, VK_FORMAT_R32G32_SFLOAT, offsetof(GroundConstants, zeros)});
+            attrs.push_back({14, 1, VK_FORMAT_R32G32B32_UINT, offsetof(GroundConstants, matrices)});
+        }
         VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
         if (vertices) {
             vi.vertexBindingDescriptionCount = vertex_layout != gx::kLayoutFull ? 2 : 1;
@@ -926,7 +957,7 @@ struct Renderer::Impl {
             // built now, so no draw ever waits for one.
             for (uint8_t topology = 0; topology < 3; ++topology)
                 for (uint8_t depth_out = 0; depth_out < 3; ++depth_out)
-                    for (uint8_t small = 0; small < 3; ++small)
+                    for (uint8_t small = 0; small < gx::kLayouts; ++small)
                         for (uint8_t no_clip = 0; no_clip < 2; ++no_clip) {
                             gx::PipelineKey k{};
                             k.topology = topology, k.depth_out = depth_out, k.small_vertices = small, k.no_clip = no_clip;
@@ -1879,11 +1910,18 @@ struct Renderer::Impl {
         // One buffer: the full vertices, the compact ones of each kind, then zeros for the
         // attributes the compact layout lacks.
         const size_t full_bytes = f.vertices.size() * sizeof(gx::Vertex), small_bytes = f.small.size() * sizeof(gx::SmallVertex),
-                     tiny_bytes = f.tiny.size() * sizeof(gx::TinyVertex);
+                     tiny_bytes = f.tiny.size() * sizeof(gx::TinyVertex), ground_bytes = f.ground.size() * sizeof(gx::GroundVertex);
         small_at = full_bytes;
         tiny_at = full_bytes + small_bytes;
-        zeros_at = tiny_at + tiny_bytes;
-        ensure(s.vertices, zeros_at + 64, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+        ground_at = tiny_at + tiny_bytes;
+        zeros_at = ground_at + ground_bytes;
+        constants_at = zeros_at + 64;
+        ground_instance.assign(f.draws.size(), 0);
+        uint32_t grounds = 0;
+        for (size_t i = 0; i < f.draws.size(); ++i)
+            if (f.draws[i].pipeline.small_vertices == gx::kLayoutGround) ground_instance[i] = grounds++;
+        const size_t vertex_bytes = constants_at + size_t(grounds) * sizeof(GroundConstants);
+        ensure(s.vertices, vertex_bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
         ensure(s.indices, std::max<size_t>(1, f.indices.size()) * 4, VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
         // The states as the frame keeps them: each block once (each draw pushes where its state's are: state.glsl).
         const size_t state_bytes = f.states.gpu_bytes();
@@ -1894,13 +1932,23 @@ struct Renderer::Impl {
         put(s.vertices.mapped, f.vertices.data(), full_bytes);
         put(static_cast<uint8_t*>(s.vertices.mapped) + small_at, f.small.data(), small_bytes);
         put(static_cast<uint8_t*>(s.vertices.mapped) + tiny_at, f.tiny.data(), tiny_bytes);
+        put(static_cast<uint8_t*>(s.vertices.mapped) + ground_at, f.ground.data(), ground_bytes);
         std::memset(static_cast<uint8_t*>(s.vertices.mapped) + zeros_at, 0, 64);
+        if (grounds) {
+            auto* c = reinterpret_cast<GroundConstants*>(static_cast<uint8_t*>(s.vertices.mapped) + constants_at);
+            for (const gx::Draw& d : f.draws)
+                if (d.pipeline.small_vertices == gx::kLayoutGround) {
+                    GroundConstants g{};
+                    std::memcpy(g.normal, d.constants.normal, 12), std::memcpy(g.matrices, d.constants.matrices, 12);
+                    std::memcpy(c++, &g, sizeof g);
+                }
+        }
         put(s.indices.mapped, f.indices.data(), f.indices.size() * 4);
         f.states.put(s.states.mapped);
         {
             auto& st = gx::recorder_stats();
             st.upload_ns.fetch_add(gx::now_ns() - upload0, std::memory_order_relaxed);
-            st.upload_bytes.fetch_add(zeros_at + 64 + f.indices.size() * 4 + state_bytes, std::memory_order_relaxed);
+            st.upload_bytes.fetch_add(vertex_bytes + f.indices.size() * 4 + state_bytes, std::memory_order_relaxed);
             st.upload_state_bytes.fetch_add(state_bytes, std::memory_order_relaxed);
         }
 
@@ -2034,7 +2082,7 @@ struct Renderer::Impl {
             }
             if (need_bind || d.pipeline.small_vertices != bound_small) {
                 const VkBuffer buffers[2] = {s.vertices.buffer, s.vertices.buffer};
-                const VkDeviceSize offsets[2] = {vertices_at(d.pipeline.small_vertices), zeros_at};
+                const VkDeviceSize offsets[2] = {vertices_at(d.pipeline.small_vertices), second_at(d.pipeline.small_vertices)};
                 vkCmdBindVertexBuffers(cmd, 0, 2, buffers, offsets);
                 bound_small = d.pipeline.small_vertices;
             }
@@ -2129,11 +2177,11 @@ struct Renderer::Impl {
                                                                   VK_PRIMITIVE_TOPOLOGY_POINT_LIST};
                 const VkPrimitiveTopology t = (d.direct == 2 ? kStrip : kList)[d.pipeline.topology];
                 if (!topology_valid || t != last_topology) vkCmdSetPrimitiveTopology(cmd, t), last_topology = t, topology_valid = true;
-                vkCmdDraw(cmd, d.index_count, 1, d.first_index, 0);
+                vkCmdDraw(cmd, d.index_count, 1, d.first_index, ground_instance[pk.index]);
             } else {
                 const VkPrimitiveTopology t = kTopologyLists[d.pipeline.topology];
                 if (!topology_valid || t != last_topology) vkCmdSetPrimitiveTopology(cmd, t), last_topology = t, topology_valid = true;
-                vkCmdDrawIndexed(cmd, d.index_count, 1, d.first_index, 0, 0);
+                vkCmdDrawIndexed(cmd, d.index_count, 1, d.first_index, 0, ground_instance[pk.index]);
             }
             same_valid = true;
             if (db.second_pass) {  // (its own pipeline and state: everything is set again for the next draw)
@@ -2351,7 +2399,7 @@ struct Renderer::Impl {
                 set_dynamic_blend(cmd, db.key), blend_key = db.key;
             if (fresh || d.pipeline.small_vertices != bound_small) {
                 const VkBuffer buffers[2] = {drawn.vertices.buffer, drawn.vertices.buffer};
-                const VkDeviceSize offsets[2] = {vertices_at(d.pipeline.small_vertices), zeros_at};
+                const VkDeviceSize offsets[2] = {vertices_at(d.pipeline.small_vertices), second_at(d.pipeline.small_vertices)};
                 vkCmdBindVertexBuffers(cmd, 0, 2, buffers, offsets);
                 bound_small = d.pipeline.small_vertices;
             }
@@ -2382,8 +2430,8 @@ struct Renderer::Impl {
             static constexpr VkPrimitiveTopology kStrip[3] = {VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, VK_PRIMITIVE_TOPOLOGY_LINE_STRIP,
                                                               VK_PRIMITIVE_TOPOLOGY_POINT_LIST};
             vkCmdSetPrimitiveTopology(cmd, d.direct == 2 ? kStrip[d.pipeline.topology] : kTopologyLists[d.pipeline.topology]);
-            if (d.direct) vkCmdDraw(cmd, d.index_count, 1, d.first_index, 0);
-            else vkCmdDrawIndexed(cmd, d.index_count, 1, d.first_index, 0, 0);
+            if (d.direct) vkCmdDraw(cmd, d.index_count, 1, d.first_index, ground_instance[pk.index]);
+            else vkCmdDrawIndexed(cmd, d.index_count, 1, d.first_index, 0, ground_instance[pk.index]);
             fresh = false;
             if (db.second_pass) constant_alpha_pass(cmd, f, d, r), bound = VK_NULL_HANDLE, bound_textures = VK_NULL_HANDLE, fresh = true;
         }
