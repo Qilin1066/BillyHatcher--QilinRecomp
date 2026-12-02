@@ -47,10 +47,10 @@ The launcher asks for your disc (or takes it dropped onto its window), checks it
 
 With Visual Studio 2022 (17.10 or newer, with "Desktop development with C++", which brings CMake and Ninja) and Git installed, in the project's folder:
 
-- **`Play Billy Hatcher.bat`** starts the game. The first time it builds it, asking for your disc image.
+- **`Play Billy Hatcher.bat`** opens the launcher, the downloads' own (the first time it builds the launcher first): choose your disc there (or drop it onto the window), and it builds the game and starts it. Its Check for updates fast-forwards your checkout from GitHub and builds again. This launcher is `tools/player-kit/source-launcher.cpp` over the shared one, as Wind Waker HD QilinRecomp's.
 - **`Update Billy Hatcher.bat`** pulls the latest code, rebuilds what changed and starts the game.
 
-Both run `tools/build-billy.ps1` (`-ChooseDisc` picks another disc). It compiles with Clang: the LLVM-MinGW release the Windows download bundles, fetched once into `build-clang` (about 180 MB, checked against its SHA-256). The game's threads do about a sixth less work a retrace than built with Visual Studio's compiler, and the first build takes a few minutes instead of ten or more. `-Compiler msvc` builds with Visual Studio's compiler in `build-game`, as before, which is also what happens when LLVM-MinGW can't be fetched.
+The building is `tools/build-billy.ps1`'s (`Play Billy Hatcher.bat -ChooseDisc` runs it without the launcher and picks another disc). It compiles with Clang: the LLVM-MinGW release the Windows download bundles, fetched once into `build-clang` (about 180 MB, checked against its SHA-256). The game's threads do about a sixth less work a retrace than built with Visual Studio's compiler, and the first build takes a few minutes instead of ten or more. `-Compiler msvc` builds with Visual Studio's compiler in `build-game`, as before, which is also what happens when LLVM-MinGW can't be fetched.
 
 ### From the source on Linux and macOS
 

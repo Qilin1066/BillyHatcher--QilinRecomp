@@ -4,7 +4,7 @@
 # what changed is rebuilt.
 #
 #   powershell -ExecutionPolicy Bypass -File tools\build-billy.ps1 [-Disc <image>] [-Run] [-Pull] [-ChooseDisc] [-Play]
-#                [-Compiler auto|clang|msvc] [-Jobs <n>]
+#                [-Compiler auto|clang|msvc] [-Jobs <n>] [-Clean] [-Launcher [-WaitFor <process id>]]
 #
 # The disc is your own copy (USA, GEZE8P, revision 0) as an image: .iso, .gcm or
 # .ciso. The build reads main.dol and the movie module from it (README.md).
@@ -21,7 +21,11 @@
 # either build folder), else asks with a file picker. -Run starts the game
 # after; -Pull fetches the latest code first; -Play starts it straight away if
 # it's already built. -Jobs is how many files are compiled at once (by default
-# as many as the cores and the free memory allow).
+# as many as the cores and the free memory allow); -Clean compiles the game
+# again from scratch. -Launcher builds the launcher (Play Billy Hatcher.exe in
+# the build folder's launcher folder, tools/player-kit/source-launcher.cpp),
+# which "Play Billy Hatcher.bat" opens, and starts it; with -WaitFor, once that
+# process has ended (the launcher's own restart after an update).
 #
 # Keep this file ASCII-only and Windows PowerShell 5.1-compatible.
 param(
@@ -31,7 +35,11 @@ param(
     [switch]$ChooseDisc,
     [switch]$Play,     # start the game if it's built (Play Billy Hatcher.bat); else build it, then start it
     [ValidateSet("auto", "clang", "msvc")][string]$Compiler = "auto",   # Windows: the game's compiler (auto: Clang, else Visual Studio's)
-    [int]$Jobs = 0     # files compiled at once (0: by cores and free memory)
+    [int]$Jobs = 0,    # files compiled at once (0: by cores and free memory)
+    [switch]$Clean,    # compile the game again from scratch (the launcher's "build again")
+    [switch]$Launcher, # build the launcher and start it (Play Billy Hatcher.bat)
+    [int]$WaitFor = 0, # with -Launcher: first wait for this process (the launcher being updated) to end
+    [switch]$NoStart   # with -Launcher: build it, but don't open it (tests)
 )
 $ErrorActionPreference = "Stop"
 trap {   # any failure: say what in one red line, and end with an error code
@@ -219,6 +227,24 @@ if ($Jobs -gt 0) {
     Write-Host "Compiling $Jobs files at once ($([Environment]::ProcessorCount) cores, $freeGB GB of memory free)"
     $parallel += "$Jobs"
 }
+if ($Launcher) {
+    if (-not $onWindows) { throw "the launcher is built from the source on Windows only (billy.sh elsewhere)" }
+    if ($WaitFor -gt 0) { Wait-Process -Id $WaitFor -ErrorAction SilentlyContinue }
+    $launcherExe = Join-Path $build "launcher\Play Billy Hatcher.exe"
+    try {
+        Invoke-Step "Configuring" "cmake" $configure
+        Invoke-Step "Building the launcher" "cmake" (@("--build", $build, "--config", "Release", "--target", "billyhatcher_launcher") + $parallel)
+    } catch {
+        # After an update, the launcher from before it rather than none.
+        if ($WaitFor -gt 0 -and (Test-Path $launcherExe)) { Start-Process -FilePath $launcherExe -WorkingDirectory (Split-Path -Parent $launcherExe) }
+        throw
+    }
+    if (-not (Test-Path $launcherExe)) { throw "built, but $launcherExe isn't there" }
+    if ($NoStart) { Write-Host "Built: $launcherExe" -ForegroundColor Green; exit 0 }
+    Write-Host "Opening $launcherExe"
+    Start-Process -FilePath $launcherExe -WorkingDirectory (Split-Path -Parent $launcherExe)
+    exit 0
+}
 Invoke-Step "Configuring" "cmake" $configure
 Invoke-Step "Building the recompiler" "cmake" (@("--build", $build, "--config", "Release", "--target", "qilin") + $parallel)
 $qilin = @((Join-Path $build "Release/qilin$exe"), (Join-Path $build "qilin$exe")) | Where-Object { Test-Path $_ } | Select-Object -First 1
@@ -245,7 +271,15 @@ while ($true) {
 $Disc = (Resolve-Path -LiteralPath $Disc).Path
 # The build reads main.dol and the movie module from the image (CMakeLists.txt's QILIN_DISC_IMAGE).
 Invoke-Step "Configuring for the game" "cmake" ($configure + "-DQILIN_DISC_IMAGE=$Disc")
-Invoke-Step "Building Billy Hatcher (the first time lifts and compiles the whole game: 10 to 40 minutes)" "cmake" (@("--build", $build, "--config", "Release", "--target", "billyhatcher") + $parallel)
+$finish = @()
+if ($Clean -and $useClang) {
+    Invoke-Step "Cleaning the game's build" $ninja @("-C", $build, "-t", "clean", "billyhatcher")
+} elseif ($Clean -and $onWindows) {
+    $finish = @("--", "/t:Rebuild")
+} elseif ($Clean) {
+    $finish = @("--clean-first")
+}
+Invoke-Step "Building Billy Hatcher (the first time lifts and compiles the whole game: 10 to 40 minutes)" "cmake" (@("--build", $build, "--config", "Release", "--target", "billyhatcher") + $parallel + $finish)
 $game = Find-Game $build
 if (-not $game) { throw "built, but billyhatcher$exe isn't where it should be" }
 
