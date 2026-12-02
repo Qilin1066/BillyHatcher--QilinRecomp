@@ -1,5 +1,6 @@
 // Self-contained tests: SHA-256, a synthetic DOL built in memory, the
 // Broadway decoder, and function discovery on a synthetic program. No game files required (runs in CI).
+#include <initializer_list>
 #include <limits>
 #include <algorithm>
 #include <cmath>
@@ -806,7 +807,7 @@ void test_fp() {
     // infinity), random mantissas.
     unsigned bad = 0;
     auto check_single_to_f = [&](double v) { bad += fp::fbits(fp::single_to_f(v)) != fp::fbits(fp::to_f(fp::single(v))); };
-    for (const uint64_t x : {0x0ull, fp::kSign, 0x3810000000000000ull, 0x380FFFFFFFFFFFFFull, 0x380FFFFFF0000000ull, 0x380FFFFFE0000000ull,
+    for (const uint64_t x : std::initializer_list<uint64_t>{0x0ull, fp::kSign, 0x3810000000000000ull, 0x380FFFFFFFFFFFFFull, 0x380FFFFFF0000000ull, 0x380FFFFFE0000000ull,
                              0x47EFFFFFE0000000ull, 0x47EFFFFFF0000000ull, 0x47EFFFFFEFFFFFFFull, 0x7FF0000000000000ull, 0xFFF0000000000000ull,
                              0x7FF0000000000001ull, 0x7FF8000000000000ull, 0xFFF4000000000000ull, 0x0000000000000001ull, 0x36A0000000000000ull})
         check_single_to_f(d(x)), check_single_to_f(d(x ^ fp::kSign));
