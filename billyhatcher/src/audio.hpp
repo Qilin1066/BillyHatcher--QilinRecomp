@@ -1,6 +1,7 @@
 // Sound: the DSP's and the audio interface's registers and ARAM (dsp.cpp),
-// under the game's own DSP microcode, lifted (dsp_core.hpp). The game's AX,
-// AI and DSP libraries are lifted and drive this hardware unchanged.
+// under the game's AX microcode, written natively (dsp_ax.hpp) or lifted
+// (BILLY_AX=lifted), on dsp_core.hpp's DSP. The game's AX, AI and DSP
+// libraries are lifted and drive this hardware unchanged.
 #pragma once
 
 #include <cstddef>
