@@ -28,7 +28,8 @@ bool same(const billy::Settings& a, const billy::Settings& b) {
         a.sound_output != b.sound_output || a.sound_device != b.sound_device || a.stick_deadzone != b.stick_deadzone ||
         a.stick_threshold != b.stick_threshold || a.trigger_threshold != b.trigger_threshold ||
         a.rumble_strength != b.rumble_strength || a.language != b.language || a.sound != b.sound || a.progressive != b.progressive ||
-        a.eu_rgb60 != b.eu_rgb60 || a.component_cable != b.component_cable || a.ask_progressive != b.ask_progressive || a.reset != b.reset)
+        a.eu_rgb60 != b.eu_rgb60 || a.component_cable != b.component_cable || a.ask_progressive != b.ask_progressive || a.reset != b.reset ||
+        a.texture_dump != b.texture_dump || a.texture_load != b.texture_load)
         return false;
     for (unsigned p = 0; p < billy::kPlayers; ++p) {
         if (a.players[p].controller != b.players[p].controller || a.players[p].rumble != b.players[p].rumble) return false;
@@ -157,6 +158,14 @@ int main() {
               "auto: the smallest multiple of 480 lines that fills the window, 1 to 8");
         s.scale = 4;
         check(billy::render_scale(s, 480) == 4, "a set resolution is itself");
+    }
+    {
+        billy::Settings s;
+        std::string e;
+        check(!billy::default_settings().texture_dump && billy::default_settings().texture_load &&
+                  billy::parse_settings("[display]\ntexture_dump = true\ntexture_load = false\n", s, e) && s.texture_dump && !s.texture_load &&
+                  error_has("[display]\ntexture_dump = yes\n", "texture_dump is true or false"),
+              "texture packs: dumping off and loading on by default, both switches read");
     }
     {
         billy::Settings s;
@@ -393,6 +402,7 @@ int main() {
         s.scanlines = 80, s.mask = 0, s.scale = 5, s.anisotropy = 8, s.true_color = false, s.vsync = false;
         s.frame_rate = billy::FrameRate::unlimited, s.low_latency = false, s.gpu = "AMD Radeon RX 6600", s.performance_overlay = true;
         s.match_refresh = false, s.variable_refresh = true;
+        s.texture_dump = true, s.texture_load = false;
         s.volume = 65, s.mute_unfocused = true, s.sound_output = host::SoundOutput::device, s.sound_device = "Speakers (Realtek Audio) #2";
         s.stick_deadzone = 5, s.stick_threshold = 20, s.trigger_threshold = 30, s.rumble_strength = 45;
         s.players[0].controller = "guid:n:70616431:0", s.players[1].controller = "guid:n:70616432:0", s.players[3].controller = "none";

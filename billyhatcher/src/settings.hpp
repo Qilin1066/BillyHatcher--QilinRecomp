@@ -107,6 +107,8 @@ struct Settings {
     bool performance_overlay = false; // frame rate, 1% and 0.1% lows and frame times in a corner (F3 switches it)
     bool match_refresh = true;        // fullscreen: a refresh that's a multiple of 60 Hz when the desktop's isn't
     bool variable_refresh = false;    // a G-Sync/FreeSync/VRR display: no mode switch, no locking to the refresh
+    bool texture_dump = false;        // texture packs: every texture the game draws saved to textures/dump in the data folder
+    bool texture_load = true;         // ... the replacements in textures/load drawn in their place
     // [sound]
     unsigned volume = 100;            // 0-100
     bool mute_unfocused = false;
