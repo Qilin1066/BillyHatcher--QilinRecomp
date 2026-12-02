@@ -13,8 +13,8 @@ namespace billy {
 
 class Renderer {
 public:
-    // `scale`: the EFB's resolution as a multiple of the console's 640x528.
-    Renderer(qilin::host::Gpu& gpu, unsigned scale, unsigned anisotropy = 1);
+    // `scale`: the EFB's resolution as a multiple of the console's 640x528. `msaa`: set_msaa's.
+    Renderer(qilin::host::Gpu& gpu, unsigned scale, unsigned anisotropy = 1, unsigned msaa = 1);
     ~Renderer();
     Renderer(const Renderer&) = delete;
     Renderer& operator=(const Renderer&) = delete;
@@ -79,6 +79,13 @@ public:
     // True colour: an EFB with alpha (six bits a channel on the console, dithered) keeps all
     // eight bits, with no dither. Off, the console's own colour depth. From the next frame.
     void set_true_color(bool on);
+    // Multisampling (MSAA), an enhancement: `samples` a pixel, 1 (none, the console's), 2, 4 or 8,
+    // at most what the device has (the most below or at it). Polygons' edges are smoothed; what the
+    // game reads of the EFB (its copies, its depth) is the samples resolved. Applied as
+    // request_scale is, between two frames (the GPU idle, the EFB made again with its picture).
+    void set_msaa(unsigned samples);
+    unsigned msaa() const;      // what set_msaa asked for, after the device's limit
+    unsigned max_msaa() const;  // the device's most (1: none)
     // Write the pipeline cache and the keys met since the last save, now (the
     // program is about to end without its destructors).
     void save_now();
