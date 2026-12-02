@@ -874,8 +874,8 @@ void test_fp_single_mode() {
         const float by_double = fp::madd_by_double(a, c, b, sub, fast);
         if (fast) bad += !same(by_double, madd), ++fast_double;
 #if defined(QILIN_FUSED_FLOAT)
-        const float fused = fp::madd_fused(a, c, b, sub, fast);
-        if (fast) bad += !same(fused, madd), ++fast_fused;
+        const float fused = fp::madd_fused(a, c, b, sub);
+        if (fp::ordinary(fused)) bad += !same(fused, madd), ++fast_fused;
 #endif
         bad += !same(fp::single_s(a), fp::single(da));
         bad += !same(fp::res_s(a), fp::estimate_reciprocal(da));
@@ -929,6 +929,12 @@ void test_fp_single_mode() {
     CHECK(stack.ok && stack.code.contains("r3 = read32_stack(m, r1 + 8u);") && stack.code.contains("write32_stack(m, r1 + 12u, r3);"));
     CHECK(stack.code.contains("r5 = read32_stack(m, r1 - 16u);") && stack.code.contains("r4 = read32(m, r3") &&
           stack.code.contains("r6 = read32(m, r1 + r4);"));
+    // stwu r1,-288(r1); stfd f31,272(r1); psq_st f31,280(r1),0,0; stmw r29,20(r1); lfd f31,272(r1); blr:
+    // a prologue's saves, the address named first, go the stack's way too.
+    const Lifted saves = fn({0x9421FEE0u, 0xDBE10110u, 0xF3E10118u, 0xBFA10014u, 0xCBE10110u, 0x4E800020u});
+    CHECK(saves.ok && saves.code.contains("ea = r1 - 288u; write32_stack(m, ea, r1);") && saves.code.contains("ea = r1 + 272u; write64_stack(m, ea,"));
+    CHECK(saves.code.contains("ea = r1 + 280u; psq_store_stack(m, ea,") || saves.code.contains("ea = r1 + 280u; psq_store_s_stack(m, ea,"));
+    CHECK(saves.code.contains("if (is_slow_stack(ea, 12u))") && saves.code.contains("read64_stack(m, ea)") && !saves.code.contains("write32(c, ea"));
     // fadds f1,f1,f2; blr: f1 and f2 are read first, so the double version stays behind a check.
     const Lifted args = fn({0xEC21102Au, 0x4E800020u});
     CHECK(args.ok && args.code.contains("static void fn_80003000_d(Cpu& c)") && args.code.contains("fp::single(fp::add(f1, f2))"));
@@ -971,9 +977,9 @@ void test_fp_single_mode() {
     const Lifted saved = with_calls({0xDBE10008u, 0xC3E30000u, 0x48000101u, 0xEC3FF82Au, 0xCBE10008u, 0x4E800020u});
     CHECK(saved.ok && saved.code.contains("static void fn_80003000_d(Cpu& c, unsigned resume)"));
     CHECK(saved.code.contains("switch (resume) { case 1: goto R_1; default: break; }") && saved.code.contains("R_1:\n"));
-    CHECK(saved.code.contains("write64(m, ea, fp::bits(c.ps0[31]));"));
+    CHECK(saved.code.contains("write64_stack(m, ea, fp::bits(c.ps0[31]));"));
     CHECK(saved.code.contains("if (!(int(fp::to_f_exact(c.ps0[31], f31)))) [[unlikely]] { ") && saved.code.contains("fn_80003000_d(c, 1); return; }"));
-    CHECK(saved.code.contains("c.ps0[31] = fp::from_bits(read64(m, ea));"));
+    CHECK(saved.code.contains("c.ps0[31] = fp::from_bits(read64_stack(m, ea));"));
     CHECK(saved.code.contains("c.ps0[1] = fp::to_d(f1); c.ps1[1] = fp::to_d(p1);  return;") && !saved.code.contains("written"));
     // stfs f1,0(r3); lfs f2,4(r3); fadds f2,f2,f2; stfs f2,8(r3); blr: f1 is stored as the register
     // stands (the Cpu's: a prologue's save is the same), so nothing checks it on entry.
