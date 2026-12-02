@@ -42,7 +42,13 @@ AudioOut::AudioOut() : AudioOut(Options{}) {}
 AudioOut::AudioOut(const Options& options) : options_(options) {
     if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) fail("SDL audio can't start");
     rate_ = 32000;
-    if (!open(false)) fail("no sound output device");
+    if (open(false)) return;
+    // The settings' device is connected but won't open (taken by another program in exclusive
+    // mode, say): the system's default, as for one that isn't connected.
+    if (options_.device.empty() || device_name_ != options_.device) fail("no sound output device");
+    std::fprintf(stderr, "billy: the settings' sound device \"%s\" can't be opened (%s): using the system's default\n",
+                 options_.device.c_str(), SDL_GetError());
+    if (!open(true)) fail("no sound output device");
 }
 
 // The stream on the device the options name (or, `fallback`, the system's
