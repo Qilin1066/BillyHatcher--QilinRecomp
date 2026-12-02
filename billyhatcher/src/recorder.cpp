@@ -165,6 +165,9 @@ struct Array {
     const uint8_t* host = nullptr;
     uint32_t stride = 0, last = 0;  // the highest index whose element lies in memory
     bool any = false;               // false: no element does (array_data reports it)
+    // The indices below this lie in memory (last + 1; 0 for none): an index is at most 16 bits, so one
+    // compare does for the two above (the compiled decoders').
+    uint32_t limit = 0;
 };
 
 struct Format {
@@ -185,6 +188,7 @@ Array resolve_array(const Registers& r, unsigned array, uint32_t bytes) {
     a.stride = stride;
     a.last = stride == 0 ? 0xFFFFFFFFu : (end - base - bytes) / stride;
     a.any = true;
+    a.limit = std::min(a.last, 0xFFFFu) + 1u;
     return a;
 }
 Format format_of(const Registers& r, unsigned vat) {
@@ -480,14 +484,14 @@ void each_at(const Registers& r, const Array& a, unsigned array, uint32_t bytes,
              uint32_t count, Body& body) {
     const bool dff = g_dff_use;
     const uint8_t* const host = a.host;
-    const uint32_t stride = a.stride, last = a.any ? a.last : 0;
+    const uint32_t stride = a.stride, limit = a.limit;
     for (uint32_t i = 0; i < count; ++i) {
         const uint8_t* p = data + size_t(i) * size + off;
         if constexpr (How == 1) {
             body(i, p);
         } else {
             const uint32_t index = How == 2 ? p[0] : be16(p);
-            if (a.any && index <= last) [[likely]] {
+            if (index < limit) [[likely]] {
                 if (dff) [[unlikely]] note_array(array, index * stride, bytes);
                 body(i, host + size_t(index) * stride);
             } else {
@@ -682,7 +686,7 @@ struct FusedIn {
             constexpr unsigned array = A.kind == Step::kPos ? 0u : A.kind == Step::kNormal ? 1u : A.kind == Step::kColor ? 2u + A.slot : 4u + A.slot;
             const Array& a = f.arrays[array];
             const uint32_t index = A.how == kI8 ? p[At] : be16(p + At);
-            if (a.any && index <= a.last) [[likely]] return a.host + size_t(index) * a.stride;
+            if (index < a.limit) [[likely]] return a.host + size_t(index) * a.stride;
             return array_data(r, array, index, attr_data(A));
         }
     }
@@ -806,6 +810,13 @@ constexpr Fused kFused[] = {
     fused<P(kDirect, kF32, 3), C(0, kDirect, kRGBA8), U(0, kI8, kF32, 2)>(),
     fused<PM, P(kDirect, kF32, 3), C(0, kDirect, kRGBA8), U(0, kI8, kF32, 2)>(),
     fused<P(kDirect, kF32, 3), C(0, kDirect, kRGBA8), C(1, kDirect, kRGBA8), U(0, kDirect, kF32, 2)>(),
+    // Seen in a run to stage 1 without one (the log's), fewer.
+    fused<P(kI8, kF32, 3), C(0, kI8, kRGBA8)>(),
+    fused<P(kI8, kF32, 3), N(kI8, kF32), U(0, kI16, kS16, 2)>(),
+    fused<P(kI16, kS16, 3), N(kI16, kS16)>(),
+    fused<P(kDirect, kF32, 3), N(kDirect, kF32)>(),
+    fused<P(kDirect, kF32, 2), C(0, kDirect, kRGBA8), U(0, kDirect, kF32, 2)>(),
+    fused<PM, P(kDirect, kF32, 3), C(0, kDirect, kRGBA8), U(0, kDirect, kF32, 2)>(),
 };
 // The plan's steps as Attrs (the fields that don't apply to a kind zeroed).
 void attrs_of(const Plan& pl, Attr* attrs) {

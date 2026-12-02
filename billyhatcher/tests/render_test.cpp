@@ -2070,6 +2070,12 @@ const std::vector<Layout>& layouts() {
         {"2D: inline, colour, indexed coordinates", {P(kD, kF32), C(0, kD, 5), U(0, kI8, kF32)}, true},
         {"2D: matrix index, colour, indexed coordinates", {PM, P(kD, kF32), C(0, kD, 5), U(0, kI8, kF32)}},
         {"2D: two colours", {P(kD, kF32), C(0, kD, 5), C(1, kD, 5), U(0, kD, kF32)}},
+        {"8-bit indices, colour", {P(kI8, kF32), C(0, kI8, 5)}, true},
+        {"8-bit indices, normal, 16-bit coordinate index", {P(kI8, kF32), N(kI8, kF32), U(0, kI16, kS16, 2, 7)}, false, false, false, true},
+        {"s16 position and normal, no coordinates", {P(kI16, kS16, 3, 10), N(kI16, kS16)}, false, false, false, true},
+        {"inline position and normal", {P(kD, kF32), N(kD, kF32)}, false, false, false, true},
+        {"2D: inline (x, y), colour, f32 coordinates", {P(kD, kF32, 2), C(0, kD, 5), U(0, kD, kF32)}, true},
+        {"2D: matrix index, inline, colour, f32 coordinates", {PM, P(kD, kF32), C(0, kD, 5), U(0, kD, kF32)}},
         // The general decoder's: every format of each attribute.
         {"u8 position (x, y), RGB565, one u8 coordinate", {P(kD, kU8, 2, 3), C(0, kD, 0), U(0, kD, kU8, 1, 2)}},
         {"s8 position, bytes scaled", {P(kI8, kS8, 3, 5), N(kD, kS8), C(0, kI8, 1), U(0, kD, kS8, 2, 3)}, false, true},
