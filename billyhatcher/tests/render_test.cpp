@@ -25,7 +25,7 @@
 #include <unordered_map>
 #include <vector>
 
-#if defined(_WIN32) && defined(_M_X64)
+#if defined(_MSC_VER) && defined(_M_X64)
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
@@ -1730,8 +1730,9 @@ int mtxtag_check() {
 // billy_render_test --bench-dff <file.dff> [times]: billy --bench-record without the game (the recorder's
 // cost on a captured frame). With BILLY_PROFILE=1 on Windows, a sampler (another thread stopping this one
 // every few hundred microseconds) prints where the time goes, by function (inlined ones too) and by line;
-// it needs the build's program database (built with /Zi, linked with /DEBUG).
-#if defined(_WIN32) && defined(_M_X64)
+// it needs the build's program database (built with /Zi, linked with /DEBUG): Visual Studio's build only
+// (MinGW's DbgHelp header lacks the inline-frame calls).
+#if defined(_MSC_VER) && defined(_M_X64)
 struct Sampler {
     HANDLE target = nullptr;
     std::atomic<bool> stop{false};
@@ -1802,7 +1803,7 @@ struct Sampler {
 };
 #endif
 int bench_dff(const char* path, unsigned times) {
-#if defined(_WIN32) && defined(_M_X64)
+#if defined(_MSC_VER) && defined(_M_X64)
     std::unique_ptr<Sampler> sampler;
     if (const char* e = std::getenv("BILLY_PROFILE"); e && *e && *e != '0') sampler = std::make_unique<Sampler>(), sampler->start();
     const int code = billy::bench_recording(path, times);
@@ -2894,7 +2895,7 @@ int main(int argc, char** argv) {
         std::_Exit(code);  // (the GPU thread is detached and waiting)
     }
     if (argc >= 3 && std::strcmp(argv[1], "--bench-render-dff") == 0) {
-#if defined(_WIN32) && defined(_M_X64)
+#if defined(_MSC_VER) && defined(_M_X64)
         if (const char* e = std::getenv("BILLY_PROFILE"); e && *e && *e != '0') {  // (as --bench-dff's)
             static Sampler sampler;
             sampler.start();
@@ -2904,7 +2905,7 @@ int main(int argc, char** argv) {
         return bench_render_dff(argv[2], argc >= 4 ? unsigned(std::max(1, std::atoi(argv[3]))) : 200);
     }
     if (argc >= 3 && std::strcmp(argv[1], "--bench-between-dff") == 0) {
-#if defined(_WIN32) && defined(_M_X64)
+#if defined(_MSC_VER) && defined(_M_X64)
         if (const char* e = std::getenv("BILLY_PROFILE"); e && *e && *e != '0') {  // (as --bench-dff's)
             static Sampler sampler;
             sampler.start();
