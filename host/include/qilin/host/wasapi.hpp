@@ -1,0 +1,97 @@
+// Windows: the sound device in WASAPI's exclusive mode (settings: [sound]
+// exclusive), for the least latency the device allows (a USB interface: 3 ms
+// periods where the shared mode gives 10). SDL has no exclusive mode, so this
+// is the host's own (as Beat the Beat QilinComp's); SDL still converts and
+// resamples: AudioOut's stream is an SDL audio stream with no device, which
+// the device's thread here pulls a period from at a time, so the queue, the
+// speed steering, the volume and the counts are the same as shared. Refused
+// (another program has the device to itself, no format it takes, a driver
+// that won't), AudioOut opens the device shared through SDL and says why.
+//
+// The choice of format and the reasons are portable, for the tests; the
+// device itself is Windows' only (wasapi.cpp).
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+
+struct SDL_AudioStream;
+struct SDL_AudioSpec;
+
+namespace qilin::host::wasapi {
+
+// A format offered to the device: its rate, and samples of `bits` holding `valid` (24 in 32), float or integer.
+struct SampleFormat {
+    unsigned rate = 0, bits = 0, valid = 0;
+    bool is_float = false;
+    bool operator==(const SampleFormat&) const = default;
+};
+
+// The first format the device takes exclusively (`takes(format)`), in this
+// order: 48 kHz first (the game's 32 kHz resamples cleanly to it), then the
+// device's own shared rate, then the other usual ones; at each, float, 24 in
+// 32, 32 and 16-bit samples. None: the device takes none of them.
+template <class Takes>
+std::optional<SampleFormat> choose_format(unsigned mix_rate, Takes&& takes) {
+    const unsigned rates[] = {48000, mix_rate, 44100, 96000, 88200, 192000};
+    for (size_t i = 0; i < std::size(rates); ++i) {
+        const unsigned rate = rates[i];
+        if (rate == 0 || (i > 1 && rate == mix_rate) || (i == 1 && rate == 48000)) continue;  // each rate once
+        for (const SampleFormat f : {SampleFormat{rate, 32, 32, true}, SampleFormat{rate, 32, 24, false}, SampleFormat{rate, 32, 32, false},
+                                     SampleFormat{rate, 16, 16, false}})
+            if (takes(f)) return f;
+    }
+    return std::nullopt;
+}
+
+// Why exclusive mode was refused, from what Initialize answered (an HRESULT), for the log.
+inline const char* refusal(uint32_t hr) {
+    switch (hr) {
+    case 0x8889000Au: return "another program has the device to itself";           // AUDCLNT_E_DEVICE_IN_USE
+    case 0x8889000Eu: return "Windows' sound settings don't allow exclusive mode";  // AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED
+    case 0x88890008u: return "the device doesn't take that format exclusively";     // AUDCLNT_E_UNSUPPORTED_FORMAT
+    case 0x88890016u: return "the device refused the buffer size";                  // AUDCLNT_E_BUFFER_SIZE_ERROR
+    case 0x88890020u: return "the device refused the period";                       // AUDCLNT_E_INVALID_DEVICE_PERIOD
+    case 0x88890004u: return "the device went away";                                // AUDCLNT_E_DEVICE_INVALIDATED
+    case 0x8889000Fu: return "the driver can't start an audio client";              // AUDCLNT_E_ENDPOINT_CREATE_FAILED
+    case 0x8889000Bu: return "the device is busy";                                  // AUDCLNT_E_BUFFER_OPERATION_PENDING
+    case 0x80070005u: return "access denied";                                       // E_ACCESSDENIED
+    case 0x80070057u: return "the driver refused the request";                      // E_INVALIDARG
+    default: return "the device refused exclusive mode";
+    }
+}
+
+#if defined(_WIN32)
+// The device held exclusively, its thread filling each period from stream().
+class Exclusive {
+public:
+    // The device by its name (as SDL names it; empty, or not there: the system's default), fed
+    // with `source` (the stream's input). Null, with the reason in `why`, if it can't be had.
+    static std::unique_ptr<Exclusive> open(const std::string& device, const SDL_AudioSpec& source, std::string& why);
+    ~Exclusive();  // stops the device and its thread, and destroys the stream
+    Exclusive(const Exclusive&) = delete;
+    Exclusive& operator=(const Exclusive&) = delete;
+
+    SDL_AudioStream* stream() const { return stream_; }
+    double period_ms() const { return period_ms_; }
+    const std::string& description() const { return description_; }  // the device's name, rate, channels and samples, for the log
+    // The game's volume (0-1); Windows' own for the device is applied on top where the device
+    // doesn't apply it itself (exclusive mode bypasses Windows' mixer). Any thread.
+    void set_gain(float gain);
+    // Silence, the stream left alone (the app in the background), or playing again.
+    void set_paused(bool paused);
+
+    struct State;  // the device's thread's (wasapi.cpp)
+
+private:
+    Exclusive() = default;
+    std::unique_ptr<State> state_;
+    SDL_AudioStream* stream_ = nullptr;
+    double period_ms_ = 0;
+    std::string description_;
+};
+#endif
+
+}  // namespace qilin::host::wasapi

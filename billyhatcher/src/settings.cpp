@@ -457,10 +457,12 @@ bool parse_settings(const std::string& text, Settings& out, std::string& error) 
                 s.sound_output = host::SoundOutput(pick);
             } else if (name == "device") {
                 s.sound_device = value;
+            } else if (name == "exclusive") {
+                if (!boolean(s.sound_exclusive)) return false;
             } else if (name == "latency") {
                 if (!number(s.sound_latency_ms, host::AudioOut::kLeastLatencyMs, host::AudioOut::kMostLatencyMs)) return false;
             } else {
-                return fail("[sound] has no '" + name + "' (volume mute_unfocused output device latency)");
+                return fail("[sound] has no '" + name + "' (volume mute_unfocused output device latency exclusive)");
             }
             continue;
         }
@@ -629,6 +631,11 @@ std::string settings_text(const Settings& s) {
         "# Less: sound closer to the picture; too little for the PC: gaps (the log's 5-second report counts\n"
         "# them as \"ran dry\"). A device that can't be kept fed with that little gets what it needs.\n"
         "latency = " + std::to_string(s.sound_latency_ms) + "\n"
+        "# exclusive, Windows only (ignored on Linux and macOS), from the next start: the device for the game\n"
+        "# alone (WASAPI's exclusive mode: its shortest period, a few milliseconds less behind the picture;\n"
+        "# other programs are silent meanwhile). Where it's refused (another program has it, Windows'\n"
+        "# sound settings forbid it, no format the device takes) the device is shared, and the log says why.\n"
+        "exclusive = " + b(s.sound_exclusive) + "\n"
         "\n"
         "[controls]\n"
         "# stick_deadzone: how much of a stick's travel from its centre reads as the centre, 0-50 percent.\n"

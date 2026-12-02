@@ -916,6 +916,9 @@ void Menu::game_page() {
                          "%d ms", ImGuiSliderFlags_AlwaysClamp))
         s_.sound_latency_ms = unsigned(latency);
     ImGui::TextDisabled("Sound queued ahead of the device: less is closer to the picture; too little for the PC, gaps (the log says).");
+#if defined(_WIN32)
+    ImGui::Checkbox("Exclusive sound: the device for the game alone, less lag (from the next start)", &s_.sound_exclusive);
+#endif
     if (ImGui::BeginCombo("Language (from the next start)", "English")) {
         ImGui::Selectable("English", true);  // the only one on the USA disc
         ImGui::EndCombo();

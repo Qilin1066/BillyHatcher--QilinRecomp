@@ -592,6 +592,7 @@ int main(int argc, char** argv) {
         if (headless) SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
         qilin::host::AudioOut::Options ao;
         ao.device = settings.sound_device, ao.output = settings.sound_output, ao.latency_ms = settings.sound_latency_ms;
+        ao.exclusive = settings.sound_exclusive;
         audio = std::make_unique<qilin::host::AudioOut>(ao);
         rt::log("sound: %s, %s; %.0f ms queued ahead of a %.1f ms device period%s", audio->device_name().c_str(),
                 audio->surround() ? "5.1 decoded from Dolby Surround" : "stereo", audio->target_ms(), audio->device_period_ms(),
