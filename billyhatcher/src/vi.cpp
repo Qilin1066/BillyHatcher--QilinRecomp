@@ -3,9 +3,9 @@
 // frame, which the renderer presents.
 //
 // The console is NTSC: 59.94 fields a second, interlaced (480i), or the same
-// number of whole frames with progressive scan (480p), which the game offers
-// when a component cable is there (the settings' component_cable) and SRAM's
-// progressive flag or the player says so.
+// number of whole frames with progressive scan (480p), which is what it always
+// is here: the game's question about it is answered yes at start-up, unasked
+// (ask_progressive, below).
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -260,15 +260,14 @@ void VIGetDTVStatus(Cpu& c) { c.r[3] = g_component_cable.load(std::memory_order_
 // from 8000F0F8): true with a component cable in and SRAM's progressive flag on or B held on the
 // first controller (its held buttons at 80279820, bit 0x200), and then the question comes up
 // (80181D0C's scene 2: 8016C0B8). Its yes (8016C1F0) sets SRAM's flag, the 480p render mode
-// (80271074, which the frame end reads each frame) and configures VI. Unless the settings' [console]
-// ask_progressive is on, a true that comes from the saved flag alone takes that yes now and answers
-// false: the game goes on as with no question (the confirmation after a yes is skipped too).
-// Holding B still asks (the way to say no).
+// (80271074, which the frame end reads each frame) and configures VI. Progressive scan is never a
+// choice: the cable is always in and the flag always on, and whatever the test says (B held or not)
+// its yes is taken now and the answer is false, so neither the question nor the confirmation after
+// it ever comes up.
 void ask_progressive(Cpu& c) {
     rt::wrapped(0x8000F59Cu)(c);
-    constexpr uint32_t kPad1Held = 0x80279820u, kButtonB = 0x200, kYes = 0x8016C1F0u;
-    if (c.r[3] == 0 || g_ask_progressive.load(std::memory_order_relaxed) || (rt::peek32(kPad1Held) & kButtonB)) return;
-    rt::log("vi: progressive scan from the saved setting, without the game's question (hold B at start-up to be asked)");
+    constexpr uint32_t kYes = 0x8016C1F0u;
+    rt::log("vi: progressive scan (480p), without the game's question");
     rt::call(c, kYes);
     c.r[3] = 0;
 }
@@ -286,7 +285,7 @@ const rt::Provided kReplacements[] = {
     {0x801E0F00u, "VIGetCurrentLine", VIGetCurrentLine},
     {0x801E0F98u, "VIGetTvFormat", VIGetTvFormat},
     {0x801E1000u, "VIGetDTVStatus", VIGetDTVStatus},
-    {0x8000F59Cu, "the progressive-scan question's test (wrapped: the saved setting without asking)", ask_progressive},
+    {0x8000F59Cu, "the progressive-scan question's test (wrapped: 480p, never asked)", ask_progressive},
 };
 
 }  // namespace

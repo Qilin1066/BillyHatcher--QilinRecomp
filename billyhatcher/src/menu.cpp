@@ -920,14 +920,7 @@ void Menu::game_page() {
     static constexpr const char* kSound[] = {"Mono", "Stereo"};
     int sound = std::clamp(int(s_.sound), 0, 1);
     if (ImGui::Combo("Sound", &sound, kSound, 2)) s_.sound = unsigned(sound);
-    ImGui::Checkbox("Progressive scan (480p; off: interlaced)", &s_.progressive);
-    ImGui::TextDisabled("The game saves its own choice here when it asks at start-up.");
-    ImGui::Checkbox("Component cable plugged in", &s_.component_cable);
-    ImGui::TextDisabled(s_.component_cable ? "While it is saved on, the game starts in progressive scan without asking; hold B at start-up to be asked."
-                                           : "Without one the game never offers progressive scan and stays interlaced.");
-    ImGui::BeginDisabled(!s_.component_cable);
-    ImGui::Checkbox("Ask about progressive scan at every start (as the console)", &s_.ask_progressive);
-    ImGui::EndDisabled();
+    ImGui::TextDisabled("The picture is always progressive scan (480p); the game doesn't ask.");
 
     ImGui::SeparatorText("Save recovery");
     ImGui::TextWrapped("The five latest previous copies of each save are kept. Restore restarts the game; the current save is backed up first.");

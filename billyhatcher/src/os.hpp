@@ -75,16 +75,13 @@ uint64_t steady_ns_at(uint64_t time_base_value);
 // same frames; only the host does their work faster than real time. Set
 // before the clock is first read (the boot).
 void set_clock_speed(double speed);
-// Whether a component cable is plugged in: the console's hardware, apart from
-// SRAM's progressive flag (the settings' [console] component_cable). VIGetDTVStatus.
+// Whether a component cable is plugged in (VIGetDTVStatus): always, as progressive scan is
+// always on (vi.cpp, ask_progressive).
 inline std::atomic<bool> g_component_cable{true};
-// The settings' [console] ask_progressive: the game asks about progressive scan at start-up as on
-// the console, its saved flag on; off, the flag alone sets 480p without the question (vi.cpp).
-inline std::atomic<bool> g_ask_progressive{false};
-// SRAM settings the game itself changed (OSSetSoundMode, OSSetProgressiveMode):
-// 0 or 1 once it has, -1 otherwise. The main loop takes them (exchange with
-// -1) and writes them to the settings file, as the console keeps them in SRAM.
-inline std::atomic<int> g_game_set_stereo{-1}, g_game_set_progressive{-1};
+// SRAM's sound mode once the game itself changed it (OSSetSoundMode): 0 or 1 once it has, -1
+// otherwise. The main loop takes it (exchange with -1) and writes it to the settings file, as the
+// console keeps it in SRAM.
+inline std::atomic<int> g_game_set_stereo{-1};
 // The console's reset switch, held or not: the host sets it; the game reads
 // it through OSGetResetSwitchState.
 inline std::atomic<bool> g_reset_button{false};
