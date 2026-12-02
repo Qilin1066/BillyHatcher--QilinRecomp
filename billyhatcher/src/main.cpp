@@ -722,9 +722,12 @@ int main(int argc, char** argv) {
             if (wait_control_release) reset = false;
             if (billy::g_reset_button.exchange(reset, std::memory_order_relaxed) != reset)
                 rt::log("the reset button %s", reset ? "pressed" : "let go");
+            float heading[2];  // (a script's Walk)
+            const bool have_heading = std::any_of(scripted, scripted + billy::kPlayers, [](bool s) { return s; }) &&
+                                      billy::mtxtag::camera_heading(heading[0], heading[1]);
             for (unsigned p = 0; p < billy::kPlayers; ++p) {
                 if (wait_control_release) pads[p] = billy::GcPad{pads[p].connected, 0, 0, 0, 0, 0, 0, 0};
-                billy::apply_input_script(scripts[p], now, pads[p]);
+                billy::apply_input_script(scripts[p], now, pads[p], have_heading ? heading : nullptr);
                 if (p == 0) billy::latency::sample(pads[p], now);  // BILLY_LATENCY: the probe's press
                 billy::set_gc_pad(int(p), pads[p]);
                 if (display) display->rumble_pad(int(p), settings.players[p].rumble && billy::gc_rumble_wanted(int(p)));

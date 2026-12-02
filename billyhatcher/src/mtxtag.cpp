@@ -36,6 +36,7 @@
 // wider picture needs; so this is always in.
 #include <atomic>
 #include <bit>
+#include <cmath>
 #include <cstdint>
 #include <span>
 
@@ -100,6 +101,23 @@ std::span<const rt::Provided> replacements() {
     return kReplacements;
 }
 bool installed() { return g_installed.load(std::memory_order_relaxed); }
+
+// The cameras (80006E50-80007D28): a block at [802C4B40] (r13-0x6DC0) holds them from +0x20,
+// 0x98 bytes each, the current one's number at +0x3E4 (80006ED8); each has its eye at +0 and
+// what it looks at at +0xC, as 80007D28 hands them to the look-at.
+bool camera_heading(float& x, float& z) {
+    const uint32_t block = rt::peek32(0x802C4B40u);
+    if (block < 0x80000000u || block >= 0x81800000u - 0x400) return false;
+    const uint32_t n = rt::peek32(block + 0x3E4);
+    if (n >= 4) return false;
+    const uint32_t cam = block + 0x20 + 0x98 * n;
+    const auto f = [](uint32_t a) { return std::bit_cast<float>(rt::peek32(a)); };
+    const float dx = f(cam + 0xC) - f(cam), dz = f(cam + 0x14) - f(cam + 8);
+    const float len = std::sqrt(dx * dx + dz * dz);
+    if (!(len > 1e-3f) || !std::isfinite(len)) return false;
+    x = dx / len, z = dz / len;
+    return true;
+}
 
 // No call site is known to draw marks that follow the 3D scene; a load made under the
 // follows-world context (gpu.hpp's set_matrix_context) would say so.

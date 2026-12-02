@@ -59,19 +59,25 @@ bool reset_held(const std::vector<BoundInput>& bound, const qilin::host::PadStat
 //   A B X Y Z L R Start Up Down Left Right   a button (L and R: the trigger all the way, with its click)
 //   Stick:x:y   C:x:y                        a stick held there, -128 to 127 each way (y up)
 //   LT:n   RT:n                              a trigger at n, 0 to 255, without its click
+//   Walk:deg[:n]                             the stick held toward a direction in the game's world,
+//                                            degrees from +z toward +x, whatever the camera's
+//                                            heading (n: how far, 100 without one); untouched
+//                                            while the game has no camera
 //   Reset                                    the console's reset button (script_reset), whichever port's script
 // "Start@12,A@14.5,Stick:-100:0@20+3,R@20+3,B@30*5/1.5".
 struct ScriptStep {
     double at = 0, duration = 0.2;
     uint16_t buttons = 0;
-    bool stick = false, c = false, lt = false, rt = false, reset = false;
+    bool stick = false, c = false, lt = false, rt = false, reset = false, walk = false;
     int8_t x = 0, y = 0;
+    float yaw = 0;  // Walk: radians from +z toward +x; x is how far
     uint8_t trigger = 0;
 };
 // False, with `error`, for an item that doesn't read.
 bool parse_input_script(const std::string& text, std::vector<ScriptStep>& out, std::string& error);
-// The steps due at `now`, onto `pad`.
-void apply_input_script(const std::vector<ScriptStep>& script, double now, GcPad& pad);
+// The steps due at `now`, onto `pad`. `heading`: the camera's on the ground (x, z,
+// normalised; mtxtag::camera_heading), for Walk; null: none.
+void apply_input_script(const std::vector<ScriptStep>& script, double now, GcPad& pad, const float* heading = nullptr);
 // Whether the script holds the reset button at `now`.
 bool script_reset(const std::vector<ScriptStep>& script, double now);
 
