@@ -824,6 +824,18 @@ void test_fp() {
         check_single_to_f(d((r & (fp::kSign | fp::kFrac)) | e << 52));
     }
     CHECK(bad == 0);
+    // to_int's inline fctiwz against the whole rule, around the ends of the range and zero.
+    bad = 0;
+    for (const double v : {2147483647.999, 2147483648.0, -2147483648.0, -2147483648.999, -2147483649.0, -0.0, -0.75, 0.75,
+                           std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity(), d(fp::kDefaultNan)})
+        bad += fp::bits(fp::to_int(v, true)) != fp::bits(fp::to_int_any(v, true));
+    for (unsigned n = 0; n < 1000000; ++n) {
+        state ^= state >> 12, state ^= state << 25, state ^= state >> 27;
+        const uint64_t r = state * 0x2545F4914F6CDD1Dull;
+        const double v = d((r & (fp::kSign | fp::kFrac)) | uint64_t{n % 2 ? 0x3F0 + (r >> 59) % 48 : (r >> 52) & 0x7FF} << 52);
+        bad += fp::bits(fp::to_int(v, true)) != fp::bits(fp::to_int_any(v, true));
+    }
+    CHECK(bad == 0);
 }
 
 // Single mode (cpu.hpp): each float operation against the double helpers it
