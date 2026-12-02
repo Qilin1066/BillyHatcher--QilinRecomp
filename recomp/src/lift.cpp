@@ -1120,6 +1120,10 @@ private:
         auto sgl = [&](const std::string& value) {
             return line(std::format("{{ const float t = fp::to_f({}); {} = t; {} = t;{} }}", value, F(d), P(d), wrote(FP(d))));
         };
+        // The same for a double rounded to single precision (fp::single's): to_f(single(value)) in one.
+        auto rounded = [&](const std::string& value) {
+            return line(std::format("{{ const float t = fp::single_to_f({}); {} = t; {} = t;{} }}", value, F(d), P(d), wrote(FP(d))));
+        };
         auto madd = [&](bool single) {
             const bool sub = in.op == Op::fmsub || in.op == Op::fnmsub || in.op == Op::fmsubs || in.op == Op::fnmsubs;
             const bool neg = in.op == Op::fnmadd || in.op == Op::fnmsub || in.op == Op::fnmadds || in.op == Op::fnmsubs;
@@ -1133,12 +1137,13 @@ private:
         case Op::fmul: return dbl(std::format("fp::flush(fp::mul({}, {}))", v(a), v(cr)));
         case Op::fdiv: return dbl(std::format("fp::flush(fp::div({}, {}))", v(a), v(b)));
         case Op::fmadd: case Op::fmsub: case Op::fnmadd: case Op::fnmsub: return dbl(madd(false));
-        case Op::fadds: return sgl(std::format("fp::single(fp::add({}, {}))", v(a), v(b)));
-        case Op::fsubs: return sgl(std::format("fp::single(fp::sub({}, {}))", v(a), v(b)));
-        case Op::fmuls: return sgl(std::format("fp::single(fp::mul({}, fp::round25({})))", v(a), v(cr)));
-        case Op::fdivs: return sgl(std::format("fp::single(fp::div({}, {}))", v(a), v(b)));
-        case Op::fmadds: case Op::fmsubs: case Op::fnmadds: case Op::fnmsubs: return sgl(madd(true));
-        case Op::frsp: return sgl(std::format("fp::single({})", v(b)));
+        case Op::fadds: return rounded(std::format("fp::add({}, {})", v(a), v(b)));
+        case Op::fsubs: return rounded(std::format("fp::sub({}, {})", v(a), v(b)));
+        case Op::fmuls: return rounded(std::format("fp::mul({}, fp::round25({}))", v(a), v(cr)));
+        case Op::fdivs: return rounded(std::format("fp::div({}, {})", v(a), v(b)));
+        case Op::fmadds: case Op::fmsubs: return rounded(std::format("fp::madd_single({}, {}, {}, {})", v(a), v(cr), v(b), in.op == Op::fmsubs));
+        case Op::fnmadds: case Op::fnmsubs: return sgl(madd(true));
+        case Op::frsp: return rounded(v(b));
         case Op::fres: return sgl(std::format("fp::estimate_reciprocal({})", v(b)));
         case Op::frsqrte: return dbl(std::format("fp::estimate_rsqrt({})", v(b)));
         case Op::fctiw: return dbl(std::format("fp::to_int({}, false)", v(b)));
