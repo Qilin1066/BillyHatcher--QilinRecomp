@@ -754,6 +754,7 @@ int main(int argc, char** argv) {
             }
         }
         if (renderer) renderer->set_anisotropy(settings.anisotropy);  // the menu's, once it's closed (unchanged: nothing to do)
+        if (renderer) renderer->set_lod_bias(float(settings.lod_bias) / 4.0f);
         if (renderer) renderer->set_true_color(settings.true_color);
         if (display && billy::enhance::aspect_supported()) {  // the picture's shape and the HUD's place, as they are now
             int ww = 0, wh = 0;
