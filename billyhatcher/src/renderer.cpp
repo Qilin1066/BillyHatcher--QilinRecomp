@@ -143,6 +143,7 @@ struct Slot {
     // held frame's pictures between: blending changes none of them).
     Buffer constants;
     std::vector<uint32_t> constants_of;
+    std::vector<uint32_t> constants_from;  // each of the constants' state (make_constants; write_buffers writes them)
     // Copies the CPU reads (gx::Copy::to_memory): four bytes a pixel in
     // `readback`, the work up to them submitted at once (submit_cpu_copies), and written to
     // guest memory when the GPU has passed them (texture.hpp).
@@ -405,6 +406,14 @@ struct Renderer::Impl {
     std::set<PipelineKey> uber_requested;                           // queued or built (main thread)
     bool spec_quit = false;
     std::vector<std::thread> spec_workers;
+    // The frame's vertices, indices, states and draw constants are written to its buffers on a thread of their own
+    // (write_buffers) while this one records the frame's commands; every submission waits for them.
+    std::thread writer;
+    std::mutex writer_lock;
+    std::condition_variable writer_wake, writer_done;
+    const gx::Frame* writer_frame = nullptr;  // (under writer_lock) the frame posted, until written
+    Slot* writer_slot = nullptr;
+    bool writer_stop = false;
     // pipelines.keys: what the game used, appended to as new ones appear.
     std::filesystem::path keys_path;
     std::vector<uint8_t> keys_new;  // records not yet written (main thread)
@@ -434,7 +443,7 @@ struct Renderer::Impl {
     double spec_ms = 0;      // time the worker spent compiling (under spec_lock)
     uint64_t spec_count = 0;
     std::map<unsigned, VkPipeline> clear_pipelines;  // colour mask | depth write << 4
-    VkPipeline copy_pipeline = VK_NULL_HANDLE;
+    std::map<uint64_t, VkPipeline> copy_pipelines;  // by copy_kind
     std::map<SamplerKey, VkSampler> samplers;
     VkSampler unused_sampler = VK_NULL_HANDLE;  // for texture slots a draw doesn't use (one of samplers)
     // The draws' texture descriptor sets, kept from frame to frame (a stage's frame made 140 anew,
@@ -726,6 +735,7 @@ struct Renderer::Impl {
     void submit(Slot& s) { submit(s.cmd, s.fence); }
     // `ticket`: the value cpu_timeline takes when the GPU has done this (and all before it); 0: none.
     void submit(VkCommandBuffer cmd, VkFence fence, uint64_t ticket = 0) {
+        finish_writing();
         VkCommandBufferSubmitInfo cbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
         cbi.commandBuffer = cmd;
         VkSemaphoreSubmitInfo signal{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
@@ -1375,22 +1385,115 @@ struct Renderer::Impl {
         return v;
     }
 
+    // A buffer of at least `size` bytes (half again, to grow less often). What the GPU reads while it
+    // draws (vertices, indices, states, constants) goes in memory both on the GPU and mapped, where
+    // there is such (a discrete GPU's window onto its own memory; an integrated GPU's memory is all
+    // of it): read across the bus instead, a stage's frame took 0.43 ms of a GTX 1080 Ti's time at
+    // 1x rather than 0.26, for 0.12 ms more of this thread's writing. Staging stays in the host's.
     void ensure(Buffer& b, VkDeviceSize size, VkBufferUsageFlags usage) {
         if (b.size >= size) return;
         b.destroy(gpu);
-        b = Buffer::host_visible(gpu, std::max<VkDeviceSize>(size + size / 2, 65536), usage);
+        size = std::max<VkDeviceSize>(size + size / 2, 65536);
+        if (!(usage & VK_BUFFER_USAGE_TRANSFER_SRC_BIT) && on_gpu_mapped(b, size, usage)) return;
+        b = Buffer::host_visible(gpu, size, usage);
+    }
+    bool on_gpu_mapped(Buffer& b, VkDeviceSize size, VkBufferUsageFlags usage) {
+        constexpr VkMemoryPropertyFlags kWant = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                                VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        bci.size = size;
+        bci.usage = usage;
+        check(vkCreateBuffer(gpu.device, &bci, nullptr, &b.buffer), "vkCreateBuffer");
+        VkMemoryRequirements req;
+        vkGetBufferMemoryRequirements(gpu.device, b.buffer, &req);
+        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        mai.allocationSize = req.size;
+        mai.memoryTypeIndex = ~0u;
+        for (uint32_t i = 0; i < gpu.memory.memoryTypeCount && mai.memoryTypeIndex == ~0u; ++i)
+            if ((req.memoryTypeBits & (1u << i)) && (gpu.memory.memoryTypes[i].propertyFlags & kWant) == kWant) mai.memoryTypeIndex = i;
+        // (None, or that heap full, a small window shared with others: the host's memory, said once.)
+        if (mai.memoryTypeIndex == ~0u || vkAllocateMemory(gpu.device, &mai, nullptr, &b.memory) != VK_SUCCESS) {
+            vkDestroyBuffer(gpu.device, b.buffer, nullptr);
+            b = {};
+            static bool said = false;
+            if (!said) said = true, rt::log("render: the GPU reads this frame's vertices and states from the host's memory (none of its own is mapped, or it is full)");
+            return false;
+        }
+        b.size = size;
+        check(vkBindBufferMemory(gpu.device, b.buffer, b.memory, 0), "vkBindBufferMemory");
+        check(vkMapMemory(gpu.device, b.memory, 0, VK_WHOLE_SIZE, 0, &b.mapped), "vkMapMemory");
+        return true;
     }
 
     // ---- a frame
 
-    void begin_efb(VkCommandBuffer cmd) {
+    // The frame's vertices (each layout's, then zeros, then the ground and lit draws' constants:
+    // render() set the places), indices, states and draw constants (make_constants chose which),
+    // into the slot's buffers.
+    void write_buffers(const gx::Frame& f, Slot& s) {
+        const uint64_t t0 = gx::now_ns();
+        // (An empty vector's data() may be null, which memcpy mustn't be given even for no bytes.)
+        const auto put = [](void* to, const void* from, size_t bytes) { if (bytes) std::memcpy(to, from, bytes); };
+        auto* v = static_cast<uint8_t*>(s.vertices.mapped);
+        put(v, f.vertices.data(), f.vertices.size() * sizeof(gx::Vertex));
+        put(v + small_at, f.small.data(), f.small.size() * sizeof(gx::SmallVertex));
+        put(v + tiny_at, f.tiny.data(), f.tiny.size() * sizeof(gx::TinyVertex));
+        put(v + ground_at, f.ground.data(), f.ground.size() * sizeof(gx::GroundVertex));
+        put(v + lit_at, f.lit.data(), f.lit.size() * sizeof(gx::LitVertex));
+        std::memset(v + zeros_at, 0, 64);
+        auto* c = reinterpret_cast<GroundConstants*>(v + constants_at);
+        for (const gx::Draw& d : f.draws)
+            if (has_constants(d.pipeline.small_vertices)) {
+                GroundConstants g{};
+                std::memcpy(g.normal, d.constants.normal, 12), std::memcpy(g.matrices, d.constants.matrices, 12);
+                std::memcpy(c++, &g, sizeof g);
+            }
+        put(s.indices.mapped, f.indices.data(), f.indices.size() * 4);
+        f.states.put(s.states.mapped);
+        auto* out = static_cast<gx::DrawConstants*>(s.constants.mapped);
+        for (const uint32_t i : s.constants_from) gx::draw_constants(f.states, i, *out++);
+        gx::recorder_stats().upload_ns.fetch_add(gx::now_ns() - t0, std::memory_order_relaxed);
+    }
+    // write_buffers on the writer's thread (started the first time); the frame and the slot's
+    // buffers are left alone until finish_writing.
+    void post_writing(const gx::Frame& f, Slot& s) {
+        if (!writer.joinable())
+            writer = std::thread([this] {
+                set_this_thread_priority(Priority::high);  // (a frame's submission waits for it)
+                std::unique_lock lock(writer_lock);
+                for (;;) {
+                    writer_wake.wait(lock, [this] { return writer_frame || writer_stop; });
+                    if (!writer_frame) return;
+                    lock.unlock();
+                    write_buffers(*writer_frame, *writer_slot);
+                    lock.lock();
+                    writer_frame = nullptr;
+                    writer_done.notify_all();
+                }
+            });
+        {
+            std::lock_guard lock(writer_lock);
+            writer_frame = &f, writer_slot = &s;
+        }
+        writer_wake.notify_one();
+    }
+    void finish_writing() {
+        std::unique_lock lock(writer_lock);
+        writer_done.wait(lock, [this] { return !writer_frame; });
+    }
+
+    // `clear`: the whole EFB starts as these (colour, then depth and stencil) rather than as it was:
+    // a tiled GPU then reads none of it in.
+    void begin_efb(VkCommandBuffer cmd, const VkClearValue* clear = nullptr) {
         VkRenderingAttachmentInfo color{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
         color.imageView = efb.view;
         color.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-        color.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        color.loadOp = clear ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
         color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        if (clear) color.clearValue = clear[0];
         VkRenderingAttachmentInfo depth = color;
         depth.imageView = stencil ? efb_depth_rt : efb_depth.view;
+        if (clear) depth.clearValue = clear[1];
         VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
         ri.renderArea = {{0, 0}, {efb.width, efb.height}};
         ri.layerCount = 1;
@@ -1431,6 +1534,25 @@ struct Renderer::Impl {
         set_stencil(cmd, Stencil::kMark, ++stencil_ref);
         return stencil_ref;
     }
+    // A GX draw's push constants: all of them where `all` (the first draw, or the first after
+    // something with another layout was bound, or a new command buffer), else the words from the
+    // first that differs from the last draw's to the last that does (the rest keep their values
+    // across the GX pipelines, which share gx_layout); nothing if none differs. Most draws change a
+    // block or two of their state's twenty.
+    void push_draw(VkCommandBuffer cmd, const Push& p, bool all) {
+        constexpr uint32_t kWords = sizeof(Push) / 4;
+        uint32_t now[kWords];
+        std::memcpy(now, &p, sizeof now);
+        uint32_t first = 0, end = kWords;
+        if (!all) {
+            while (first < kWords && now[first] == last_push[first]) ++first;
+            if (first == kWords) return;
+            while (now[end - 1] == last_push[end - 1]) --end;
+        }
+        vkCmdPushConstants(cmd, gx_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, first * 4, (end - first) * 4, now + first);
+        std::memcpy(last_push, now, sizeof now);
+    }
+    uint32_t last_push[sizeof(Push) / 4] = {};  // (what push_draw pushed last)
     // A BP register as a draw's state has it (read from the frame's blocks: the GPU's copy is slow to read back).
     static uint32_t state_bp(const gx::Frame& f, uint32_t state, unsigned reg) {
         uint32_t v;
@@ -1530,24 +1652,26 @@ struct Renderer::Impl {
         }
     }
 
-    // Each state's DrawConstants (gx.hpp) into s.constants: one for each run of states whose blocks
-    // they come from are the same (a stage-1 frame's 1,165 states have a few hundred).
+    // Each state's DrawConstants (gx.hpp) in s.constants: one for each run of states whose blocks
+    // they come from are the same (a stage-1 frame's 1,165 states have a few hundred). Here where
+    // each state's are (constants_of) and which state each is made from (constants_from):
+    // write_buffers makes them.
     void make_constants(const gx::Frame& f, Slot& s) {
         const size_t n = f.states.size();
         s.constants_of.resize(n);
-        ensure(s.constants, std::max<size_t>(1, n) * sizeof(gx::DrawConstants), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
-        auto* out = static_cast<gx::DrawConstants*>(s.constants.mapped);
-        uint32_t made = 0, last[gx::States::kBlocks] = {};
+        s.constants_from.clear();
+        uint32_t last[gx::States::kBlocks] = {};
         for (size_t i = 0; i < n; ++i) {
             uint32_t at[gx::States::kBlocks];
             f.states.place(i, at);
             bool same = i > 0;
             for (uint32_t m = gx::kConstantBlocks; m && same; m &= m - 1) same = at[std::countr_zero(m)] == last[std::countr_zero(m)];
-            if (!same) gx::draw_constants(f.states, i, out[made++]);
-            s.constants_of[i] = made - 1;
+            if (!same) s.constants_from.push_back(uint32_t(i));
+            s.constants_of[i] = uint32_t(s.constants_from.size()) - 1;
             std::memcpy(last, at, sizeof last);
         }
-        gx::recorder_stats().upload_bytes.fetch_add(made * sizeof(gx::DrawConstants), std::memory_order_relaxed);
+        ensure(s.constants, std::max<size_t>(1, s.constants_from.size()) * sizeof(gx::DrawConstants), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+        gx::recorder_stats().upload_bytes.fetch_add(s.constants_from.size() * sizeof(gx::DrawConstants), std::memory_order_relaxed);
     }
     // Set 0 of the GX pipelines: the states, and the draws' constants (bound at each draw's offset).
     VkDescriptorSet states_set_for(Slot& s, const Buffer& states, const Buffer& constants) {
@@ -1642,15 +1766,14 @@ struct Renderer::Impl {
         ri.colorAttachmentCount = 1;
         ri.pColorAttachments = &color;
         vkCmdBeginRendering(cmd, &ri);
-        bind_copy(cmd, s, VkDescriptorImageInfo{efb_sampler, efb.view, VK_IMAGE_LAYOUT_GENERAL});
+        FullscreenPush p{};
+        p.src[2] = p.src[3] = 1.0f;
+        p.format = kind == 0 ? 0xFFFEu : 0xFFFDu;
+        bind_copy(cmd, s, VkDescriptorImageInfo{efb_sampler, efb.view, VK_IMAGE_LAYOUT_GENERAL}, p);
         const VkViewport vp{0, 0, float(efb.width), float(efb.height), 0, 1};
         const VkRect2D sc{{0, 0}, {efb.width, efb.height}};
         vkCmdSetViewport(cmd, 0, 1, &vp);
         vkCmdSetScissor(cmd, 0, 1, &sc);
-        FullscreenPush p{};
-        p.src[2] = p.src[3] = 1.0f;
-        p.format = kind == 0 ? 0xFFFEu : 0xFFFDu;
-        vkCmdPushConstants(cmd, copy_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof p, &p);
         vkCmdDraw(cmd, 3, 1, 0, 0);
         vkCmdEndRendering(cmd);
         std::swap(efb, efb_other);
@@ -1658,13 +1781,23 @@ struct Renderer::Impl {
         begin_efb(cmd);
     }
 
-    void bind_copy(VkCommandBuffer cmd, Slot& s, const VkDescriptorImageInfo& ii) {
-        if (!copy_pipeline) {
+    // The copy shader's pipeline for a copy of this kind (copy.frag's FORMAT, FLAGS and FILTERED, from
+    // the push constants `p` the copy draws with), made the first time one is drawn.
+    VkPipeline copy_pipeline(const FullscreenPush& p) {
+        const uint32_t kind[3] = {p.format, p.flags, p.filter[0] != 0 || p.filter[2] != 0 ? 1u : 0u};
+        VkPipeline& pipeline = copy_pipelines[uint64_t(kind[0]) | uint64_t(kind[1]) << 32 | uint64_t(kind[2]) << 40];
+        if (!pipeline) {
+            const VkSpecializationMapEntry entries[3] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}};
+            const VkSpecializationInfo si{3, entries, sizeof kind, kind};
             VkPipelineColorBlendAttachmentState b{};
             b.colorWriteMask = 0xF;
-            copy_pipeline = make_pipeline(fs_vert, copy_frag, copy_layout, false, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, b, false, false);
+            pipeline = make_pipeline(fs_vert, copy_frag, copy_layout, false, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, b, false, false, -1, false, &si);
         }
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, copy_pipeline);
+        return pipeline;
+    }
+    // The copy shader bound to read `ii`, with the push constants `p` (inside the copy's rendering).
+    void bind_copy(VkCommandBuffer cmd, Slot& s, const VkDescriptorImageInfo& ii, const FullscreenPush& p) {
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, copy_pipeline(p));
         VkDescriptorSet set = allocate(s, copy_set_layout);
         VkWriteDescriptorSet wr{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
         wr.dstSet = set;
@@ -1673,6 +1806,7 @@ struct Renderer::Impl {
         wr.pImageInfo = &ii;
         vkUpdateDescriptorSets(gpu.device, 1, &wr, 0, nullptr);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, copy_layout, 0, 1, &set, 0, nullptr);
+        vkCmdPushConstants(cmd, copy_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof p, &p);
     }
 
     // `picture`: for a picture between frames (render_between): a texture copy only
@@ -1709,8 +1843,6 @@ struct Renderer::Impl {
         ri.colorAttachmentCount = 1;
         ri.pColorAttachments = &color;
         vkCmdBeginRendering(cmd, &ri);
-        bind_copy(cmd, s, c.from_depth && !c.to_xfb ? VkDescriptorImageInfo{efb_depth_sampler, efb_depth.view, VK_IMAGE_LAYOUT_GENERAL}
-                                                    : VkDescriptorImageInfo{efb_sampler, efb.view, VK_IMAGE_LAYOUT_GENERAL});
         const VkViewport vp{0, 0, float(w), float(h), 0, 1};
         const VkRect2D sc{{0, 0}, {w, h}};
         vkCmdSetViewport(cmd, 0, 1, &vp);
@@ -1728,7 +1860,8 @@ struct Renderer::Impl {
         p.line = 1.0f / float(kEfbHeight);
         p.clamp_top = (float(c.clamp_top ? c.src[1] : 0) + 0.5f) / float(kEfbHeight);
         p.clamp_bottom = (float(c.clamp_bottom ? c.src[1] + c.src[3] : int(kEfbHeight)) - 0.5f) / float(kEfbHeight);
-        vkCmdPushConstants(cmd, copy_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof p, &p);
+        bind_copy(cmd, s, c.from_depth && !c.to_xfb ? VkDescriptorImageInfo{efb_depth_sampler, efb_depth.view, VK_IMAGE_LAYOUT_GENERAL}
+                                                    : VkDescriptorImageInfo{efb_sampler, efb.view, VK_IMAGE_LAYOUT_GENERAL}, p);
         vkCmdDraw(cmd, 3, 1, 0, 0);
         vkCmdEndRendering(cmd);
         host::transition(cmd, target->image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
@@ -1893,7 +2026,6 @@ struct Renderer::Impl {
         ri.colorAttachmentCount = 1;
         ri.pColorAttachments = &color;
         vkCmdBeginRendering(cmd, &ri);
-        bind_copy(cmd, s, VkDescriptorImageInfo{efb_depth_sampler, efb_depth.view, VK_IMAGE_LAYOUT_GENERAL});
         const VkViewport vp{0, 0, float(gx::kEfbZWidth), float(gx::kEfbZHeight), 0, 1};
         const VkRect2D sc{{0, 0}, {gx::kEfbZWidth, gx::kEfbZHeight}};
         vkCmdSetViewport(cmd, 0, 1, &vp);
@@ -1907,7 +2039,7 @@ struct Renderer::Impl {
         p.line = 1.0f / float(kEfbHeight);
         p.clamp_top = 0.5f / float(kEfbHeight);
         p.clamp_bottom = (float(kEfbHeight) - 0.5f) / float(kEfbHeight);
-        vkCmdPushConstants(cmd, copy_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof p, &p);
+        bind_copy(cmd, s, VkDescriptorImageInfo{efb_depth_sampler, efb_depth.view, VK_IMAGE_LAYOUT_GENERAL}, p);
         vkCmdDraw(cmd, 3, 1, 0, 0);
         vkCmdEndRendering(cmd);
         host::transition(cmd, z_image.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
@@ -2124,29 +2256,11 @@ struct Renderer::Impl {
         s.between_room = keep_replay ? between_room : 0;
         ensure(s.states, std::max<size_t>(16, state_bytes + 2 * s.between_room), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
         static_assert(sizeof(Push) <= 128, "push constants: Vulkan promises 128 bytes");
-        // (An empty vector's data() may be null, which memcpy mustn't be given even for no bytes.)
-        const auto put = [](void* to, const void* from, size_t bytes) { if (bytes) std::memcpy(to, from, bytes); };
-        put(s.vertices.mapped, f.vertices.data(), full_bytes);
-        put(static_cast<uint8_t*>(s.vertices.mapped) + small_at, f.small.data(), small_bytes);
-        put(static_cast<uint8_t*>(s.vertices.mapped) + tiny_at, f.tiny.data(), tiny_bytes);
-        put(static_cast<uint8_t*>(s.vertices.mapped) + ground_at, f.ground.data(), ground_bytes);
-        put(static_cast<uint8_t*>(s.vertices.mapped) + lit_at, f.lit.data(), lit_bytes);
-        std::memset(static_cast<uint8_t*>(s.vertices.mapped) + zeros_at, 0, 64);
-        if (grounds) {
-            auto* c = reinterpret_cast<GroundConstants*>(static_cast<uint8_t*>(s.vertices.mapped) + constants_at);
-            for (const gx::Draw& d : f.draws)
-                if (has_constants(d.pipeline.small_vertices)) {
-                    GroundConstants g{};
-                    std::memcpy(g.normal, d.constants.normal, 12), std::memcpy(g.matrices, d.constants.matrices, 12);
-                    std::memcpy(c++, &g, sizeof g);
-                }
-        }
-        put(s.indices.mapped, f.indices.data(), f.indices.size() * 4);
-        f.states.put(s.states.mapped);
         make_constants(f, s);
+        post_writing(f, s);
         {
             auto& st = gx::recorder_stats();
-            st.upload_ns.fetch_add(gx::now_ns() - upload0, std::memory_order_relaxed);
+            st.upload_ns.fetch_add(gx::now_ns() - upload0, std::memory_order_relaxed);  // (this thread's part; write_buffers adds its own)
             st.upload_bytes.fetch_add(vertex_bytes + f.indices.size() * 4 + state_bytes, std::memory_order_relaxed);
             st.upload_state_bytes.fetch_add(state_bytes, std::memory_order_relaxed);
         }
@@ -2198,6 +2312,7 @@ struct Renderer::Impl {
         // BILLY_PROBE_SOLO=<draw>: that draw of the captured frame unblended,
         // writing RGBA, so the probe shows what its pixel shader gives.
         static const int solo = [] { const char* e = std::getenv("BILLY_PROBE_SOLO"); return e ? std::atoi(e) : -1; }();
+        if (probing) finish_writing();  // (before the draws are changed below)
         if (probing && solo >= 0 && size_t(solo) < f.draws.size()) {
             f.draws[size_t(solo)].pipeline.blend = 0;
             f.draws[size_t(solo)].pipeline.write_mask = 0xF;
@@ -2262,6 +2377,7 @@ struct Renderer::Impl {
             }
             const gx::Draw& d = f.draws[pk.index];
             if (d.viewport[2] <= 0.0f || d.viewport[3] <= 0.0f || d.scissor[2] <= 0 || d.scissor[3] <= 0) continue;
+            const bool push_all = need_bind;  // (set once anything else was bound: the push constants too)
             const DrawBlend db = draw_blend(f, d);
             VkPipeline p = gx_pipeline(db.key, d.shape, db.flags);
             if (p != bound) {
@@ -2348,7 +2464,7 @@ struct Renderer::Impl {
             }
             Push push{{}, d.has, db.flags, sc, point, float(xscale)};
             f.states.place(d.state, push.blocks);
-            vkCmdPushConstants(cmd, gx_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof push, &push);
+            push_draw(cmd, push, push_all);
             if (db.second_pass) begin_mark(cmd);
             else if (!stencil_valid) set_stencil(cmd, Stencil::kOff, 0);
             if (d.direct) {
@@ -2557,13 +2673,11 @@ struct Renderer::Impl {
         std::swap(efb, efb_between), std::swap(efb_depth, efb_depth_between), std::swap(efb_depth_rt, efb_depth_between_rt);  // (copies and clears go by these)
         barrier(cmd);
         stencil_ref = 0;
-        begin_efb(cmd);
         {
-            VkClearAttachment a[2] = {{VK_IMAGE_ASPECT_COLOR_BIT, 0, {}}, {VK_IMAGE_ASPECT_DEPTH_BIT, 0, {}}};
-            for (int i = 0; i < 4; ++i) a[0].clearValue.color.float32[i] = float(between_clear.clear_rgba[i]) / 255.0f;
-            a[1].clearValue.depthStencil = {float(between_clear.clear_z) / 16777216.0f, 0};
-            const VkClearRect r{{{0, 0}, {efb.width, efb.height}}, 0, 1};
-            vkCmdClearAttachments(cmd, 2, a, 1, &r);
+            VkClearValue clear[2] = {};
+            for (int i = 0; i < 4; ++i) clear[0].color.float32[i] = float(between_clear.clear_rgba[i]) / 255.0f;
+            clear[1].depthStencil = {float(between_clear.clear_z) / 16777216.0f, 0};
+            begin_efb(cmd, clear);
         }
         VkPipeline bound = VK_NULL_HANDLE;
         VkDescriptorSet bound_textures = VK_NULL_HANDLE;
@@ -2621,7 +2735,7 @@ struct Renderer::Impl {
             const uint32_t* blocks = blender.placed(d.state);
             for (size_t b = 0; b < gx::States::kBlocks; ++b)
                 push.blocks[b] = (blocks[b] < own_blocks ? blocks[b] : blocks[b] - own_blocks + made_block) * uint32_t(gx::States::kBlockVectors);
-            vkCmdPushConstants(cmd, gx_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof push, &push);
+            push_draw(cmd, push, fresh);
             if (db.second_pass) begin_mark(cmd);
             else if (!stencil_valid) set_stencil(cmd, Stencil::kOff, 0);
             static constexpr VkPrimitiveTopology kStrip[3] = {VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, VK_PRIMITIVE_TOPOLOGY_LINE_STRIP,
@@ -2646,6 +2760,14 @@ struct Renderer::Impl {
     }
 
     void destroy() {
+        if (writer.joinable()) {
+            {
+                std::lock_guard lock(writer_lock);
+                writer_stop = true;
+            }
+            writer_wake.notify_one();
+            writer.join();
+        }
         vkDeviceWaitIdle(gpu.device);
         poll_readbacks();
         gx::set_ticket_wait(nullptr, nullptr);
@@ -2675,7 +2797,7 @@ struct Renderer::Impl {
         stop_specialization();
         for (auto& [k, p] : pipelines) vkDestroyPipeline(gpu.device, p, nullptr);
         for (auto& [k, p] : clear_pipelines) vkDestroyPipeline(gpu.device, p, nullptr);
-        if (copy_pipeline) vkDestroyPipeline(gpu.device, copy_pipeline, nullptr);
+        for (auto& [k, p] : copy_pipelines) vkDestroyPipeline(gpu.device, p, nullptr);
         for (auto& [k, v] : samplers) vkDestroySampler(gpu.device, v, nullptr);
         vkDestroySampler(gpu.device, efb_sampler, nullptr);
         for (VkPipelineLayout l : {gx_layout, clear_layout, copy_layout}) vkDestroyPipelineLayout(gpu.device, l, nullptr);

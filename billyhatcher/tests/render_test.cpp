@@ -1879,7 +1879,8 @@ int watch_test() {
         return 77;
     }
     check(gx::PageWatch::page_size() % 4096 == 0, "watch: the page size is the system's (" + std::to_string(page) + " bytes)");
-    const uint64_t m = w.protect(base, kPages * page);
+    uint64_t m = 0;
+    for (size_t i = 0; i < kPages; ++i) m = w.protect(base + i * page, page);  // (a run each: a write marks its page alone)
     check(!w.written_since(base, kPages * page, m), "watch: nothing written, nothing seen");
     uint8_t sum = 0;
     for (size_t i = 0; i < kPages * page; i += 64) sum = uint8_t(sum + base[i]);  // (reading protected pages doesn't fault)
@@ -1954,10 +1955,19 @@ int watch_test() {
     const uint64_t a = w.protect(base + page - 8, 16), o = other.protect(base + 4 * page, 4 * page);  // (16 bytes across pages 0 and 1)
     reinterpret_cast<volatile uint8_t*>(base)[page + 3] = 9;
     reinterpret_cast<volatile uint8_t*>(base)[6 * page] = 9;
-    check(w.written_since(base + page - 8, 16, a) && w.written_since(base + page, 1, a) && !w.written_since(base, page, a),
-          "watch: a range across a page boundary protects both pages; the write to the second is seen there");
-    check(other.written_since(base + 6 * page, page, o) && !other.written_since(base + 4 * page, 2 * page, o) && other.faults() == 1,
-          "watch: the second watch sees its own write, and only that");
+    check(w.written_since(base + page - 8, 16, a) && w.written_since(base + page, 1, a) && w.written_since(base, page, a) &&
+              !w.written_since(base + 2 * page, page, a),
+          "watch: a range across a page boundary protects both pages, one run: a write to the second marks both");
+    check(other.written_since(base + 6 * page, page, o) && other.written_since(base + 4 * page, 4 * page, o) && other.faults() == 1,
+          "watch: the second watch sees its own write");
+    const uint64_t faults_before = other.faults();
+    for (size_t i = 4; i < 8; ++i) reinterpret_cast<volatile uint8_t*>(base)[i * page + 1] = 3;
+    check(other.faults() == faults_before, "watch: the run's first write made all of it writable: one fault for the run");
+    // A run whose pages were protected again one by one: a write marks the page's own run alone.
+    const uint64_t o2 = other.protect(base + 4 * page, 2 * page), o3 = other.protect(base + 6 * page, page);
+    reinterpret_cast<volatile uint8_t*>(base)[6 * page + 2] = 4;
+    check(other.written_since(base + 6 * page, page, o3) && !other.written_since(base + 4 * page, 2 * page, o2),
+          "watch: runs protected apart are marked apart");
     check(!w.fault(base + 4 * page) && !w.fault(base - 1) && !other.fault(base + 3 * page), "watch: a fault outside a watch isn't its");
     reinterpret_cast<volatile uint8_t*>(base)[2 * page] = 9;
     check(!w.written_since(base + 2 * page, page, a), "watch: a page never protected isn't marked when written");
@@ -2583,6 +2593,42 @@ int bench_render_dff(const char* path, unsigned times) {
     std::_Exit(0);  // (as render_dff)
 }
 
+// billy_render_test --bench-between-dff <file.dff> [times]: the cost of a picture between frames
+// (Renderer::render_between, interp.hpp) on the captured frame: the frame is replayed and held
+// three times (the frames, the same, pair), then pictures at phase 0.5 are drawn `times` times, the
+// GPU left idle after each. The main thread's time a picture (no waits), and the GPU's own time.
+int bench_between_dff(const char* path, unsigned times) {
+    host::Display::Options o;
+    o.title = "billy_render_test";
+    o.headless = true;
+    o.width = 640, o.height = 528;
+    host::Display display(o);
+    unsigned scale = 1;
+    if (const char* e = std::getenv("BILLY_SCALE")) scale = static_cast<unsigned>(std::clamp(std::atoi(e), 1, 8));
+    billy::Renderer renderer(display.gpu(), scale, 1);
+    // (A capture keeps no views or tags, mtxtag.cpp's: one still view is given, and every load a tag
+    // of its own under it, so the frames pair load for load, as a stage's still frames would.)
+    billy::replay_dff(path, 3, [&](gx::Frame& f) {
+        f.views.assign(1, gx::View{{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0}, {}, false});
+        for (size_t i = 0; i < f.loads.size(); ++i) f.loads[i].tag = 1, f.loads[i].id = uint32_t(i), f.loads[i].view = 0;
+        renderer.render_held(std::make_unique<gx::Frame>(std::move(f)));
+    });
+    std::vector<double> cpu;
+    for (unsigned i = 0; i < times + 5; ++i) {
+        const uint64_t t0 = gx::now_ns();
+        if (!renderer.render_between(0.5f)) rt::fatal(nullptr, "--bench-between-dff: %s gives no picture between", path);
+        const uint64_t t1 = gx::now_ns();
+        if (i >= 5) cpu.push_back(double(t1 - t0) / 1e6);
+        renderer.finish_copies();  // (the GPU idle before the next: no wait inside the time)
+    }
+    std::sort(cpu.begin(), cpu.end());
+    std::printf("pictures between, %s, %u: median %.3f ms, fastest %.3f (main thread); GPU %.3f ms a picture\n", path,
+                times, cpu[cpu.size() / 2], cpu.front(), renderer.between_gpu_ms());
+    std::fflush(nullptr);
+    if (std::getenv("BILLY_PROFILE")) std::exit(0);  // (the sampler reports at exit)
+    std::_Exit(0);  // (as render_dff)
+}
+
 const rt::FunctionEntry kNoFunctions[] = {{0x80004000u, [](rt::Cpu&) {}}};
 
 }  // namespace
@@ -2622,6 +2668,16 @@ int main(int argc, char** argv) {
         }
 #endif
         return bench_render_dff(argv[2], argc >= 4 ? unsigned(std::max(1, std::atoi(argv[3]))) : 200);
+    }
+    if (argc >= 3 && std::strcmp(argv[1], "--bench-between-dff") == 0) {
+#if defined(_WIN32) && defined(_M_X64)
+        if (const char* e = std::getenv("BILLY_PROFILE"); e && *e && *e != '0') {  // (as --bench-dff's)
+            static Sampler sampler;
+            sampler.start();
+            std::atexit([] { sampler.report(); });
+        }
+#endif
+        return bench_between_dff(argv[2], argc >= 4 ? unsigned(std::max(1, std::atoi(argv[3]))) : 200);
     }
     if (argc >= 4 && std::strcmp(argv[1], "--render-dff") == 0)
         return render_dff(argv[2], argv[3], argc >= 5 ? unsigned(std::max(1, std::atoi(argv[4]))) : 1);
