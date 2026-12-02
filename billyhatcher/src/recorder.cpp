@@ -93,6 +93,15 @@ uint32_t be32(const uint8_t* p) {
 #define QILIN_RECORDER_INLINE [[gnu::always_inline]] inline
 #endif
 
+// Two short runs of words the same: inline, without a branch a word (MSVC calls memcmp for most sizes,
+// and these are compared for nearly every draw).
+template <size_t N>
+bool same_words(const uint32_t (&a)[N], const uint32_t (&b)[N]) {
+    uint32_t d = 0;
+    for (size_t i = 0; i < N; ++i) d |= a[i] ^ b[i];
+    return d == 0;
+}
+
 unsigned component_size(unsigned fmt) { return fmt <= 1 ? 1 : fmt <= 3 ? 2 : 4; }
 QILIN_RECORDER_INLINE float component(const uint8_t* p, unsigned fmt, float scale, bool scale_bytes) {
     switch (fmt) {
@@ -1072,17 +1081,22 @@ uint32_t build_changed(const Registers& r, State& s, uint32_t parts, uint32_t& m
         // (The write mask, 0xFE, changes without a BP write's notice: set by its own write, cleared by the next.)
         if (s.bp[0xFE / 4][0xFE % 4] != r.bp[0xFE])
             s.bp[0xFE / 4][0xFE % 4] = r.bp[0xFE], known |= blocks_in(offsetof(State, bp) + 4 * 0xFE, offsetof(State, bp) + 4 * 0xFF);
-        // The derived values whose registers changed, each compared with what it was.
-        if (g_derived) {
+        // The derived values whose registers changed, each compared with what it was. (Only the groups
+        // made again: a stage's frame makes the textures' sizes again for a draw in four, and nothing else.)
+        if (const uint32_t g = g_derived) {
             int32_t texdims[8][4], tev[4][4], konst[4][4], ind[6][4], misc[4][4];
             float fog[2][4], range[3][4];
-            std::memcpy(texdims, s.texdims, sizeof texdims), std::memcpy(tev, s.tev_regs, sizeof tev), std::memcpy(konst, s.konst, sizeof konst);
-            std::memcpy(ind, s.indmtx, sizeof ind), std::memcpy(misc, s.misc, sizeof misc), std::memcpy(fog, s.fog, sizeof fog);
-            std::memcpy(range, s.fog_range, sizeof range);
-            build_bp_derived(r, s, g_derived);
-            known |= blocks_if_changed(s, s.texdims, texdims) | blocks_if_changed(s, s.tev_regs, tev) | blocks_if_changed(s, s.konst, konst) |
-                     blocks_if_changed(s, s.indmtx, ind) | blocks_if_changed(s, s.misc, misc) | blocks_if_changed(s, s.fog, fog) |
-                     blocks_if_changed(s, s.fog_range, range);
+            if (g & kDerTexdims) std::memcpy(texdims, s.texdims, sizeof texdims);
+            if (g & kDerTev) std::memcpy(tev, s.tev_regs, sizeof tev), std::memcpy(konst, s.konst, sizeof konst);
+            if (g & kDerInd) std::memcpy(ind, s.indmtx, sizeof ind);
+            if (g & (kDerFog | kDerZtex)) std::memcpy(misc, s.misc, sizeof misc);
+            if (g & kDerFog) std::memcpy(fog, s.fog, sizeof fog), std::memcpy(range, s.fog_range, sizeof range);
+            build_bp_derived(r, s, g);
+            if (g & kDerTexdims) known |= blocks_if_changed(s, s.texdims, texdims);
+            if (g & kDerTev) known |= blocks_if_changed(s, s.tev_regs, tev) | blocks_if_changed(s, s.konst, konst);
+            if (g & kDerInd) known |= blocks_if_changed(s, s.indmtx, ind);
+            if (g & (kDerFog | kDerZtex)) known |= blocks_if_changed(s, s.misc, misc);
+            if (g & kDerFog) known |= blocks_if_changed(s, s.fog, fog) | blocks_if_changed(s, s.fog_range, range);
         }
     }
     g_pos_lo = 256, g_pos_hi = 0;
@@ -1435,7 +1449,7 @@ static void make_look(const Registers& r) {
     d.pipeline.no_clip = uint8_t(r.xf[0x1005] & 1);  // GXSetClipMode(GX_CLIP_DISABLE)
     const uint32_t stages = r.bp[0x00] & 0x73C00u;  // TEV stages (10-13), indirect stages (16-18)
     const uint32_t shape_from[4] = {stages, (r.bp[0xF3] >> 16) & 0xFFu, r.bp[0xF5] & 0xFu, out_shape(r.bp)};
-    if ((g_look_dirty & kLookShape) || std::memcmp(shape_from, g_look.shape_from, sizeof shape_from) != 0) {
+    if ((g_look_dirty & kLookShape) || !same_words(shape_from, g_look.shape_from)) {
         g_look.shape = shape_id(r.bp);
         std::memcpy(g_look.shape_from, shape_from, sizeof shape_from);
     }
@@ -1461,7 +1475,7 @@ static void make_look(const Registers& r) {
     static uint32_t from[9] = {};
     static bool have = false;
     const uint32_t now[9] = {r.xf[0x101A], r.xf[0x101B], r.xf[0x101C], r.xf[0x101D], r.xf[0x101E], r.xf[0x101F], r.bp[0x20], r.bp[0x21], r.bp[0x59]};
-    if (!have || std::memcmp(from, now, sizeof now) != 0) {
+    if (!have || !same_words(from, now)) {
         viewport_and_scissor(r, d);
         std::memcpy(g_look.viewport, d.viewport, sizeof d.viewport), std::memcpy(g_look.scissor, d.scissor, sizeof d.scissor);
         std::memcpy(from, now, sizeof now), have = true;
@@ -1564,7 +1578,7 @@ static void record_primitive_timed(const Registers& r, uint8_t opcode, const uin
     Frame& f = *g_frame;
     if (const unsigned vat = opcode & 7; !g_kept.valid || g_kept.vat != vat) {
         const uint32_t key[7] = {r.cp[0x50], r.cp[0x60], r.cp[0x70 + vat], r.cp[0x80 + vat], r.cp[0x90 + vat], r.cp[0x30], r.cp[0x40]};
-        const auto it = std::find_if(g_layouts.begin(), g_layouts.end(), [&](const Layout& l) { return std::memcmp(l.key, key, sizeof key) == 0; });
+        const auto it = std::find_if(g_layouts.begin(), g_layouts.end(), [&](const Layout& l) { return same_words(l.key, key); });
         if (it != g_layouts.end()) {
             g_kept.fmt = it->fmt, g_kept.plan = it->plan;
         } else {
