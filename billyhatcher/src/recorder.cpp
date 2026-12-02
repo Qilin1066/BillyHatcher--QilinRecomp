@@ -1406,9 +1406,18 @@ std::unique_ptr<Frame> next_frame_us(uint64_t timeout_us) {
 
 // A draw's look: what it takes from the BP and XF registers and the texture cache, kept while
 // none of them changes (bp_written, xf_changed, state_changed and the cache's epoch make it again).
+// Made again, its shape and textures are made again only when what they read may have changed: a
+// stage's frame makes its look for nearly every draw (the cull mode, blending or a texture map
+// changes between them), and its shape (71 registers) and textures stay as they were for most.
+enum : uint8_t { kLookRest = 1, kLookShape = 2, kLookTextures = 4 };
+static uint8_t g_look_dirty = kLookShape | kLookTextures;  // (kLookRest: the rest is made each time)
 static struct {
     bool valid = false;
     uint64_t epoch = 0;
+    // What the shape and textures were made from besides the registers bp_written marks:
+    // BP 0x00's stage counts (both), 0xF3 bits 16-23, 0xF5 bits 0-3 and out_shape's word (the shape).
+    uint32_t shape_from[4];
+    uint32_t stages_from;
     PipelineKey pipeline;  // (topology and small_vertices are the draw's own)
     bool alpha_target;
     uint32_t shape;
@@ -1424,7 +1433,12 @@ static void make_look(const Registers& r) {
     bool alpha_target;
     d.pipeline = pipeline_key(r.bp, alpha_target);
     d.pipeline.no_clip = uint8_t(r.xf[0x1005] & 1);  // GXSetClipMode(GX_CLIP_DISABLE)
-    g_look.shape = shape_id(r.bp);
+    const uint32_t stages = r.bp[0x00] & 0x73C00u;  // TEV stages (10-13), indirect stages (16-18)
+    const uint32_t shape_from[4] = {stages, (r.bp[0xF3] >> 16) & 0xFFu, r.bp[0xF5] & 0xFu, out_shape(r.bp)};
+    if ((g_look_dirty & kLookShape) || std::memcmp(shape_from, g_look.shape_from, sizeof shape_from) != 0) {
+        g_look.shape = shape_id(r.bp);
+        std::memcpy(g_look.shape_from, shape_from, sizeof shape_from);
+    }
     g_look.alpha_target = alpha_target;
     g_look.line_width = uint8_t(r.bp[0x22] & 255);  // in sixths of a pixel
     g_look.point_size = uint8_t((r.bp[0x22] >> 8) & 255);
@@ -1452,13 +1466,16 @@ static void make_look(const Registers& r) {
         std::memcpy(g_look.viewport, d.viewport, sizeof d.viewport), std::memcpy(g_look.scissor, d.scissor, sizeof d.scissor);
         std::memcpy(from, now, sizeof now), have = true;
     }
-    bind_textures(r, d);
-    std::memcpy(g_look.textures, d.textures, sizeof d.textures), std::memcpy(g_look.samplers, d.samplers, sizeof d.samplers);
-    g_look.epoch = textures_epoch();
+    if (const uint64_t epoch = textures_epoch(); (g_look_dirty & kLookTextures) || epoch != g_look.epoch || stages != g_look.stages_from) {
+        bind_textures(r, d);
+        std::memcpy(g_look.textures, d.textures, sizeof d.textures), std::memcpy(g_look.samplers, d.samplers, sizeof d.samplers);
+        g_look.epoch = epoch, g_look.stages_from = stages;
+    }
+    g_look_dirty = 0;
     g_look.valid = true;
 }
 
-void state_changed() { g_dirty = true, g_parts = kPartAll, g_look.valid = false, cp_changed(); }
+void state_changed() { g_dirty = true, g_parts = kPartAll, g_look.valid = false, g_look_dirty = kLookShape | kLookTextures, cp_changed(); }
 void matrix_loaded(uint32_t address, const uint32_t* words, uint32_t tag, const float* view, uint32_t id, uint8_t context) {
     Frame& f = *g_frame;
     if (view) {
@@ -1783,17 +1800,21 @@ static void record_primitive_timed(const Registers& r, uint8_t opcode, const uin
 
 static void draw_done();
 static uint32_t g_bp_now[256] = {};  // the BP registers as written since the last copy to the frame buffer (draw_done foretells from them)
-// The BP registers a draw's look reads (make_look): the stage and texture orders and indirect
-// stages (0x00, 0x10-0x2F), depth, blending and the pixel format (0x40-0x43), the scissor's offset
-// (0x59), the texture maps (0x80-0xBF), the combiners (0xC0-0xDF), the fog's range and kind (0xE8,
-// 0xF1: the shape's), the alpha test (0xF3), the Z texture, konstant and swap selects (0xF5-0xFD).
-static constexpr std::array<uint64_t, 4> kLookRegs = [] {
-    std::array<uint64_t, 4> m{};
-    const auto set = [&](unsigned lo, unsigned hi) {
-        for (unsigned r = lo; r <= hi; ++r) m[r / 64] |= 1ull << (r % 64);
+// The BP registers a draw's look reads (make_look), and the parts of it each may change: the stage
+// and texture orders and indirect stages (0x00, 0x10-0x2F), depth, blending and the pixel format
+// (0x40-0x43), the scissor's offset (0x59), the texture maps (0x80-0xBF), the combiners (0xC0-0xDF),
+// the fog's range and kind (0xE8, 0xF1: the shape's), the alpha test (0xF3), the Z texture, konstant
+// and swap selects (0xF5-0xFD). The shape's registers shape_of reads part of (0x00, 0xF3, 0xF5) and
+// out_shape's (0x41-0x43, 0xE8, 0xF1) are compared by make_look instead; so are 0x00's stage counts
+// for the textures (bind_textures).
+static constexpr std::array<uint8_t, 256> kLookParts = [] {
+    std::array<uint8_t, 256> m{};
+    const auto set = [&](unsigned lo, unsigned hi, uint8_t parts) {
+        for (unsigned r = lo; r <= hi; ++r) m[r] |= kLookRest | parts;
     };
-    set(0x00, 0x00), set(0x10, 0x2F), set(0x40, 0x43), set(0x59, 0x59), set(0x80, 0xBF), set(0xC0, 0xDF), set(0xE8, 0xE8), set(0xF1, 0xF1), set(0xF3, 0xF3),
-        set(0xF5, 0xFD);
+    set(0x00, 0x00, 0), set(0x10, 0x1F, kLookShape), set(0x20, 0x24, 0), set(0x25, 0x26, kLookShape), set(0x27, 0x2F, kLookShape | kLookTextures),
+        set(0x40, 0x43, 0), set(0x59, 0x59, 0), set(0x80, 0xBF, kLookTextures), set(0xC0, 0xDF, kLookShape), set(0xE8, 0xE8, 0), set(0xF1, 0xF1, 0),
+        set(0xF3, 0xF3, 0), set(0xF5, 0xF5, 0), set(0xF6, 0xFD, kLookShape);
     return m;
 }();
 void bp_written(uint32_t reg, uint32_t value, bool changed) {
@@ -1803,7 +1824,7 @@ void bp_written(uint32_t reg, uint32_t value, bool changed) {
     if (!changed) return;  // the state is what it was (commands are acted on by gpu.cpp either way)
     g_parts |= kPartBp;
     g_bp_dirty[(reg & 0xFF) / 64] |= 1ull << (reg % 64);
-    if (kLookRegs[(reg & 0xFF) / 64] >> (reg % 64) & 1) g_look.valid = false;
+    if (const uint8_t parts = kLookParts[reg & 0xFF]) g_look.valid = false, g_look_dirty |= parts;
     g_derived |= derived_of(reg & 0xFF);
     if (reg >= 0xE0 && reg <= 0xE7) {  // TEV colour registers and konstants: 11-bit signed, the type bit says which
         const unsigned i = (reg - 0xE0) / 2;
