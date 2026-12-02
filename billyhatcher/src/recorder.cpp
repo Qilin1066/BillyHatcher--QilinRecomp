@@ -211,7 +211,10 @@ Format format_of(const Registers& r, unsigned vat) {
         f.tc_fmt[i] = fm[i];
         f.tc_scale[i] = 1.0f / float(1u << fr[i]);
     }
-    // The indexed arrays the format reads, with the bytes an element takes.
+    return f;
+}
+// The indexed arrays the format reads, with the bytes an element takes (from the CP's array registers).
+void resolve_arrays(const Registers& r, Format& f) {
     const auto indexed = [](unsigned how) { return how >= 2; };
     if (indexed((f.vcd_lo >> 9) & 3)) f.arrays[0] = resolve_array(r, 0, component_size(f.pos_fmt) * f.pos_n);
     if (indexed((f.vcd_lo >> 11) & 3))
@@ -220,7 +223,6 @@ Format format_of(const Registers& r, unsigned vat) {
         if (indexed((f.vcd_lo >> (13 + 2 * c)) & 3)) f.arrays[2 + c] = resolve_array(r, 2 + c, color_size(f.col_fmt[c]));
     for (unsigned t = 0; t < 8; ++t)
         if (indexed((f.vcd_hi >> (2 * t)) & 3)) f.arrays[4 + t] = resolve_array(r, 4 + t, component_size(f.tc_fmt[t]) * f.tc_n[t]);
-    return f;
 }
 
 // Read one vertex; returns the bytes it took.
@@ -621,65 +623,99 @@ size_t decode_columns(const Registers& r, const Format& f, const Plan& pl, const
     return size_t(size) * count;
 }
 
-// The game's models come in a handful of layouts, every attribute by a 16-bit
-// index (a race frame: 30,000 primitives of 4.6 vertices, nine in ten in six
-// layouts). For those, a decoder compiled for the layout: one pass a vertex,
-// each attribute at a constant offset with a constant format, and every byte
-// of the vertex written once (decode_columns' results, the same bytes).
-enum Code : uint8_t { kCPosMtx, kCTexMtx0, kCTexMtx1, kCPosF3, kCNrmS16, kCNrmF, kCColRGBA8, kCUv0S16, kCUv1S16 };
-constexpr unsigned code_bytes(Code c) { return c == kCPosMtx || c == kCTexMtx0 || c == kCTexMtx1 ? 1 : 2; }
-template <Code... C>
-constexpr std::array<unsigned, sizeof...(C)> code_offsets() {
-    std::array<unsigned, sizeof...(C)> at{};
+// The game's models come in a handful of layouts (a stage's frame: 8,800 primitives of 7.4
+// vertices, nine in ten in five layouts). For each, a decoder compiled for the layout: one pass
+// a vertex, each attribute at a constant offset, fetched (inline, or by an 8- or 16-bit index)
+// and converted with constant formats, and every byte of the vertex written once
+// (decode_columns' results, the same bytes). The other layouts take decode_columns.
+struct Attr {  // a step of a Plan as a template argument: Step's kind, how, fmt, n and slot
+    uint8_t kind, how, fmt, n, slot;
+    constexpr bool operator==(const Attr&) const = default;
+};
+constexpr uint8_t kDirect = 1, kI8 = 2, kI16 = 3;                  // how: inline, or by an 8- or 16-bit index
+constexpr uint8_t kS16 = 3, kF32 = 4;  // component formats: signed 16-bit, float
+constexpr uint8_t kRGBA8 = 5;                                     // a colour format
+constexpr Attr PM{Step::kPosMtx, 0, 0, 0, 0};
+constexpr Attr P(uint8_t how, uint8_t fmt, uint8_t n) { return {Step::kPos, how, fmt, n, 0}; }
+constexpr Attr N(uint8_t how, uint8_t fmt) { return {Step::kNormal, how, fmt, 1, 0}; }
+constexpr Attr C(uint8_t slot, uint8_t how, uint8_t fmt) { return {Step::kColor, how, fmt, 0, slot}; }
+constexpr Attr U(uint8_t slot, uint8_t how, uint8_t fmt, uint8_t n) { return {Step::kUv, how, fmt, n, slot}; }
+// The element's bytes in its array (or inline).
+constexpr unsigned attr_data(Attr a) {
+    const unsigned cs = a.fmt <= 1 ? 1 : a.fmt <= 3 ? 2 : 4;
+    switch (a.kind) {
+        case Step::kPos: return cs * a.n;
+        case Step::kNormal: return cs * 3u * a.n;
+        case Step::kColor: return a.fmt == 0 || a.fmt == 3 ? 2 : a.fmt == 1 || a.fmt == 4 ? 3 : 4;
+        case Step::kUv: return cs * a.n;
+        default: return 1;
+    }
+}
+// Its bytes in the vertex.
+constexpr unsigned attr_bytes(Attr a) {
+    if (a.kind == Step::kPosMtx || a.kind == Step::kTexMtx || a.how == kI8) return 1;
+    return a.how == kI16 ? 2 : attr_data(a);
+}
+template <Attr... A>
+constexpr std::array<unsigned, sizeof...(A)> attr_offsets() {
+    std::array<unsigned, sizeof...(A)> at{};
     unsigned o = 0, i = 0;
-    ((at[i++] = o, o += code_bytes(C)), ...);
+    ((at[i++] = o, o += attr_bytes(A)), ...);
     return at;
 }
 struct FusedIn {
     const Registers& r;
     const Format& f;
-    // The element an index in the vertex points at (array_data reports one outside memory).
-    QILIN_RECORDER_INLINE const uint8_t* element(unsigned array, uint32_t bytes, const uint8_t* p) const {
-        const Array& a = f.arrays[array];
-        const uint32_t index = be16(p);
-        if (a.any && index <= a.last) [[likely]] return a.host + size_t(index) * a.stride;
-        return array_data(r, array, index, bytes);
+    // The element an attribute of the vertex at `p` gives (array_data reports one outside memory).
+    template <Attr A, unsigned At>
+    QILIN_RECORDER_INLINE const uint8_t* element(const uint8_t* p) const {
+        if constexpr (A.how == kDirect) {
+            return p + At;
+        } else {
+            constexpr unsigned array = A.kind == Step::kPos ? 0u : A.kind == Step::kNormal ? 1u : A.kind == Step::kColor ? 2u + A.slot : 4u + A.slot;
+            const Array& a = f.arrays[array];
+            const uint32_t index = A.how == kI8 ? p[At] : be16(p + At);
+            if (a.any && index <= a.last) [[likely]] return a.host + size_t(index) * a.stride;
+            return array_data(r, array, index, attr_data(A));
+        }
     }
 };
-template <Code C, unsigned At, class V>
+template <Attr A, unsigned At, class V>
 QILIN_RECORDER_INLINE void fused_step(const FusedIn& in, const uint8_t* p, V& v) {
-    if constexpr (C == kCPosMtx) {
+    if constexpr (A.kind == Step::kPosMtx) {
         v.matrices[0] = (v.matrices[0] & ~0xFFu) | (p[At] & 63u);
-    } else if constexpr (C == kCTexMtx0) {
-        v.matrices[0] = (v.matrices[0] & ~0xFF00u) | ((p[At] & 63u) << 8);
-    } else if constexpr (C == kCTexMtx1) {
-        v.matrices[0] = (v.matrices[0] & ~0xFF0000u) | ((p[At] & 63u) << 16);
-    } else if constexpr (C == kCPosF3) {
-        const uint8_t* d = in.element(0, 12, p + At);
-        v.pos[0] = as_float(be32(d)), v.pos[1] = as_float(be32(d + 4)), v.pos[2] = as_float(be32(d + 8));
-    } else if constexpr (C == kCNrmS16) {
-        const uint8_t* d = in.element(1, 6, p + At);
-        for (unsigned j = 0; j < 3; ++j) v.normal[j] = float(static_cast<int16_t>(be16(d + 2 * j))) * (1.0f / 16384.0f);
-    } else if constexpr (C == kCNrmF) {
-        const uint8_t* d = in.element(1, 12, p + At);
-        for (unsigned j = 0; j < 3; ++j) v.normal[j] = as_float(be32(d + 4 * j));
-    } else if constexpr (C == kCColRGBA8) {  // the only colour: both channels are it
-        const uint8_t* d = in.element(2, 4, p + At);
-        std::memcpy(v.color0, d, 4), std::memcpy(v.color1, d, 4);
+    } else if constexpr (A.kind == Step::kTexMtx) {
+        constexpr unsigned word = (1u + A.slot) / 4, shift = 8 * ((1u + A.slot) % 4);
+        v.matrices[word] = (v.matrices[word] & ~(0xFFu << shift)) | ((p[At] & 63u) << shift);
+    } else if constexpr (A.kind == Step::kPos) {
+        const uint8_t* d = in.element<A, At>(p);
+        constexpr unsigned cs = attr_data(A) / A.n;
+        for (unsigned k = 0; k < A.n; ++k) v.pos[k] = component(d + k * cs, A.fmt, in.f.pos_scale, in.f.dequant);
+    } else if constexpr (A.kind == Step::kNormal) {
+        const uint8_t* d = in.element<A, At>(p);
+        constexpr unsigned cs = attr_data(A) / 3;
+        for (unsigned j = 0; j < 3; ++j) v.normal[j] = normal_component(d + j * cs, A.fmt);
+    } else if constexpr (A.kind == Step::kColor) {
+        const uint8_t* d = in.element<A, At>(p);
+        uint8_t* o = A.slot ? v.color1 : v.color0;
+        if constexpr (A.fmt == kRGBA8) std::memcpy(o, d, 4);
+        else read_color(d, A.fmt, o);
     } else {
-        constexpr unsigned slot = C == kCUv0S16 ? 0 : 1;
-        const uint8_t* d = in.element(4 + slot, 4, p + At);
-        const float scale = in.f.tc_scale[slot];
-        v.uv[slot][0] = float(int16_t(be16(d))) * scale;
-        v.uv[slot][1] = float(int16_t(be16(d + 2))) * scale;
+        static_assert(A.slot < std::extent_v<decltype(V::uv)>, "the layout has more texture coordinates than the vertex");
+        const uint8_t* d = in.element<A, At>(p);
+        constexpr unsigned cs = attr_data(A) / A.n;
+        const float scale = in.f.tc_scale[A.slot];
+        for (unsigned k = 0; k < A.n; ++k) v.uv[A.slot][k] = component(d + k * cs, A.fmt, scale, in.f.dequant);
     }
 }
-template <class V, Code... C>
+template <class V, Attr... A>
 size_t decode_fused(const Registers& r, const Format& f, const Plan& pl, const uint8_t* data, uint32_t count, V* out) {
     constexpr bool kFull = std::is_same_v<V, Vertex>;
-    constexpr unsigned kSize = (code_bytes(C) + ...);
-    static constexpr auto kAt = code_offsets<C...>();
-    constexpr bool kNormal = ((C == kCNrmS16 || C == kCNrmF) || ...), kColor = ((C == kCColRGBA8) || ...);
+    constexpr unsigned kSize = (attr_bytes(A) + ...);
+    static constexpr auto kAt = attr_offsets<A...>();
+    constexpr bool kNormal = ((A.kind == Step::kNormal) || ...);
+    constexpr bool kColor0 = ((A.kind == Step::kColor && A.slot == 0) || ...), kColor1 = ((A.kind == Step::kColor && A.slot == 1) || ...);
+    constexpr bool kPos2 = ((A.kind == Step::kPos && A.n == 2) || ...);
     uint32_t m0 = 0, m1 = 0;
     for (int k = 0; k < 4; ++k) m0 |= uint32_t(pl.mtx[k]) << (8 * k), m1 |= uint32_t(pl.mtx[4 + k]) << (8 * k);
     const uint32_t m2 = pl.mtx[8];
@@ -687,67 +723,98 @@ size_t decode_fused(const Registers& r, const Format& f, const Plan& pl, const u
     for (uint32_t i = 0; i < count; ++i) {
         const uint8_t* const p = data + size_t(i) * kSize;
         V& v = out[i];
+        if constexpr (kPos2) v.pos[2] = 0;
         if constexpr (!kNormal) std::memcpy(v.normal, g_last_normal, 12);
         if constexpr (kFull) std::memcpy(v.tangent, g_last_tangent, 12), std::memcpy(v.binormal, g_last_binormal, 12);
-        if constexpr (!kColor) std::memset(v.color0, 255, 4), std::memset(v.color1, 255, 4);
+        if constexpr (!kColor0 && !kColor1) std::memset(v.color0, 255, 4), std::memset(v.color1, 255, 4);
         std::memset(v.uv, 0, sizeof v.uv);
         v.matrices[0] = m0, v.matrices[1] = m1, v.matrices[2] = m2;
-        [&]<size_t... I>(std::index_sequence<I...>) { (fused_step<C, kAt[I]>(in, p, v), ...); }(std::make_index_sequence<sizeof...(C)>{});
+        [&]<size_t... I>(std::index_sequence<I...>) { (fused_step<A, kAt[I]>(in, p, v), ...); }(std::make_index_sequence<sizeof...(A)>{});
+        if constexpr (kColor0 && !kColor1) std::memcpy(v.color1, v.color0, 4);  // one colour: both channels are it
+        if constexpr (kColor1 && !kColor0) std::memcpy(v.color0, v.color1, 4);
     }
     if constexpr (kNormal) std::memcpy(g_last_normal, out[count - 1].normal, 12);
     return size_t(kSize) * count;
 }
 struct Fused {
-    Code codes[6];
+    Attr attrs[8];
     unsigned n;
     decltype(Plan::fused_small) small;
     decltype(Plan::fused_tiny) tiny;
     decltype(Plan::fused_full) full;
 };
-template <Code... C>
-constexpr Fused fused() { return {{C...}, sizeof...(C), &decode_fused<SmallVertex, C...>, &decode_fused<TinyVertex, C...>, &decode_fused<Vertex, C...>}; }
-// The layouts, as counted in race frames (one view and four) and the menus.
+template <Attr... A>
+constexpr Fused fused() {
+    constexpr unsigned kUvs = std::max({0u, (A.kind == Step::kUv ? A.slot + 1u : 0u)...});
+    Fused k{{A...}, sizeof...(A), nullptr, nullptr, &decode_fused<Vertex, A...>};
+    if constexpr (kUvs <= kSmallUvs) k.small = &decode_fused<SmallVertex, A...>;
+    if constexpr (kUvs <= kTinyUvs) k.tiny = &decode_fused<TinyVertex, A...>;
+    return k;
+}
+// Billy Hatcher's layouts, as counted in a stage's frame and the title's and logged in a run to stage 1
+// (the log names any other, once).
 constexpr Fused kFused[] = {
-    fused<kCPosF3, kCColRGBA8, kCUv0S16>(),
-    fused<kCPosF3, kCNrmS16, kCUv0S16>(),
-    fused<kCPosF3, kCColRGBA8, kCUv0S16, kCUv1S16>(),
-    fused<kCPosF3, kCNrmF>(),
-    fused<kCPosMtx, kCTexMtx0, kCPosF3, kCNrmS16, kCUv0S16>(),
-    fused<kCPosF3, kCNrmS16>(),
-    fused<kCPosF3, kCNrmF, kCUv0S16>(),
-    fused<kCPosMtx, kCPosF3, kCNrmS16, kCUv0S16>(),
-    fused<kCPosF3, kCUv0S16>(),
-    fused<kCPosMtx, kCTexMtx1, kCPosF3, kCNrmS16, kCUv0S16>(),  // (an eighth of a race frame's primitives)
+    fused<P(kI16, kF32, 3), C(0, kI16, kRGBA8), U(0, kI16, kS16, 2)>(),  // the stage's ground: two thirds of its vertices
+    fused<P(kI8, kF32, 3), N(kI8, kF32), C(0, kI8, kRGBA8), U(0, kI8, kS16, 2)>(),  // the title's scenery
+    fused<P(kI16, kF32, 3), N(kI16, kF32), C(0, kI16, kRGBA8), U(0, kI16, kS16, 2)>(),
+    fused<P(kI16, kF32, 3), N(kI16, kF32), C(0, kI16, kRGBA8), U(0, kI8, kS16, 2)>(),
+    fused<P(kI16, kF32, 3), N(kI16, kF32), C(0, kI16, kRGBA8)>(),
+    fused<P(kI16, kS16, 3), N(kI16, kS16), U(0, kI16, kS16, 2)>(),  // characters
+    fused<P(kI16, kS16, 3), N(kI16, kS16), U(0, kI8, kS16, 2)>(),
+    fused<P(kI8, kS16, 3), N(kI8, kS16), U(0, kI16, kS16, 2)>(),
+    fused<P(kI8, kS16, 3), N(kI8, kS16), U(0, kI8, kS16, 2)>(),
+    fused<P(kI8, kF32, 3), N(kI8, kF32), U(0, kI8, kS16, 2)>(),
+    fused<P(kI8, kF32, 3), N(kI8, kF32)>(),
+    fused<P(kI8, kF32, 3), C(0, kI8, kRGBA8), U(0, kI8, kS16, 2)>(),
+    fused<P(kI8, kF32, 3), N(kI8, kF32), C(0, kI8, kRGBA8), U(0, kI16, kS16, 2)>(),  // (the stage's, as it starts)
+    fused<P(kI8, kF32, 3), N(kI8, kF32), C(0, kI8, kRGBA8)>(),
+    fused<PM, P(kDirect, kF32, 3), N(kDirect, kF32)>(),
+    fused<PM, P(kDirect, kF32, 3)>(),
+    fused<P(kI16, kF32, 3), U(0, kI16, kS16, 2)>(),
+    fused<P(kI16, kF32, 3), N(kI16, kF32), U(0, kI16, kS16, 2)>(),
+    fused<P(kDirect, kF32, 3), U(0, kI8, kF32, 2)>(),  // 2D: sprites and text
+    fused<P(kDirect, kF32, 3), U(0, kDirect, kF32, 2)>(),
+    fused<P(kDirect, kF32, 3), C(0, kDirect, kRGBA8), U(0, kDirect, kS16, 2)>(),
+    fused<P(kDirect, kF32, 3), C(0, kDirect, kRGBA8), U(0, kDirect, kF32, 2)>(),
+    fused<P(kDirect, kF32, 3), C(0, kDirect, kRGBA8)>(),
+    fused<P(kDirect, kF32, 3), C(0, kDirect, kRGBA8), U(0, kI8, kF32, 2)>(),
+    fused<PM, P(kDirect, kF32, 3), C(0, kDirect, kRGBA8), U(0, kI8, kF32, 2)>(),
+    fused<P(kDirect, kF32, 3), C(0, kDirect, kRGBA8), C(1, kDirect, kRGBA8), U(0, kDirect, kF32, 2)>(),
 };
-void choose_fused(Plan& pl) {
-    if (!pl.usable || pl.count > 6) return;
-    Code codes[6];
+// The plan's steps as Attrs (the fields that don't apply to a kind zeroed).
+void attrs_of(const Plan& pl, Attr* attrs) {
     for (unsigned i = 0; i < pl.count; ++i) {
         const Step& st = pl.steps[i];
-        const bool idx16 = st.how == 3;
-        switch (st.kind) {
-            case Step::kPosMtx: codes[i] = kCPosMtx; break;
-            case Step::kTexMtx: if (st.slot > 1) return; codes[i] = st.slot ? kCTexMtx1 : kCTexMtx0; break;
-            case Step::kPos: if (!idx16 || st.fmt != 4 || st.n != 3) return; codes[i] = kCPosF3; break;
-            case Step::kNormal:
-                if (!idx16 || st.n != 1 || (st.fmt != 3 && st.fmt != 4)) return;
-                codes[i] = st.fmt == 3 ? kCNrmS16 : kCNrmF;
-                break;
-            case Step::kColor:
-                if (!idx16 || st.fmt != 5 || st.slot != 0) return;
-                codes[i] = kCColRGBA8;
-                break;
-            case Step::kUv:
-                if (!idx16 || st.fmt != 3 || st.n != 2 || st.slot > 1) return;
-                codes[i] = st.slot ? kCUv1S16 : kCUv0S16;
-                break;
-        }
+        Attr& a = attrs[i];
+        a = {uint8_t(st.kind), st.how, st.fmt, st.n, st.slot};
+        if (st.kind == Step::kPosMtx || st.kind == Step::kTexMtx) a.how = a.fmt = a.n = 0;
+        if (st.kind == Step::kPosMtx || st.kind == Step::kPos || st.kind == Step::kNormal) a.slot = 0;
+        if (st.kind == Step::kColor) a.n = 0;
     }
+}
+void choose_fused(Plan& pl) {
+    if (!pl.usable || pl.count > 8) return;
+    Attr attrs[8];
+    attrs_of(pl, attrs);
     for (const Fused& k : kFused)
-        if (k.n == pl.count && std::equal(codes, codes + pl.count, k.codes)) {
+        if (k.n == pl.count && std::equal(attrs, attrs + pl.count, k.attrs)) {
             pl.fused_small = k.small, pl.fused_tiny = k.tiny, pl.fused_full = k.full;
             return;
         }
+    // Said once a layout (up to 32): one to add to kFused if it's common.
+    static unsigned said = 0;
+    static std::vector<std::array<Attr, 8>> seen;
+    std::array<Attr, 8> key{};
+    std::copy(attrs, attrs + pl.count, key.begin());
+    if (said >= 32 || std::find(seen.begin(), seen.end(), key) != seen.end()) return;
+    seen.push_back(key), ++said;
+    char text[256];
+    int n = 0;
+    static constexpr const char* kKind[] = {"posmtx", "texmtx", "pos", "normal", "colour", "uv"};
+    for (unsigned i = 0; i < pl.count && n < 200; ++i)
+        n += std::snprintf(text + n, sizeof text - size_t(n), "%s%s(how %u fmt %u n %u slot %u)", i ? " " : "", kKind[attrs[i].kind], attrs[i].how,
+                           attrs[i].fmt, attrs[i].n, attrs[i].slot);
+    rt::log("gx: a vertex layout without a decoder of its own (the general one decodes it): %s", text);
 }
 template <class V>
 size_t decode_best(const Registers& r, const Format& f, const Plan& pl, const uint8_t* data, uint32_t count, V* out) {
@@ -854,18 +921,52 @@ State g_built{};
 // and change a few colours).
 uint32_t g_pos_lo = 0, g_pos_hi = 256;
 uint64_t g_bp_dirty[4] = {~0ull, ~0ull, ~0ull, ~0ull};
-void build_bp_derived(const Registers& r, State& s);
+// The groups of build_bp_derived's results, by the registers they're made from; g_derived: those whose
+// registers changed since the last state was built.
+enum : uint32_t { kDerTexdims = 1, kDerTev = 2, kDerInd = 4, kDerFog = 8, kDerZtex = 16, kDerAll = 31 };
+uint32_t g_derived = kDerAll;
+constexpr uint32_t derived_of(unsigned reg) {
+    if ((reg >= 0x88 && reg <= 0x8B) || (reg >= 0xA8 && reg <= 0xAB) || (reg >= 0x30 && reg <= 0x3F)) return kDerTexdims;
+    if (reg >= 0xE0 && reg <= 0xE7) return kDerTev;
+    if (reg >= 0x06 && reg <= 0x0E) return kDerInd;
+    if (reg >= 0xE8 && reg <= 0xF2) return kDerFog;  // (and the viewport's width, XF 0x101A)
+    return reg == 0xF4 ? kDerZtex : 0;
+}
+void build_bp_derived(const Registers& r, State& s, uint32_t groups = ~0u);
 void build_whole(const Registers& r, State& s) {
     build_state(r, s, kPartAll);
     g_pos_lo = 256, g_pos_hi = 0;
     std::fill(std::begin(g_bp_dirty), std::end(g_bp_dirty), 0ull);
+    g_derived = 0;
 }
-// build_state(r, s, parts) on the state last built, copying only what was written; returns the blocks it may have changed.
-uint32_t build_changed(const Registers& r, State& s, uint32_t parts) {
-    uint32_t blocks = blocks_of(parts & (kPartNormal | kPartPost | kPartLights | kPartXfRegs));
-    if ((parts & kPartPos) && g_pos_lo < g_pos_hi) {
-        std::memcpy(&s.posmtx[0][0] + g_pos_lo, r.xf + g_pos_lo, (g_pos_hi - g_pos_lo) * 4);  // (floats by their bits)
-        blocks |= blocks_in(offsetof(State, posmtx) + 4 * g_pos_lo, offsetof(State, posmtx) + 4 * g_pos_hi);
+// The blocks in which `field` of `s` differs from `before` (a copy of it).
+template <class F>
+uint32_t blocks_if_changed(const State& s, const F& field, const F& before) {
+    const auto* now = reinterpret_cast<const uint8_t*>(&field);
+    const auto* was = reinterpret_cast<const uint8_t*>(&before);
+    const size_t at = size_t(now - reinterpret_cast<const uint8_t*>(&s));
+    uint32_t m = 0;
+    for (size_t lo = 0; lo < sizeof(F);) {  // (its part in each block it spans)
+        const size_t hi = std::min(sizeof(F), ((at + lo) / States::kBlock + 1) * States::kBlock - at);
+        if (std::memcmp(now + lo, was + lo, hi - lo) != 0) m |= 1u << ((at + lo) / States::kBlock);
+        lo = hi;
+    }
+    return m;
+}
+// build_state(r, s, parts) on the state last built, copying only what was written. Returns the blocks
+// that may have changed (to be compared) in `maybe`, and those that certainly did in the result.
+uint32_t build_changed(const Registers& r, State& s, uint32_t parts, uint32_t& maybe) {
+    maybe = blocks_of(parts & (kPartNormal | kPartPost | kPartLights | kPartXfRegs));
+    uint32_t known = 0;
+    if ((parts & kPartPos) && g_pos_lo < g_pos_hi) {  // (floats by their bits, a block's part at a time)
+        constexpr uint32_t kWords = States::kBlock / 4;
+        static_assert(offsetof(State, posmtx) == 0);
+        for (uint32_t lo = g_pos_lo; lo < g_pos_hi;) {
+            const uint32_t hi = std::min(g_pos_hi, (lo / kWords + 1) * kWords);
+            if (std::memcmp(&s.posmtx[0][0] + lo, r.xf + lo, (hi - lo) * 4) != 0)
+                std::memcpy(&s.posmtx[0][0] + lo, r.xf + lo, (hi - lo) * 4), known |= 1u << (lo / kWords);
+            lo = hi;
+        }
     }
     build_state(r, s, parts & (kPartNormal | kPartPost | kPartLights));
     if (parts & kPartXfRegs) build_xf_regs(r.xf, s);
@@ -873,18 +974,31 @@ uint32_t build_changed(const Registers& r, State& s, uint32_t parts) {
         for (unsigned w = 0; w < 4; ++w)
             for (uint64_t m = g_bp_dirty[w]; m; m &= m - 1) {
                 const unsigned reg = 64 * w + unsigned(std::countr_zero(m));
+                if (s.bp[reg / 4][reg % 4] == r.bp[reg]) continue;
                 s.bp[reg / 4][reg % 4] = r.bp[reg];
-                blocks |= blocks_in(offsetof(State, bp) + 4 * reg, offsetof(State, bp) + 4 * reg + 4);
+                known |= blocks_in(offsetof(State, bp) + 4 * reg, offsetof(State, bp) + 4 * reg + 4);
             }
     if (parts & (kPartBp | kPartXfRegs)) {
         // (The write mask, 0xFE, changes without a BP write's notice: set by its own write, cleared by the next.)
-        s.bp[0xFE / 4][0xFE % 4] = r.bp[0xFE];
-        build_bp_derived(r, s);
-        blocks |= blocks_in(offsetof(State, bp) + 4 * 0xFE, sizeof(State));
+        if (s.bp[0xFE / 4][0xFE % 4] != r.bp[0xFE])
+            s.bp[0xFE / 4][0xFE % 4] = r.bp[0xFE], known |= blocks_in(offsetof(State, bp) + 4 * 0xFE, offsetof(State, bp) + 4 * 0xFF);
+        // The derived values whose registers changed, each compared with what it was.
+        if (g_derived) {
+            int32_t texdims[8][4], tev[4][4], konst[4][4], ind[6][4], misc[4][4];
+            float fog[2][4], range[3][4];
+            std::memcpy(texdims, s.texdims, sizeof texdims), std::memcpy(tev, s.tev_regs, sizeof tev), std::memcpy(konst, s.konst, sizeof konst);
+            std::memcpy(ind, s.indmtx, sizeof ind), std::memcpy(misc, s.misc, sizeof misc), std::memcpy(fog, s.fog, sizeof fog);
+            std::memcpy(range, s.fog_range, sizeof range);
+            build_bp_derived(r, s, g_derived);
+            known |= blocks_if_changed(s, s.texdims, texdims) | blocks_if_changed(s, s.tev_regs, tev) | blocks_if_changed(s, s.konst, konst) |
+                     blocks_if_changed(s, s.indmtx, ind) | blocks_if_changed(s, s.misc, misc) | blocks_if_changed(s, s.fog, fog) |
+                     blocks_if_changed(s, s.fog_range, range);
+        }
     }
     g_pos_lo = 256, g_pos_hi = 0;
     std::fill(std::begin(g_bp_dirty), std::end(g_bp_dirty), 0ull);
-    return blocks;
+    g_derived = 0;
+    return known;
 }
 
 void build_lights(const uint32_t* xf, State& s) {
@@ -950,52 +1064,57 @@ void build_bp(const Registers& r, State& s) {
     build_bp_derived(r, s);
 }
 // What the shaders take from BP registers worked out (and the fog's part of the viewport).
-void build_bp_derived(const Registers& r, State& s) {
+void build_bp_derived(const Registers& r, State& s, uint32_t groups) {
     const uint32_t* xf = r.xf;
-    for (unsigned m2 = 0; m2 < 8; ++m2) {
-        const uint32_t image0 = r.bp[(m2 < 4 ? 0x88 : 0xA8) + m2 % 4];
-        s.texdims[m2][0] = int32_t((image0 & 0x3FF) + 1);
-        s.texdims[m2][1] = int32_t(((image0 >> 10) & 0x3FF) + 1);
-        s.texdims[m2][2] = int32_t((r.bp[0x30 + 2 * m2] & 0xFFFF) + 1);
-        s.texdims[m2][3] = int32_t((r.bp[0x31 + 2 * m2] & 0xFFFF) + 1);
+    if (groups & kDerTexdims) {
+        for (unsigned m2 = 0; m2 < 8; ++m2) {
+            const uint32_t image0 = r.bp[(m2 < 4 ? 0x88 : 0xA8) + m2 % 4];
+            s.texdims[m2][0] = int32_t((image0 & 0x3FF) + 1);
+            s.texdims[m2][1] = int32_t(((image0 >> 10) & 0x3FF) + 1);
+            s.texdims[m2][2] = int32_t((r.bp[0x30 + 2 * m2] & 0xFFFF) + 1);
+            s.texdims[m2][3] = int32_t((r.bp[0x31 + 2 * m2] & 0xFFFF) + 1);
+        }
     }
-    std::memcpy(s.tev_regs, g_tev_regs, sizeof g_tev_regs);
-    std::memcpy(s.konst, g_konst, sizeof g_konst);
+    if (groups & kDerTev) std::memcpy(s.tev_regs, g_tev_regs, sizeof g_tev_regs), std::memcpy(s.konst, g_konst, sizeof g_konst);
     // Indirect matrices: 11-bit signed S0.10 entries; the scale is 2^(scale - 17).
-    for (int i = 0; i < 3; ++i) {
-        const uint32_t A = r.bp[0x06 + 3 * i], B = r.bp[0x07 + 3 * i], C = r.bp[0x08 + 3 * i];
-        const auto s11 = [](uint32_t v) { return int32_t(v << 21) >> 21; };
-        const int scale = int(((A >> 22) & 3) | (((B >> 22) & 3) << 2) | (((C >> 22) & 1) << 4));
-        s.indmtx[2 * i][0] = s11(A), s.indmtx[2 * i][1] = s11(B), s.indmtx[2 * i][2] = s11(C);
-        s.indmtx[2 * i + 1][0] = s11(A >> 11), s.indmtx[2 * i + 1][1] = s11(B >> 11), s.indmtx[2 * i + 1][2] = s11(C >> 11);
-        s.indmtx[2 * i][3] = 17 - scale;
+    if (groups & kDerInd) {
+        for (int i = 0; i < 3; ++i) {
+            const uint32_t A = r.bp[0x06 + 3 * i], B = r.bp[0x07 + 3 * i], C = r.bp[0x08 + 3 * i];
+            const auto s11 = [](uint32_t v) { return int32_t(v << 21) >> 21; };
+            const int scale = int(((A >> 22) & 3) | (((B >> 22) & 3) << 2) | (((C >> 22) & 1) << 4));
+            s.indmtx[2 * i][0] = s11(A), s.indmtx[2 * i][1] = s11(B), s.indmtx[2 * i][2] = s11(C);
+            s.indmtx[2 * i + 1][0] = s11(A >> 11), s.indmtx[2 * i + 1][1] = s11(B >> 11), s.indmtx[2 * i + 1][2] = s11(C >> 11);
+            s.indmtx[2 * i][3] = 17 - scale;
+        }
     }
     // Fog: the shader's terms, as Dolphin's PixelShaderManager derives them.
-    const uint32_t f1 = r.bp[0xEE], f2 = r.bp[0xEF], f3 = r.bp[0xF0], f4 = r.bp[0xF1];
-    const auto fog_float = [](uint32_t v) {  // 1 sign, 8 exponent, 11 mantissa: a float's top bits
-        return std::bit_cast<float>(((v & 0xFFFFF) << 12));
-    };
-    const uint32_t b_mag = f2 & 0xFFFFFF;
-    const uint32_t b_shf = f3 & 31;
-    const float a = fog_float(f1);
-    const float c = fog_float(f4);
-    s.fog[0][0] = a;  // the shader: ze = a * 2^24 / (b_mag - (z >> b_shift)), then minus c
-    s.fog[0][1] = c;
-    s.misc[0][0] = int32_t(b_mag);
-    s.misc[0][1] = int32_t(b_shf);
-    for (int k = 0; k < 3; ++k) s.misc[1][k] = int32_t((r.bp[0xF2] >> (16 - 8 * k)) & 255);
-    // Fog's range adjustment: the screen's centre in -1..1, and the K table (scaled by 4 / 256).
-    const uint32_t range = r.bp[0xE8];
-    const float wd2 = 2.0f * as_float(xf[0x101A]);
-    s.fog[0][2] = ((float(int(range & 0x3FF)) - 342.0f) / wd2) * 2.0f - 1.0f;
-    s.fog[0][3] = wd2;
-    for (int i = 0; i < 5; ++i) {
-        const uint32_t k = r.bp[0xE9 + i];
-        s.fog_range[(2 * i) / 4][(2 * i) % 4] = float(k & 0xFFF) / 64.0f;
-        s.fog_range[(2 * i + 1) / 4][(2 * i + 1) % 4] = float((k >> 12) & 0xFFF) / 64.0f;
+    if (groups & kDerFog) {
+        const uint32_t f1 = r.bp[0xEE], f2 = r.bp[0xEF], f3 = r.bp[0xF0], f4 = r.bp[0xF1];
+        const auto fog_float = [](uint32_t v) {  // 1 sign, 8 exponent, 11 mantissa: a float's top bits
+            return std::bit_cast<float>(((v & 0xFFFFF) << 12));
+        };
+        const uint32_t b_mag = f2 & 0xFFFFFF;
+        const uint32_t b_shf = f3 & 31;
+        const float a = fog_float(f1);
+        const float c = fog_float(f4);
+        s.fog[0][0] = a;  // the shader: ze = a * 2^24 / (b_mag - (z >> b_shift)), then minus c
+        s.fog[0][1] = c;
+        s.misc[0][0] = int32_t(b_mag);
+        s.misc[0][1] = int32_t(b_shf);
+        for (int k = 0; k < 3; ++k) s.misc[1][k] = int32_t((r.bp[0xF2] >> (16 - 8 * k)) & 255);
+        // Fog's range adjustment: the screen's centre in -1..1, and the K table (scaled by 4 / 256).
+        const uint32_t range = r.bp[0xE8];
+        const float wd2 = 2.0f * as_float(xf[0x101A]);
+        s.fog[0][2] = ((float(int(range & 0x3FF)) - 342.0f) / wd2) * 2.0f - 1.0f;
+        s.fog[0][3] = wd2;
+        for (int i = 0; i < 5; ++i) {
+            const uint32_t k = r.bp[0xE9 + i];
+            s.fog_range[(2 * i) / 4][(2 * i) % 4] = float(k & 0xFFF) / 64.0f;
+            s.fog_range[(2 * i + 1) / 4][(2 * i + 1) % 4] = float((k >> 12) & 0xFFF) / 64.0f;
+        }
     }
     // Z texture bias.
-    s.misc[2][0] = int32_t(r.bp[0xF4] & 0xFFFFFF);
+    if (groups & kDerZtex) s.misc[2][0] = int32_t(r.bp[0xF4] & 0xFFFFFF);
 }
 
 // ---- pipeline state
@@ -1195,7 +1314,61 @@ std::unique_ptr<Frame> next_frame_us(uint64_t timeout_us) {
     return f;
 }
 
-void state_changed() { g_dirty = true, g_parts = kPartAll, cp_changed(); }
+// A draw's look: what it takes from the BP and XF registers and the texture cache, kept while
+// none of them changes (bp_written, xf_changed, state_changed and the cache's epoch make it again).
+static struct {
+    bool valid = false;
+    uint64_t epoch = 0;
+    PipelineKey pipeline;  // (topology and small_vertices are the draw's own)
+    bool alpha_target;
+    uint32_t shape;
+    uint8_t cull;  // for triangles
+    uint8_t depth_test, depth_write, depth_func, line_width, point_size;
+    float viewport[6];
+    int32_t scissor[4];
+    int32_t textures[8];
+    Sampler samplers[8];
+} g_look;
+static void make_look(const Registers& r) {
+    Draw d{};
+    bool alpha_target;
+    d.pipeline = pipeline_key(r.bp, alpha_target);
+    d.pipeline.no_clip = uint8_t(r.xf[0x1005] & 1);  // GXSetClipMode(GX_CLIP_DISABLE)
+    g_look.shape = shape_id(r.bp);
+    g_look.alpha_target = alpha_target;
+    g_look.line_width = uint8_t(r.bp[0x22] & 255);  // in sixths of a pixel
+    g_look.point_size = uint8_t((r.bp[0x22] >> 8) & 255);
+    static constexpr uint8_t kCull[4] = {0, 2, 1, 3};  // none, back, front, all as Vulkan's
+    g_look.cull = kCull[(r.bp[0x00] >> 14) & 3];
+    const uint32_t z = r.bp[0x40];
+    d.depth_test = z & 1;
+    d.depth_func = uint8_t((z >> 1) & 7);  // GX's and Vulkan's compare ops number alike
+    d.depth_write = (z >> 4) & 1;
+    if ((r.bp[0x43] & 7) >= 3) d.depth_test = 0, d.depth_write = 0;  // no Z in this pixel format
+    // Z textures change the depth written only when Z is compared after texturing
+    // (BP 0x43 bit 6 clear); then the shader writes depth.
+    if (((r.bp[0xF5] >> 2) & 3) != 0 && d.depth_test && !((r.bp[0x43] >> 6) & 1)) d.pipeline.depth_out = 1;
+    // Z compared before texturing: the depth is written whatever the alpha test
+    // then says. Only a test that can fail needs the pipeline that orders it so.
+    else if (d.depth_test && d.depth_write && ((r.bp[0x43] >> 6) & 1) && !alpha_test_passes(r.bp[0xF3])) d.pipeline.depth_out = 2;
+    g_look.depth_test = d.depth_test, g_look.depth_func = d.depth_func, g_look.depth_write = d.depth_write;
+    g_look.pipeline = d.pipeline;
+    // The viewport and scissor, again only when their nine registers change (a frame has a few).
+    static uint32_t from[9] = {};
+    static bool have = false;
+    const uint32_t now[9] = {r.xf[0x101A], r.xf[0x101B], r.xf[0x101C], r.xf[0x101D], r.xf[0x101E], r.xf[0x101F], r.bp[0x20], r.bp[0x21], r.bp[0x59]};
+    if (!have || std::memcmp(from, now, sizeof now) != 0) {
+        viewport_and_scissor(r, d);
+        std::memcpy(g_look.viewport, d.viewport, sizeof d.viewport), std::memcpy(g_look.scissor, d.scissor, sizeof d.scissor);
+        std::memcpy(from, now, sizeof now), have = true;
+    }
+    bind_textures(r, d);
+    std::memcpy(g_look.textures, d.textures, sizeof d.textures), std::memcpy(g_look.samplers, d.samplers, sizeof d.samplers);
+    g_look.epoch = textures_epoch();
+    g_look.valid = true;
+}
+
+void state_changed() { g_dirty = true, g_parts = kPartAll, g_look.valid = false, cp_changed(); }
 void matrix_loaded(uint32_t address, const uint32_t* words, uint32_t tag, const float* view, uint32_t id, uint8_t context) {
     Frame& f = *g_frame;
     if (view) {
@@ -1230,6 +1403,7 @@ void xf_changed(uint32_t address, uint32_t count) {
     if (overlaps(0x600, 0x680)) parts |= kPartLights;
     if (overlaps(0x1000, 0x1060)) parts |= kPartXfRegs;
     if (parts) g_dirty = true, g_parts |= parts;  // the rest of XF memory isn't in the state
+    if (parts & kPartXfRegs) g_look.valid = false, g_derived |= kDerFog;  // (the fog reads the viewport's width)
 }
 
 static void record_primitive_timed(const Registers& r, uint8_t opcode, const uint8_t* data, uint32_t count);
@@ -1243,14 +1417,24 @@ static struct {
 } g_join;
 // The vertex format last used and its plan, kept while the CP registers
 // they're made from stay as they are (cp_changed): a model's display list is
-// hundreds of short strips in one format.
+// hundreds of short strips in one format. Its arrays are resolved again when
+// only the arrays' registers change (cp_arrays_changed: each model's meshes).
 static struct {
-    bool valid = false;
+    bool valid = false, arrays = false;  // arrays: resolved for the arrays' registers as they are
     unsigned vat = 0;
     Format fmt;
     Plan plan;
 } g_kept;
 void cp_changed() { g_kept.valid = false; }
+void cp_arrays_changed() { g_kept.arrays = false; }
+// Every format and plan made, by the registers they're made from (the vertex descriptor, the
+// attribute table's three words, the default matrix indices): a frame moves between a few dozen.
+struct Layout {
+    uint32_t key[7];
+    Format fmt;  // (its arrays unresolved)
+    Plan plan;
+};
+static std::vector<Layout> g_layouts;
 static bool g_capture_next = false;
 void mark_captured_frame() { g_capture_next = true; }
 static uint32_t g_primitive_serial = 0;
@@ -1272,10 +1456,20 @@ static void record_primitive_timed(const Registers& r, uint8_t opcode, const uin
     if (count == 0) return;
     Frame& f = *g_frame;
     if (const unsigned vat = opcode & 7; !g_kept.valid || g_kept.vat != vat) {
-        g_kept.fmt = format_of(r, vat);
-        g_kept.plan = plan_of(r, g_kept.fmt);
-        g_kept.vat = vat, g_kept.valid = true;
+        const uint32_t key[7] = {r.cp[0x50], r.cp[0x60], r.cp[0x70 + vat], r.cp[0x80 + vat], r.cp[0x90 + vat], r.cp[0x30], r.cp[0x40]};
+        const auto it = std::find_if(g_layouts.begin(), g_layouts.end(), [&](const Layout& l) { return std::memcmp(l.key, key, sizeof key) == 0; });
+        if (it != g_layouts.end()) {
+            g_kept.fmt = it->fmt, g_kept.plan = it->plan;
+        } else {
+            static size_t next = 0;  // (64 kept at most, the oldest made again first: a search is a few compares)
+            Layout& l = g_layouts.size() < 64 ? g_layouts.emplace_back() : g_layouts[next++ % 64];
+            std::memcpy(l.key, key, sizeof key);
+            l.fmt = g_kept.fmt = format_of(r, vat);
+            l.plan = g_kept.plan = plan_of(r, g_kept.fmt);
+        }
+        g_kept.vat = vat, g_kept.valid = true, g_kept.arrays = false;
     }
+    if (!g_kept.arrays) resolve_arrays(r, g_kept.fmt), g_kept.arrays = true;
     const Format& fmt = g_kept.fmt;
     uint32_t has = 0;
     const Plan& plan = g_kept.plan;
@@ -1371,11 +1565,12 @@ static void record_primitive_timed(const Registers& r, uint8_t opcode, const uin
             case 3: {  // strip: every other triangle's base two vertices swapped, so all wind alike
                 if (n < 3) break;
                 uint32_t* o = grow(size_t(n - 2) * 3);
-                for (uint32_t i = 0; i + 2 < n; ++i, o += 3) {
+                uint32_t i = 0;
+                for (; i + 3 < n; i += 2, o += 6) {  // (two at a time: an even triangle, then an odd one)
                     const uint32_t v = base + i;
-                    if (i & 1) o[0] = v + 1, o[1] = v, o[2] = v + 2;
-                    else o[0] = v, o[1] = v + 1, o[2] = v + 2;
+                    o[0] = v, o[1] = v + 1, o[2] = v + 2, o[3] = v + 2, o[4] = v + 1, o[5] = v + 3;
                 }
+                if (i + 2 < n) o[0] = base + i, o[1] = base + i + 1, o[2] = base + i + 2;
                 break;
             }
             default: {  // fan
@@ -1412,7 +1607,11 @@ static void record_primitive_timed(const Registers& r, uint8_t opcode, const uin
         // (Into the state last built, then into the frame: only the blocks that differ are copied.)
         const uint32_t parts = f.states.empty() ? uint32_t(kPartAll) : g_parts;
         if (parts == kPartAll) build_whole(r, g_built), f.states.push(g_built);
-        else f.states.push(g_built, build_changed(r, g_built, parts));
+        else {
+            uint32_t maybe;
+            const uint32_t known = build_changed(r, g_built, parts, maybe);
+            f.states.push(g_built, maybe & ~known, known);
+        }
         if (g_check_decode && parts != kPartAll) [[unlikely]] {  // BILLY_CHECK_DECODE: the same as built whole
             State whole, kept;
             build_state(r, whole, kPartAll);
@@ -1458,30 +1657,19 @@ static void record_primitive_timed(const Registers& r, uint8_t opcode, const uin
     }
     if (!d.direct) d.index_count = uint32_t(ix.size()) - d.first_index;
     if (d.index_count == 0) return;
-    bool alpha_target;
-    d.pipeline = pipeline_key(r.bp, alpha_target);
+    // What the BP and XF registers and the texture cache give the draw: made again only when one of
+    // them may have changed since (between most draws only matrices are loaded).
+    if (!g_look.valid || g_look.epoch != textures_epoch()) make_look(r);
+    d.pipeline = g_look.pipeline;
     d.pipeline.small_vertices = small;
-    d.pipeline.no_clip = uint8_t(r.xf[0x1005] & 1);  // GXSetClipMode(GX_CLIP_DISABLE)
-    d.shape = shape_id(r.bp);
-    f.alpha_target = alpha_target;
     d.pipeline.topology = type <= 4 ? 0 : type <= 6 ? 1 : 2;
-    d.line_width = uint8_t(r.bp[0x22] & 255);         // in sixths of a pixel
-    d.point_size = uint8_t((r.bp[0x22] >> 8) & 255);
-    static constexpr uint8_t kCull[4] = {0, 2, 1, 3};  // none, back, front, all as Vulkan's
-    d.cull = d.pipeline.topology == 0 ? kCull[(r.bp[0x00] >> 14) & 3] : 0;
-    const uint32_t z = r.bp[0x40];
-    d.depth_test = z & 1;
-    d.depth_func = uint8_t((z >> 1) & 7);  // GX's and Vulkan's compare ops number alike
-    d.depth_write = (z >> 4) & 1;
-    if ((r.bp[0x43] & 7) >= 3) d.depth_test = 0, d.depth_write = 0;  // no Z in this pixel format
-    // Z textures change the depth written only when Z is compared after texturing
-    // (BP 0x43 bit 6 clear); then the shader writes depth.
-    if (((r.bp[0xF5] >> 2) & 3) != 0 && d.depth_test && !((r.bp[0x43] >> 6) & 1)) d.pipeline.depth_out = 1;
-    // Z compared before texturing: the depth is written whatever the alpha test
-    // then says. Only a test that can fail needs the pipeline that orders it so.
-    else if (d.depth_test && d.depth_write && ((r.bp[0x43] >> 6) & 1) && !alpha_test_passes(r.bp[0xF3])) d.pipeline.depth_out = 2;
-    viewport_and_scissor(r, d);
-    bind_textures(r, d);
+    d.shape = g_look.shape;
+    f.alpha_target = g_look.alpha_target;
+    d.line_width = g_look.line_width, d.point_size = g_look.point_size;
+    d.cull = d.pipeline.topology == 0 ? g_look.cull : 0;
+    d.depth_test = g_look.depth_test, d.depth_func = g_look.depth_func, d.depth_write = g_look.depth_write;
+    std::memcpy(d.viewport, g_look.viewport, sizeof d.viewport), std::memcpy(d.scissor, g_look.scissor, sizeof d.scissor);
+    std::memcpy(d.textures, g_look.textures, sizeof d.textures), std::memcpy(d.samplers, g_look.samplers, sizeof d.samplers);
     d.primitive = g_primitive_serial;
     if (const uint32_t row = r.cp[0x30] & 63; row % 3 == 0 && row / 3 < kMatrixSlots && g_slot_load[row / 3] != kNoLoad)
         d.tag = f.loads[g_slot_load[row / 3]].tag, d.context = f.loads[g_slot_load[row / 3]].context;
@@ -1492,6 +1680,18 @@ static void record_primitive_timed(const Registers& r, uint8_t opcode, const uin
 
 static void draw_done();
 static uint32_t g_bp_now[256] = {};  // the BP registers as written since the last copy to the frame buffer (draw_done foretells from them)
+// The BP registers a draw's look reads (make_look): the stage and texture orders and indirect
+// stages (0x00, 0x10-0x2F), depth, blending and the pixel format (0x40-0x43), the scissor's offset
+// (0x59), the texture maps (0x80-0xBF), the combiners (0xC0-0xDF), the alpha test (0xF3), the Z
+// texture, konstant and swap selects (0xF5-0xFD).
+static constexpr std::array<uint64_t, 4> kLookRegs = [] {
+    std::array<uint64_t, 4> m{};
+    const auto set = [&](unsigned lo, unsigned hi) {
+        for (unsigned r = lo; r <= hi; ++r) m[r / 64] |= 1ull << (r % 64);
+    };
+    set(0x00, 0x00), set(0x10, 0x2F), set(0x40, 0x43), set(0x59, 0x59), set(0x80, 0xBF), set(0xC0, 0xDF), set(0xF3, 0xF3), set(0xF5, 0xFD);
+    return m;
+}();
 void bp_written(uint32_t reg, uint32_t value, bool changed) {
     g_bp_now[reg & 0xFF] = value;
     if (reg == 0x45) draw_done();  // (the early frame end, if asked for)
@@ -1499,6 +1699,8 @@ void bp_written(uint32_t reg, uint32_t value, bool changed) {
     if (!changed) return;  // the state is what it was (commands are acted on by gpu.cpp either way)
     g_parts |= kPartBp;
     g_bp_dirty[(reg & 0xFF) / 64] |= 1ull << (reg % 64);
+    if (kLookRegs[(reg & 0xFF) / 64] >> (reg % 64) & 1) g_look.valid = false;
+    g_derived |= derived_of(reg & 0xFF);
     if (reg >= 0xE0 && reg <= 0xE7) {  // TEV colour registers and konstants: 11-bit signed, the type bit says which
         const unsigned i = (reg - 0xE0) / 2;
         const bool konst = (value >> 23) & 1;

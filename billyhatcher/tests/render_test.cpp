@@ -1709,6 +1709,151 @@ int bench_dff(const char* path, unsigned times) {
 #endif
 }
 
+// billy_render_test --hash-dff <file.dff> [loops]: a hash of every frame the replay records, member by
+// member (vertices, indices, states, draws, copies, textures): for checking that a recorder change
+// records the same frames, a stronger test than the picture.
+struct FrameHash {
+    uint64_t h = 0xCBF29CE484222325ull;
+    void bytes(const void* p, size_t n) {
+        const auto* b = static_cast<const uint8_t*>(p);
+        for (size_t i = 0; i < n; ++i) h = (h ^ b[i]) * 0x100000001B3ull;
+    }
+    template <class T>
+    void value(const T& v) { bytes(&v, sizeof v); }
+};
+int hash_dff(const char* path, unsigned loops) {
+    unsigned n = 0;
+    billy::replay_dff(path, loops, [&](gx::Frame& f) {
+        FrameHash v, ix, st, dr, rest;
+        v.bytes(f.vertices.data(), f.vertices.size() * sizeof(gx::Vertex));
+        v.bytes(f.small.data(), f.small.size() * sizeof(gx::SmallVertex));
+        v.bytes(f.tiny.data(), f.tiny.size() * sizeof(gx::TinyVertex));
+        ix.bytes(f.indices.data(), f.indices.size() * 4);
+        for (size_t i = 0; i < f.states.size(); ++i) {
+            const gx::State s = f.states[i];
+            st.value(s);
+        }
+        for (const gx::StateInfo& i : f.state_info) st.value(i.load), st.value(i.view);
+        for (const gx::Draw& d : f.draws) {
+            dr.value(d.state), dr.value(d.has), dr.value(d.first_index), dr.value(d.index_count), dr.value(d.direct);
+            const gx::PipelineKey& k = d.pipeline;
+            for (uint8_t b : {k.topology, k.blend, k.src, k.dst, k.src_alpha, k.dst_alpha, k.op, k.op_alpha, k.write_mask, k.logic, k.depth_out,
+                              k.small_vertices, k.no_clip})
+                dr.value(b);
+            dr.value(d.shape), dr.value(d.cull), dr.value(d.depth_test), dr.value(d.depth_write), dr.value(d.depth_func);
+            dr.value(d.viewport), dr.value(d.scissor), dr.value(d.line_width), dr.value(d.point_size), dr.value(d.textures);
+            for (const gx::Sampler& s : d.samplers)
+                for (int b : {int(s.wrap_s), int(s.wrap_t), int(s.mag_linear), int(s.min_linear), int(s.mip), int(s.lod_bias), int(s.min_lod),
+                              int(s.max_lod), int(s.max_aniso)})
+                    dr.value(b);
+            dr.value(d.primitive), dr.value(d.tag), dr.value(d.context);
+        }
+        for (const gx::Copy& c : f.copies) {
+            rest.value(c.src), rest.value(c.dest), rest.value(c.dest_width), rest.value(c.dest_height), rest.value(c.format);
+            for (bool b : {c.to_xfb, c.half_scale, c.from_depth, c.to_memory, c.efb_alpha, c.clear, c.clear_color, c.clear_alpha, c.clear_depth,
+                           c.clamp_top, c.clamp_bottom})
+                rest.value(b);
+            rest.value(c.texture), rest.value(c.clear_rgba), rest.value(c.clear_z), rest.value(c.gamma), rest.value(c.filter);
+        }
+        for (const gx::Packet& p : f.packets) rest.value(uint8_t(p.kind)), rest.value(p.index);
+        for (const gx::Texture& t : f.textures) rest.value(t.id), rest.value(t.width), rest.value(t.height), rest.value(t.levels), rest.bytes(t.rgba.data(), t.rgba.size());
+        rest.bytes(f.released.data(), f.released.size() * 4);
+        for (const gx::Load& l : f.loads) rest.value(l.tag), rest.value(l.id), rest.value(l.context), rest.value(l.slot), rest.value(l.view), rest.value(l.mv);
+        for (const gx::View& w : f.views) rest.value(w.m), rest.value(w.projection), rest.value(w.has_projection);
+        rest.value(f.alpha_target), rest.value(f.z_at);
+        std::printf("frame %u: vertices %016llX (%zu %zu %zu) indices %016llX (%zu) states %016llX (%zu) draws %016llX (%zu) rest %016llX\n", n++,
+                    static_cast<unsigned long long>(v.h), f.vertices.size(), f.small.size(), f.tiny.size(), static_cast<unsigned long long>(ix.h),
+                    f.indices.size(), static_cast<unsigned long long>(st.h), f.states.size(), static_cast<unsigned long long>(dr.h), f.draws.size(),
+                    static_cast<unsigned long long>(rest.h));
+    });
+    return 0;
+}
+
+// billy_render_test --watch-test: texture.hpp's PageWatch, which tells the texture cache which
+// pages of guest memory were written since it last read them (by protecting them and taking the
+// fault of the first write): a write after protect() is seen, pages not written stay clean, and
+// with writers on other threads while pages are protected again and again, no write is missed.
+int watch_test() {
+    const size_t page = gx::PageWatch::page_size();
+    constexpr size_t kPages = 9;
+    std::vector<uint8_t> memory((kPages + 1) * page);  // (whole pages of its own inside it)
+    uint8_t* const base = memory.data() + (page - reinterpret_cast<uintptr_t>(memory.data()) % page) % page;
+    gx::PageWatch w;
+    if (!w.start(base, kPages * page)) {
+        std::puts("watch: write protection can't be used here: skipped");
+        return 77;
+    }
+    check(gx::PageWatch::page_size() % 4096 == 0, "watch: the page size is the system's (" + std::to_string(page) + " bytes)");
+    const uint64_t m = w.protect(base, kPages * page);
+    check(!w.written_since(base, kPages * page, m), "watch: nothing written, nothing seen");
+    uint8_t sum = 0;
+    for (size_t i = 0; i < kPages * page; i += 64) sum = uint8_t(sum + base[i]);  // (reading protected pages doesn't fault)
+    check(w.faults() == 0 && sum == 0, "watch: reads don't fault");
+    reinterpret_cast<volatile uint8_t*>(base)[2 * page + 5] = 7;
+    check(base[2 * page + 5] == 7 && w.faults() == 1, "watch: a write to a protected page goes on after its fault");
+    check(w.written_since(base + 2 * page + 100, 8, m) && w.written_since(base, kPages * page, m), "watch: the write is seen");
+    check(!w.written_since(base, 2 * page, m) && !w.written_since(base + 3 * page, 6 * page, m), "watch: pages not written stay clean");
+    reinterpret_cast<volatile uint8_t*>(base)[2 * page + 6] = 8;
+    check(w.faults() == 1, "watch: a page written since its fault is writable until protected again");
+    const uint64_t m2 = w.protect(base + 2 * page, 1);
+    check(!w.written_since(base + 2 * page, page, m2) && w.written_since(base + 2 * page, page, m), "watch: protected again, clean from the new mark");
+    // Four writers, two pages each (page 8 left alone), while this thread protects every page again
+    // and again and reads it, as the texture cache hashes: a page found clean since its mark must
+    // hold what was read then.
+    constexpr unsigned kWriters = 4;
+    std::atomic<bool> go{false}, done{false};
+    std::vector<std::thread> writers;
+    for (unsigned t = 0; t < kWriters; ++t)
+        writers.emplace_back([&, t] {
+            while (!go.load()) std::this_thread::yield();
+            for (uint64_t n = 1; n <= 20000; ++n) {
+                const size_t at = (2 * t + (n & 1)) * page + 8 * (n % 16);
+                std::atomic_ref<uint64_t>(*reinterpret_cast<uint64_t*>(base + at)).store(n * kWriters + t, std::memory_order_relaxed);
+                if (n % 64 == 0) std::this_thread::yield();
+            }
+        });
+    struct Seen {
+        uint64_t mark;
+        uint64_t words[16];
+    } seen[kPages];
+    const auto read = [&](size_t p, Seen& s) {
+        s.mark = w.protect(base + p * page, page);
+        for (unsigned k = 0; k < 16; ++k) s.words[k] = std::atomic_ref<uint64_t>(*reinterpret_cast<uint64_t*>(base + p * page + 8 * k)).load(std::memory_order_relaxed);
+    };
+    for (size_t p = 0; p < kPages; ++p) read(p, seen[p]);
+    go = true;
+    unsigned missed = 0, rounds = 0;
+    const auto check_all = [&] {
+        for (size_t p = 0; p < kPages; ++p) {
+            // The words first, then whether the page was written: a write that lands before the words
+            // are read was marked before it landed.
+            uint64_t now[16];
+            for (unsigned k = 0; k < 16; ++k) now[k] = std::atomic_ref<uint64_t>(*reinterpret_cast<uint64_t*>(base + p * page + 8 * k)).load(std::memory_order_seq_cst);
+            if (!w.written_since(base + p * page, page, seen[p].mark)) {
+                for (unsigned k = 0; k < 16; ++k) missed += now[k] != seen[p].words[k];
+            } else {
+                read(p, seen[p]);
+            }
+        }
+    };
+    std::thread watcher([&] {
+        while (!done.load()) check_all(), ++rounds;
+    });
+    for (auto& t : writers) t.join();
+    done = true;
+    watcher.join();
+    check_all();
+    check(missed == 0, "watch: four writers on other threads, pages protected again " + std::to_string(rounds) + " times: no write missed (" +
+                           std::to_string(w.faults()) + " faults)");
+    check(!w.written_since(base + 8 * page, page, m), "watch: the page no writer touched stays clean");
+    w.stop();
+    const uint64_t faults = w.faults();
+    base[3] = 1, base[5 * page] = 1;
+    check(w.faults() == faults, "watch: stopped, the pages are writable without faults");
+    std::puts(g_failures ? "FAILED" : "all passed");
+    return g_failures ? 1 : 0;
+}
+
 // billy_render_test --zwait-dff <file.dff> [loops]: what answering the copies the CPU reads costs
 // on a captured frame. Each loop's frame is drawn while another thread, as the game's would,
 // waits for every one of them (texture.hpp); the times from the start of drawing to the last
@@ -1859,6 +2004,7 @@ const rt::FunctionEntry kNoFunctions[] = {{0x80004000u, [](rt::Cpu&) {}}};
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc >= 2 && std::strcmp(argv[1], "--watch-test") == 0) return watch_test();  // (no GPU needed)
     if (!vulkan_13_device()) {
         std::puts("render_test: no Vulkan 1.3 device here: skipped");
         return std::getenv("QILIN_REQUIRE_GRAPHICS") ? 1 : 77;
@@ -1870,6 +2016,10 @@ int main(int argc, char** argv) {
     if (argc >= 3 && std::strcmp(argv[1], "--bench-dff") == 0) {
         gx::set_rendering(true);
         return bench_dff(argv[2], argc >= 4 ? unsigned(std::atoi(argv[3])) : 200);
+    }
+    if (argc >= 3 && std::strcmp(argv[1], "--hash-dff") == 0) {
+        gx::set_rendering(true);
+        return hash_dff(argv[2], argc >= 4 ? unsigned(std::max(1, std::atoi(argv[3]))) : 3);
     }
     if (argc >= 3 && std::strcmp(argv[1], "--bench-pipe") == 0) {  // gpu.hpp's bench_handover, the GPU thread running
         billy::init_gpu();
