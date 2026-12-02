@@ -246,6 +246,23 @@ void VIGetCurrentLine(Cpu& c) {
 void VIGetTvFormat(Cpu& c) { c.r[3] = 0; }  // VI_NTSC
 void VIGetDTVStatus(Cpu& c) { c.r[3] = g_component_cable.load(std::memory_order_relaxed); }
 
+// The game's "ask about progressive scan?" (8000F59C, the plan's wrap; called once at start-up,
+// from 8000F0F8): true with a component cable in and SRAM's progressive flag on or B held on the
+// first controller (its held buttons at 80279820, bit 0x200), and then the question comes up
+// (80181D0C's scene 2: 8016C0B8). Its yes (8016C1F0) sets SRAM's flag, the 480p render mode
+// (80271074, which the frame end reads each frame) and configures VI. Unless the settings' [console]
+// ask_progressive is on, a true that comes from the saved flag alone takes that yes now and answers
+// false: the game goes on as with no question (the confirmation after a yes is skipped too).
+// Holding B still asks (the way to say no).
+void ask_progressive(Cpu& c) {
+    rt::wrapped(0x8000F59Cu)(c);
+    constexpr uint32_t kPad1Held = 0x80279820u, kButtonB = 0x200, kYes = 0x8016C1F0u;
+    if (c.r[3] == 0 || g_ask_progressive.load(std::memory_order_relaxed) || (rt::peek32(kPad1Held) & kButtonB)) return;
+    rt::log("vi: progressive scan from the saved setting, without the game's question (hold B at start-up to be asked)");
+    rt::call(c, kYes);
+    c.r[3] = 0;
+}
+
 const rt::Provided kReplacements[] = {
     {0x801DF71Cu, "VISetPostRetraceCallback", VISetPostRetraceCallback},
     {0x801DFA00u, "VIInit", VIInit},
@@ -259,6 +276,7 @@ const rt::Provided kReplacements[] = {
     {0x801E0F00u, "VIGetCurrentLine", VIGetCurrentLine},
     {0x801E0F98u, "VIGetTvFormat", VIGetTvFormat},
     {0x801E1000u, "VIGetDTVStatus", VIGetDTVStatus},
+    {0x8000F59Cu, "the progressive-scan question's test (wrapped: the saved setting without asking)", ask_progressive},
 };
 
 }  // namespace

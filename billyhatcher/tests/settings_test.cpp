@@ -28,7 +28,7 @@ bool same(const billy::Settings& a, const billy::Settings& b) {
         a.sound_output != b.sound_output || a.sound_device != b.sound_device || a.stick_deadzone != b.stick_deadzone ||
         a.stick_threshold != b.stick_threshold || a.trigger_threshold != b.trigger_threshold ||
         a.rumble_strength != b.rumble_strength || a.language != b.language || a.sound != b.sound || a.progressive != b.progressive ||
-        a.eu_rgb60 != b.eu_rgb60 || a.component_cable != b.component_cable || a.reset != b.reset)
+        a.eu_rgb60 != b.eu_rgb60 || a.component_cable != b.component_cable || a.ask_progressive != b.ask_progressive || a.reset != b.reset)
         return false;
     for (unsigned p = 0; p < billy::kPlayers; ++p) {
         if (a.players[p].controller != b.players[p].controller || a.players[p].rumble != b.players[p].rumble) return false;
@@ -317,6 +317,16 @@ int main() {
               "both read back as written");
     }
     check(error_has("[console]\ncomponent_cable = yes\n", "component_cable is true or false"), "the cable is a switch");
+    {
+        // The progressive-scan question: not asked by default (vi.cpp), asked when set.
+        billy::Settings s, back;
+        std::string e;
+        check(!d.ask_progressive, "the progressive-scan question is skipped by default");
+        check(billy::parse_settings("[console]\nask_progressive = true\n", s, e) && s.ask_progressive &&
+                  billy::parse_settings(billy::settings_text(s), back, e) && back.ask_progressive,
+              "ask_progressive reads and reads back as written");
+    }
+    check(error_has("[console]\nask_progressive = 1\n", "ask_progressive is true or false"), "the question is a switch");
     {
         // The reset button: a list of inputs, as a player's control.
         billy::Settings s;
