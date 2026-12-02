@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdlib>
+#include <iterator>
 
 #include "input_map.hpp"
 #include "qilin/host/analog.hpp"
@@ -187,7 +188,14 @@ bool parse_input_script(const std::string& text, std::vector<ScriptStep>& out, s
             const std::string value = eq == std::string::npos ? "" : rest_text.substr(eq + 1);
             if (address.empty() || value.empty()) return fail("a mark is Mark:address=value or Mark:address!=value, a poke Poke:address=value, in hexadecimal");
             step.mark_address = uint32_t(std::strtoul(address.c_str(), &stop, 16));
-            if (*stop) return fail("a mark is Mark:address=value or Mark:address!=value, a poke Poke:address=value, in hexadecimal");
+            // A mark's address may go on through pointers (as BILLY_WATCH): 807372F8>10 is the word 0x10
+            // past where the word at 807372F8 points.
+            while (head == "Mark" && *stop == '>' && step.mark_depth < std::size(step.mark_offsets)) {
+                const char* at = stop + 1;
+                step.mark_offsets[step.mark_depth++] = uint32_t(std::strtoul(at, &stop, 16));
+                if (stop == at) break;
+            }
+            if (*stop) return fail("a mark is Mark:address=value or Mark:address!=value (the address may go on >offset through pointers, up to 3), a poke Poke:address=value, in hexadecimal");
             step.mark_value = uint32_t(std::strtoul(value.c_str(), &stop, 16));
             if (*stop) return fail("a mark is Mark:address=value or Mark:address!=value, a poke Poke:address=value, in hexadecimal");
             (head == "Mark" ? step.mark : step.poke) = true;
@@ -262,7 +270,11 @@ bool update_script_marks(std::vector<ScriptStep>& script, double now, uint32_t (
         double start;
         if (!(s.mark || (s.poke && poke)) || s.came >= 0 || !step_start(script, s, start) || now < start) continue;
         if (s.poke) poke(s.mark_address, s.mark_value), s.came = now, any = true;
-        else if ((peek(s.mark_address) != s.mark_value) == s.mark_unequal) s.came = now, any = true;
+        else {
+            uint32_t a = s.mark_address;
+            for (uint8_t i = 0; i < s.mark_depth; ++i) a = peek(a) + s.mark_offsets[i];  // (peek reads a wild address as 0)
+            if ((peek(a) != s.mark_value) == s.mark_unequal) s.came = now, any = true;
+        }
     }
     return any;
 }
