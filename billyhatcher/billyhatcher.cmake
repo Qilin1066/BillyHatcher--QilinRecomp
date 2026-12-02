@@ -85,7 +85,7 @@ set(billy_runtime_sources
     interp.cpp mtxtag.cpp settings.cpp restart.cpp profile.cpp menu.cpp priority.cpp dsp_trace.cpp input.cpp
     enhance.cpp hud.cpp rel_module.cpp)
 list(TRANSFORM billy_runtime_sources PREPEND ${billy_src}/)
-list(APPEND billy_runtime_sources ${CMAKE_CURRENT_SOURCE_DIR}/host/src/dsp_core.cpp ${ipl_font_dir}/ipl_font.cpp)
+list(APPEND billy_runtime_sources ${CMAKE_CURRENT_SOURCE_DIR}/host/src/dsp_core.cpp ${CMAKE_CURRENT_SOURCE_DIR}/host/src/dsp_ax.cpp ${ipl_font_dir}/ipl_font.cpp)
 list(APPEND billy_runtime_sources ${CMAKE_CURRENT_SOURCE_DIR}/recomp/src/rel.cpp)  # (linking the movie module again: rel_module.cpp)
 
 function(billy_manifest target)
@@ -146,7 +146,7 @@ elseif(QILIN_DISC_IMAGE)
     target_include_directories(billyhatcher PRIVATE "${game_dir}")
     set_source_files_properties(${game_sources} "${dsp_source}" PROPERTIES COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/w;/bigobj,-w>")
     # One captured AX frame mixed again without the game: the DSP's host time and output (tests/dsp_bench.cpp).
-    add_executable(billyhatcher_dsp_bench EXCLUDE_FROM_ALL billyhatcher/tests/dsp_bench.cpp host/src/dsp_core.cpp "${dsp_source}")
+    add_executable(billyhatcher_dsp_bench EXCLUDE_FROM_ALL billyhatcher/tests/dsp_bench.cpp host/src/dsp_core.cpp host/src/dsp_ax.cpp "${dsp_source}")
     target_include_directories(billyhatcher_dsp_bench PRIVATE ${billy_src} host/src)
     target_link_libraries(billyhatcher_dsp_bench PRIVATE qilin_warnings)
     if(MSVC)  # (symbols for its --profile)

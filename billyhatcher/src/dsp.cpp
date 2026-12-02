@@ -16,8 +16,9 @@
 //   30/32 audio DMA source, 36 bit 15 enable and bits 0-14 its length in
 //   32-byte blocks, 3A blocks left.
 //
-// The DSP's program is run, not imitated: the game's microcode is lifted to
-// C++ at build time (recomp/src/dsp) and runs on dsp_core.hpp's DSP each time
+// The DSP's program is run, not imitated: the game's AX microcode is written
+// natively (host/src/dsp_ax.hpp), or with BILLY_AX=lifted lifted to C++ at
+// build time (recomp/src/dsp), and runs on dsp_core.hpp's DSP each time
 // the CPU gives it something to do (a mail sent or taken, the interrupt, the
 // halt released) and until it can only wait again: inside the register access,
 // on the game's thread, so the game's busy-waits end at once and a run is the
@@ -45,6 +46,11 @@
 // 6 DMA rate: 1 32 kHz, 0 48 kHz), 04 volume, 08 sample counter, 0C
 // interrupt timing.
 //
+// BILLY_AX=check runs the lifted microcode and, from the same state before each
+// of its runs, the native one beside it (on a copy of the DSP, its DMAs into
+// main memory kept aside), and compares what the CPU could see and the DSP's
+// memory after both: a check of the native microcode over a whole game run.
+//
 // After Dolphin's DSP.cpp, AudioInterface.cpp and its notes on the ROM: the
 // register map and the loader's protocol are facts taken from there; no code is.
 #include <algorithm>
@@ -56,11 +62,13 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <utility>
 #include <vector>
 
 #include "audio.hpp"
+#include "dsp_ax.hpp"
 #include "dsp_capture.hpp"
 #include "dsp_core.hpp"
 #include "hw.hpp"
@@ -93,7 +101,7 @@ AudioSink g_sink = nullptr;
 void* g_sink_user = nullptr;
 
 // The DSP's side.
-enum class Microcode { Rom, Init, Lifted };
+enum class Microcode { Rom, Init, Loaded };  // Loaded: a program runs (lifted or native)
 std::atomic<Microcode> g_ucode{Microcode::Rom};
 dsp::Core g_core;
 std::unique_ptr<uint8_t[]> g_aram;
@@ -183,12 +191,132 @@ std::atomic<bool> g_dsp_irq{false};       // the microcode asked for the CPU's i
 std::atomic<uint64_t> g_dsp_ns{0}, g_dsp_runs{0};
 uint64_t g_settle_ns = 0, g_settle_worst_ns = 0, g_wakes = 0;  // (the game's thread's)
 
+// BILLY_AX: which AX microcode runs.
+enum class AxMode { Native, Lifted, Check };
+AxMode g_ax_mode = AxMode::Native;
+
+// --- BILLY_AX=check: the native microcode beside the lifted one ---
+//
+// Before each run of the lifted AX, a copy of the DSP (`shadow`) runs the native one from the
+// same state, its DMAs into main memory kept here instead; after the lifted run, both are
+// compared: the mails, interrupts, halt and stopping place, each DMA into main memory (address,
+// length, and the bytes that stayed), data memory, the hardware registers, the accelerator and
+// the call stack. Differences are logged (the first 20) and counted; the lifted run is the
+// one the game gets.
+namespace check {
+struct Write {
+    uint32_t address;
+    std::vector<uint8_t> data;
+};
+std::unique_ptr<dsp::Core> g_shadow;
+std::vector<Write> g_native_writes;
+std::vector<std::pair<uint32_t, uint32_t>> g_lifted_writes;  // address, bytes
+std::vector<uint8_t> g_merged;
+unsigned g_native_irqs = 0, g_lifted_irqs = 0;
+uint16_t g_native_rom = 0;  // where the native run jumped into the ROM, or 0
+bool g_active = false;      // a lifted run being checked is under way
+uint64_t g_runs = 0, g_rom_runs = 0, g_differences = 0;
+
+uint8_t* shadow_memory(void*, uint32_t address, uint32_t bytes) {
+    const uint32_t a = address & 0x1FFFFFFFu;
+    uint8_t* real = dsp::physical(nullptr, address, bytes);
+    if (g_shadow->ifx[0xC9] & 1) return g_native_writes.emplace_back(Write{a, std::vector<uint8_t>(bytes)}).data.data();
+    // A read: main memory as this run of the native microcode has left it.
+    bool overlap = false;
+    for (const Write& w : g_native_writes) overlap |= w.address < a + bytes && a < w.address + w.data.size();
+    if (!overlap) return real;
+    g_merged.assign(real, real + bytes);
+    for (const Write& w : g_native_writes)
+        for (uint32_t i = 0; i < w.data.size(); ++i)
+            if (w.address + i >= a && w.address + i < a + bytes) g_merged[w.address + i - a] = w.data[i];
+    return g_merged.data();
+}
+
+void before() {
+    if (!g_shadow) {
+        g_shadow = std::make_unique<dsp::Core>();
+        g_shadow->memory = shadow_memory;
+        g_shadow->irq = [](void*) { ++g_native_irqs; };
+        g_shadow->rom = [](void*, dsp::Core&, uint16_t address) {
+            g_native_rom = address;
+            return false;
+        };
+        g_shadow->fatal = [](void*, const char* m) { rt::fatal(nullptr, "BILLY_AX=check: the native AX microcode stopped: %s", m); };
+    }
+    std::vector<std::pair<void*, size_t>> to;
+    dsp::for_each_plain_field(*g_shadow, [&](void* p, size_t n) { to.emplace_back(p, n); });
+    size_t i = 0;
+    dsp::for_each_plain_field(g_core, [&](const void* p, size_t n) { std::memcpy(to[i++].first, p, n); });
+    g_shadow->halted = g_core.halted.load(), g_shadow->ext_int = g_core.ext_int.load();
+    g_shadow->cpu_mail = g_core.cpu_mail.load(), g_shadow->dsp_mail = g_core.dsp_mail.load();
+    g_shadow->program = &dsp::kAxNative;
+    g_shadow->aram = aram_base();  // (AX reads ARAM only)
+    g_native_writes.clear();
+    g_native_irqs = 0;
+    g_native_rom = 0;
+    g_shadow->run();
+    g_lifted_writes.clear();
+    g_lifted_irqs = 0;
+    g_active = true;
+}
+
+std::string differ() {
+    const dsp::Core &x = g_core, &y = *g_shadow;
+    char t[256];
+    if (x.pc != y.pc) return std::snprintf(t, sizeof t, "stopped at %04X / %04X", x.pc, y.pc), t;
+    if (x.dsp_mail != y.dsp_mail || x.cpu_mail != y.cpu_mail)
+        return std::snprintf(t, sizeof t, "mails %08X %08X / %08X %08X", x.dsp_mail.load(), x.cpu_mail.load(), y.dsp_mail.load(), y.cpu_mail.load()), t;
+    if (x.halted != y.halted || g_lifted_irqs != g_native_irqs) return std::snprintf(t, sizeof t, "interrupts %u / %u or halt", g_lifted_irqs, g_native_irqs), t;
+    for (size_t i = 0; i < std::max(g_lifted_writes.size(), g_native_writes.size()); ++i) {
+        const auto a = i < g_lifted_writes.size() ? g_lifted_writes[i] : std::pair<uint32_t, uint32_t>{};
+        const auto b = i < g_native_writes.size() ? std::pair<uint32_t, uint32_t>{g_native_writes[i].address, uint32_t(g_native_writes[i].data.size())}
+                                                  : std::pair<uint32_t, uint32_t>{};
+        if (a != b) return std::snprintf(t, sizeof t, "DMA %zu into main memory: %X bytes at %08X / %X bytes at %08X", i, a.second, a.first, b.second, b.first), t;
+    }
+    for (size_t i = 0; i < g_native_writes.size(); ++i) {  // (each byte as the last DMA to it left it)
+        const Write& w = g_native_writes[i];
+        const uint8_t* real = dsp::physical(nullptr, w.address, static_cast<uint32_t>(w.data.size()));
+        for (uint32_t k = 0; k < w.data.size(); ++k) {
+            bool later = false;
+            for (size_t j = i + 1; j < g_native_writes.size() && !later; ++j)
+                later = w.address + k >= g_native_writes[j].address && w.address + k < g_native_writes[j].address + g_native_writes[j].data.size();
+            if (!later && real[k] != w.data[k])
+                return std::snprintf(t, sizeof t, "main memory at %08X (DMA %zu): %02X / %02X", w.address + k, i, real[k], w.data[k]), t;
+        }
+    }
+    for (unsigned i = 0; i < 0x1000; ++i)
+        if (x.dram[i] != y.dram[i]) return std::snprintf(t, sizeof t, "data memory at %04X: %04X / %04X", i, x.dram[i], y.dram[i]), t;
+    for (unsigned i = 0; i < 0x100; ++i)
+        if (x.ifx[i] != y.ifx[i]) return std::snprintf(t, sizeof t, "hardware register FF%02X: %04X / %04X", i, x.ifx[i], y.ifx[i]), t;
+    if (x.acc_start != y.acc_start || x.acc_end != y.acc_end || x.acc_current != y.acc_current || x.acc_samples_stopped != y.acc_samples_stopped ||
+        x.acc_sample_exception != y.acc_sample_exception)
+        return "the accelerator";
+    if (std::memcmp(x.sp, y.sp, sizeof x.sp) || std::memcmp(x.stack[0], y.stack[0], x.sp[0] * sizeof x.stack[0][0])) return "the call stack";  // (the live part)
+    return {};
+}
+
+void after() {
+    g_active = false;
+    ++g_runs;
+    if (g_native_rom) {  // (the lifted run went on into the ROM's loader: nothing to compare)
+        ++g_rom_runs;
+        return;
+    }
+    if (const std::string d = differ(); !d.empty() && ++g_differences <= 20)
+        rt::log("dsp: BILLY_AX=check: run %llu (after AX frame %llu) differs, lifted / native: %s", static_cast<unsigned long long>(g_runs),
+                static_cast<unsigned long long>(g_stats.ax_lists), d.c_str());
+}
+}  // namespace check
+
 void run_core() {  // (timed always: a thousand or so runs a second, two clock reads each)
     g_dsp_runs.fetch_add(1, std::memory_order_relaxed);
+    const bool checked = g_ax_mode == AxMode::Check && g_core.program && g_core.program->hash == dsp::kAxHash && !g_core.halted;
+    if (checked) check::before();
     const auto t0 = std::chrono::steady_clock::now();
     g_core.run();
     g_dsp_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()),
                        std::memory_order_relaxed);
+    if (checked) check::after();
 }
 
 void dsp_thread() {
@@ -273,6 +401,7 @@ void set_microcode(Microcode m) {
 
 const dsp::Program* find_program(Cpu* c, uint32_t address, uint32_t length, uint32_t* hash) {
     *hash = dsp::ector_hash(dsp::physical(c, address, length), length);
+    if (*hash == dsp::kAxHash && length == dsp::kAxBytes && g_ax_mode == AxMode::Native) return &dsp::kAxNative;
     for (size_t i = 0; i < dsp::g_program_count; ++i)
         if (dsp::g_programs[i].hash == *hash && dsp::g_programs[i].bytes == length) return &dsp::g_programs[i];
     return nullptr;
@@ -287,7 +416,7 @@ void load_image(Cpu* c, const dsp::Program* p, uint32_t address) {
 void run_dsp() {
     if (g_core.halted) return;
     if (g_greeting) mail_from_dsp(std::exchange(g_greeting, 0));
-    if (g_ucode != Microcode::Lifted) return;
+    if (g_ucode != Microcode::Loaded) return;
     if (g_threaded) kick();
     else run_core();
 }
@@ -317,7 +446,7 @@ void rom_mail(Cpu& c, uint32_t mail) {
                           g_rom_length, g_rom_iram);
             rt::log("dsp: microcode %08X (%s) booted at %04X", hash, p->name, mail & 0xFFFF);
             settle_stopped();
-            g_ucode = Microcode::Lifted;
+            g_ucode = Microcode::Loaded;
             const bool halted = g_core.halted;
             g_core.boot(p, static_cast<uint16_t>(mail));
             g_core.halted = halted;
@@ -363,14 +492,27 @@ bool rom_entry(void*, dsp::Core& core, uint16_t address) {
 
 // BILLY_DSP_CAPTURE=<file>: the state at one AX frame's command list (dsp_capture.hpp), the
 // BILLY_DSP_CAPTURE_AT'th (default 2000: ten seconds in), and that frame's mails.
-FILE* g_capture = nullptr;
-uint64_t g_capture_at = 2000;
+// BILLY_DSP_CAPTURE_AT may list several frames, in order ("2000,9000"): each goes to
+// <file> with "-<frame>" before its extension.
+std::string g_capture_path;
+std::vector<uint64_t> g_capture_at;  // the frames still to capture
+bool g_capture_several = false;
+FILE* g_capture = nullptr;  // (open while a frame's mails are written)
 unsigned g_capture_mails = 0;
 
 void capture_mail(Cpu& c, uint32_t mail) {
-    if (g_capture_mails == 0) {
-        if ((mail & 0xFFFF0000u) != kAxListMail || g_ucode != Microcode::Lifted || g_stats.ax_lists + 1 != g_capture_at) return;
+    if (!g_capture) {
+        if ((mail & 0xFFFF0000u) != kAxListMail || g_ucode != Microcode::Loaded || g_stats.ax_lists + 1 != g_capture_at.front()) return;
         if (g_threaded) rt::fatal(&c, "BILLY_DSP_CAPTURE with BILLY_DSP_THREAD=1: the DSP's thread may be inside the microcode");
+        std::string path = g_capture_path;
+        if (g_capture_several) {
+            const size_t dot = path.find_last_of('.'), slash = path.find_last_of("/\\");
+            const size_t at = dot != std::string::npos && (slash == std::string::npos || dot > slash) ? dot : path.size();
+            path.insert(at, "-" + std::to_string(g_capture_at.front()));
+        }
+        g_capture = std::fopen(path.c_str(), "wb");
+        if (!g_capture) rt::fatal(nullptr, "BILLY_DSP_CAPTURE: can't write %s", path.c_str());
+        g_capture_mails = 0;
         const auto put = [](const void* p, size_t n) {
             if (std::fwrite(p, 1, n, g_capture) != n) rt::fatal(nullptr, "BILLY_DSP_CAPTURE: the file couldn't be written");
         };
@@ -388,25 +530,26 @@ void capture_mail(Cpu& c, uint32_t mail) {
     if (++g_capture_mails == dsp::kCaptureMails) {
         std::fclose(g_capture);
         g_capture = nullptr;
-        rt::log("dsp: captured AX frame %llu (BILLY_DSP_CAPTURE)", static_cast<unsigned long long>(g_capture_at));
+        rt::log("dsp: captured AX frame %llu (BILLY_DSP_CAPTURE)", static_cast<unsigned long long>(g_capture_at.front()));
+        g_capture_at.erase(g_capture_at.begin());
     }
 }
 
 void mail_to_dsp(Cpu& c, uint32_t mail) {
     ++g_stats.mails_in;
-    if (g_capture) capture_mail(c, mail);
-    if ((mail & 0xFFFF0000u) == kAxListMail && g_ucode == Microcode::Lifted) {  // the next frame's command list
+    if (!g_capture_at.empty()) capture_mail(c, mail);
+    if ((mail & 0xFFFF0000u) == kAxListMail && g_ucode == Microcode::Loaded) {  // the next frame's command list
         ++g_stats.ax_lists;
         if (g_aid_raised) {
             g_request_worst = std::max(g_request_worst, time_base() - g_aid_raised);
             g_aid_raised = 0;
         }
     }
-    if (g_trace) dsp::trace::mail_to_dsp(mail, g_ucode == Microcode::Lifted);
+    if (g_trace) dsp::trace::mail_to_dsp(mail, g_ucode == Microcode::Loaded);
     switch (g_ucode) {
         case Microcode::Rom: rom_mail(c, mail); break;
         case Microcode::Init: break;
-        case Microcode::Lifted:
+        case Microcode::Loaded:
             g_core.cpu_mail = mail | 0x80000000u;
             run_dsp();
             break;
@@ -445,7 +588,7 @@ uint16_t microcode_control_write(uint16_t v) {
     g_dsp_bits = v;
     g_core.halted = (v & kHalt) != 0;
     if (v & kAssert) {
-        if (g_ucode == Microcode::Lifted) {
+        if (g_ucode == Microcode::Loaded) {
             g_core.ext_int = true;
             if (g_trace) dsp::trace::interrupt_dsp(g_core.cpu_mail);
         } else {
@@ -457,7 +600,7 @@ uint16_t microcode_control_write(uint16_t v) {
 }
 uint16_t microcode_control_read() {
     if ((g_dsp_bits & kInitCode) && time_base() >= g_init_code_clear) g_dsp_bits &= ~kInitCode;
-    if (g_ucode == Microcode::Lifted) {  // the interrupt reads set until the microcode takes it; HALT may be its own
+    if (g_ucode == Microcode::Loaded) {  // the interrupt reads set until the microcode takes it; HALT may be its own
         g_dsp_bits = static_cast<uint16_t>((g_dsp_bits & ~(kAssert | kHalt)) | (g_core.ext_int ? kAssert : 0) | (g_core.halted ? kHalt : 0));
     }
     return g_dsp_bits;
@@ -722,6 +865,15 @@ void init_audio() {
         started = true;
         const char* threaded = std::getenv("BILLY_DSP_THREAD");
         g_threaded = threaded && threaded[0] == '1';
+        if (const char* ax = std::getenv("BILLY_AX"); ax && *ax) {
+            if (!std::strcmp(ax, "lifted")) g_ax_mode = AxMode::Lifted;
+            else if (!std::strcmp(ax, "check")) g_ax_mode = AxMode::Check;
+            else if (std::strcmp(ax, "native")) rt::fatal(nullptr, "BILLY_AX=%s: not native, lifted or check", ax);
+            if (g_ax_mode == AxMode::Check && g_threaded) rt::fatal(nullptr, "BILLY_AX=check with BILLY_DSP_THREAD=1: not handled");
+            rt::log("dsp: the AX microcode runs %s", g_ax_mode == AxMode::Lifted  ? "lifted"
+                                                     : g_ax_mode == AxMode::Check ? "lifted, checked against the native one"
+                                                                                  : "native");
+        }
         if (g_threaded) std::thread(dsp_thread).detach();
     }
     settle_stopped();
@@ -731,16 +883,27 @@ void init_audio() {
             wake_idle();
         };
     } else {
-        g_core.irq = [](void*) { raise_flag(kDspFlag); };
+        g_core.irq = [](void*) {
+            check::g_lifted_irqs += check::g_active;
+            raise_flag(kDspFlag);
+        };
     }
     g_core.rom = rom_entry;
     g_trace = dsp::trace::init();
-    if (const char* path = std::getenv("BILLY_DSP_CAPTURE"); path && *path && !g_capture && !g_capture_mails) {
-        g_capture = std::fopen(path, "wb");
-        if (!g_capture) rt::fatal(nullptr, "BILLY_DSP_CAPTURE: can't write %s", path);
-        if (const char* at = std::getenv("BILLY_DSP_CAPTURE_AT")) g_capture_at = std::strtoull(at, nullptr, 10);
+    if (const char* path = std::getenv("BILLY_DSP_CAPTURE"); path && *path && g_capture_path.empty()) {
+        g_capture_path = path;
+        const char* at = std::getenv("BILLY_DSP_CAPTURE_AT");
+        for (const char* p = at && *at ? at : "2000"; *p;) {
+            char* end = nullptr;
+            g_capture_at.push_back(std::strtoull(p, &end, 10));
+            if (end == p || (*end && *end != ',')) rt::fatal(nullptr, "BILLY_DSP_CAPTURE_AT: \"%s\" is not a list of frame numbers", at);
+            p = *end ? end + 1 : end;
+        }
+        g_capture_several = g_capture_at.size() > 1;
     }
     g_core.dma_hook = [](void*, unsigned control, unsigned at, unsigned words, const uint8_t* p) {
+        if (check::g_active && (control & 1))
+            check::g_lifted_writes.emplace_back(static_cast<uint32_t>(p - rt::guest_ptr(0x80000000u)), words * 2);
         if (at == kAxPbAt && words == kAxPbWords && !(control & 1) && ((p[2 * kAxPbState] << 8) | p[2 * kAxPbState + 1]) == 1)
             g_voices_now.fetch_add(1, std::memory_order_relaxed);
         if (g_trace) dsp::trace::dma(control, at, words, p);
@@ -783,6 +946,10 @@ void audio_report() {
     rt::log("  the DSP: %.3f ms of host time an AX frame (%.2f%% of the sound's time) in %.1f runs a frame%s", frames ? dsp_ms / double(frames) : 0.0,
             played_ms > 0 ? dsp_ms / played_ms * 100.0 : 0.0, frames ? double(a.dsp_runs - last.dsp_runs) / double(frames) : 0.0,
             g_threaded ? ", on its own thread" : "");
+    if (g_ax_mode == AxMode::Check)
+        rt::log("  BILLY_AX=check: %llu runs of the AX microcode compared, %llu differed, %llu went into the ROM (not compared)",
+                static_cast<unsigned long long>(check::g_runs), static_cast<unsigned long long>(check::g_differences),
+                static_cast<unsigned long long>(check::g_rom_runs));
     last = a;
     g_stats.voices_max = 0;
 }

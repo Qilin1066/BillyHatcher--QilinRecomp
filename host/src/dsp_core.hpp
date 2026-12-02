@@ -2,9 +2,9 @@
 // memories, the hardware registers at 0xFFxx (mailboxes, the DMA to and from
 // main memory, the accelerator's raw port into ARAM) and the arithmetic every
 // instruction is built from. The microcode itself is C++ generated at build
-// time from the player's DOL by qilin-dsp (recomp/src/dsp); it is one function
-// per program, written in terms of this header, and runs until the DSP halts
-// or can only wait for the CPU.
+// time from the player's DOL by qilin-dsp (recomp/src/dsp), or written by hand
+// for the job (dsp_ax.hpp); it is one function per program, written in terms
+// of this header, and runs until the DSP halts or can only wait for the CPU.
 //
 // For speed the generated function keeps the registers (Regs) in a local
 // copy, which the compiler can hold in machine registers because nothing
