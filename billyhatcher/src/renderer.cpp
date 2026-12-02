@@ -134,11 +134,19 @@ constexpr VkImageUsageFlags kXfb = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAG
 constexpr uint64_t kSpareFrames = 120;  // spares unused for two seconds are destroyed
 constexpr size_t kMaxSpares = 64;
 
+// Where one of a slot's frame buffers is (Impl::ensure): in the GPU's mapped memory once a frame
+// needed a big one, and how many frames since have needed little of it.
+struct Placement {
+    bool on_gpu = false;
+    uint32_t small_frames = 0;
+};
+
 struct Slot {
     VkCommandPool pool = VK_NULL_HANDLE;
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;
     Buffer vertices, indices, states, staging;
+    Placement vertices_place, indices_place, states_place, constants_place;
     // Each run of states' DrawConstants (gx.hpp), and which of them each state's are (kept for a
     // held frame's pictures between: blending changes none of them).
     Buffer constants;
@@ -1390,17 +1398,36 @@ struct Renderer::Impl {
     // there is such (a discrete GPU's window onto its own memory; an integrated GPU's memory is all
     // of it): read across the bus instead, a stage's frame took 0.43 ms of a GTX 1080 Ti's time at
     // 1x rather than 0.26, for 0.12 ms more of this thread's writing. Staging stays in the host's.
-    void ensure(Buffer& b, VkDeviceSize size, VkBufferUsageFlags usage) {
-        if (b.size >= size) return;
+    // Only a big one, though: with little to draw (a boot screen: 50 draws, 14 KB a frame) a discrete
+    // GPU idles at its lowest clocks, and writing across the bus then cost the main thread more (0.07
+    // -> 0.15 ms a frame) than reading across it cost the GPU. So a buffer `where` places goes by the
+    // bytes a frame writes to it (`written`; 0: all of it): to the GPU's memory when a frame writes
+    // a big one's worth, back to the host's once its frames have written less than half that for
+    // kBackAfter frames in a row (a stage left for a menu); between the two, it stays where it is.
+    static constexpr VkDeviceSize kOnGpuFrom = 256 * 1024, kBackBelow = kOnGpuFrom / 2;
+    static constexpr uint32_t kBackAfter = 120;  // a slot's frames: every other frame, four seconds
+    bool no_gpu_mapped = false;  // (none of the GPU's memory is mapped, or it was full)
+    void ensure(Buffer& b, VkDeviceSize size, VkBufferUsageFlags usage, Placement* where = nullptr, VkDeviceSize written = 0) {
+        if (!written) written = size;
+        bool want_gpu = false;
+        if (where) {
+            where->small_frames = written < kBackBelow ? where->small_frames + 1 : 0;
+            want_gpu = !no_gpu_mapped && (where->on_gpu ? where->small_frames < kBackAfter : written + written / 2 >= kOnGpuFrom);
+            if (b.size >= size && want_gpu == where->on_gpu) return;
+        } else if (b.size >= size) {
+            return;
+        }
         b.destroy(gpu);
         size = std::max<VkDeviceSize>(size + size / 2, 65536);
-        // Only a big one: with little to draw (a boot screen: 50 draws, 14 KB a frame) a discrete GPU
-        // idles at its lowest clocks, and writing across the bus then cost the main thread more
-        // (0.07 -> 0.15 ms a frame) than reading across it cost the GPU.
-        constexpr VkDeviceSize kOnGpuFrom = 256 * 1024;
-        if (size >= kOnGpuFrom && !(usage & VK_BUFFER_USAGE_TRANSFER_SRC_BIT) && on_gpu_mapped(b, size, usage)) return;
-        b = Buffer::host_visible(gpu, size, usage);
+        if (!where) want_gpu = size >= kOnGpuFrom;
+        const bool on_gpu = want_gpu && !(usage & VK_BUFFER_USAGE_TRANSFER_SRC_BIT) && on_gpu_mapped(b, size, usage);
+        if (!on_gpu) b = Buffer::host_visible(gpu, size, usage);
+        if (!where) return;
+        if (where->on_gpu != on_gpu && moves_said < 16)
+            ++moves_said, rt::log("render: a frame buffer (%llu KB) moves to the %s memory", static_cast<unsigned long long>(size >> 10), on_gpu ? "GPU's" : "host's");
+        *where = {on_gpu, 0};
     }
+    unsigned moves_said = 0;  // (the first few said)
     bool on_gpu_mapped(Buffer& b, VkDeviceSize size, VkBufferUsageFlags usage) {
         constexpr VkMemoryPropertyFlags kWant = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                                                 VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
@@ -1419,8 +1446,8 @@ struct Renderer::Impl {
         if (mai.memoryTypeIndex == ~0u || vkAllocateMemory(gpu.device, &mai, nullptr, &b.memory) != VK_SUCCESS) {
             vkDestroyBuffer(gpu.device, b.buffer, nullptr);
             b = {};
-            static bool said = false;
-            if (!said) said = true, rt::log("render: the GPU reads this frame's vertices and states from the host's memory (none of its own is mapped, or it is full)");
+            no_gpu_mapped = true;
+            rt::log("render: the GPU reads the frames' vertices and states from the host's memory from now on (none of its own is mapped, or it is full)");
             return false;
         }
         b.size = size;
@@ -1674,7 +1701,8 @@ struct Renderer::Impl {
             s.constants_of[i] = uint32_t(s.constants_from.size()) - 1;
             std::memcpy(last, at, sizeof last);
         }
-        ensure(s.constants, std::max<size_t>(1, s.constants_from.size()) * sizeof(gx::DrawConstants), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+        ensure(s.constants, std::max<size_t>(1, s.constants_from.size()) * sizeof(gx::DrawConstants), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+               &s.constants_place);
         gx::recorder_stats().upload_bytes.fetch_add(s.constants_from.size() * sizeof(gx::DrawConstants), std::memory_order_relaxed);
     }
     // Set 0 of the GX pipelines: the states, and the draws' constants (bound at each draw's offset).
@@ -2253,12 +2281,13 @@ struct Renderer::Impl {
         for (size_t i = 0; i < f.draws.size(); ++i)
             if (has_constants(f.draws[i].pipeline.small_vertices)) ground_instance[i] = grounds++;
         const size_t vertex_bytes = constants_at + size_t(grounds) * sizeof(GroundConstants);
-        ensure(s.vertices, vertex_bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
-        ensure(s.indices, std::max<size_t>(1, f.indices.size()) * 4, VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
+        ensure(s.vertices, vertex_bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &s.vertices_place);
+        ensure(s.indices, std::max<size_t>(1, f.indices.size()) * 4, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, &s.indices_place);
         // The states as the frame keeps them: each block once (each draw pushes where its state's are: state.glsl).
         const size_t state_bytes = f.states.gpu_bytes();
         s.between_room = keep_replay ? between_room : 0;
-        ensure(s.states, std::max<size_t>(16, state_bytes + 2 * s.between_room), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        ensure(s.states, std::max<size_t>(16, state_bytes + 2 * s.between_room), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &s.states_place,
+               state_bytes);
         static_assert(sizeof(Push) <= 128, "push constants: Vulkan promises 128 bytes");
         make_constants(f, s);
         // A small frame (a menu's, a logo's: tens of KB) is written here: waking the writer and waiting
@@ -2651,7 +2680,7 @@ struct Renderer::Impl {
         const Buffer* states_buffer = &drawn.states;
         size_t made_at = own_bytes + between_slot * drawn.between_room;
         if (made_bytes > drawn.between_room) {
-            ensure(s.states, std::max<size_t>(16, own_bytes + made_bytes), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+            ensure(s.states, std::max<size_t>(16, own_bytes + made_bytes), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &s.states_place);
             f.states.put(s.states.mapped);
             states_buffer = &s.states, made_at = own_bytes;
             constexpr size_t kRoomStep = 64 * 1024;  // (a multiple of the block)
