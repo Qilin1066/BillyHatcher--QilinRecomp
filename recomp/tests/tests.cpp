@@ -797,6 +797,20 @@ void test_fp() {
     CHECK(b(fp::add(1.0, d(0xFFF8000000000005ull))) == 0xFFF8000000000005ull);
     CHECK(b(fp::sub(std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity())) == fp::kDefaultNan);
     CHECK(b(fp::madd(1.0, d(0x7FF8000000000003ull), d(0x7FF8000000000002ull), true)) == 0x7FF8000000000002ull);  // b before c, unnegated
+    // A NaN's payload (Broadway, as Dolphin's hardware-tested interpreter has it): fres and ps_res
+    // give the operand made quiet, the double's whole fraction, in both halves (no rounding to
+    // single); frsqrte the same in ps0. Everything rounded to single (the "s" arithmetic, frsp,
+    // ps_rsqrte, stfs) keeps the fraction's top 23 bits: the payload below them is lost. The
+    // NaN fctiwz leaves is the case (lifted single mode once lost the low word through fres).
+    for (const uint64_t x : {0xFFF800007FFFFFFFull, 0xFFF8000080000000ull, 0x7FF0000000000001ull, 0x7FF7FFFFFFFFFFFFull, 0xFFF8000100000000ull}) {
+        const uint64_t q = x | fp::kQuiet, top = q & 0xFFFFFFFFE0000000ull;
+        CHECK(b(fp::estimate_reciprocal(d(x))) == q && b(fp::estimate_rsqrt(d(x))) == q);
+        CHECK(b(fp::single(d(q))) == top && b(fp::single(fp::estimate_rsqrt(d(x)))) == top);
+        CHECK(b(fp::single(fp::add(d(x), 1.0))) == top && b(fp::single(fp::madd_single(1.0, 2.0, d(x), true))) == top);
+        CHECK(fp::store_single(d(q)) == static_cast<uint32_t>(((q >> 32) & 0xC0000000u) | ((q >> 29) & 0x3FFFFFFFu)));
+        CHECK(b(fp::load_single(fp::store_single(d(q)))) == top);  // a single holds exactly the rounded ones
+    }
+    CHECK(b(fp::estimate_reciprocal(fp::to_int(d(fp::kDefaultNan), true))) == 0xFFF8000080000000ull);
     // FPSCR[NI]: subnormal results become signed zeros.
     CHECK(b(fp::flush(d(0x8000000000000001ull))) == 0x8000000000000000ull);
     CHECK(b(fp::single(d(0xB800000000000000ull))) == 0x8000000000000000ull);  // -2^-127: a subnormal single
@@ -947,6 +961,49 @@ void test_fp_single_mode() {
     CHECK(!fp::to_f_exact(0.1, f) && !fp::to_f_exact(fp::from_bits(1), f) && !fp::to_f_exact(huge, f));
     CHECK(fp::to_f_exact(0.5, f) && f == 0.5f && fp::to_f_exact(-0.0, f) && fp::fbits(f) == 0x80000000u);
     CHECK(fp::to_f_exact(fp::from_bits(0x7FF0000020000000ull), f) && fp::fbits(f) == 0x7F800001u);  // a signalling NaN a single can hold
+    CHECK(!fp::to_f_exact(fp::from_bits(0xFFF800007FFFFFFFull), f));  // a NaN whose payload a single can't hold
+    // NaN payloads through every single-mode operation: each float NaN (quiet and signalling,
+    // both signs, payloads at the top, the bottom and all of the fraction) as each operand, against
+    // the double helpers; and the rounding of a double NaN with payload below a single's
+    // (single_to_f, the mixed path's) keeps the top 23 bits.
+    bad = 0;
+    unsigned nans = 0;
+    for (const uint32_t frac : {0x400000u, 0x000001u, 0x7FFFFFu, 0x3FFFFFu, 0x400001u, 0x155555u, 0x600000u}) {
+        for (const uint32_t sign : {0u, 0x80000000u}) {
+            const float x = fp::ffrom(sign | 0x7F800000u | frac);
+            const double dx = fp::to_d(x);
+            for (const float y : {1.5f, -0.0f, fp::ffrom(0x7FC00123u), fp::ffrom(0xFF800001u), std::numeric_limits<float>::infinity()}) {
+                const double dy = fp::to_d(y);
+                for (int order = 0; order < 2; ++order) {
+                    const float a = order ? y : x, o = order ? x : y;
+                    const double da = order ? dy : dx, dob = order ? dx : dy;
+                    bad += !same(fp::add_s(a, o), fp::single(fp::add(da, dob)));
+                    bad += !same(fp::sub_s(a, o), fp::single(fp::sub(da, dob)));
+                    bad += !same(fp::mul_s(a, o), fp::single(fp::mul(da, fp::round25(dob))));
+                    bad += !same(fp::div_s(a, o), fp::single(fp::div(da, dob)));
+                    for (const bool sub : {false, true}) {
+                        bad += !same(fp::madd_s(a, o, y, sub), fp::single(fp::madd_single(da, dob, dy, sub)));
+                        bad += !same(fp::madd_s(y, a, o, sub), fp::single(fp::madd_single(dy, da, dob, sub)));
+                        bad += !same(fp::neg_unless_nan_s(fp::madd_s(a, o, y, sub)), fp::neg_unless_nan(fp::single(fp::madd_single(da, dob, dy, sub))));
+                    }
+                    bad += fp::compare_s(a, o) != fp::compare(da, dob);
+                }
+                ++nans;
+            }
+            bad += !same(fp::single_s(x), fp::single(dx));
+            bad += !same(fp::res_s(x), fp::estimate_reciprocal(dx));
+            bad += !same(fp::rsqrte_s(x), fp::single(fp::estimate_rsqrt(dx)));
+            bad += !same(fp::neg_s(x), fp::from_bits(fp::bits(dx) ^ fp::kSign)) || !same(fp::abs_s(x), fp::from_bits(fp::bits(dx) & ~fp::kSign));
+            bad += qilin::rt::psq_bits_s(x) != fp::store_single_ftz(dx);
+            // A double NaN with payload below the float's: rounded, the top 23 bits, quiet.
+            for (const uint64_t low : {0x1ull, 0x1FFFFFFFull, 0x10000000ull}) {
+                const double wide = fp::from_bits(fp::bits(dx) | low);
+                bad += fp::fbits(fp::single_to_f(wide)) != (fp::fbits(x) | 0x400000u);
+                bad += fp::fbits(fp::single_to_f(wide)) != fp::fbits(fp::to_f(fp::single(wide)));
+            }
+        }
+    }
+    CHECK(bad == 0 && nans == 70);
 
     // The lifter: single mode where a function's floating point is all single precision.
     auto fn = [](std::initializer_list<uint32_t> words) {
@@ -1043,6 +1100,14 @@ void test_fp_single_mode() {
     CHECK(rsqrt.ok && rsqrt.code.contains("float f1") && rsqrt.code.contains("c.ps0[0] = fp::estimate_rsqrt(fp::to_d(f1));"));
     CHECK(rsqrt.code.contains("const float t = fp::single_to_f(fp::mul(c.ps0[0], fp::round25(c.ps0[0]))); f2 = t; p2 = t;"));
     CHECK(!rsqrt.code.contains("c.ps0[0] = fp::to_d(f0)") && !rsqrt.code.contains("_d(c)"));
+    // lfs f1,0(r3); fctiwz f2,f1; fres f4,f2; stfs f4,4(r3); blr: fres of a double in the Cpu (here
+    // always a NaN). Its estimate goes to floats where a float holds it; where it doesn't (a NaN
+    // with payload below a single's, which fres keeps whole) the halves go back, the estimate to
+    // both of f4's, and the double version takes over after the fres.
+    const Lifted res = fn({0xC0230000u, 0xFC40081Eu, 0xEC801030u, 0xD0830004u, 0x4E800020u});
+    CHECK(res.ok && res.code.contains("static void fn_80003000_d(Cpu& c, unsigned resume)") && res.code.contains("case 1: goto R_1;"));
+    CHECK(res.code.contains("{ const double r = fp::estimate_reciprocal(c.ps0[2]); float t; if (!fp::to_f_exact(r, t)) [[unlikely]] { "));
+    CHECK(res.code.contains("c.ps0[1] = fp::to_d(f1); c.ps1[1] = fp::to_d(p1); c.ps0[4] = r; c.ps1[4] = r; fn_80003000_d(c, 1); return; } f4 = t; p4 = t; }"));
     // lfs f1,0(r3); lfd f0,8(r3); fmuls f1,f1,f0; stfs f1,0(r3); blr: a double constant, read from the Cpu.
     const Lifted constant = fn({0xC0230000u, 0xC8030008u, 0xEC210032u, 0xD0230000u, 0x4E800020u});
     CHECK(constant.ok && constant.code.contains("c.ps0[0] = fp::from_bits(read64(m, ea));"));

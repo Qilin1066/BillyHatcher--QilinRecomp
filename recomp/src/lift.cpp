@@ -279,7 +279,7 @@ struct SingleInfo {
     uint64_t live_in = 0, flags = 0;   // flags: halves written on some paths only, somewhere
     std::vector<uint64_t> must, may;   // per instruction
     std::vector<uint64_t> def, kill, need;  // per instruction; need: the halves to fetch again after it
-    std::vector<unsigned> resume;      // per instruction: where the double version takes over after it (0: nowhere)
+    std::vector<unsigned> resume;      // per instruction: where the double version takes over after it (0: nowhere): a call, or fres of a double
     std::vector<bool> call;            // per instruction: a call
     unsigned resumes = 0;
     // Doubles in the Cpu: a value that isn't a single (makes_double's results, what lfd loads,
@@ -443,6 +443,10 @@ SingleInfo analyse_single(const LiftInput& f) {
         if (info.need[k] && !info.call[k]) return info;
         if (info.need[k]) info.resume[k] = ++info.resumes;
     }
+    // fres of a double in the Cpu: a NaN's estimate is that NaN made quiet, the double's whole
+    // payload in both halves, which a float can't hold; the double version takes over after it then.
+    for (size_t k = 0; k < n; ++k)
+        if (info.mixed[k] && f.insns[k].second.op == Op::fres) info.resume[k] = ++info.resumes;
     // Likewise frsp of a value this function didn't make: the compiler put it there because the
     // value is a double (an argument, or what a call returned).
     for (size_t k = 0; k < n; ++k)
@@ -1239,7 +1243,10 @@ private:
         case Op::fmadds: case Op::fmsubs: return rounded(std::format("fp::madd_single({}, {}, {}, {})", v(a), v(cr), v(b), in.op == Op::fmsubs));
         case Op::fnmadds: case Op::fnmsubs: return sgl(madd(true));
         case Op::frsp: return rounded(v(b));
-        case Op::fres: return sgl(std::format("fp::estimate_reciprocal({})", v(b)));
+        case Op::fres:  // (of a double in the Cpu, the analysis made it a resume point: see analyse_single)
+            return line(std::format("{{ const double r = fp::estimate_reciprocal({}); float t; if (!fp::to_f_exact(r, t)) [[unlikely]] {{ {}c.ps0[{}] = r; "
+                                    "c.ps1[{}] = r; {}; return; }} {} = t; {} = t;{} }}",
+                                    v(b), sync_out(), d, d, twin(single_->resume[cur_]), F(d), P(d), wrote(FP(d))));
         case Op::frsqrte: return dbl(std::format("fp::estimate_rsqrt({})", v(b)));
         case Op::fctiw: return dbl(std::format("fp::to_int({}, false)", v(b)));
         case Op::fctiwz: return dbl(std::format("fp::to_int({}, true)", v(b)));
