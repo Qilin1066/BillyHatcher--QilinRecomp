@@ -71,3 +71,84 @@ jobs:
           else
             ctest --test-dir build -C Release --output-on-failure
           fi
+  # The lifter's differential tests (the ones that compile lifted code) built for AVX2 processors
+  # (x86-64-v3: every GitHub x86-64 runner has it; -march=native would vary between runners), at
+  # -O2 and -O3, with Clang: its code generation for lifted code with AVX in reach (the rare paths'
+  # calling convention, runtime/include/qilin/rt/cpu.hpp's QILIN_RARE) differs from the baseline
+  # build's. No Vulkan host: these need none.
+  lifted-avx2:
+    strategy:
+      fail-fast: false
+      matrix:
+        opt: [O2, O3]
+    name: lifted-avx2-clang19-${{ matrix.opt }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Clang and Ninja
+        run: |
+          grep -qw avx2 /proc/cpuinfo || { echo "this runner has no AVX2"; exit 1; }
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq g++-14 clang-19 ninja-build
+      - name: Configure
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DQILIN_VULKAN=OFF -DQILIN_WERROR=ON \
+            -DCMAKE_C_COMPILER=clang-19 -DCMAKE_CXX_COMPILER=clang++-19 \
+            -DCMAKE_C_FLAGS=-march=x86-64-v3 -DCMAKE_CXX_FLAGS=-march=x86-64-v3 \
+            "-DCMAKE_C_FLAGS_RELEASE=-${{ matrix.opt }} -DNDEBUG" "-DCMAKE_CXX_FLAGS_RELEASE=-${{ matrix.opt }} -DNDEBUG"
+      - name: Build
+        run: cmake --build build --parallel 4 --target qilin_seqtest qilin_difftest qilin_tests
+      - name: Test
+        run: ctest --test-dir build --output-on-failure -R '^qilin_(seqtest|difftest|tests)$'
+  # A Windows source build as tools/build-billy.ps1 makes one by default: Clang from the LLVM-MinGW
+  # release that script pins (its version and SHA-256 read from it), Ninja from Visual Studio,
+  # programs linked statically, QILIN_NATIVE off. Everything that needs no disc, then the tests
+  # (qilin_padtest opens a window).
+  windows-x64-llvm-mingw:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v5
+      - name: Read the toolchain's pin from build-billy.ps1
+        shell: pwsh
+        run: |
+          $script = Get-Content tools/build-billy.ps1 -Raw
+          if ($script -notmatch '(?m)^\$llvmMingw = "(\d+)"') { throw "no LLVM-MinGW version in build-billy.ps1" }
+          $version = $Matches[1]
+          if ($script -notmatch '(?m)^\$llvmMingwSha256 = "([0-9a-f]{64})"') { throw "no LLVM-MinGW SHA-256 in build-billy.ps1" }
+          "LLVM_MINGW=$version" >> $env:GITHUB_ENV
+          "LLVM_MINGW_SHA256=$($Matches[1])" >> $env:GITHUB_ENV
+      - name: Cache LLVM-MinGW
+        id: toolchain
+        uses: actions/cache@v4
+        with:
+          path: toolchain
+          key: llvm-mingw-${{ env.LLVM_MINGW }}-${{ env.LLVM_MINGW_SHA256 }}-x86_64-only
+      - name: Fetch LLVM-MinGW and check its SHA-256
+        if: steps.toolchain.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $name = "llvm-mingw-$env:LLVM_MINGW-ucrt-x86_64"
+          Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/mstorsjo/llvm-mingw/releases/download/$env:LLVM_MINGW/$name.zip" -OutFile llvm-mingw.zip
+          $hash = (Get-FileHash -Algorithm SHA256 llvm-mingw.zip).Hash.ToLowerInvariant()
+          if ($hash -ne $env:LLVM_MINGW_SHA256) { throw "the download isn't the release expected (its SHA-256 is $hash)" }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          [System.IO.Compression.ZipFile]::ExtractToDirectory("$PWD/llvm-mingw.zip", "$PWD/unpacking")
+          # As build-billy.ps1: only x86_64 Windows programs are built.
+          Get-ChildItem "unpacking/$name" -Directory | Where-Object { $_.Name -match "^(i686|armv7|aarch64|arm64ec)-w64-mingw32$" } |
+            ForEach-Object { Remove-Item -Recurse -Force $_.FullName }
+          New-Item -ItemType Directory toolchain | Out-Null
+          Move-Item "unpacking/$name" "toolchain/$name"
+          Remove-Item -Recurse -Force unpacking, llvm-mingw.zip
+      - name: Configure
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+          $ninja = (Join-Path $vs "Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe").Replace("\", "/")
+          $bin = "$PWD/toolchain/llvm-mingw-$env:LLVM_MINGW-ucrt-x86_64/bin".Replace("\", "/")
+          cmake -S . -B build -G Ninja "-DCMAKE_MAKE_PROGRAM=$ninja" -DCMAKE_BUILD_TYPE=Release -DQILIN_NATIVE=OFF -DQILIN_WERROR=ON `
+            "-DCMAKE_C_COMPILER=$bin/x86_64-w64-mingw32-clang.exe" "-DCMAKE_CXX_COMPILER=$bin/x86_64-w64-mingw32-clang++.exe" `
+            "-DCMAKE_RC_COMPILER=$bin/x86_64-w64-mingw32-windres.exe" -DCMAKE_EXE_LINKER_FLAGS=-static
+      - name: Build
+        run: cmake --build build --parallel 4
+      - name: Test
+        run: ctest --test-dir build --output-on-failure -E qilin_padtest
