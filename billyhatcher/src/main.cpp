@@ -845,6 +845,7 @@ int main(int argc, char** argv) {
         const bool custom_rate = settings.frame_rate == billy::FrameRate::custom;
         const double present_hz = custom_rate ? double(settings.frame_rate_hz) : display_hz;
         if (billy::enhance::frame_rate_supported()) billy::enhance::set_frame_rate(settings.frame_rate, present_hz);
+        billy::interp::set_delay(settings.interpolation_delay / 100.0);
         // (At the display's rate on a display no faster than the game there is nothing to put
         // between: the frames as they come, with no tick of latency added.)
         const bool between = billy::interp::between_frames() && (billy::interp::unlimited() || billy::interp::custom() || present_hz > 60.5);
@@ -999,7 +1000,7 @@ int main(int argc, char** argv) {
                 if (vsynced && billy::display_vblank(vblank, refresh)) seen = qilin::host::next_vblank(seen, vblank, refresh);
             }
             const double phase = billy::interp::phase(arrived_ns, seen);
-            const qilin::host::Image* x = phase < 1.0 ? renderer->render_between(float(phase)) : nullptr;
+            const qilin::host::Image* x = phase != 1.0 ? renderer->render_between(float(phase)) : nullptr;
             if (!x) {  // the newest frame itself (its phase has come, or it can't be blended): its own picture
                 uint32_t at = vi_xfb;
                 for (const auto& c : newest->copies)

@@ -97,6 +97,10 @@ struct Settings {
     bool vsync = true;                // at the display's refresh (no tearing); off: the lowest latency
     FrameRate frame_rate = FrameRate::display;
     unsigned frame_rate_hz = 120;     // custom: pictures a second, kFrameRateLeast-kFrameRateMost (the file's frame_rate = 144)
+    // Pictures between frames: how far they trail the game's newest frame, percent of a frame (0-100).
+    // 100, all between the two newest (the smoothest; a frame later); less, sooner, carried on past the
+    // newest as things were moving (interp.hpp's phase).
+    unsigned interpolation_delay = 100;
     bool low_latency = true;          // with vsync: at most one frame waiting for the display
     std::string gpu;                  // the graphics device's name (empty: the best one)
     bool performance_overlay = false; // frame rate, 1% and 0.1% lows and frame times in a corner (F3 switches it)

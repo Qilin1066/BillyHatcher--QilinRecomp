@@ -25,7 +25,8 @@ public:
     // render_held: render(), and the frame is kept (with the one before it; the one before
     // that goes back to the recorder). Its own picture is xfb()'s as ever.
     void render_held(std::unique_ptr<gx::Frame> frame);
-    // The held frame's picture at `phase`, above 0 (the frame before it) and up to 1 (itself),
+    // The held frame's picture at `phase`, above 0 (the frame before it) and up to 1 (itself;
+    // above it, up to 2, carried on past it as things were moving: interp::set_delay),
     // submitted to the GPU on return; in TRANSFER_SRC_OPTIMAL layout like xfb()'s, and good
     // until the third call after this one. Null when this frame can't be blended (the first
     // frame, a frame that doesn't start from a cleared EFB, a change of scene): show xfb()'s.

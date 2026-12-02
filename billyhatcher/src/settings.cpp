@@ -406,6 +406,8 @@ bool parse_settings(const std::string& text, Settings& out, std::string& error) 
                 else
                     return fail("frame_rate is original, 60, display, unlimited or a number of pictures a second from " +
                                 std::to_string(kFrameRateLeast) + " to " + std::to_string(kFrameRateMost));
+            } else if (name == "interpolation_delay") {
+                if (!number(s.interpolation_delay, 0, 100)) return false;
             } else if (name == "low_latency") {
                 if (!boolean(s.low_latency)) return false;
             } else if (name == "gpu") {
@@ -419,7 +421,7 @@ bool parse_settings(const std::string& text, Settings& out, std::string& error) 
             } else {
                 return fail("[display] has no '" + name +
                             "' (preset fullscreen monitor aspect hud scaling smooth smaa fsr sharpness look scanlines mask "
-                            "render_resolution anisotropy true_color vsync low_latency frame_rate gpu performance_overlay "
+                            "render_resolution anisotropy true_color vsync low_latency frame_rate interpolation_delay gpu performance_overlay "
                             "match_refresh variable_refresh)");
             }
             continue;
@@ -573,6 +575,10 @@ std::string settings_text(const Settings& s) {
         "# between them a second: 120, 144, 240; vsync, if on, still waits for the display). The game itself\n"
         "# always runs at 59.94; all but the first two show it one frame (17 ms) later.\n"
         "frame_rate = " + (s.frame_rate == FrameRate::custom ? std::to_string(s.frame_rate_hz) : std::string(kFrameRates[unsigned(s.frame_rate)])) + "\n"
+        "# With pictures between frames: how far behind the game's newest frame they are, 0 to 100 percent of a\n"
+        "# frame. 100, all between its two newest (the smoothest; a frame, 17 ms, later); less, sooner, and\n"
+        "# carried on past the newest as things were moving (a little overshoot where they stop or turn).\n"
+        "interpolation_delay = " + std::to_string(s.interpolation_delay) + "\n"
         "# The graphics device, by name (empty: the best one).\n"
         "gpu = " + q(s.gpu) + "\n"
         "# Frame rate, 1% and 0.1% lows and recent frame times in a corner (F3 switches it).\n"
