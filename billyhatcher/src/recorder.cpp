@@ -1534,11 +1534,12 @@ static void record_primitive_timed(const Registers& r, uint8_t opcode, const uin
             case 3: {  // strip: every other triangle's base two vertices swapped, so all wind alike
                 if (n < 3) break;
                 uint32_t* o = grow(size_t(n - 2) * 3);
-                for (uint32_t i = 0; i + 2 < n; ++i, o += 3) {
+                uint32_t i = 0;
+                for (; i + 3 < n; i += 2, o += 6) {  // (two at a time: an even triangle, then an odd one)
                     const uint32_t v = base + i;
-                    if (i & 1) o[0] = v + 1, o[1] = v, o[2] = v + 2;
-                    else o[0] = v, o[1] = v + 1, o[2] = v + 2;
+                    o[0] = v, o[1] = v + 1, o[2] = v + 2, o[3] = v + 2, o[4] = v + 1, o[5] = v + 3;
                 }
+                if (i + 2 < n) o[0] = base + i, o[1] = base + i + 1, o[2] = base + i + 2;
                 break;
             }
             default: {  // fan
