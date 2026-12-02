@@ -405,6 +405,14 @@ struct Renderer::Impl {
     std::set<PipelineKey> uber_requested;                           // queued or built (main thread)
     bool spec_quit = false;
     std::vector<std::thread> spec_workers;
+    // The frame's vertices, indices and states are written to its buffers on a thread of their own
+    // (write_buffers) while this one records the frame's commands; every submission waits for them.
+    std::thread writer;
+    std::mutex writer_lock;
+    std::condition_variable writer_wake, writer_done;
+    const gx::Frame* writer_frame = nullptr;  // (under writer_lock) the frame posted, until written
+    Slot* writer_slot = nullptr;
+    bool writer_stop = false;
     // pipelines.keys: what the game used, appended to as new ones appear.
     std::filesystem::path keys_path;
     std::vector<uint8_t> keys_new;  // records not yet written (main thread)
@@ -726,6 +734,7 @@ struct Renderer::Impl {
     void submit(Slot& s) { submit(s.cmd, s.fence); }
     // `ticket`: the value cpu_timeline takes when the GPU has done this (and all before it); 0: none.
     void submit(VkCommandBuffer cmd, VkFence fence, uint64_t ticket = 0) {
+        finish_writing();
         VkCommandBufferSubmitInfo cbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
         cbi.commandBuffer = cmd;
         VkSemaphoreSubmitInfo signal{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
@@ -1416,6 +1425,58 @@ struct Renderer::Impl {
     }
 
     // ---- a frame
+
+    // The frame's vertices (each layout's, then zeros, then the ground and lit draws' constants:
+    // render() set the places), indices and states, into the slot's buffers.
+    void write_buffers(const gx::Frame& f, Slot& s) {
+        const uint64_t t0 = gx::now_ns();
+        // (An empty vector's data() may be null, which memcpy mustn't be given even for no bytes.)
+        const auto put = [](void* to, const void* from, size_t bytes) { if (bytes) std::memcpy(to, from, bytes); };
+        auto* v = static_cast<uint8_t*>(s.vertices.mapped);
+        put(v, f.vertices.data(), f.vertices.size() * sizeof(gx::Vertex));
+        put(v + small_at, f.small.data(), f.small.size() * sizeof(gx::SmallVertex));
+        put(v + tiny_at, f.tiny.data(), f.tiny.size() * sizeof(gx::TinyVertex));
+        put(v + ground_at, f.ground.data(), f.ground.size() * sizeof(gx::GroundVertex));
+        put(v + lit_at, f.lit.data(), f.lit.size() * sizeof(gx::LitVertex));
+        std::memset(v + zeros_at, 0, 64);
+        auto* c = reinterpret_cast<GroundConstants*>(v + constants_at);
+        for (const gx::Draw& d : f.draws)
+            if (has_constants(d.pipeline.small_vertices)) {
+                GroundConstants g{};
+                std::memcpy(g.normal, d.constants.normal, 12), std::memcpy(g.matrices, d.constants.matrices, 12);
+                std::memcpy(c++, &g, sizeof g);
+            }
+        put(s.indices.mapped, f.indices.data(), f.indices.size() * 4);
+        f.states.put(s.states.mapped);
+        gx::recorder_stats().upload_ns.fetch_add(gx::now_ns() - t0, std::memory_order_relaxed);
+    }
+    // write_buffers on the writer's thread (started the first time); the frame and the slot's
+    // buffers are left alone until finish_writing.
+    void post_writing(const gx::Frame& f, Slot& s) {
+        if (!writer.joinable())
+            writer = std::thread([this] {
+                set_this_thread_priority(Priority::high);  // (a frame's submission waits for it)
+                std::unique_lock lock(writer_lock);
+                for (;;) {
+                    writer_wake.wait(lock, [this] { return writer_frame || writer_stop; });
+                    if (!writer_frame) return;
+                    lock.unlock();
+                    write_buffers(*writer_frame, *writer_slot);
+                    lock.lock();
+                    writer_frame = nullptr;
+                    writer_done.notify_all();
+                }
+            });
+        {
+            std::lock_guard lock(writer_lock);
+            writer_frame = &f, writer_slot = &s;
+        }
+        writer_wake.notify_one();
+    }
+    void finish_writing() {
+        std::unique_lock lock(writer_lock);
+        writer_done.wait(lock, [this] { return !writer_frame; });
+    }
 
     void begin_efb(VkCommandBuffer cmd) {
         VkRenderingAttachmentInfo color{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
@@ -2166,29 +2227,11 @@ struct Renderer::Impl {
         s.between_room = keep_replay ? between_room : 0;
         ensure(s.states, std::max<size_t>(16, state_bytes + 2 * s.between_room), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
         static_assert(sizeof(Push) <= 128, "push constants: Vulkan promises 128 bytes");
-        // (An empty vector's data() may be null, which memcpy mustn't be given even for no bytes.)
-        const auto put = [](void* to, const void* from, size_t bytes) { if (bytes) std::memcpy(to, from, bytes); };
-        put(s.vertices.mapped, f.vertices.data(), full_bytes);
-        put(static_cast<uint8_t*>(s.vertices.mapped) + small_at, f.small.data(), small_bytes);
-        put(static_cast<uint8_t*>(s.vertices.mapped) + tiny_at, f.tiny.data(), tiny_bytes);
-        put(static_cast<uint8_t*>(s.vertices.mapped) + ground_at, f.ground.data(), ground_bytes);
-        put(static_cast<uint8_t*>(s.vertices.mapped) + lit_at, f.lit.data(), lit_bytes);
-        std::memset(static_cast<uint8_t*>(s.vertices.mapped) + zeros_at, 0, 64);
-        if (grounds) {
-            auto* c = reinterpret_cast<GroundConstants*>(static_cast<uint8_t*>(s.vertices.mapped) + constants_at);
-            for (const gx::Draw& d : f.draws)
-                if (has_constants(d.pipeline.small_vertices)) {
-                    GroundConstants g{};
-                    std::memcpy(g.normal, d.constants.normal, 12), std::memcpy(g.matrices, d.constants.matrices, 12);
-                    std::memcpy(c++, &g, sizeof g);
-                }
-        }
-        put(s.indices.mapped, f.indices.data(), f.indices.size() * 4);
-        f.states.put(s.states.mapped);
+        post_writing(f, s);
         make_constants(f, s);
         {
             auto& st = gx::recorder_stats();
-            st.upload_ns.fetch_add(gx::now_ns() - upload0, std::memory_order_relaxed);
+            st.upload_ns.fetch_add(gx::now_ns() - upload0, std::memory_order_relaxed);  // (this thread's part; write_buffers adds its own)
             st.upload_bytes.fetch_add(vertex_bytes + f.indices.size() * 4 + state_bytes, std::memory_order_relaxed);
             st.upload_state_bytes.fetch_add(state_bytes, std::memory_order_relaxed);
         }
@@ -2240,6 +2283,7 @@ struct Renderer::Impl {
         // BILLY_PROBE_SOLO=<draw>: that draw of the captured frame unblended,
         // writing RGBA, so the probe shows what its pixel shader gives.
         static const int solo = [] { const char* e = std::getenv("BILLY_PROBE_SOLO"); return e ? std::atoi(e) : -1; }();
+        if (probing) finish_writing();  // (before the draws are changed below)
         if (probing && solo >= 0 && size_t(solo) < f.draws.size()) {
             f.draws[size_t(solo)].pipeline.blend = 0;
             f.draws[size_t(solo)].pipeline.write_mask = 0xF;
@@ -2688,6 +2732,14 @@ struct Renderer::Impl {
     }
 
     void destroy() {
+        if (writer.joinable()) {
+            {
+                std::lock_guard lock(writer_lock);
+                writer_stop = true;
+            }
+            writer_wake.notify_one();
+            writer.join();
+        }
         vkDeviceWaitIdle(gpu.device);
         poll_readbacks();
         gx::set_ticket_wait(nullptr, nullptr);
