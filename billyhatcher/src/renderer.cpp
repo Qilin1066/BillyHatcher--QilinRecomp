@@ -1394,7 +1394,11 @@ struct Renderer::Impl {
         if (b.size >= size) return;
         b.destroy(gpu);
         size = std::max<VkDeviceSize>(size + size / 2, 65536);
-        if (!(usage & VK_BUFFER_USAGE_TRANSFER_SRC_BIT) && on_gpu_mapped(b, size, usage)) return;
+        // Only a big one: with little to draw (a boot screen: 50 draws, 14 KB a frame) a discrete GPU
+        // idles at its lowest clocks, and writing across the bus then cost the main thread more
+        // (0.07 -> 0.15 ms a frame) than reading across it cost the GPU.
+        constexpr VkDeviceSize kOnGpuFrom = 256 * 1024;
+        if (size >= kOnGpuFrom && !(usage & VK_BUFFER_USAGE_TRANSFER_SRC_BIT) && on_gpu_mapped(b, size, usage)) return;
         b = Buffer::host_visible(gpu, size, usage);
     }
     bool on_gpu_mapped(Buffer& b, VkDeviceSize size, VkBufferUsageFlags usage) {
@@ -2257,7 +2261,13 @@ struct Renderer::Impl {
         ensure(s.states, std::max<size_t>(16, state_bytes + 2 * s.between_room), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
         static_assert(sizeof(Push) <= 128, "push constants: Vulkan promises 128 bytes");
         make_constants(f, s);
-        post_writing(f, s);
+        // A small frame (a menu's, a logo's: tens of KB) is written here: waking the writer and waiting
+        // for it would cost more than the writing.
+        constexpr size_t kWriteHere = 256 * 1024;
+        if (vertex_bytes + f.indices.size() * 4 + state_bytes + s.constants_from.size() * sizeof(gx::DrawConstants) < kWriteHere)
+            write_buffers(f, s);
+        else
+            post_writing(f, s);
         {
             auto& st = gx::recorder_stats();
             st.upload_ns.fetch_add(gx::now_ns() - upload0, std::memory_order_relaxed);  // (this thread's part; write_buffers adds its own)
