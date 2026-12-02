@@ -405,6 +405,11 @@ struct Core {
     uint16_t accelerator_unit(uint32_t address, uint16_t size);
     uint16_t accelerator_read();  // ACDRAW
     uint16_t accelerator_sample();  // ACDSAMP
+    // ACDSAMP up to n times into out, as accelerator_sample() gives them, stopping after a sample
+    // that raises the end-address exception (acc_sample_exception: the caller's to handle before
+    // the next): how many it gave. The state stays in locals over the run (stores to data memory
+    // between samples made the compiler read it all again each time).
+    unsigned accelerator_samples(uint16_t* out, unsigned n);
     void accelerator_write(uint16_t v);
 };
 

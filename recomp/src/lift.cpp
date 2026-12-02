@@ -528,6 +528,37 @@ std::vector<std::vector<size_t>> successors(const LiftInput& f) {
     return succ;
 }
 
+// ---- doubles from the stack's words (Emitter::find_forwards) ----
+// A store through the stack pointer by displacement, without update: its offset from r1 and
+// its width (a paired store's, the most it can write). False for any other store.
+bool stack_store(const Insn& in, int32_t& offset, unsigned& width) {
+    if (in.ra() != 1) return false;
+    offset = in.simm();
+    switch (in.op) {
+    case Op::stb: width = 1; return true;
+    case Op::sth: width = 2; return true;
+    case Op::stw: case Op::stfs: width = 4; return true;
+    case Op::stfd: width = 8; return true;
+    case Op::psq_st: offset = in.psq_d(), width = 8; return true;
+    default: return false;
+    }
+}
+// Not a store, branch or call, and leaves memory and r1 alone: what may stand between a stack
+// slot's stores and its load. (A load's slow way reads a hardware register: none writes MEM1.)
+bool keeps_stack(const Insn& in) {
+    const ppc::Spec& s = ppc::spec(in.op);
+    if (s.flags & (ppc::kBranch | ppc::kStore | ppc::kPrivileged | ppc::kCache | ppc::kSync)) return false;
+    switch (in.op) {
+    case Op::sc: case Op::tw: case Op::twi: case Op::mtspr: case Op::lmw: case Op::lswi: case Op::lswx: case Op::lwarx:
+    case Op::eciwx: case Op::ecowx:
+        return false;
+    default: break;
+    }
+    // The GPR it writes: its first operand where that's rD or rA, and an update form's base.
+    if ((s.operands[0] == ppc::Opnd::rD && in.rd() == 1) || (s.operands[0] == ppc::Opnd::rA && in.ra() == 1)) return false;
+    return !((s.flags & (ppc::kRaNonZero | ppc::kRaNotZeroOrRd)) && in.ra() == 1);
+}
+
 class Emitter {
 public:
     // With `single`, the function in single mode (the caller has checked it can be).
@@ -559,6 +590,7 @@ public:
             if (auto it = tables_.find(a); it != tables_.end())
                 for (uint32_t t : it->second->targets) labels_.insert(t);
         }
+        find_forwards();
         std::string body;
         defs_.assign(f_.insns.size(), Regs{});
         kind_.assign(f_.insns.size(), kPlain);
@@ -573,6 +605,8 @@ public:
                 out.why_at = a;
                 return out;
             }
+            if (const auto s = kept_.find(k); s != kept_.end())  // (a stw whose word an lfd takes: the value kept)
+                line.insert(line.size() - 1, std::format(" stk{} = {};", s->second, R(in.rd())));
             line = stack_accesses(std::move(line));
             uses_memory_ = uses_memory_ || line.contains("(m, ");
             defs_[k] |= assigned(line);
@@ -667,6 +701,7 @@ private:
             for (unsigned n : ps1s_) p += std::format("    double p{0} = c.ps1[{0}];\n", n);
         }
         if (uses_memory_) p += "    const Mem m{c.mem, c};\n";  // (cpu.hpp, Mem)
+        for (unsigned n = 0; n < kept_count_; ++n) p += std::format("    uint32_t stk{} = 0;\n", n);
         for (unsigned n : gqrs_) p += std::format("    uint32_t gqr{0} = c.gqr[{0}];\n", n);
         if (specials_.contains("lr")) p += "    uint32_t lr = c.lr;\n";
         if (specials_.contains("ctr")) p += "    uint32_t ctr = c.ctr;\n";
@@ -776,6 +811,59 @@ private:
         return s.empty() ? s : "   " + s + "\n";
     }
     std::string sync_in() { return "@IN@"; }
+
+    // The int-to-float idiom: a compiler converts an integer by storing it and 0x43300000 as the
+    // two words of a stack slot, loading the slot with lfd and subtracting the magic constant.
+    // Loaded straight back, the double waits for the stores to reach memory (a host can't
+    // forward a narrower store, let alone two, into a wider load). Where stw through r1 stored a
+    // word of the slot in the straight run before the lfd (no label, resume point, branch or
+    // call after it, r1 unchanged, no other store that can reach the word), the lfd takes that
+    // word from the value stored, kept in a local at the stw (the register may change after
+    // it); the stores still happen. A word not stored so (often the high one, stored once
+    // before a loop) is read from memory as a word of its own, there and then.
+    static constexpr size_t kForwardWindow = 32;  // instructions looked back from the lfd
+    void find_forwards() {
+        for (size_t k = 0; k < f_.insns.size(); ++k) {
+            const Insn& load = f_.insns[k].second;
+            if (load.op != Op::lfd || load.ra() != 1) continue;
+            const int32_t slot = load.simm();
+            size_t word[2] = {k, k};  // the stw of the high word (slot) and of the low one (slot + 4); k: none yet
+            for (size_t j = k; j-- > 0 && k - j <= kForwardWindow;) {
+                const auto& [a, in] = f_.insns[j];
+                if (f_.insns[j + 1].first != a + 4 || labels_.contains(a + 4) || (resume_ && resume_->resume[j])) break;
+                if (!(ppc::spec(in.op).flags & ppc::kStore)) {
+                    if (!keeps_stack(in)) break;
+                    continue;
+                }
+                int32_t at;
+                unsigned width;
+                if (!stack_store(in, at, width)) break;
+                bool clash = false;
+                for (unsigned w = 0; w < 2; ++w) {
+                    const int32_t from = slot + 4 * static_cast<int32_t>(w);
+                    if (word[w] != k || at + static_cast<int32_t>(width) <= from || at >= from + 4) continue;  // settled, or missed
+                    if (in.op == Op::stw && at == from) word[w] = j;
+                    else clash = true;
+                }
+                if (clash || (word[0] != k && word[1] != k)) break;
+            }
+            if (word[0] == k && word[1] == k) continue;
+            int kept[2];
+            for (unsigned w = 0; w < 2; ++w) {
+                if (word[w] != k && !kept_.contains(word[w])) kept_[word[w]] = kept_count_++;
+                kept[w] = word[w] == k ? -1 : static_cast<int>(kept_.at(word[w]));
+            }
+            forwards_[k] = {kept[0], kept[1]};
+        }
+    }
+    // The lfd being emitted as its double from its words (kept, or read), or empty.
+    std::string forwarded() {
+        const auto it = forwards_.find(cur_);
+        if (it == forwards_.end()) return {};
+        const int32_t slot = f_.insns[cur_].second.simm();
+        auto word = [&](int kept, int32_t at) { return kept >= 0 ? std::format("stk{}", kept) : std::format("read32(m, {}{})", R(1), plus(at)); };
+        return std::format("(uint64_t{{{}}} << 32) | {}", word(it->second.first, slot), word(it->second.second, slot + 4));
+    }
 
 public:
     // Single mode: the "written" flags some way out reads (the others needn't exist).
@@ -982,8 +1070,11 @@ private:
                 // The register is the Cpu's from here; fetched again as a float if it's read as one.
                 // (sync_out only where there is a fetch: it notes the "written" flags it reads.)
                 const std::string again = single_->need[cur_] ? fetch(single_->need[cur_], sync_out(bit)) : std::string();
-                line(std::format("{{ const uint32_t ea = {}; c.ps0[{}] = fp::from_bits(read64(m, ea));{}{}{} }}", ea, d, update,
-                                 wrote(bit, false), again));
+                if (const std::string words = forwarded(); !words.empty())
+                    line(std::format("{{ c.ps0[{}] = fp::from_bits({});{}{} }}", d, words, wrote(bit, false), again));
+                else
+                    line(std::format("{{ const uint32_t ea = {}; c.ps0[{}] = fp::from_bits(read64(m, ea));{}{}{} }}", ea, d, update,
+                                     wrote(bit, false), again));
                 return true;
             }
             // Ours if we wrote it (a flag says, where only some paths did), else the Cpu's.
@@ -1605,7 +1696,10 @@ private:
         // FP loads and stores: lfs fills both halves (the manual's bit conversion), lfd only ps0.
         case Op::lfs: return fill(out, d, std::format("fp::load_single(read32(m, {}))", ea_d()));
         case Op::lfsx: return fill(out, d, std::format("fp::load_single(read32(m, {}))", ea_x()));
-        case Op::lfd: line(std::format("{} = fp::from_bits(read64(m, {}));", F(d), ea_d())); return true;
+        case Op::lfd:
+            if (const std::string words = forwarded(); !words.empty()) line(std::format("{} = fp::from_bits({});", F(d), words));
+            else line(std::format("{} = fp::from_bits(read64(m, {}));", F(d), ea_d()));
+            return true;
         case Op::lfdx: line(std::format("{} = fp::from_bits(read64(m, {}));", F(d), ea_x())); return true;
         case Op::lfsu: case Op::lfsux: case Op::lfdu: case Op::lfdux: {
             const bool x = in.op == Op::lfsux || in.op == Op::lfdux, s1 = in.op == Op::lfsu || in.op == Op::lfsux;
@@ -1716,6 +1810,9 @@ private:
     std::vector<uint32_t> callee_;   // per kCall instruction
     std::string polls_;  // the safe points' blocks, after the body
     std::string error_;
+    std::map<size_t, unsigned> kept_;  // find_forwards: a stw (by index) whose value stkN keeps
+    unsigned kept_count_ = 0;
+    std::map<size_t, std::pair<int, int>> forwards_;  // an lfd (by index): its high and low words' stkN (-1: read)
 };
 
 }  // namespace
