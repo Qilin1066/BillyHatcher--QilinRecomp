@@ -23,6 +23,7 @@ void init_gpu();
 Stats gpu_stats();
 // How long the guest has waited for room in the GPU thread's queue, in all.
 uint64_t fifo_wait_ns();
+uint64_t fifo_waits();  // how many times it waited
 
 // A position matrix load as GXLoadPosMtxImm writes it (mtxtag.cpp, the
 // guest's thread): command 0x10, eleven more words than one, the XF address, and the twelve words

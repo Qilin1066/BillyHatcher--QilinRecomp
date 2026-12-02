@@ -657,7 +657,10 @@ void decode(Cpu& c, const uint8_t* data, size_t size, size_t& used, bool in_disp
                 // Vertex formats and arrays: read by each primitive, not part of a draw's state. (The game writes
                 // the same values again nine times in ten.)
                 if (g_cpmem[reg] != v) g_cpmem[reg] = v, cp_register_written(reg);
-                g_cp_writes[g_cp_write_count++ % 8] = {reg, v, in_display_list};
+                // (Member by member: a whole CpWrite made on the stack and copied in was read back
+                // before its byte stores had landed, a stall each write.)
+                CpWrite& w = g_cp_writes[g_cp_write_count++ % 8];
+                w.reg = reg, w.value = v, w.in_display_list = in_display_list;
                 n += 6;
             } while (!dff && n < left && p[n] == 0x08);
             break;
@@ -813,7 +816,7 @@ constexpr size_t kMaxIncoming = 16u << 10;
 std::mutex& g_gpu_lock = *new std::mutex;
 std::condition_variable& g_gpu_cv = *new std::condition_variable;
 bool g_gpu_busy = false;  // the GPU thread is decoding a batch (under g_gpu_lock)
-std::atomic<uint64_t> g_fifo_wait_ns{0};
+std::atomic<uint64_t> g_fifo_wait_ns{0}, g_fifo_waits{0};
 std::vector<uint8_t> g_incoming;  // bursts not yet decoded
 Cpu* g_guest_cpu = nullptr;       // for the decoder's error reports
 std::mutex g_stats_lock;
@@ -888,6 +891,7 @@ void hand_over() {
     if (g_incoming.size() >= kMaxIncoming) {  // (timed for the report: the guest held up by the GPU thread)
         const auto t0 = std::chrono::steady_clock::now();
         g_gpu_cv.wait(l, [] { return g_incoming.size() < kMaxIncoming; });
+        g_fifo_waits.fetch_add(1, std::memory_order_relaxed);
         g_fifo_wait_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()),
                                  std::memory_order_relaxed);
     }
@@ -1081,6 +1085,7 @@ void init_gpu() {
     if (g_gpu_threaded) std::thread(gpu_thread).detach();  // runs until the process exits
 }
 uint64_t fifo_wait_ns() { return g_fifo_wait_ns.load(std::memory_order_relaxed); }
+uint64_t fifo_waits() { return g_fifo_waits.load(std::memory_order_relaxed); }
 
 void sync_decoder() {
     static uint64_t synced = ~0ull;  // the bytes forwarded when it last returned (the guest's thread only)
