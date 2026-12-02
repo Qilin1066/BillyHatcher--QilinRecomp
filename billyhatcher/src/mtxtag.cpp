@@ -86,6 +86,8 @@ void GXLoadPosMtxImm(Cpu& c) {
 void look_at(Cpu& c) {
     rt::wrapped(kLookAt)(c);
     const uint32_t m = rt::peek32(kCurrent);
+    if (m < 0x80000000u || m > 0x81800000u - 48)  // (the 3x4 matrix inside main memory, cached)
+        rt::fatal(&c, "the camera's look-at left the matrix stack's current level at %08X ([%08X]): not in main memory", m, kCurrent);
     for (unsigned i = 0; i < 12; ++i) g_view[i] = std::bit_cast<float>(rt::peek32(m + 4 * i));
 }
 
