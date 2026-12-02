@@ -169,7 +169,8 @@ bool parse_pack_name(std::string_view file_name, PackId& id);
 std::string texture_format_name(unsigned format);
 // The folders, empty for off (any thread; the game's thread takes them at its next frame's end, after
 // the load folder has been read: every texture is then decoded again). The same ones again read the
-// load folder again.
+// load folder again, and only the textures whose file is new, edited (its time or size) or gone are
+// decoded again: a pack is changed while the game runs (the menu's Reload).
 void set_texture_packs(const std::filesystem::path& load, const std::filesystem::path& dump);
 // Until the packs' thread has nothing left to do (tests).
 void wait_texture_packs();

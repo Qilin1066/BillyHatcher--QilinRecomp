@@ -245,6 +245,22 @@ layout(location = 0) out vec4 ocol0;
 // the module (with_second_output). At location 1 there is no attachment: nothing is written.
 layout(location = 1) out vec4 ocol1;
 
+#ifdef COVERAGE
+// Multisampling (renderer.cpp's samples > 1), for draws whose alpha test can fail: the test made
+// for each sample, not once for the pixel, so a cut-out's edge (leaves, grass, fences) is smoothed
+// as a polygon's is. The TEV runs once; each sample's alpha is the pixel's moved along its slope
+// (dFdx, dFdy) to the sample's place, Vulkan's standard sample locations. With the slope flat, every
+// sample gets the pixel's own answer, as a discard would. No device feature: SampleMask is core.
+layout(constant_id = 73) const uint SAMPLES = 4u;
+vec2 sample_offset(uint i) {
+    const vec2 k2[2] = vec2[2](vec2(0.75, 0.75), vec2(0.25, 0.25));
+    const vec2 k4[4] = vec2[4](vec2(0.375, 0.125), vec2(0.875, 0.375), vec2(0.125, 0.625), vec2(0.625, 0.875));
+    const vec2 k8[8] = vec2[8](vec2(0.5625, 0.3125), vec2(0.4375, 0.6875), vec2(0.8125, 0.5625), vec2(0.3125, 0.1875),
+                               vec2(0.1875, 0.8125), vec2(0.0625, 0.4375), vec2(0.6875, 0.9375), vec2(0.9375, 0.0625));
+    return (SAMPLES == 2u ? k2[i] : SAMPLES == 8u ? k8[i] : k4[i]) - 0.5;
+}
+#endif
+
 int iround(float x) { return int(round(x)); }
 ivec4 iround(vec4 x) { return ivec4(round(x)); }
 
@@ -317,6 +333,20 @@ bool alpha_compare(int a, int b, uint cmp) {
     default: return true;
     }
 }
+
+#ifdef COVERAGE
+// GX's alpha test (BP 0xF3 `at`: two compares and how they combine) on alpha `a`.
+bool alpha_test(int a, uint at) {
+    bool comp0 = alpha_compare(a, int(bits(at, 0u, 8u)), bits(at, 16u, 3u));
+    bool comp1 = alpha_compare(a, int(bits(at, 8u, 8u)), bits(at, 19u, 3u));
+    switch (bits(at, 22u, 2u)) {
+    case 0u: return comp0 && comp1;
+    case 1u: return comp0 || comp1;
+    case 2u: return comp0 != comp1;
+    default: return comp0 == comp1;
+    }
+}
+#endif
 
 const int kFractions[8] = int[8](255, 223, 191, 159, 128, 96, 64, 32);  // 1, 7/8 ... 1/8
 ivec4 konst_color(uint sel) {
@@ -586,6 +616,16 @@ void main() {
 
     // Alpha test.
     uint at = bp(0xF3u);
+#ifdef COVERAGE
+    vec2 slope = vec2(dFdx(float(TevResult.a)), dFdy(float(TevResult.a)));
+    int mask = 0;
+    for (uint i = 0u; i < SAMPLES; ++i) {
+        int a = TevResult.a + iround(dot(slope, sample_offset(i)));
+        if (alpha_test(a, at)) mask |= 1 << i;
+    }
+    if (mask == 0) discard;
+    gl_SampleMask[0] = mask;
+#else
     bool comp0 = alpha_compare(TevResult.a, int(bits(at, 0u, 8u)), bits(at, 16u, 3u));
     bool comp1 = alpha_compare(TevResult.a, int(bits(at, 8u, 8u)), bits(at, 19u, 3u));
     switch (bits(at, 22u, 2u)) {
@@ -594,6 +634,7 @@ void main() {
     case 2u: if (comp0 == comp1) discard; break;
     default: if (comp0 != comp1) discard; break;
     }
+#endif
     if (TevResult.a == 1) TevResult.a = 0;  // passes the test, does nothing in blending
 
     // The EFB with alpha has six bits a channel, dithered if the game asks. In

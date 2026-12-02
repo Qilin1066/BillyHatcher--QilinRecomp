@@ -447,6 +447,10 @@ struct Renderer::Impl {
     VkShaderModule gx_vert, gx_frag, gx_frag_depth, fs_vert, clear_frag, copy_frag;
     VkShaderModule gx_frag_stages[16];  // specialised, by TEV stage count
     VkShaderModule gx_frag_early, gx_frag_stages_early[16];  // the same with early tests (PipelineKey::depth_out 2)
+    // The alpha test for each sample (build_gx), early tests or not: the ubershader's, and specialised
+    // to 1-4 TEV stages (more: the ubershader's, specialised by its constants).
+    static constexpr unsigned kCoverStages = 4;
+    VkShaderModule gx_frag_cover, gx_frag_cover_early, gx_frag_cover_stages[kCoverStages], gx_frag_cover_stages_early[kCoverStages];
     VkDescriptorSetLayout states_layout, textures_layout, copy_set_layout;
     VkPipelineLayout gx_layout, clear_layout, copy_layout;
     std::map<PipelineKey, VkPipeline> pipelines;  // the ubershader's (main thread)
@@ -741,6 +745,8 @@ struct Renderer::Impl {
             sample_counts = counts | VK_SAMPLE_COUNT_1_BIT;
             for (uint32_t c = 2; c <= 8; c *= 2)
                 if (counts & c) max_samples = c;
+            if (max_samples > 1 && !l.standardSampleLocations)  // (gx.frag's COVERAGE assumes them: a cut-out's edge a little off)
+                rt::log("render: the GPU's sample locations aren't Vulkan's standard ones: alpha-tested edges are smoothed as if they were");
             samples = wanted_samples = supported_samples(wanted_samples);
             if (samples > 1) rt::log("render: %ux multisampling (the device has up to %ux)", samples, max_samples);
         }
@@ -801,6 +807,17 @@ struct Renderer::Impl {
         } kStages[16] = {{kGxFragStages1, sizeof kGxFragStages1}, {kGxFragStages2, sizeof kGxFragStages2}, {kGxFragStages3, sizeof kGxFragStages3}, {kGxFragStages4, sizeof kGxFragStages4}, {kGxFragStages5, sizeof kGxFragStages5}, {kGxFragStages6, sizeof kGxFragStages6}, {kGxFragStages7, sizeof kGxFragStages7}, {kGxFragStages8, sizeof kGxFragStages8}, {kGxFragStages9, sizeof kGxFragStages9}, {kGxFragStages10, sizeof kGxFragStages10}, {kGxFragStages11, sizeof kGxFragStages11}, {kGxFragStages12, sizeof kGxFragStages12}, {kGxFragStages13, sizeof kGxFragStages13}, {kGxFragStages14, sizeof kGxFragStages14}, {kGxFragStages15, sizeof kGxFragStages15}, {kGxFragStages16, sizeof kGxFragStages16}};
         for (unsigned i = 0; i < 16; ++i) gx_frag_stages[i] = tev(kStages[i].code, kStages[i].bytes, false);
         gx_frag_early = tev(kGxFrag, sizeof kGxFrag, true);
+        gx_frag_cover = tev(kGxFragCoverage, sizeof kGxFragCoverage, false);
+        gx_frag_cover_early = tev(kGxFragCoverage, sizeof kGxFragCoverage, true);
+        static constexpr struct {
+            const uint32_t* code;
+            size_t bytes;
+        } kCover[kCoverStages] = {{kGxFragCoverStages1, sizeof kGxFragCoverStages1}, {kGxFragCoverStages2, sizeof kGxFragCoverStages2},
+                                  {kGxFragCoverStages3, sizeof kGxFragCoverStages3}, {kGxFragCoverStages4, sizeof kGxFragCoverStages4}};
+        for (unsigned i = 0; i < kCoverStages; ++i) {
+            gx_frag_cover_stages[i] = tev(kCover[i].code, kCover[i].bytes, false);
+            gx_frag_cover_stages_early[i] = tev(kCover[i].code, kCover[i].bytes, true);
+        }
         for (unsigned i = 0; i < 16; ++i) gx_frag_stages_early[i] = tev(kStages[i].code, kStages[i].bytes, true);
         fs_vert = module(gpu.device, kFullscreenVert, sizeof kFullscreenVert);
         clear_frag = module(gpu.device, kClearFrag, sizeof kClearFrag);
@@ -1103,10 +1120,11 @@ struct Renderer::Impl {
         static constexpr VkPrimitiveTopology kTopology[3] = {VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_PRIMITIVE_TOPOLOGY_LINE_LIST,
                                                               VK_PRIMITIVE_TOPOLOGY_POINT_LIST};
         // Specialisation: constants 1-71 are the shape's words, 72 the draw's out_flags (constant
-        // 0, the switch, is fixed on in the specialised modules; an entry for it is ignored).
+        // 0, the switch, is fixed on in the specialised modules; an entry for it is ignored), 73 the
+        // samples (the cover modules').
         constexpr uint32_t kCount = 2 + gx::kShapeWords;
-        uint32_t values[kCount];
-        VkSpecializationMapEntry entries[kCount];
+        uint32_t values[kCount + 1];
+        VkSpecializationMapEntry entries[kCount + 1];
         VkSpecializationInfo info{};
         if (shape) {
             values[0] = 1;
@@ -1115,11 +1133,32 @@ struct Renderer::Impl {
             for (uint32_t i = 0; i < kCount; ++i) entries[i] = {i, uint32_t(i * sizeof(uint32_t)), sizeof(uint32_t)};
             info = {kCount, entries, sizeof values, values};
         }
+        // Multisampled, a draw whose alpha test can fail (by its shape; the ubershader's, any) makes
+        // the test for each sample (gx.frag's COVERAGE): a cut-out's edges smoothed as a polygon's,
+        // the TEV still run once a pixel. Z-texture depth writers (rare) keep the plain test.
+        const auto test_passes = [](uint32_t f3) {  // BP 0xF3 bits 16-23 (recorder.cpp's alpha_test_passes)
+            const uint32_t a = f3 & 7, c = (f3 >> 3) & 7;  // 7 always, 0 never
+            switch ((f3 >> 6) & 3) {
+                case 0: return a == 7 && c == 7;
+                case 1: return a == 7 || c == 7;
+                case 2: return (a == 7 && c == 0) || (a == 0 && c == 7);
+                default: return (a == 7 && c == 7) || (a == 0 && c == 0);
+            }
+        };
         const bool early = k.depth_out == 2;
-        const VkShaderModule fs = shape ? (early ? gx_frag_stages_early : gx_frag_stages)[((*shape)[0] >> 10) & 15]
+        const bool cover = n > 1 && k.depth_out != 1 && (!shape || !test_passes((*shape)[gx::kShapeWords - 2]));
+        if (cover) {
+            values[kCount] = n;
+            entries[kCount] = {73, uint32_t(kCount * sizeof(uint32_t)), sizeof(uint32_t)};
+            info = shape ? VkSpecializationInfo{kCount + 1, entries, sizeof values, values} : VkSpecializationInfo{1, entries + kCount, sizeof values, values};
+        }
+        const unsigned stages = shape ? (((*shape)[0] >> 10) & 15) : 0;  // (less one)
+        const VkShaderModule fs = cover ? shape && stages < kCoverStages ? (early ? gx_frag_cover_stages_early : gx_frag_cover_stages)[stages]
+                                                                         : early ? gx_frag_cover_early : gx_frag_cover
+                                  : shape ? (early ? gx_frag_stages_early : gx_frag_stages)[stages]
                                   : k.depth_out == 1 ? gx_frag_depth : early ? gx_frag_early : gx_frag;
         return make_pipeline(gx_vert, fs, gx_layout, true, kTopology[k.topology], b, true, true, logic,
-                             k.topology == 1 && gpu.wide_lines, shape ? &info : nullptr, k.small_vertices, gpu.dynamic_blend,
+                             k.topology == 1 && gpu.wide_lines, shape || cover ? &info : nullptr, k.small_vertices, gpu.dynamic_blend,
                              k.no_clip != 0, n);
     }
 
@@ -3100,6 +3139,10 @@ struct Renderer::Impl {
         for (VkShaderModule m : {gx_vert, gx_frag, gx_frag_depth, fs_vert, clear_frag, copy_frag}) vkDestroyShaderModule(gpu.device, m, nullptr);
         for (VkShaderModule m : gx_frag_stages) vkDestroyShaderModule(gpu.device, m, nullptr);
         vkDestroyShaderModule(gpu.device, gx_frag_early, nullptr);
+        vkDestroyShaderModule(gpu.device, gx_frag_cover, nullptr);
+        vkDestroyShaderModule(gpu.device, gx_frag_cover_early, nullptr);
+        for (VkShaderModule m : gx_frag_cover_stages) vkDestroyShaderModule(gpu.device, m, nullptr);
+        for (VkShaderModule m : gx_frag_cover_stages_early) vkDestroyShaderModule(gpu.device, m, nullptr);
         for (VkShaderModule m : gx_frag_stages_early) vkDestroyShaderModule(gpu.device, m, nullptr);
         if (timestamps) vkDestroyQueryPool(gpu.device, timestamps, nullptr);
         efb.destroy(gpu);
