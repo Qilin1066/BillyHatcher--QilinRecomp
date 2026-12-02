@@ -305,6 +305,92 @@ void Core::dma() {
     }
 }
 
+// accelerator_sample() over a run: ADPCM and PCM from ARAM in loops of their own, anything else
+// (a sample from the PCM register, a reserved size or gain) one sample at a time as before.
+unsigned Core::accelerator_samples(uint16_t* out, unsigned n) {
+    if (acc_samples_stopped) {
+        std::fill_n(out, n, uint16_t{0});
+        return n;
+    }
+    const uint16_t format = ifx[0xD1];
+    const unsigned decode = (format >> 2) & 3u, size = format & 3u, gain_mode = (format >> 4) & 3u;
+    const bool adpcm = decode == 0 && size == 0, pcm = decode == 2 && (size == 1 || size == 2) && gain_mode < 3;
+    if (!n || !(adpcm || pcm)) {
+        unsigned k = 0;
+        while (k < n) {
+            out[k++] = accelerator_sample();
+            if (acc_sample_exception) break;
+        }
+        return k;
+    }
+    progress = true;
+    const uint8_t* const ram = aram;
+    constexpr uint32_t mask = static_cast<uint32_t>(kAramSize - 1);
+    const uint32_t start = acc_start, end = acc_end;
+    uint32_t at = acc_current;
+    uint16_t predictor_scale = ifx[0xDA], y1 = ifx[0xDB], y2 = ifx[0xDC];
+    const auto reg = [&](unsigned r) { return int64_t{std::bit_cast<int16_t>(ifx[r])}; };
+    const auto s16 = [](uint16_t v) { return int64_t{std::bit_cast<int16_t>(v)}; };
+    uint64_t reads = 0;
+    unsigned k = 0;
+    bool hit = false;
+    if (adpcm) {
+        while (k < n) {
+            const uint8_t byte = ram[(at / 2) & mask];
+            ++reads;
+            const int nibble = static_cast<int>((at & 1u) ? byte & 15u : byte >> 4u);
+            const unsigned coef = 0xA0u + 2u * ((predictor_scale >> 4) & 7u);
+            const int64_t history_1 = reg(coef) * s16(y1), history_2 = reg(coef + 1) * s16(y2);
+            const int delta = (nibble < 8 ? nibble : nibble - 16) * (1 << (predictor_scale & 15u));
+            const int64_t prediction = (history_1 + history_2 + 1024) >> 11;
+            const auto sample = static_cast<uint16_t>(std::clamp<int64_t>(prediction + delta, -32768, 32767));
+            uint32_t end_bias = 1;
+            ++at;
+            if ((end & 15u) == 0 && at == end) {
+                at = start + 1;
+            } else if ((end & 15u) == 1 && at == end - 1) {
+                at = start;
+            } else if ((at & 15u) == 0) {  // the next frame's header byte
+                predictor_scale = ram[(at / 2) & mask] & 0x7Fu;
+                ++reads;
+                at += 2;
+                end_bias += 2;
+            }
+            y2 = y1;
+            y1 = sample;
+            out[k++] = sample;
+            if (at == end + end_bias) at = start, hit = true;
+            at &= 0xBFFFFFFFu;
+            if (hit) break;
+        }
+    } else {
+        constexpr unsigned gain_shift[]{11, 0, 16};
+        const unsigned shift = gain_shift[gain_mode];
+        const unsigned coef = 0xA0u + 2u * ((predictor_scale >> 4) & 7u);
+        const int64_t gain = reg(0xDE), c1 = reg(coef), c2 = reg(coef + 1);
+        while (k < n) {
+            const uint16_t encoded = size == 1 ? ram[at & mask] : static_cast<uint16_t>((ram[(at * 2) & mask] << 8) | ram[(at * 2 + 1) & mask]);
+            ++reads;
+            const int64_t scaled = gain * s16(encoded);
+            const auto sample = static_cast<uint16_t>((scaled >> shift) + ((c1 * s16(y1)) >> shift) + ((c2 * s16(y2)) >> shift));
+            ++at;
+            y2 = y1;
+            y1 = sample;
+            out[k++] = sample;
+            if (at == end + 1) at = start, hit = true;
+            at &= 0xBFFFFFFFu;
+            if (hit) break;
+        }
+    }
+    acc_current = at;
+    ifx[0xDA] = predictor_scale;
+    ifx[0xDB] = y1;
+    ifx[0xDC] = y2;
+    aram_reads += reads;
+    if (hit) acc_samples_stopped = acc_sample_exception = true;
+    return k;
+}
+
 uint16_t Core::accelerator_read() {
     const auto value = accelerator_unit(acc_current, ifx[0xD1] & 3u);
     if (++acc_current >= acc_end)

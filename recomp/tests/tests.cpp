@@ -1364,7 +1364,78 @@ void test_psq_single_mode() {
     CHECK(bad == 0 && mirrored > 10000);
 }
 
+// The int-to-float idiom (lift.cpp, find_forwards): lfd of a stack slot whose words stw has
+// just stored takes the double from the stored values, and only where nothing can come between.
+// (qilin_seqtest runs such sequences, with stores, branches and register changes mixed in,
+// against the reference interpreter.)
+void test_int_to_float() {
+    auto fn = [](std::initializer_list<uint32_t> words) {
+        LiftInput in;
+        in.start = 0x80003000;
+        uint32_t a = in.start;
+        for (uint32_t w : words) in.insns.emplace_back(a, ppc::decode(w)), a += 4;
+        in.is_function = [](uint32_t) { return true; };
+        return lift(in);
+    };
+    constexpr uint32_t kLis = 0x3C004330u, kXoris = 0x6C638000u, kStwLo = 0x9061000Cu, kStwHi = 0x90010008u, kLfd = 0xC8210008u;
+    constexpr uint32_t kFsub = 0xFC211028u, kFsubs = 0xEC211028u, kBlr = 0x4E800020u;
+    const std::string kForwarded = "f1 = fp::from_bits((uint64_t{stk0} << 32) | stk1);";
+    // lis r0,0x4330; xoris r3,r3,0x8000; stw r3,12(r1); stw r0,8(r1); lfd f1,8(r1); fsub f1,f1,f2; blr:
+    // the stores stay, each value kept, the load goes.
+    const Lifted plain = fn({kLis, kXoris, kStwLo, kStwHi, kLfd, kFsub, kBlr});
+    CHECK(plain.ok && plain.code.contains("write32_stack(m, r1 + 12u, r3); stk1 = r3;") && plain.code.contains("write32_stack(m, r1 + 8u, r0); stk0 = r0;"));
+    CHECK(plain.code.contains(kForwarded) && !plain.code.contains("read64") && plain.code.contains("uint32_t stk1 = 0;"));
+    // The register stored changes after its stw (lis r0; stw r0,8(r1); xoris r0,r3,0x8000; stw r0,12(r1)):
+    // the kept value is the one stored.
+    const Lifted reused = fn({kLis, kStwHi, 0x6C608000u, 0x9001000Cu, kLfd, kFsub, kBlr});
+    CHECK(reused.ok && reused.code.contains("write32_stack(m, r1 + 8u, r0); stk0 = r0;") && reused.code.contains("write32_stack(m, r1 + 12u, r0); stk1 = r0;"));
+    CHECK(reused.code.contains(kForwarded));
+    // The slot's words in the other order, the slot not 8-aligned, and any high word:
+    // stw r0,4(r1); stw r3,8(r1); lfd f1,4(r1).
+    const Lifted odd = fn({0x90610008u, 0x90010004u, 0xC8210004u, kFsub, kBlr});
+    CHECK(odd.ok && odd.code.contains(kForwarded) && odd.code.contains("stk0 = r0;") && odd.code.contains("stk1 = r3;"));
+    // Other stores next to the slot, and loads, between: stw r4,16(r1); stw r4,4(r1); lwz r5,8(r1).
+    const Lifted near = fn({kStwLo, 0x90810010u, kStwHi, 0x90810004u, 0x80A10008u, kLfd, kFsub, kBlr});
+    CHECK(near.ok && near.code.contains(kForwarded));
+    // A word stored twice: the later store's value.
+    const Lifted twice = fn({0x9081000Cu, kStwHi, kStwLo, kLfd, kFsub, kBlr});
+    CHECK(twice.ok && twice.code.contains(kForwarded) && twice.code.contains("write32_stack(m, r1 + 12u, r3); stk1 = r3;") &&
+          !twice.code.contains("r4); stk"));
+    // Single mode (lfs f2,0(r4) first; fsubs on the loaded double): the double goes to the Cpu's
+    // register as lfd's would.
+    const Lifted single = fn({0xC0440000u, kLis, kXoris, kStwLo, kStwHi, kLfd, kFsubs, kBlr});
+    CHECK(single.ok && single.code.contains("c.ps0[1] = fp::from_bits((uint64_t{stk0} << 32) | stk1);") && !single.code.contains("read64") &&
+          single.code.contains("float f1"));
+    // Where something can come between, a word is read from memory at the lfd as a word of its
+    // own (or, with neither word kept, the slot as before); where nothing can, it's the kept one.
+    enum Words { kNone, kBoth, kHighRead, kLowRead, kOther };
+    auto words = [&](std::initializer_list<uint32_t> program) {
+        const Lifted l = fn(program);
+        if (!l.ok) return kOther;
+        if (l.code.contains(kForwarded)) return kBoth;
+        if (l.code.contains("f1 = fp::from_bits((uint64_t{read32_stack(m, r1 + 8u)} << 32) | stk0);")) return kHighRead;
+        if (l.code.contains("f1 = fp::from_bits((uint64_t{stk0} << 32) | read32_stack(m, r1 + 12u));")) return kLowRead;
+        return l.code.contains("f1 = fp::from_bits(read64_stack(m, r1 + 8u));") && !l.code.contains("stk") ? kNone : kOther;
+    };
+    CHECK(words({kStwLo, kStwHi, 0x9881000Du, kLfd, kFsub, kBlr}) == kNone);                 // stb r4,13(r1): into the slot
+    CHECK(words({kStwLo, kStwHi, 0xD8410008u, kLfd, kFsub, kBlr}) == kNone);                 // stfd f2,8(r1): over it
+    CHECK(words({kStwLo, kStwHi, 0xB0810006u, kLfd, kFsub, kBlr}) == kBoth);                 // sth r4,6(r1): next to it
+    CHECK(words({kStwLo, 0xB081000Eu, kStwHi, kLfd, kFsub, kBlr}) == kLowRead);              // sth r4,14(r1) into the low word
+    CHECK(words({kStwLo, kStwHi, 0x90850000u, kLfd, kFsub, kBlr}) == kNone);                 // stw r4,0(r5): may be the slot
+    CHECK(words({kStwLo, 0x90850000u, kStwHi, kLfd, kFsub, kBlr}) == kLowRead);              // ... before the high word's stw
+    CHECK(words({kStwLo, kStwHi, 0x38210000u, kLfd, kFsub, kBlr}) == kNone);                 // addi r1,r1,0: r1 written
+    CHECK(words({kStwLo, kStwHi, 0x48000101u, kLfd, kFsub, kBlr}) == kNone);                 // bl: a call
+    CHECK(words({kStwLo, kLfd, kFsub, kBlr}) == kHighRead);                                  // the low word alone
+    CHECK(words({kStwLo, 0x90610008u, kLfd, kFsub, kBlr}) == kBoth);                         // both words from r3
+    CHECK(words({0x2C050000u, 0x41820008u, kStwLo, kStwHi, kLfd, kFsub, kBlr}) == kLowRead); // cmpwi r5,0; beq to the second stw
+    CHECK(words({0x2C050000u, 0x4182000Cu, kStwLo, kStwHi, kLfd, kFsub, kBlr}) == kNone);    // ... or to the lfd
+    CHECK(words({0x2C050000u, 0x41820008u, 0x60000000u, kStwLo, kStwHi, kLfd, kFsub, kBlr}) == kBoth);  // ... or to the first stw
+    CHECK(words({kStwLo, 0x7C0004ACu, kStwHi, kLfd, kFsub, kBlr}) == kLowRead);              // sync
+    CHECK(words({kStwLo, 0x7C0B1FECu, kStwHi, kLfd, kFsub, kBlr}) == kLowRead);              // dcbz r11,r3
+}
+
 int main() {
+    test_int_to_float();
     test_psq_single_mode();
     test_sha256();
     test_dol();
