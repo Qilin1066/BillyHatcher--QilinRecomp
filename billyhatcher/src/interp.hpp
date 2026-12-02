@@ -165,6 +165,7 @@ private:
     uint64_t pairs_ = 0, slots_pair_ = ~uint64_t{0};  // pair() calls, and the one state_slots_ is of
     std::vector<ViewPair> views_;
     std::vector<float> last_step_;    // each view's eye movement in the pair before (below 0: not known)
+    uint64_t stepped_serial_ = ~uint64_t{0};  // the newer frame of the pair last_step_ is from (gx::Frame::serial)
     std::vector<float> blended_;      // scratch: twelve floats a load, then two a view (begin_picture)
     float t_ = 1.0f;                  // the picture's phase (begin_picture)
     std::vector<uint32_t> index_;     // place(): kBlocks a state
