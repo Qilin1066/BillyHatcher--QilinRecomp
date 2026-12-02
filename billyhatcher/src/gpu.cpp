@@ -639,6 +639,8 @@ void decode(Cpu& c, const uint8_t* data, size_t size, size_t& used, bool in_disp
         size_t n;
         // A race frame (Mario Kart's): 34,000 BP writes, 28,000 primitives, 21,000 CP writes, 9,000 XF loads,
         // 2,000 NOP runs. BP and CP writes come in runs, each run one trip through the dispatch.
+        // Primitives, the most common, before the table: a branch, not two loads and a jump through a register.
+        if (uint8_t(op - 0x80u) < 0x40u) [[likely]] goto primitive;
         switch (kCommands[op]) {
         case kNop:  // NOPs, in a run (display lists are padded to 32 bytes with them)
             n = 1;
@@ -737,7 +739,8 @@ void decode(Cpu& c, const uint8_t* data, size_t size, size_t& used, bool in_disp
                 n += 5;
             } while (!dff && n < left && p[n] == 0x61);
             break;
-        case kPrimitive: {  // count, then the vertices
+        case kPrimitive:
+        primitive: {  // count, then the vertices
             if (left < 3) return stop();
             const uint32_t count = uint32_t{p[1]} << 8 | p[2];
             const unsigned vertex = vertex_size(op & 7);
@@ -822,6 +825,9 @@ Cpu* g_guest_cpu = nullptr;       // for the decoder's error reports
 std::mutex g_stats_lock;
 Stats g_stats_seen;  // g_stats as of the last batch, for other threads
 
+// (Measured 2026-12-02, a word store loop: taking the word into the burst in cpu.hpp's write_slow,
+// without this call through rt::g_pipe_write, saved nothing; in write32 itself, at each of the
+// lifted code's 45,600 stores, 0.6 ns a word, some 17 us a stage frame, for 3.4 MB more code.)
 void pipe_write(Cpu& c, uint32_t value, unsigned size) {
     if (size == 4 && g_gathered <= 28) [[likely]] {  // most stores: a word, inside the burst
         const uint32_t be = std::byteswap(value);
