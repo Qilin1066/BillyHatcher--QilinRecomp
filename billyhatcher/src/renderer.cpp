@@ -434,7 +434,7 @@ struct Renderer::Impl {
     double spec_ms = 0;      // time the worker spent compiling (under spec_lock)
     uint64_t spec_count = 0;
     std::map<unsigned, VkPipeline> clear_pipelines;  // colour mask | depth write << 4
-    VkPipeline copy_pipeline = VK_NULL_HANDLE;
+    std::map<uint64_t, VkPipeline> copy_pipelines;  // by copy_kind
     std::map<SamplerKey, VkSampler> samplers;
     VkSampler unused_sampler = VK_NULL_HANDLE;  // for texture slots a draw doesn't use (one of samplers)
     // The draws' texture descriptor sets, kept from frame to frame (a stage's frame made 140 anew,
@@ -1642,15 +1642,14 @@ struct Renderer::Impl {
         ri.colorAttachmentCount = 1;
         ri.pColorAttachments = &color;
         vkCmdBeginRendering(cmd, &ri);
-        bind_copy(cmd, s, VkDescriptorImageInfo{efb_sampler, efb.view, VK_IMAGE_LAYOUT_GENERAL});
+        FullscreenPush p{};
+        p.src[2] = p.src[3] = 1.0f;
+        p.format = kind == 0 ? 0xFFFEu : 0xFFFDu;
+        bind_copy(cmd, s, VkDescriptorImageInfo{efb_sampler, efb.view, VK_IMAGE_LAYOUT_GENERAL}, p);
         const VkViewport vp{0, 0, float(efb.width), float(efb.height), 0, 1};
         const VkRect2D sc{{0, 0}, {efb.width, efb.height}};
         vkCmdSetViewport(cmd, 0, 1, &vp);
         vkCmdSetScissor(cmd, 0, 1, &sc);
-        FullscreenPush p{};
-        p.src[2] = p.src[3] = 1.0f;
-        p.format = kind == 0 ? 0xFFFEu : 0xFFFDu;
-        vkCmdPushConstants(cmd, copy_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof p, &p);
         vkCmdDraw(cmd, 3, 1, 0, 0);
         vkCmdEndRendering(cmd);
         std::swap(efb, efb_other);
@@ -1658,13 +1657,23 @@ struct Renderer::Impl {
         begin_efb(cmd);
     }
 
-    void bind_copy(VkCommandBuffer cmd, Slot& s, const VkDescriptorImageInfo& ii) {
-        if (!copy_pipeline) {
+    // The copy shader's pipeline for a copy of this kind (copy.frag's FORMAT, FLAGS and FILTERED, from
+    // the push constants `p` the copy draws with), made the first time one is drawn.
+    VkPipeline copy_pipeline(const FullscreenPush& p) {
+        const uint32_t kind[3] = {p.format, p.flags, p.filter[0] != 0 || p.filter[2] != 0 ? 1u : 0u};
+        VkPipeline& pipeline = copy_pipelines[uint64_t(kind[0]) | uint64_t(kind[1]) << 32 | uint64_t(kind[2]) << 40];
+        if (!pipeline) {
+            const VkSpecializationMapEntry entries[3] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}};
+            const VkSpecializationInfo si{3, entries, sizeof kind, kind};
             VkPipelineColorBlendAttachmentState b{};
             b.colorWriteMask = 0xF;
-            copy_pipeline = make_pipeline(fs_vert, copy_frag, copy_layout, false, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, b, false, false);
+            pipeline = make_pipeline(fs_vert, copy_frag, copy_layout, false, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, b, false, false, -1, false, &si);
         }
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, copy_pipeline);
+        return pipeline;
+    }
+    // The copy shader bound to read `ii`, with the push constants `p` (inside the copy's rendering).
+    void bind_copy(VkCommandBuffer cmd, Slot& s, const VkDescriptorImageInfo& ii, const FullscreenPush& p) {
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, copy_pipeline(p));
         VkDescriptorSet set = allocate(s, copy_set_layout);
         VkWriteDescriptorSet wr{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
         wr.dstSet = set;
@@ -1673,6 +1682,7 @@ struct Renderer::Impl {
         wr.pImageInfo = &ii;
         vkUpdateDescriptorSets(gpu.device, 1, &wr, 0, nullptr);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, copy_layout, 0, 1, &set, 0, nullptr);
+        vkCmdPushConstants(cmd, copy_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof p, &p);
     }
 
     // `picture`: for a picture between frames (render_between): a texture copy only
@@ -1709,8 +1719,6 @@ struct Renderer::Impl {
         ri.colorAttachmentCount = 1;
         ri.pColorAttachments = &color;
         vkCmdBeginRendering(cmd, &ri);
-        bind_copy(cmd, s, c.from_depth && !c.to_xfb ? VkDescriptorImageInfo{efb_depth_sampler, efb_depth.view, VK_IMAGE_LAYOUT_GENERAL}
-                                                    : VkDescriptorImageInfo{efb_sampler, efb.view, VK_IMAGE_LAYOUT_GENERAL});
         const VkViewport vp{0, 0, float(w), float(h), 0, 1};
         const VkRect2D sc{{0, 0}, {w, h}};
         vkCmdSetViewport(cmd, 0, 1, &vp);
@@ -1728,7 +1736,8 @@ struct Renderer::Impl {
         p.line = 1.0f / float(kEfbHeight);
         p.clamp_top = (float(c.clamp_top ? c.src[1] : 0) + 0.5f) / float(kEfbHeight);
         p.clamp_bottom = (float(c.clamp_bottom ? c.src[1] + c.src[3] : int(kEfbHeight)) - 0.5f) / float(kEfbHeight);
-        vkCmdPushConstants(cmd, copy_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof p, &p);
+        bind_copy(cmd, s, c.from_depth && !c.to_xfb ? VkDescriptorImageInfo{efb_depth_sampler, efb_depth.view, VK_IMAGE_LAYOUT_GENERAL}
+                                                    : VkDescriptorImageInfo{efb_sampler, efb.view, VK_IMAGE_LAYOUT_GENERAL}, p);
         vkCmdDraw(cmd, 3, 1, 0, 0);
         vkCmdEndRendering(cmd);
         host::transition(cmd, target->image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
@@ -1893,7 +1902,6 @@ struct Renderer::Impl {
         ri.colorAttachmentCount = 1;
         ri.pColorAttachments = &color;
         vkCmdBeginRendering(cmd, &ri);
-        bind_copy(cmd, s, VkDescriptorImageInfo{efb_depth_sampler, efb_depth.view, VK_IMAGE_LAYOUT_GENERAL});
         const VkViewport vp{0, 0, float(gx::kEfbZWidth), float(gx::kEfbZHeight), 0, 1};
         const VkRect2D sc{{0, 0}, {gx::kEfbZWidth, gx::kEfbZHeight}};
         vkCmdSetViewport(cmd, 0, 1, &vp);
@@ -1907,7 +1915,7 @@ struct Renderer::Impl {
         p.line = 1.0f / float(kEfbHeight);
         p.clamp_top = 0.5f / float(kEfbHeight);
         p.clamp_bottom = (float(kEfbHeight) - 0.5f) / float(kEfbHeight);
-        vkCmdPushConstants(cmd, copy_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof p, &p);
+        bind_copy(cmd, s, VkDescriptorImageInfo{efb_depth_sampler, efb_depth.view, VK_IMAGE_LAYOUT_GENERAL}, p);
         vkCmdDraw(cmd, 3, 1, 0, 0);
         vkCmdEndRendering(cmd);
         host::transition(cmd, z_image.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
@@ -2675,7 +2683,7 @@ struct Renderer::Impl {
         stop_specialization();
         for (auto& [k, p] : pipelines) vkDestroyPipeline(gpu.device, p, nullptr);
         for (auto& [k, p] : clear_pipelines) vkDestroyPipeline(gpu.device, p, nullptr);
-        if (copy_pipeline) vkDestroyPipeline(gpu.device, copy_pipeline, nullptr);
+        for (auto& [k, p] : copy_pipelines) vkDestroyPipeline(gpu.device, p, nullptr);
         for (auto& [k, v] : samplers) vkDestroySampler(gpu.device, v, nullptr);
         vkDestroySampler(gpu.device, efb_sampler, nullptr);
         for (VkPipelineLayout l : {gx_layout, clear_layout, copy_layout}) vkDestroyPipelineLayout(gpu.device, l, nullptr);
