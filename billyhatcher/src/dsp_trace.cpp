@@ -35,7 +35,7 @@ struct Window {
     int peak = 0;
     uint64_t dma = 0, commands = 0, releases = 0;
     std::map<unsigned, uint64_t> mail, mail_in, dsp_dma, pb;
-    uint64_t dsp_ns0 = 0, runs0 = 0, wakes0 = 0, settle0 = 0;
+    uint64_t dsp_ns0 = 0, runs0 = 0;
 } g_w;
 
 void put32(FILE* f, uint32_t v) { std::fputc(v & 255, f), std::fputc((v >> 8) & 255, f), std::fputc((v >> 16) & 255, f), std::fputc(v >> 24, f); }
@@ -81,15 +81,9 @@ void report() {
     const Lateness late = take_lateness();
     rt::log("  lateness at worst: timers unpolled for %.2f ms, a DMA buffer noticed %.2f ms late, the next frame asked for %.2f ms after its interrupt",
             late.poll_gap_us / 1000.0, late.dma_late_us / 1000.0, late.request_us / 1000.0);
-    if (a.wakes || a.settle_ns)
-        rt::log("  the DSP's thread: woken from sleep %llu times; the game's thread waited %.1f ms for it, %.2f ms at worst",
-                static_cast<unsigned long long>(a.wakes - g_w.wakes0), double(a.settle_ns - g_w.settle0) / 1e6, double(a.settle_worst_ns) / 1e6);
-    const uint64_t wakes = a.wakes, settle = a.settle_ns;
     g_w = Window{};
     g_w.dsp_ns0 = a.dsp_ns;
     g_w.runs0 = a.dsp_runs;
-    g_w.wakes0 = wakes;
-    g_w.settle0 = settle;
 }
 
 }  // namespace

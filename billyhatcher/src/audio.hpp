@@ -38,9 +38,6 @@ struct AudioStats {
     uint64_t mails_in = 0, mails_out = 0, dsp_runs = 0;
     unsigned voices_max = 0;
     uint64_t dsp_ns = 0;  // host time spent in the microcode
-    // With the DSP on its own thread: the game thread's time waiting on it (while tracing), the
-    // times it had to be woken from sleep, and the longest wait (ns).
-    uint64_t settle_ns = 0, wakes = 0, settle_worst_ns = 0;
     uint32_t ucode_crc = 0;
 };
 const AudioStats& audio_stats();
