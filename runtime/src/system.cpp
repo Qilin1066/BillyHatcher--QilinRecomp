@@ -91,6 +91,7 @@ struct State {
     MmioWrite mmio_write = nullptr;
 };
 State* g = nullptr;
+const FunctionEntry* g_function_table = nullptr;  // g->program.functions' data (call's cached hits: one load fewer)
 
 void vreport(Cpu* c, const char* format, va_list args);
 
@@ -122,12 +123,24 @@ void on_write(Cpu& c, uint32_t a, uint32_t v, unsigned size) {
 }
 void on_call(Cpu& c, uint32_t target) { call(c, target); }
 void on_trap(Cpu& c, uint32_t pc, const char* why) { fatal(&c, "guest trap at %08X: %s", pc, why); }
+// Calls into replaced functions (the SDK's, thousands a frame) go through a direct-mapped cache
+// of the registrations in front of the binary search, as indirect calls do (call): an entry is
+// the address and the registration's index plus one, in one word; the index is into
+// g_replacement_fns, the registrations' functions alone (a few kilobytes, kept warm).
+// provide() empties it.
+std::atomic<uint64_t> g_replaced_cache[1024];
+std::vector<Replacement> g_replacement_fns;  // g->registered's functions, in its order
 void on_replaced(Cpu& c, uint32_t f) {
+    std::atomic<uint64_t>& slot = g_replaced_cache[(f >> 2) & 1023];
+    const uint64_t cached = slot.load(std::memory_order_relaxed);
+    if (uint32_t(cached >> 32) == f && uint32_t(cached) != 0) [[likely]] return g_replacement_fns[uint32_t(cached) - 1](c);
     const auto it = std::lower_bound(g->registered.begin(), g->registered.end(), f,
                                      [](const Registered& r, uint32_t a) { return r.address < a; });
     if (it != g->registered.end() && it->address == f) [[likely]] {
         if (g->trace) [[unlikely]]
             emit("trace: %s (r3=%08X r4=%08X) from %08X\n", it->name, c.r[3], c.r[4], c.lr);
+        else  // (traced calls stay off the cache: each is logged)
+            slot.store(uint64_t{f} << 32 | uint32_t(it - g->registered.begin() + 1), std::memory_order_relaxed);
         it->fn(c);
         return;
     }
@@ -186,6 +199,7 @@ void init(const Program& program) {
     if (g) fatal(nullptr, "init called twice");
     g = new State;
     g->program = program;
+    g_function_table = g->program.functions.data();
     const char* t = std::getenv("BILLYHATCHER_TRACE");
     g->trace = t && *t && *t != '0';
     if (!g->memory.reserve()) fatal(nullptr, "cannot reserve 4 GB of address space for the guest");
@@ -206,6 +220,9 @@ void provide(std::span<const Provided> replacements) {
         g->registered.push_back({p.address, p.name, p.fn});
     }
     std::sort(g->registered.begin(), g->registered.end(), [](const Registered& a, const Registered& b) { return a.address < b.address; });
+    g_replacement_fns.clear();
+    for (const Registered& r : g->registered) g_replacement_fns.push_back(r.fn);
+    for (auto& slot : g_replaced_cache) slot.store(0, std::memory_order_relaxed);  // (indices into the list sorted again)
     for (size_t i = 1; i < g->registered.size(); ++i)
         if (g->registered[i - 1].address == g->registered[i].address)
             fatal(nullptr, "%08X is replaced twice (%s, %s)", g->registered[i].address, g->registered[i - 1].name, g->registered[i].name);
@@ -258,7 +275,7 @@ void call(Cpu& c, uint32_t address) {
     const auto& f = g->program.functions;
     std::atomic<uint64_t>& slot = g_call_cache[(address >> 2) & 4095];
     const uint64_t e = slot.load(std::memory_order_relaxed);
-    if (uint32_t(e >> 32) == address && uint32_t(e) != 0) [[likely]] return f[uint32_t(e) - 1].fn(c);
+    if (uint32_t(e >> 32) == address && uint32_t(e) != 0) [[likely]] return g_function_table[uint32_t(e) - 1].fn(c);
     const uint32_t lifted = address - g_alias.actual < g_alias.size ? address - g_alias.actual + g_alias.lifted : address;
     const auto it = std::lower_bound(f.begin(), f.end(), lifted, [](const FunctionEntry& x, uint32_t a) { return x.address < a; });
     if (it == f.end() || it->address != lifted) [[unlikely]]
