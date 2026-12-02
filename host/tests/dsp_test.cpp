@@ -11,9 +11,11 @@
 //    it must leave in memory is computed here in plain C++.
 // 3. The native AX microcode (dsp_ax.hpp) through a frame: its handshake, a
 //    command list with one 16-bit PCM voice mixed into L and R, the 16-bit
-//    output, the voice's parameter block written back, and the yield. (Its
+//    output, the voice's parameter block written back, and the yield; a voice that
+//    reaches its end inside the frame, looping and not. (Its
 //    exactness against the lifted microcode is billyhatcher_dsp_bench's
 //    --compare, which needs the game.)
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -503,6 +505,82 @@ void ax_native() {
     CHECK_EQ(g_irqs, 2);
 }
 
+// The same voice reaching its end address inside the frame (the accelerator's exception,
+// handler 0EB6): with the loop flag it goes on from the loop address, as often as it comes
+// round; without, it stops there (its state 0 written back) and gives silence from then on.
+void ax_loop_and_end(bool loop) {
+    std::fill(g_ax_mem.begin(), g_ax_mem.end(), uint8_t{0});
+    Core c;
+    c.aram = g_aram.data();
+    c.memory = [](void*, uint32_t address, uint32_t bytes) -> uint8_t* {
+        const uint32_t a = address & 0x0FFFFFFFu;
+        if (a + bytes > g_ax_mem.size()) std::printf("FAILED: a DMA outside the test's memory (%08X)\n", address), std::exit(1);
+        return g_ax_mem.data() + a;
+    };
+    g_irqs = 0;
+    c.irq = [](void*) { ++g_irqs; };
+    c.iram[0x0D0F + 2] = 0x0802;
+    c.iram[0x0D12] = 0x1000;
+    c.iram[0x0C9F + 3] = 0x087C;
+    c.iram[0x0CAF] = c.iram[0x0CCF] = 0x0863;
+    c.boot(&qilin::dsp::kAxNative, 0x0010);
+    c.halted = false;
+    c.run();
+    c.dsp_mail &= 0x7FFFFFFFu;
+    c.run();
+
+    constexpr uint32_t list = 0x1000, pb = 0x2000, setup = 0x3000, updates = 0x3100, out_s = 0x4000, out_lr = 0x5000;
+    constexpr uint32_t sample_at = 0x400, loop_at = sample_at + 7, end_at = sample_at + 45;  // (in samples)
+    for (unsigned i = 0; i < 64; ++i) {
+        const auto v = static_cast<uint16_t>(static_cast<int16_t>((int(i) * 977) % 8000 - 4000) * 4);
+        g_aram[2 * (sample_at + i)] = static_cast<uint8_t>(v >> 8), g_aram[2 * (sample_at + i) + 1] = static_cast<uint8_t>(v);
+    }
+    const uint16_t words[] = {0, setup >> 16, setup & 0xFFFF, 2, pb >> 16, pb & 0xFFFF, 3, 14, out_s >> 16, out_s & 0xFFFF, out_lr >> 16, out_lr & 0xFFFF, 15};
+    for (unsigned i = 0; i < std::size(words); ++i) put16(list + 2 * i, words[i]);
+    const auto pb_word = [&](unsigned w, uint16_t v) { put16(pb + 2 * w, v); };
+    pb_word(2, pb >> 16), pb_word(3, pb & 0xFFFF);
+    pb_word(4, 2);
+    pb_word(6, 3);
+    pb_word(7, 1);
+    pb_word(9, 0x8000);
+    pb_word(11, 0x4000);
+    pb_word(0x27, updates >> 16), pb_word(0x28, updates & 0xFFFF);
+    pb_word(0x32, 0x4000);
+    pb_word(0x37, loop ? 1 : 0);  // the loop flag
+    pb_word(0x38, 0x000A);
+    pb_word(0x39, 0), pb_word(0x3A, loop_at);
+    pb_word(0x3B, 0), pb_word(0x3C, end_at);
+    pb_word(0x3D, 0), pb_word(0x3E, sample_at);
+    pb_word(0x4F, 0x0800);
+
+    c.cpu_mail = 0x80000000u | 0xBABE0000u | 0x40;
+    c.run();
+    c.cpu_mail = 0x80000000u | list;
+    c.run();
+    CHECK(c.waiting);
+    CHECK_EQ(c.dsp_mail, 0xDCD10002u);
+    // Sample i of the frame comes from: the start to the end, then the loop to the end again and
+    // again; without the loop, nothing after the end.
+    unsigned at = sample_at, stopped_at = 160;
+    for (unsigned i = 0; i < 160; ++i) {
+        int y = 0;
+        if (i < stopped_at) {
+            const auto s = static_cast<int16_t>((g_aram[2 * at] << 8) | g_aram[2 * at + 1]);
+            y = s / 2;
+            if (at == end_at) {
+                if (loop) at = loop_at;
+                else stopped_at = i + 1;
+            } else {
+                ++at;
+            }
+        }
+        CHECK_EQ(static_cast<int16_t>(get16(out_lr + 4 * i + 2)), y);
+        CHECK_EQ(static_cast<int16_t>(get16(out_lr + 4 * i)), y / 2);
+    }
+    CHECK_EQ(get16(pb + 2 * 7), loop ? 1 : 0);  // the state written back: stopped without the loop
+    if (loop) CHECK_EQ(get16(pb + 2 * 0x3E), at);  // where the next frame goes on
+}
+
 }  // namespace
 
 int main() {
@@ -512,6 +590,8 @@ int main() {
     sample_loop();
     rom_mixer();
     ax_native();
+    ax_loop_and_end(true);
+    ax_loop_and_end(false);
     if (g_failed) {
         std::printf("%d checks failed\n", g_failed);
         return 1;
