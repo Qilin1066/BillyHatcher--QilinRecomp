@@ -143,6 +143,7 @@ struct Slot {
     // held frame's pictures between: blending changes none of them).
     Buffer constants;
     std::vector<uint32_t> constants_of;
+    std::vector<uint32_t> constants_from;  // each of the constants' state (make_constants; write_buffers writes them)
     // Copies the CPU reads (gx::Copy::to_memory): four bytes a pixel in
     // `readback`, the work up to them submitted at once (submit_cpu_copies), and written to
     // guest memory when the GPU has passed them (texture.hpp).
@@ -405,7 +406,7 @@ struct Renderer::Impl {
     std::set<PipelineKey> uber_requested;                           // queued or built (main thread)
     bool spec_quit = false;
     std::vector<std::thread> spec_workers;
-    // The frame's vertices, indices and states are written to its buffers on a thread of their own
+    // The frame's vertices, indices, states and draw constants are written to its buffers on a thread of their own
     // (write_buffers) while this one records the frame's commands; every submission waits for them.
     std::thread writer;
     std::mutex writer_lock;
@@ -1427,7 +1428,8 @@ struct Renderer::Impl {
     // ---- a frame
 
     // The frame's vertices (each layout's, then zeros, then the ground and lit draws' constants:
-    // render() set the places), indices and states, into the slot's buffers.
+    // render() set the places), indices, states and draw constants (make_constants chose which),
+    // into the slot's buffers.
     void write_buffers(const gx::Frame& f, Slot& s) {
         const uint64_t t0 = gx::now_ns();
         // (An empty vector's data() may be null, which memcpy mustn't be given even for no bytes.)
@@ -1448,6 +1450,8 @@ struct Renderer::Impl {
             }
         put(s.indices.mapped, f.indices.data(), f.indices.size() * 4);
         f.states.put(s.states.mapped);
+        auto* out = static_cast<gx::DrawConstants*>(s.constants.mapped);
+        for (const uint32_t i : s.constants_from) gx::draw_constants(f.states, i, *out++);
         gx::recorder_stats().upload_ns.fetch_add(gx::now_ns() - t0, std::memory_order_relaxed);
     }
     // write_buffers on the writer's thread (started the first time); the frame and the slot's
@@ -1648,24 +1652,26 @@ struct Renderer::Impl {
         }
     }
 
-    // Each state's DrawConstants (gx.hpp) into s.constants: one for each run of states whose blocks
-    // they come from are the same (a stage-1 frame's 1,165 states have a few hundred).
+    // Each state's DrawConstants (gx.hpp) in s.constants: one for each run of states whose blocks
+    // they come from are the same (a stage-1 frame's 1,165 states have a few hundred). Here where
+    // each state's are (constants_of) and which state each is made from (constants_from):
+    // write_buffers makes them.
     void make_constants(const gx::Frame& f, Slot& s) {
         const size_t n = f.states.size();
         s.constants_of.resize(n);
-        ensure(s.constants, std::max<size_t>(1, n) * sizeof(gx::DrawConstants), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
-        auto* out = static_cast<gx::DrawConstants*>(s.constants.mapped);
-        uint32_t made = 0, last[gx::States::kBlocks] = {};
+        s.constants_from.clear();
+        uint32_t last[gx::States::kBlocks] = {};
         for (size_t i = 0; i < n; ++i) {
             uint32_t at[gx::States::kBlocks];
             f.states.place(i, at);
             bool same = i > 0;
             for (uint32_t m = gx::kConstantBlocks; m && same; m &= m - 1) same = at[std::countr_zero(m)] == last[std::countr_zero(m)];
-            if (!same) gx::draw_constants(f.states, i, out[made++]);
-            s.constants_of[i] = made - 1;
+            if (!same) s.constants_from.push_back(uint32_t(i));
+            s.constants_of[i] = uint32_t(s.constants_from.size()) - 1;
             std::memcpy(last, at, sizeof last);
         }
-        gx::recorder_stats().upload_bytes.fetch_add(made * sizeof(gx::DrawConstants), std::memory_order_relaxed);
+        ensure(s.constants, std::max<size_t>(1, s.constants_from.size()) * sizeof(gx::DrawConstants), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+        gx::recorder_stats().upload_bytes.fetch_add(s.constants_from.size() * sizeof(gx::DrawConstants), std::memory_order_relaxed);
     }
     // Set 0 of the GX pipelines: the states, and the draws' constants (bound at each draw's offset).
     VkDescriptorSet states_set_for(Slot& s, const Buffer& states, const Buffer& constants) {
@@ -2250,8 +2256,8 @@ struct Renderer::Impl {
         s.between_room = keep_replay ? between_room : 0;
         ensure(s.states, std::max<size_t>(16, state_bytes + 2 * s.between_room), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
         static_assert(sizeof(Push) <= 128, "push constants: Vulkan promises 128 bytes");
-        post_writing(f, s);
         make_constants(f, s);
+        post_writing(f, s);
         {
             auto& st = gx::recorder_stats();
             st.upload_ns.fetch_add(gx::now_ns() - upload0, std::memory_order_relaxed);  // (this thread's part; write_buffers adds its own)
