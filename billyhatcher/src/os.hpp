@@ -23,6 +23,9 @@ inline void (*g_before_exit)() = nullptr;
 inline void before_exit() {
     if (g_before_exit) g_before_exit();
 }
+// Run as the program starts itself again (restart.cpp), after before_exit: main.cpp lets go of
+// the data folder's lock there, which the new process waits for.
+inline void (*g_before_restart)() = nullptr;
 
 // The refresh of the display the window is on, in Hz (0 when unknown or
 // without vsync), and whether the retraces are locked to it: for the F3 overlay.

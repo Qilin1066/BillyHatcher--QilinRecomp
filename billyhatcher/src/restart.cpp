@@ -53,6 +53,9 @@ void restart_program() {
     si.cb = sizeof si;
     PROCESS_INFORMATION pi{};
     std::wstring line = GetCommandLineW();
+    // The data folder's lock goes first: the new process starts before this one ends, and
+    // waits for the lock (main.cpp).
+    if (g_before_restart) g_before_restart();
     if (!CreateProcessW(nullptr, line.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi))
         qilin::rt::fatal(nullptr, "reset: cannot start the program again (error %lu)", GetLastError());
     CloseHandle(pi.hThread);
