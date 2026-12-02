@@ -866,6 +866,10 @@ void Menu::display_page() {
     }
     ImGui::EndDisabled();
     if (limit <= 1.0f) ImGui::TextDisabled("Anisotropic filtering: this GPU doesn't have it.");
+    float lod = float(s_.lod_bias) / 4.0f;
+    if (ImGui::SliderFloat("Texture LOD bias", &lod, -2.0f, 2.0f, s_.lod_bias == 0 ? "0 (the game's)" : "%+.2f", ImGuiSliderFlags_AlwaysClamp))
+        s_.lod_bias = int(std::lround(lod * 4.0f));
+    ImGui::TextDisabled("Below 0: sharper textures in the distance (they may shimmer); above, blurrier.");
     ImGui::Checkbox("True colour", &s_.true_color);
     ImGui::TextDisabled(s_.true_color ? "24-bit colour: smooth gradients." : "The console's 18-bit colour and its dither pattern, where the game draws that way.");
 

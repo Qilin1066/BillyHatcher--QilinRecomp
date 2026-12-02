@@ -2540,6 +2540,7 @@ int render_dff(const char* path, const char* out, unsigned loops) {
     if (const char* e = std::getenv("BILLY_SCALE")) scale = static_cast<unsigned>(std::clamp(std::atoi(e), 1, 8));
     billy::Renderer renderer(display.gpu(), scale, 1);
     renderer.set_true_color(std::getenv("BILLY_TRUE_COLOR") != nullptr);
+    if (const char* e = std::getenv("BILLY_LOD_BIAS")) renderer.set_lod_bias(float(std::atof(e)));  // (the setting's, to compare)
     uint32_t shown_w = 0, shown_h = 0;
     billy::replay_dff(path, loops, [&](gx::Frame& f) {
         f.captured = true;
