@@ -25,6 +25,14 @@ FetchContent_Declare(imgui
     URL https://github.com/ocornut/imgui/archive/c1aaac65e896a45f81f47a4d68f9959e0f86c859.tar.gz
     URL_HASH SHA256=b3d8f99838bb3ff05e14185562345f85e00c032da4d8fc277608d7898d847114)
 FetchContent_MakeAvailable(SDL3 imgui)
+# SDL's Wayland protocol headers, made from its own XML, before the system's: SDL adds
+# them as a system folder, and zig's compiler (the Linux download's) searches the system's
+# /usr/include first, whose older wayland-client-protocol.h lacks what SDL uses
+# (WL_KEYBOARD_KEY_STATE_REPEATED). SDL includes them in quotes, and -iquote folders come
+# before every -I and -isystem one (as Toy Commander QilinRecomp does).
+if(TARGET SDL3-static AND EXISTS "${sdl3_BINARY_DIR}/wayland-generated-protocols" AND NOT MSVC)
+    target_compile_options(SDL3-static BEFORE PRIVATE "-iquote${sdl3_BINARY_DIR}/wayland-generated-protocols")
+endif()
 add_library(qilin_imgui STATIC
     ${imgui_SOURCE_DIR}/imgui.cpp ${imgui_SOURCE_DIR}/imgui_draw.cpp ${imgui_SOURCE_DIR}/imgui_tables.cpp
     ${imgui_SOURCE_DIR}/imgui_widgets.cpp ${imgui_SOURCE_DIR}/backends/imgui_impl_sdl3.cpp
