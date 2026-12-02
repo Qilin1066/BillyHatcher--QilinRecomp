@@ -20,6 +20,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iterator>
+#include <memory>
 #include <vector>
 
 #include "dsp_ax.hpp"
@@ -220,6 +221,58 @@ void arithmetic() {
     CHECK_EQ(c.rd_second(0x0100, 0x0120), 1);
     CHECK_EQ(c.rd_second(0x0100, 0x0500), 3);
     CHECK_EQ(qilin::dsp::ector_hash(reinterpret_cast<const uint8_t*>("\x01\x02"), 2), 0x50);
+}
+
+// Core::accelerator_samples (runs of samples, as the native AX microcode reads them) gives what
+// accelerator_sample gives one at a time: the samples, where the end-address exception comes,
+// and the state after. Random ARAM, coefficients and histories; ADPCM (its frames' headers, the
+// two end positions inside a header), PCM8 and PCM16 at each gain, the PCM register; ends near
+// the start, runs of random lengths, the voice started again after its end or not.
+void accelerator_runs() {
+    std::vector<uint8_t> aram(qilin::dsp::kAramSize);
+    uint32_t seed = 20261202u;
+    const auto rnd = [&seed] { return seed = seed * 1664525u + 1013904223u, seed >> 8; };
+    for (uint8_t& b : aram) b = static_cast<uint8_t>(rnd());
+    static constexpr uint16_t kFormats[] = {0x00, 0x00, 0x00, 0x09, 0x0A, 0x19, 0x1A, 0x29, 0x2A, 0x04, 0x0E, 0x1E};
+    int exceptions = 0, mismatches = 0;
+    for (unsigned trial = 0; trial < 3000; ++trial) {
+        auto one = std::make_unique<Core>(), run = std::make_unique<Core>();
+        one->aram = run->aram = aram.data();
+        const uint16_t format = kFormats[trial % std::size(kFormats)];
+        const uint32_t start = rnd() & 0xFFFFF, end = start + 2 + rnd() % (trial & 1 ? 40 : 400);
+        const uint32_t current = start + rnd() % (end - start);
+        for (unsigned r = 0xA0; r < 0xB0; ++r) one->ifx[r] = static_cast<uint16_t>(rnd());
+        one->ifx[0xD1] = format, one->ifx[0xDE] = static_cast<uint16_t>(rnd()), one->ifx[0xDF] = static_cast<uint16_t>(rnd());
+        std::memcpy(run->ifx, one->ifx, sizeof one->ifx);
+        for (Core* c : {one.get(), run.get()}) c->acc_start = start, c->acc_end = end, c->acc_current = current;
+        const uint16_t ps = rnd() & 0x7F, y1 = static_cast<uint16_t>(rnd()), y2 = static_cast<uint16_t>(rnd());
+        for (Core* c : {one.get(), run.get()}) c->ifx[0xDA] = ps, c->ifx[0xDB] = y1, c->ifx[0xDC] = y2;
+        const bool restart = rnd() & 1;
+        uint16_t a[600], b[600];
+        unsigned n = 0;
+        while (n < 600) {
+            unsigned want = 1 + rnd() % 70;
+            want = std::min(want, 600 - n);
+            const unsigned got = run->accelerator_samples(b + n, want);
+            for (unsigned k = 0; k < got; ++k) {
+                a[n + k] = one->accelerator_sample();
+                if (k + 1 < got && one->acc_sample_exception) ++mismatches;  // (an exception inside a run)
+            }
+            if (got != want && !run->acc_sample_exception) ++mismatches;
+            if (one->acc_sample_exception != run->acc_sample_exception) ++mismatches;
+            n += got;
+            if (run->acc_sample_exception) {
+                ++exceptions;
+                one->acc_sample_exception = run->acc_sample_exception = false;
+                if (restart) one->hw_write(0xFFDC, y2), run->hw_write(0xFFDC, y2);
+            }
+        }
+        if (std::memcmp(a, b, sizeof a) != 0 || one->acc_current != run->acc_current || one->acc_samples_stopped != run->acc_samples_stopped ||
+            one->aram_reads != run->aram_reads || std::memcmp(one->ifx, run->ifx, sizeof one->ifx) != 0)
+            ++mismatches;
+    }
+    CHECK_EQ(mismatches, 0);
+    CHECK(exceptions > 3000);
 }
 
 // ---- the lifted program ----
@@ -588,6 +641,7 @@ int main() {
     program();
     register_moves();
     sample_loop();
+    accelerator_runs();
     rom_mixer();
     ax_native();
     ax_loop_and_end(true);
