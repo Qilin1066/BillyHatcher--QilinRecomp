@@ -26,9 +26,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
+
+#include "qilin/host/wasapi.hpp"
 
 struct SDL_AudioStream;
 
@@ -144,16 +147,19 @@ private:
 
 class AudioOut {
 public:
+    // The sound queued ahead of the device, the latency it adds (settings: [sound] latency): 40 ms
+    // unless asked otherwise, never under what the device can be kept fed with (audio_limits).
+    static constexpr unsigned kDefaultLatencyMs = 40, kLeastLatencyMs = 10, kMostLatencyMs = 200;
     struct Options {
         std::string device;  // by its name; empty, or one that isn't there: the system's default
         SoundOutput output = SoundOutput::stereo;
+        unsigned latency_ms = kDefaultLatencyMs;
+        // Windows: the device in WASAPI's exclusive mode (wasapi.hpp), shared through SDL where it's
+        // refused (said in the log); elsewhere, and with an SDL driver other than WASAPI, ignored.
+        bool exclusive = false;
     };
     // The playback devices' names, for the settings.
     static std::vector<std::string> playback_devices();
-
-    // Queued sound aimed for, the latency it adds: 40 ms, or more where the device takes its
-    // sound in pieces too large for that (twice a piece and 10 ms). The cap is twice the target.
-    static constexpr double kTargetMs = 40.0;
 
     AudioOut();  // the system's default device, stereo
     explicit AudioOut(const Options& options);  // fails loudly if there's no playback device
@@ -179,9 +185,20 @@ public:
     void stop_device_for_test();
 
     double target_ms() const { return target_ms_; }
+    // The device's own buffer, played after the queue: a period, the sound it takes at a time (0: not known).
+    double device_period_ms() const { return device_period_ms_; }
+    // Asked for below what the device can be kept fed with: raised to target_ms() (for the log).
+    bool latency_raised() const { return target_ms_ > double(options_.latency_ms); }
     // What was opened, for the log: the device's name, and whether it's given 5.1.
     const std::string& device_name() const { return device_name_; }
     bool surround() const { return channels_ == 6; }
+    bool exclusive() const {
+#if defined(_WIN32)
+        return exclusive_ != nullptr;
+#else
+        return false;
+#endif
+    }
 
     // Since the last call (any thread): how much was queued on average and at
     // most, the playback speed, how often the queue ran dry, and how often and
@@ -195,12 +212,18 @@ public:
 private:
     void feed(SDL_AudioStream* stream, int bytes);
     bool open(bool fallback);
+    void set_target();
+    void close();
 
     Options options_;
     // Taken before the stream's lock by push and set_volume, and by
     // keep_playing while it replaces the stream (null: no device for now).
     std::mutex device_lock_;
     SDL_AudioStream* stream_ = nullptr;
+#if defined(_WIN32)
+    std::unique_ptr<wasapi::Exclusive> exclusive_;  // the device exclusively, which owns stream_ (null: SDL's device stream)
+    std::string exclusive_refused_;                 // why it was last refused (said once)
+#endif
     std::atomic<uint64_t> feeds_{0};  // the device's callbacks so far
     uint64_t feeds_seen_ = 0, checked_ns_ = 0, retry_ns_ = 0;  // keep_playing's own
     unsigned silent_ = 0;
@@ -209,8 +232,8 @@ private:
     std::string device_name_;
     SurroundDecoder surround_;       // the device thread's own
     std::vector<int16_t> decoded_;
-    double target_ms_ = kTargetMs, device_period_ms_ = 0;
-    double smoothed_ms_ = kTargetMs, ratio_ = 1.0;  // the pushing thread's own
+    double target_ms_ = kDefaultLatencyMs, cap_ms_ = 2.0 * kDefaultLatencyMs, device_period_ms_ = 0;
+    double smoothed_ms_ = kDefaultLatencyMs, ratio_ = 1.0;  // the pushing thread's own
     // SDL stream lock protects the queue, format and resampler state, including callbacks.
     float gain_ = 1.0f;
     AudioQueue queue_{0, 0};
@@ -218,6 +241,19 @@ private:
     std::atomic<uint64_t> sum_us_{0}, dropped_us_{0};
     std::atomic<uint32_t> max_us_{0}, pushes_{0}, empty_{0}, dropped_{0}, ratio_ppm_{1000000}, callbacks_{0};
 };
+
+// The queue's target and cap for the latency asked for and the device's period
+// (0: not known). The device takes a period at a time, and the game's sound
+// comes 5 ms at a time with the game thread's jitter on top, so the target is
+// at least twice a period and 10 ms: less, and the queue runs dry before each
+// read. The cap leaves room for a burst: twice the target, at least 20 ms over.
+struct AudioLimits {
+    double target_ms, cap_ms;
+};
+inline AudioLimits audio_limits(double latency_ms, double period_ms) {
+    const double target = std::max(latency_ms, 2.0 * period_ms + 10.0);
+    return {target, std::max(2.0 * target, target + 20.0)};
+}
 
 // The playback speed for a queue of `smoothed_ms` against `target_ms`: up to
 // 0.5% faster when over, slower when under; 0.4% per target's worth of error,

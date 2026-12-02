@@ -114,6 +114,8 @@ struct Settings {
     bool mute_unfocused = false;
     qilin::host::SoundOutput sound_output = qilin::host::SoundOutput::stereo;
     std::string sound_device;         // the playback device by its name; empty: the system's default
+    bool sound_exclusive = false;     // Windows: the device for the game alone (WASAPI exclusive mode); ignored elsewhere
+    unsigned sound_latency_ms = qilin::host::AudioOut::kDefaultLatencyMs;  // queued ahead of the device, 10-200 (raised to what it can be kept fed with)
     // [controls]
     unsigned stick_deadzone = 15;     // both sticks: this much of their travel from the centre reads as the centre, 0-50
     unsigned stick_threshold = 50;    // a stick's direction bound to a button presses it past this, 5-95

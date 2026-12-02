@@ -108,6 +108,8 @@ Some of the settings (each in `billy.ini` with its comment, and in the menu):
 - `[display] frame_rate`: original, 60, display, unlimited, or a number of pictures a second from 31 to 1000 (pictures between the game's frames at that rate; the game itself always runs at 59.94).
 - `[display] interpolation_delay`: how far those pictures trail the game's newest frame, 0 to 100 percent of a frame (100, the default: all between its two newest; less: sooner, carried on past it).
 - `[display] texture_lod_bias`: -2 to 2 in quarters, added to each mipmapped texture's own LOD bias (below 0, sharper in the distance; 0, the default, the game's).
+- `[sound] latency`: the sound queued ahead of the device, 10 to 200 ms (40, the default; less, closer to the picture, raised to what the device can be kept fed with). The log's 5-second report says how far the sound trails the game and how often the queue ran dry (each one a gap heard).
+- `[sound] exclusive` (Windows only; ignored elsewhere): the device for the game alone (WASAPI's exclusive mode, its shortest period); refused, it is shared and the log says why. Untested on real hardware so far.
 - Progressive scan (480p) is always on: the game never asks about it, and it isn't a setting.
 
 ### Texture packs
