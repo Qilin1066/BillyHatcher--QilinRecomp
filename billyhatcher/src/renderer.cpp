@@ -1478,14 +1478,18 @@ struct Renderer::Impl {
         writer_done.wait(lock, [this] { return !writer_frame; });
     }
 
-    void begin_efb(VkCommandBuffer cmd) {
+    // `clear`: the whole EFB starts as these (colour, then depth and stencil) rather than as it was:
+    // a tiled GPU then reads none of it in.
+    void begin_efb(VkCommandBuffer cmd, const VkClearValue* clear = nullptr) {
         VkRenderingAttachmentInfo color{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
         color.imageView = efb.view;
         color.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-        color.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        color.loadOp = clear ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
         color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        if (clear) color.clearValue = clear[0];
         VkRenderingAttachmentInfo depth = color;
         depth.imageView = stencil ? efb_depth_rt : efb_depth.view;
+        if (clear) depth.clearValue = clear[1];
         VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
         ri.renderArea = {{0, 0}, {efb.width, efb.height}};
         ri.layerCount = 1;
@@ -2643,13 +2647,11 @@ struct Renderer::Impl {
         std::swap(efb, efb_between), std::swap(efb_depth, efb_depth_between), std::swap(efb_depth_rt, efb_depth_between_rt);  // (copies and clears go by these)
         barrier(cmd);
         stencil_ref = 0;
-        begin_efb(cmd);
         {
-            VkClearAttachment a[2] = {{VK_IMAGE_ASPECT_COLOR_BIT, 0, {}}, {VK_IMAGE_ASPECT_DEPTH_BIT, 0, {}}};
-            for (int i = 0; i < 4; ++i) a[0].clearValue.color.float32[i] = float(between_clear.clear_rgba[i]) / 255.0f;
-            a[1].clearValue.depthStencil = {float(between_clear.clear_z) / 16777216.0f, 0};
-            const VkClearRect r{{{0, 0}, {efb.width, efb.height}}, 0, 1};
-            vkCmdClearAttachments(cmd, 2, a, 1, &r);
+            VkClearValue clear[2] = {};
+            for (int i = 0; i < 4; ++i) clear[0].color.float32[i] = float(between_clear.clear_rgba[i]) / 255.0f;
+            clear[1].depthStencil = {float(between_clear.clear_z) / 16777216.0f, 0};
+            begin_efb(cmd, clear);
         }
         VkPipeline bound = VK_NULL_HANDLE;
         VkDescriptorSet bound_textures = VK_NULL_HANDLE;
