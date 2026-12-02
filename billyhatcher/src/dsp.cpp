@@ -22,9 +22,7 @@
 // the CPU gives it something to do (a mail sent or taken, the interrupt, the
 // halt released) and until it can only wait again: inside the register access,
 // on the game's thread, so the game's busy-waits end at once and a run is the
-// same every time. BILLY_DSP_THREAD=1 runs it on a host thread of its own
-// instead ("the DSP's thread", below): an experiment, off by default, because
-// it only pays where a core is free for it. Only the DSP's ROM is ours: its task
+// same every time. Only the DSP's ROM is ours: its task
 // loader (the mails 80F3xxxx that hand it a microcode; the entry at 0x80B5 a
 // microcode jumps to when the CPU switches tasks; reset at 0x8000), which
 // finds the lifted program by the image's hash, and the stub
@@ -56,14 +54,11 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
-#include <mutex>
 #include <string>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -73,7 +68,6 @@
 #include "dsp_core.hpp"
 #include "hw.hpp"
 #include "os.hpp"
-#include "priority.hpp"
 #include "qilin/rt/report.hpp"
 
 namespace billy {
@@ -168,28 +162,7 @@ void raise_flag(uint16_t flag) {
     update_line();
 }
 
-// --- the DSP's thread ---
-//
-// One worker runs the microcode whenever the game's side has kicked it, and parks when the
-// microcode can only wait. What the game can see of the DSP stays exact where the game looks:
-// a read of either mailbox's "waiting" bit first lets the DSP get as far as it can by itself
-// (settle_until), so a busy-wait on a mail ends on its first poll, as when the microcode ran
-// inside the register access. What changes is only when the DSP's interrupt arrives: when the
-// work is done, at the game thread's next safe point, instead of at once.
-// After working, the worker spins for a moment before it sleeps: the game's side sends its
-// mails in bursts, and waking a sleeping thread for each would cost more than the work.
-
-bool g_threaded = false;
-// Never destroyed: the worker is detached and may be waiting on them at exit,
-// where glibc's pthread_cond_destroy would block (see gpu.cpp).
-std::mutex& g_dsp_mutex = *new std::mutex;
-std::condition_variable& g_dsp_wake = *new std::condition_variable;
-bool g_dsp_asleep = false;                // (under the mutex) the worker waits on g_dsp_wake
-std::atomic<bool> g_dsp_work{false};      // something for the microcode to look at
-std::atomic<bool> g_dsp_busy{false};      // work pending or the worker inside the microcode
-std::atomic<bool> g_dsp_irq{false};       // the microcode asked for the CPU's interrupt
 std::atomic<uint64_t> g_dsp_ns{0}, g_dsp_runs{0};
-uint64_t g_settle_ns = 0, g_settle_worst_ns = 0, g_wakes = 0;  // (the game's thread's)
 
 // BILLY_AX: which AX microcode runs.
 enum class AxMode { Native, Lifted, Check };
@@ -319,67 +292,6 @@ void run_core() {  // (timed always: a thousand or so runs a second, two clock r
     if (checked) check::after();
 }
 
-void dsp_thread() {
-    set_this_thread_priority(Priority::high);
-    rt::set_thread_role("the DSP worker (the sound microcode)");
-    for (;;) {
-        if (g_dsp_work.exchange(false)) {
-            run_core();
-            if (!g_dsp_work.load()) g_dsp_busy.store(false);
-            // (A kick between those two lines sets busy again after work: see kick().)
-            if (g_dsp_work.load()) g_dsp_busy.store(true);
-            continue;
-        }
-        // Nothing to do: stay awake for a quarter of a millisecond, then sleep.
-        const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(250);
-        bool found = false;
-        while (std::chrono::steady_clock::now() < until) {
-            for (int i = 0; i < 64 && !found; ++i) found = g_dsp_work.load(std::memory_order_relaxed);
-            if (found) break;
-            std::this_thread::yield();
-        }
-        if (found) continue;
-        std::unique_lock lock(g_dsp_mutex);
-        g_dsp_asleep = true;
-        g_dsp_wake.wait(lock, [] { return g_dsp_work.load(); });
-        g_dsp_asleep = false;
-    }
-}
-// The game's side changed something the microcode may be waiting for.
-void kick() {
-    g_dsp_busy.store(true);
-    g_dsp_work.store(true);
-    bool asleep;
-    {
-        std::lock_guard lock(g_dsp_mutex);
-        asleep = g_dsp_asleep;
-    }
-    if (asleep) {
-        ++g_wakes;
-        g_dsp_wake.notify_one();
-    }
-}
-// Wait until `done()` or the DSP can do no more by itself.
-template <class Done>
-void settle_until(Done done) {
-    if (!g_threaded || done() || !g_dsp_busy.load()) return;
-    const auto t0 = g_trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    for (unsigned spins = 0; !done() && g_dsp_busy.load(); ++spins)
-        if (spins > 200) std::this_thread::yield();
-    if (g_trace) {
-        const uint64_t ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
-        g_settle_ns += ns;
-        g_settle_worst_ns = std::max(g_settle_worst_ns, ns);
-    }
-}
-// Stop the worker inside the microcode, wherever it is, for a change it must not run across (reset).
-void settle_stopped() {
-    if (!g_threaded) return;
-    g_core.stop = true;
-    settle_until([] { return false; });
-    g_core.stop = false;
-}
-
 // --- the DSP's side ---
 
 constexpr uint16_t kAssert = 1u << 1;
@@ -412,13 +324,12 @@ void load_image(Cpu* c, const dsp::Program* p, uint32_t address) {
     for (uint32_t i = 0; i < p->bytes / 2; ++i) g_core.iram[i] = static_cast<uint16_t>((image[2 * i] << 8) | image[2 * i + 1]);
 }
 
-// Have the microcode run until it can only wait for the CPU (or halts): on its thread, or here.
+// Have the microcode run until it can only wait for the CPU (or halts).
 void run_dsp() {
     if (g_core.halted) return;
     if (g_greeting) mail_from_dsp(std::exchange(g_greeting, 0));
     if (g_ucode != Microcode::Loaded) return;
-    if (g_threaded) kick();
-    else run_core();
+    run_core();
 }
 
 void rom_mail(Cpu& c, uint32_t mail) {
@@ -445,7 +356,6 @@ void rom_mail(Cpu& c, uint32_t mail) {
                 rt::fatal(&c, "the DSP was given a microcode that was not lifted into this build (hash %08X, %u bytes at %08X)", hash,
                           g_rom_length, g_rom_iram);
             rt::log("dsp: microcode %08X (%s) booted at %04X", hash, p->name, mail & 0xFFFF);
-            settle_stopped();
             g_ucode = Microcode::Loaded;
             const bool halted = g_core.halted;
             g_core.boot(p, static_cast<uint16_t>(mail));
@@ -500,10 +410,9 @@ bool g_capture_several = false;
 FILE* g_capture = nullptr;  // (open while a frame's mails are written)
 unsigned g_capture_mails = 0;
 
-void capture_mail(Cpu& c, uint32_t mail) {
+void capture_mail(uint32_t mail) {
     if (!g_capture) {
         if ((mail & 0xFFFF0000u) != kAxListMail || g_ucode != Microcode::Loaded || g_stats.ax_lists + 1 != g_capture_at.front()) return;
-        if (g_threaded) rt::fatal(&c, "BILLY_DSP_CAPTURE with BILLY_DSP_THREAD=1: the DSP's thread may be inside the microcode");
         std::string path = g_capture_path;
         if (g_capture_several) {
             const size_t dot = path.find_last_of('.'), slash = path.find_last_of("/\\");
@@ -537,7 +446,7 @@ void capture_mail(Cpu& c, uint32_t mail) {
 
 void mail_to_dsp(Cpu& c, uint32_t mail) {
     ++g_stats.mails_in;
-    if (!g_capture_at.empty()) capture_mail(c, mail);
+    if (!g_capture_at.empty()) capture_mail(mail);
     if ((mail & 0xFFFF0000u) == kAxListMail && g_ucode == Microcode::Loaded) {  // the next frame's command list
         ++g_stats.ax_lists;
         if (g_aid_raised) {
@@ -575,7 +484,6 @@ uint16_t read_mail_low() {
 
 uint16_t microcode_control_write(uint16_t v) {
     if (g_trace && (v & (kReset | kAssert) || ((v ^ g_dsp_bits) & (kHalt | kInit)))) dsp::trace::event("control written", v);
-    if ((v & (kReset | kHalt)) || ((g_dsp_bits & kInit) && !(v & kInit))) settle_stopped();
     if (v & kReset) {
         set_microcode(Microcode::Rom);
         v &= ~kReset;
@@ -655,7 +563,6 @@ void play(Cpu* c, uint32_t source, uint32_t blocks) {
 bool dma_on() { return (g_dma_control & 0x8000) != 0; }
 
 void poll() {
-    if (g_dsp_irq.load(std::memory_order_relaxed) && g_dsp_irq.exchange(false)) raise_flag(kDspFlag);
     if (active() && !g_line_posted) {  // raised while the OS had it masked
         const uint32_t mask = interrupt_mask();
         for (uint16_t flag : {kAid, kAram, kDspFlag})
@@ -697,14 +604,9 @@ uint64_t deadline() {
 
 uint16_t dsp_read16(Cpu& c, uint32_t off) {
     switch (off) {
-        // The "waiting" bits are what the game busy-waits on: first let the DSP get as far as it can.
-        case 0x00:
-            settle_until([] { return !(g_core.cpu_mail.load(std::memory_order_relaxed) & 0x80000000u); });
-            return static_cast<uint16_t>(g_core.cpu_mail.load() >> 16);
+        case 0x00: return static_cast<uint16_t>(g_core.cpu_mail.load() >> 16);
         case 0x02: return static_cast<uint16_t>(g_core.cpu_mail.load());
-        case 0x04:
-            settle_until([] { return (g_core.dsp_mail.load(std::memory_order_relaxed) & 0x80000000u) != 0; });
-            return static_cast<uint16_t>(g_core.dsp_mail.load() >> 16);
+        case 0x04: return static_cast<uint16_t>(g_core.dsp_mail.load() >> 16);
         case 0x06: return read_mail_low();
         case 0x0A: return (g_control & ~kMicrocodeBits) | (microcode_control_read() & kMicrocodeBits);
         case 0x30: return static_cast<uint16_t>(g_dma_source >> 16);
@@ -863,31 +765,19 @@ void init_audio() {
     static bool started = false;  // (once: a restart of the game comes here again)
     if (!started) {
         started = true;
-        const char* threaded = std::getenv("BILLY_DSP_THREAD");
-        g_threaded = threaded && threaded[0] == '1';
         if (const char* ax = std::getenv("BILLY_AX"); ax && *ax) {
             if (!std::strcmp(ax, "lifted")) g_ax_mode = AxMode::Lifted;
             else if (!std::strcmp(ax, "check")) g_ax_mode = AxMode::Check;
             else if (std::strcmp(ax, "native")) rt::fatal(nullptr, "BILLY_AX=%s: not native, lifted or check", ax);
-            if (g_ax_mode == AxMode::Check && g_threaded) rt::fatal(nullptr, "BILLY_AX=check with BILLY_DSP_THREAD=1: not handled");
             rt::log("dsp: the AX microcode runs %s", g_ax_mode == AxMode::Lifted  ? "lifted"
                                                      : g_ax_mode == AxMode::Check ? "lifted, checked against the native one"
                                                                                   : "native");
         }
-        if (g_threaded) std::thread(dsp_thread).detach();
     }
-    settle_stopped();
-    if (g_threaded) {
-        g_core.irq = [](void*) {  // (on the DSP's thread: the game's thread raises it at its next safe point)
-            g_dsp_irq.store(true);
-            wake_idle();
-        };
-    } else {
-        g_core.irq = [](void*) {
-            check::g_lifted_irqs += check::g_active;
-            raise_flag(kDspFlag);
-        };
-    }
+    g_core.irq = [](void*) {
+        check::g_lifted_irqs += check::g_active;
+        raise_flag(kDspFlag);
+    };
     g_core.rom = rom_entry;
     g_trace = dsp::trace::init();
     if (const char* path = std::getenv("BILLY_DSP_CAPTURE"); path && *path && g_capture_path.empty()) {
@@ -926,9 +816,6 @@ void set_audio_sink(AudioSink sink, void* user) {
 const AudioStats& audio_stats() {
     g_stats.dsp_runs = g_dsp_runs.load(std::memory_order_relaxed);
     g_stats.dsp_ns = g_dsp_ns.load(std::memory_order_relaxed);
-    g_stats.settle_ns = g_settle_ns;
-    g_stats.wakes = g_wakes;
-    g_stats.settle_worst_ns = std::exchange(g_settle_worst_ns, 0);
     return g_stats;
 }
 void audio_report() {
@@ -943,9 +830,8 @@ void audio_report() {
             frames ? double(a.voice_frames - last.voice_frames) / double(frames) : 0.0, a.voices_max, d(a.mails_in, last.mails_in),
             d(a.mails_out, last.mails_out));
     const double played_ms = double(a.frames - last.frames) * 1000.0 / g_dma_rate, dsp_ms = double(a.dsp_ns - last.dsp_ns) / 1e6;
-    rt::log("  the DSP: %.3f ms of host time an AX frame (%.2f%% of the sound's time) in %.1f runs a frame%s", frames ? dsp_ms / double(frames) : 0.0,
-            played_ms > 0 ? dsp_ms / played_ms * 100.0 : 0.0, frames ? double(a.dsp_runs - last.dsp_runs) / double(frames) : 0.0,
-            g_threaded ? ", on its own thread" : "");
+    rt::log("  the DSP: %.3f ms of host time an AX frame (%.2f%% of the sound's time) in %.1f runs a frame", frames ? dsp_ms / double(frames) : 0.0,
+            played_ms > 0 ? dsp_ms / played_ms * 100.0 : 0.0, frames ? double(a.dsp_runs - last.dsp_runs) / double(frames) : 0.0);
     if (g_ax_mode == AxMode::Check)
         rt::log("  BILLY_AX=check: %llu runs of the AX microcode compared, %llu differed, %llu went into the ROM (not compared)",
                 static_cast<unsigned long long>(check::g_runs), static_cast<unsigned long long>(check::g_differences),
