@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
@@ -468,14 +469,16 @@ void Blender::pair_textures(const gx::Frame& prev, const gx::Frame& cur) {
 
 // ---- a picture's states
 
-void Blender::states(const gx::Frame& cur, float phase, gx::State* out) {
-    const size_t n = cur.states.size();
-    cur.states.resolve_all(out);
-    if (!(phase < 1.0f) || prepared_.size() != cur.loads.size() || views_.size() != cur.views.size()) return;
+// The views and the paired loads at the picture's phase, once a picture (blended_: twelve floats
+// a load, then two matrices a view: the view blended, and that times the newer view's inverse).
+// False: the picture is the newer frame's own.
+bool Blender::begin_picture(const gx::Frame& cur, float phase) {
+    if (!(phase < 1.0f) || prepared_.size() != cur.loads.size() || views_.size() != cur.views.size()) return false;
     const float t = std::max(phase, 0.0f);
+    t_ = t;
     const size_t loads = cur.loads.size(), views = views_.size();
     blended_.resize(12 * (loads + 2 * views));
-    float* const view_at = blended_.data() + 12 * loads;  // each view blended, then that times the newer view's inverse
+    float* const view_at = blended_.data() + 12 * loads;
     for (size_t v = 0; v < views; ++v) {
         const ViewPair& vp = views_[v];
         if (!vp.blend) continue;
@@ -511,65 +514,218 @@ void Blender::states(const gx::Frame& cur, float phase, gx::State* out) {
         }
         multiply(view, model, blended_.data() + 12 * i);
     }
+    return true;
+}
+
+// A state's position matrices (with the normal matrices following) and texture matrices: from
+// `was` into `s`, which holds was's bytes there to begin with.
+void Blender::blend_matrices(const gx::State& was, gx::State& s, const gx::StateInfo& info, const TexBlend* tb) const {
+    for (unsigned slot = 0; slot < gx::kMatrixSlots; ++slot) {
+        const uint32_t l = info.load[slot];
+        if (l == gx::kNoLoad || prepared_[l].how == 0 || prepared_[l].how == 3) continue;
+        const float* m = blended_.data() + 12 * size_t(l);
+        const float (*rows)[4] = was.posmtx + 3 * slot;
+        // The normal matrix follows: the inverse transpose of what was done to the position matrix.
+        float inv[9];
+        if (invert3(m, inv)) {
+            float e[9];  // the old 3x3 times the new one's inverse
+            for (int a = 0; a < 3; ++a)
+                for (int b = 0; b < 3; ++b) e[3 * a + b] = rows[a][0] * inv[b] + rows[a][1] * inv[3 + b] + rows[a][2] * inv[6 + b];
+            const float (*nr)[4] = was.nrmmtx + 3 * slot;
+            float (*to)[4] = s.nrmmtx + 3 * slot;
+            for (int a = 0; a < 3; ++a)
+                for (int b = 0; b < 3; ++b) to[a][b] = e[a] * nr[0][b] + e[3 + a] * nr[1][b] + e[6 + a] * nr[2][b];
+        }
+        std::memcpy(s.posmtx + 3 * slot, m, 48);
+    }
+    if (!tb) return;
+    const float (*to)[4] = was.posmtx + 30;
+    float (*rows)[4] = s.posmtx + 30;
+    const float t = t_;
+    for (unsigned g = 0; g < 10; ++g)
+        if ((tb->groups >> g) & 1)
+            for (unsigned r = 3 * g; r < 3 * g + 3; ++r)
+                for (unsigned k = 0; k < 4; ++k) rows[r][k] = tb->from[r][k] + (to[r][k] - tb->from[r][k]) * t;
+}
+
+// A state's lights and projection under its view, blended: from `was` into `s`.
+void Blender::blend_scene(const gx::State& was, gx::State& s, uint16_t view) const {
+    const ViewPair& vp = views_[view];
+    // Lights are in view space: they move with the camera.
+    const float* move = blended_.data() + 12 * (prepared_.size() + 2 * size_t(view)) + 12;
+    for (size_t k = 0; k < 8; ++k) {
+        auto& light = s.lights[k];
+        const auto& old = was.lights[k];
+        const float p[3] = {old.pos[0], old.pos[1], old.pos[2]}, d[3] = {old.dir[0], old.dir[1], old.dir[2]};
+        for (int a = 0; a < 3; ++a) {
+            light.pos[a] = move[4 * a] * p[0] + move[4 * a + 1] * p[1] + move[4 * a + 2] * p[2] + move[4 * a + 3];
+            light.dir[a] = move[4 * a] * d[0] + move[4 * a + 1] * d[1] + move[4 * a + 2] * d[2];
+        }
+    }
+    // The projection (a boost widens the field of view), where it is the view's own.
+    if (vp.has_projection) {
+        const float now[6] = {was.projection[0][0], was.projection[0][2], was.projection[1][1], was.projection[1][2], was.projection[2][2], was.projection[2][3]};
+        if (std::memcmp(now, vp.projection[1], sizeof now) == 0 && std::memcmp(vp.projection[0], vp.projection[1], sizeof now) != 0) {
+            const float t = t_;
+            float p[6];
+            for (int k = 0; k < 6; ++k) p[k] = vp.projection[0][k] + (vp.projection[1][k] - vp.projection[0][k]) * t;
+            s.projection[0][0] = p[0], s.projection[0][2] = p[1], s.projection[1][1] = p[2], s.projection[1][2] = p[3];
+            s.projection[2][2] = p[4], s.projection[2][3] = p[5];
+        }
+    }
+}
+
+// What a state's matrix slots hold, for a picture: whether any is blended, and whether any is the
+// game's 2D (then its lights and projection aren't the scene's to move).
+Blender::Slots Blender::slots_of(const gx::StateInfo& info) const {
+    Slots r{};
+    for (unsigned slot = 0; slot < gx::kMatrixSlots; ++slot) {
+        const uint32_t l = info.load[slot];
+        if (l == gx::kNoLoad) continue;
+        const uint8_t how = prepared_[l].how;
+        r.on_screen |= how == 3;
+        r.moved |= how == 1 || how == 2;
+    }
+    return r;
+}
+
+namespace {
+constexpr float kPerspective = -1.0f;  // projection[3][2] of a perspective projection (flat drawing isn't blended)
+constexpr size_t kFlatAt = offsetof(gx::State, projection) + 14 * sizeof(float);
+}  // namespace
+
+void Blender::states(const gx::Frame& cur, float phase, gx::State* out) {
+    const size_t n = cur.states.size();
+    cur.states.resolve_all(out);
+    if (!begin_picture(cur, phase)) return;
+    size_t next_tex = 0;
     for (size_t i = 0; i < n; ++i) {
-        // (Read from the frame's own states: `out` is the GPU's memory, slow to read back.)
+        // (Read from the frame's own states: `out` may be the GPU's memory, slow to read back.)
         thread_local gx::State was;  // (the frame keeps its states as blocks)
         cur.states.resolve(i, was);
         gx::State& s = out[i];
-        if (was.projection[3][2] != -1.0f) continue;  // flat drawing (orthographic): as the newer frame has it
+        const TexBlend* tb = next_tex < tex_.size() && tex_[next_tex].state == i ? &tex_[next_tex++] : nullptr;
+        if (was.projection[3][2] != kPerspective) continue;
         const gx::StateInfo& info = cur.state_info[i];
-        bool on_screen = false;  // a matrix of the game's 2D: its lights and projection aren't the scene's to move
-        for (unsigned slot = 0; slot < gx::kMatrixSlots; ++slot) {
-            const uint32_t l = info.load[slot];
-            if (l != gx::kNoLoad && prepared_[l].how == 3) on_screen = true;
-            if (l == gx::kNoLoad || prepared_[l].how == 0 || prepared_[l].how == 3) continue;
-            const float* m = blended_.data() + 12 * size_t(l);
-            const float (*rows)[4] = was.posmtx + 3 * slot;
-            // The normal matrix follows: the inverse transpose of what was done to the position matrix.
-            float inv[9];
-            if (invert3(m, inv)) {
-                float e[9];  // the old 3x3 times the new one's inverse
-                for (int a = 0; a < 3; ++a)
-                    for (int b = 0; b < 3; ++b) e[3 * a + b] = rows[a][0] * inv[b] + rows[a][1] * inv[3 + b] + rows[a][2] * inv[6 + b];
-                const float (*nr)[4] = was.nrmmtx + 3 * slot;
-                float (*to)[4] = s.nrmmtx + 3 * slot;
-                for (int a = 0; a < 3; ++a)
-                    for (int b = 0; b < 3; ++b) to[a][b] = e[a] * nr[0][b] + e[3 + a] * nr[1][b] + e[6 + a] * nr[2][b];
-            }
-            std::memcpy(s.posmtx + 3 * slot, m, 48);
-        }
-        if (on_screen || info.view == gx::kNoView || !views_[info.view].blend) continue;
-        const ViewPair& vp = views_[info.view];
-        // Lights are in view space: they move with the camera.
-        const float* move = view_at + 24 * info.view + 12;
-        for (size_t k = 0; k < 8; ++k) {
-            auto& light = s.lights[k];
-            const auto& old = was.lights[k];
-            const float p[3] = {old.pos[0], old.pos[1], old.pos[2]}, d[3] = {old.dir[0], old.dir[1], old.dir[2]};
-            for (int a = 0; a < 3; ++a) {
-                light.pos[a] = move[4 * a] * p[0] + move[4 * a + 1] * p[1] + move[4 * a + 2] * p[2] + move[4 * a + 3];
-                light.dir[a] = move[4 * a] * d[0] + move[4 * a + 1] * d[1] + move[4 * a + 2] * d[2];
-            }
-        }
-        // The projection (a boost widens the field of view), where it is the view's own.
-        if (vp.has_projection) {
-            const float now[6] = {was.projection[0][0], was.projection[0][2], was.projection[1][1], was.projection[1][2], was.projection[2][2], was.projection[2][3]};
-            if (std::memcmp(now, vp.projection[1], sizeof now) == 0 && std::memcmp(vp.projection[0], vp.projection[1], sizeof now) != 0) {
-                float p[6];
-                for (int k = 0; k < 6; ++k) p[k] = vp.projection[0][k] + (vp.projection[1][k] - vp.projection[0][k]) * t;
-                s.projection[0][0] = p[0], s.projection[0][2] = p[1], s.projection[1][1] = p[2], s.projection[1][2] = p[3];
-                s.projection[2][2] = p[4], s.projection[2][3] = p[5];
-            }
-        }
+        blend_matrices(was, s, info, tb);
+        if (slots_of(info).on_screen || info.view == gx::kNoView || !views_[info.view].blend) continue;
+        blend_scene(was, s, info.view);
     }
-    float to[30][4];
-    for (const TexBlend& tb : tex_) {
-        cur.states.read(tb.state, kTexRows, kTexBytes, to);
-        float (*rows)[4] = out[tb.state].posmtx + 30;
-        for (unsigned g = 0; g < 10; ++g)
-            if ((tb.groups >> g) & 1)
-                for (unsigned r = 3 * g; r < 3 * g + 3; ++r)
-                    for (unsigned k = 0; k < 4; ++k) rows[r][k] = tb.from[r][k] + (to[r][k] - tb.from[r][k]) * t;
+}
+
+// ---- the same as blocks
+
+namespace {
+constexpr size_t kBlock = gx::States::kBlock, kBlocks = gx::States::kBlocks;
+constexpr uint32_t blocks_over(size_t offset, size_t bytes) {
+    uint32_t m = 0;
+    for (size_t b = offset / kBlock; b <= (offset + bytes - 1) / kBlock; ++b) m |= 1u << b;
+    return m;
+}
+// What blend_matrices reads and writes (position and texture matrices: XF rows 0-59; normal
+// matrices: the first 30 rows), and what blend_scene does (the lights, the projection).
+constexpr uint32_t kMatrixBlocks = blocks_over(offsetof(gx::State, posmtx), 60 * 16) | blocks_over(offsetof(gx::State, nrmmtx), 30 * 16);
+constexpr uint32_t kSceneBlocks = blocks_over(offsetof(gx::State, lights), sizeof(gx::State::lights)) |
+                                  blocks_over(offsetof(gx::State, projection), sizeof(gx::State::projection));
+static_assert((kMatrixBlocks & kSceneBlocks) == 0 && ((kSceneBlocks >> (kFlatAt / kBlock)) & 1) != 0);
+}  // namespace
+
+// A group of blocks blended: each that comes out changed is made anew, or shared with the one
+// made at its place for an earlier state when that has the same bytes.
+void Blender::emit(const gx::States& states, uint32_t mask, const gx::State& s, uint32_t* row, uint32_t own) {
+    const auto* bytes = reinterpret_cast<const uint8_t*>(&s);
+    for (uint32_t m = mask; m; m &= m - 1) {
+        const unsigned b = unsigned(std::countr_zero(m));
+        const uint8_t* now = bytes + b * kBlock;
+        if (std::memcmp(now, states.block_bytes(row[b]), kBlock) == 0) continue;  // (row[b] is still the frame's own)
+        const uint32_t last = last_made_[b];
+        if (last != kNone && std::memcmp(made_[last].bytes, now, kBlock) == 0) {
+            row[b] = own + last;
+            continue;
+        }
+        last_made_[b] = uint32_t(made_.size());
+        row[b] = own + uint32_t(made_.size());
+        std::memcpy(made_.emplace_back().bytes, now, kBlock);
+    }
+}
+
+void Blender::place(const gx::Frame& cur, float phase) {
+    const gx::States& states = cur.states;
+    const size_t n = states.size();
+    const uint32_t own = uint32_t(states.blocks());
+    index_.resize(n * kBlocks);
+    states.place_blocks(index_.data());
+    made_.clear();
+    if (!begin_picture(cur, phase)) return;
+    for (uint32_t& m : last_made_) m = kNone;
+    // A state whose blocks in a group, and what blends them, are the state before's comes out as
+    // that did: its blocks are the ones made for it (most draws change a colour or a texture, not
+    // a matrix or the camera).
+    struct Memo {
+        bool valid = false;
+        uint32_t from[kBlocks], to[kBlocks];
+        uint32_t loads[gx::kMatrixSlots];
+        uint16_t view;
+    } matrices, scene;
+    const auto same_blocks = [](const Memo& memo, const uint32_t* row, uint32_t mask) {
+        for (uint32_t m = mask; m; m &= m - 1)
+            if (memo.from[std::countr_zero(m)] != row[std::countr_zero(m)]) return false;
+        return true;
+    };
+    const auto remember = [](Memo& memo, const uint32_t* from, const uint32_t* row, uint32_t mask) {
+        memo.valid = true;
+        for (uint32_t m = mask; m; m &= m - 1) {
+            const int b = std::countr_zero(m);
+            memo.from[b] = from[b], memo.to[b] = row[b];
+        }
+    };
+    const auto take = [](const Memo& memo, uint32_t* row, uint32_t mask) {
+        for (uint32_t m = mask; m; m &= m - 1) row[std::countr_zero(m)] = memo.to[std::countr_zero(m)];
+    };
+    const auto load = [&states](gx::State& to, const uint32_t* row, uint32_t mask) {
+        auto* bytes = reinterpret_cast<uint8_t*>(&to);
+        for (uint32_t m = mask; m; m &= m - 1) {
+            const int b = std::countr_zero(m);
+            std::memcpy(bytes + b * kBlock, states.block_bytes(row[b]), kBlock);
+        }
+    };
+    size_t next_tex = 0;
+    for (size_t i = 0; i < n; ++i) {
+        uint32_t* row = index_.data() + i * kBlocks;
+        const TexBlend* tb = next_tex < tex_.size() && tex_[next_tex].state == i ? &tex_[next_tex++] : nullptr;
+        float w;
+        std::memcpy(&w, states.block_bytes(row[kFlatAt / kBlock]) + kFlatAt % kBlock, sizeof w);
+        if (w != kPerspective) continue;
+        const gx::StateInfo& info = cur.state_info[i];
+        const Slots slots = slots_of(info);
+        uint32_t from[kBlocks];
+        std::memcpy(from, row, sizeof from);
+        if (tb || slots.moved) {
+            if (!tb && matrices.valid && same_blocks(matrices, row, kMatrixBlocks) &&
+                std::memcmp(matrices.loads, info.load, sizeof info.load) == 0) {
+                take(matrices, row, kMatrixBlocks);
+            } else {
+                load(was_, row, kMatrixBlocks), load(now_, row, kMatrixBlocks);
+                blend_matrices(was_, now_, info, tb);
+                emit(states, kMatrixBlocks, now_, row, own);
+                if (tb) {
+                    matrices.valid = false;  // (the older frame's texture matrices are this state's alone)
+                } else {
+                    remember(matrices, from, row, kMatrixBlocks);
+                    std::memcpy(matrices.loads, info.load, sizeof info.load);
+                }
+            }
+        }
+        if (slots.on_screen || info.view == gx::kNoView || !views_[info.view].blend) continue;
+        if (scene.valid && scene.view == info.view && same_blocks(scene, row, kSceneBlocks)) {
+            take(scene, row, kSceneBlocks);
+        } else {
+            load(was_, row, kSceneBlocks), load(now_, row, kSceneBlocks);
+            blend_scene(was_, now_, info.view);
+            emit(states, kSceneBlocks, now_, row, own);
+            remember(scene, from, row, kSceneBlocks);
+            scene.view = info.view;
+        }
     }
 }
 
