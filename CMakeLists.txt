@@ -82,7 +82,7 @@ target_link_libraries(qilin PRIVATE qilin_core qilin_identify qilin_warnings)
 add_executable(qilin-dsp recomp/src/dsp/dsplift.cpp)
 target_link_libraries(qilin-dsp PRIVATE qilin_dol qilin_warnings)
 
-add_library(qilin_dsp_core STATIC host/src/dsp_core.cpp)
+add_library(qilin_dsp_core STATIC host/src/dsp_core.cpp host/src/dsp_ax.cpp)
 target_include_directories(qilin_dsp_core PUBLIC host/src)
 target_link_libraries(qilin_dsp_core PRIVATE qilin_warnings)
 

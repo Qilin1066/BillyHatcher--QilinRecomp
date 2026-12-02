@@ -9,11 +9,18 @@
 //    by MADD with extended loads, saturating stores, a ring, the accelerator,
 //    a computed jump, an interrupt handler, the idle detection and HALT. What
 //    it must leave in memory is computed here in plain C++.
+// 3. The native AX microcode (dsp_ax.hpp) through a frame: its handshake, a
+//    command list with one 16-bit PCM voice mixed into L and R, the 16-bit
+//    output, the voice's parameter block written back, and the yield. (Its
+//    exactness against the lifted microcode is billyhatcher_dsp_bench's
+//    --compare, which needs the game.)
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <vector>
 
+#include "dsp_ax.hpp"
 #include "dsp_core.hpp"
 
 namespace {
@@ -416,6 +423,86 @@ void sample_loop() {
     CHECK(c.sp[0] == 0 && c.sp[1] == 0 && c.sp[2] == 0 && c.sp[3] == 0);
 }
 
+// ---- the native AX microcode ----
+
+std::vector<uint8_t> g_ax_mem(0x10000);
+void put16(uint32_t a, uint16_t v) { g_ax_mem[a] = static_cast<uint8_t>(v >> 8), g_ax_mem[a + 1] = static_cast<uint8_t>(v); }
+uint16_t get16(uint32_t a) { return static_cast<uint16_t>((g_ax_mem[a] << 8) | g_ax_mem[a + 1]); }
+
+void ax_native() {
+    Core c;
+    c.aram = g_aram.data();
+    c.memory = [](void*, uint32_t address, uint32_t bytes) -> uint8_t* {
+        const uint32_t a = address & 0x0FFFFFFFu;
+        if (a + bytes > g_ax_mem.size()) std::printf("FAILED: a DMA outside the test's memory (%08X)\n", address), std::exit(1);
+        return g_ax_mem.data() + a;
+    };
+    g_irqs = 0;
+    c.irq = [](void*) { ++g_irqs; };
+    // The microcode's tables in instruction memory, as far as this frame reads them: the
+    // resampler for type 2 (none), the main mixer for L and R, no aux mixers.
+    c.iram[0x0D0F + 2] = 0x0802;
+    c.iram[0x0D12] = 0x1000;
+    c.iram[0x0C9F + 3] = 0x087C;
+    c.iram[0x0CAF] = c.iram[0x0CCF] = 0x0863;
+    c.boot(&qilin::dsp::kAxNative, 0x0010);
+    c.halted = false;
+    c.run();
+    CHECK(c.waiting);
+    CHECK_EQ(c.dsp_mail, 0xDCD10000u);
+    CHECK_EQ(g_irqs, 1);
+    c.dsp_mail &= 0x7FFFFFFFu;
+    c.run();
+
+    // A voice: 160 samples of 16-bit PCM from ARAM, no resampling, envelope one half, L at
+    // full volume and R at half.
+    constexpr uint32_t list = 0x1000, pb = 0x2000, setup = 0x3000, updates = 0x3100, out_s = 0x4000, out_lr = 0x5000;
+    constexpr uint32_t sample_at = 0x100;  // (in samples)
+    for (unsigned i = 0; i < 170; ++i) {
+        const auto v = static_cast<uint16_t>(static_cast<int16_t>((int(i) * 389) % 8000 - 4000) * 4);
+        g_aram[2 * (sample_at + i)] = static_cast<uint8_t>(v >> 8), g_aram[2 * (sample_at + i) + 1] = static_cast<uint8_t>(v);
+    }
+    const uint16_t words[] = {0, setup >> 16, setup & 0xFFFF, 2, pb >> 16, pb & 0xFFFF, 3, 14, out_s >> 16, out_s & 0xFFFF, out_lr >> 16, out_lr & 0xFFFF, 15};
+    for (unsigned i = 0; i < std::size(words); ++i) put16(list + 2 * i, words[i]);
+    const auto pb_word = [&](unsigned w, uint16_t v) { put16(pb + 2 * w, v); };
+    pb_word(2, pb >> 16), pb_word(3, pb & 0xFFFF);
+    pb_word(4, 2);       // no resampling
+    pb_word(6, 3);       // main L and R
+    pb_word(7, 1);       // running
+    pb_word(9, 0x8000);  // L
+    pb_word(11, 0x4000);  // R
+    pb_word(0x27, updates >> 16), pb_word(0x28, updates & 0xFFFF);
+    pb_word(0x32, 0x4000);  // the envelope
+    pb_word(0x38, 0x000A);  // 16-bit PCM
+    pb_word(0x39, 0), pb_word(0x3A, sample_at);
+    pb_word(0x3B, 0), pb_word(0x3C, sample_at + 1000);
+    pb_word(0x3D, 0), pb_word(0x3E, sample_at);
+    pb_word(0x4F, 0x0800);  // the PCM gain: one
+
+    c.cpu_mail = 0x80000000u | 0xBABE0000u | 0x40;
+    c.run();
+    CHECK_EQ(c.cpu_mail, 0xBABE0040u & 0x7FFFFFFFu);  // taken
+    c.cpu_mail = 0x80000000u | list;
+    c.run();
+    CHECK(c.waiting);
+    CHECK_EQ(c.dsp_mail, 0xDCD10002u);
+    CHECK_EQ(g_irqs, 2);
+    for (unsigned i = 0; i < 160; ++i) {
+        const auto s = static_cast<int16_t>((g_aram[2 * (sample_at + i)] << 8) | g_aram[2 * (sample_at + i) + 1]);
+        const int y = s / 2;  // (s is a multiple of 4: every step exact)
+        CHECK_EQ(static_cast<int16_t>(get16(out_lr + 4 * i + 2)), y);
+        CHECK_EQ(static_cast<int16_t>(get16(out_lr + 4 * i)), y / 2);
+        CHECK_EQ(get16(out_s + 4 * i), 0);
+    }
+    CHECK_EQ(get16(pb + 2 * 0x3E), sample_at + 160);  // the current address, written back
+    CHECK_EQ(get16(pb + 2 * 7), 1);
+    c.dsp_mail &= 0x7FFFFFFFu;
+    c.cpu_mail = 0x80000000u | 0xCDD10003u;  // resume, quietly
+    c.run();
+    CHECK(c.waiting && c.pc == 0x004A && c.sp[0] == 0);
+    CHECK_EQ(g_irqs, 2);
+}
+
 }  // namespace
 
 int main() {
@@ -424,10 +511,11 @@ int main() {
     register_moves();
     sample_loop();
     rom_mixer();
+    ax_native();
     if (g_failed) {
         std::printf("%d checks failed\n", g_failed);
         return 1;
     }
-    std::printf("the DSP core and the lifted test program: all passed\n");
+    std::printf("the DSP core, the lifted test program and the native AX microcode: all passed\n");
     return 0;
 }
