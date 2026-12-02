@@ -341,6 +341,7 @@ struct Plan {
     size_t (*fused_tiny)(const Registers&, const Format&, const Plan&, const uint8_t*, uint32_t, TinyVertex*) = nullptr;
     // (Only for the layouts GroundVertex holds: no other decoder makes those.)
     size_t (*fused_ground)(const Registers&, const Format&, const Plan&, const uint8_t*, uint32_t, GroundVertex*) = nullptr;
+    size_t (*fused_lit)(const Registers&, const Format&, const Plan&, const uint8_t*, uint32_t, LitVertex*) = nullptr;  // (likewise LitVertex)
     size_t (*fused_full)(const Registers&, const Format&, const Plan&, const uint8_t*, uint32_t, Vertex*) = nullptr;
 };
 void choose_fused(Plan& pl);
@@ -718,7 +719,7 @@ QILIN_RECORDER_INLINE void fused_step(const FusedIn& in, const uint8_t* p, V& v)
 }
 template <class V, Attr... A>
 size_t decode_fused(const Registers& r, const Format& f, const Plan& pl, const uint8_t* data, uint32_t count, V* out) {
-    constexpr bool kFull = std::is_same_v<V, Vertex>, kGround = std::is_same_v<V, GroundVertex>;
+    constexpr bool kFull = std::is_same_v<V, Vertex>, kGround = std::is_same_v<V, GroundVertex>, kLit = std::is_same_v<V, LitVertex>;
     constexpr unsigned kSize = (attr_bytes(A) + ...);
     static constexpr auto kAt = attr_offsets<A...>();
     constexpr bool kNormal = ((A.kind == Step::kNormal) || ...);
@@ -732,7 +733,8 @@ size_t decode_fused(const Registers& r, const Format& f, const Plan& pl, const u
         const uint8_t* const p = data + size_t(i) * kSize;
         V& v = out[i];
         if constexpr (kPos2) v.pos[2] = 0;
-        if constexpr (kGround) {  // (the rest is the draw's: Draw::constants)
+        if constexpr (kGround || kLit) {  // (the rest is the draw's: Draw::constants)
+            if constexpr (kLit && !kNormal) std::memcpy(v.normal, g_last_normal, 12);
             if constexpr (!kColor0) std::memset(v.color0, 255, 4);
         } else {
             if constexpr (!kNormal) std::memcpy(v.normal, g_last_normal, 12);
@@ -742,7 +744,7 @@ size_t decode_fused(const Registers& r, const Format& f, const Plan& pl, const u
         }
         std::memset(v.uv, 0, sizeof v.uv);
         [&]<size_t... I>(std::index_sequence<I...>) { (fused_step<A, kAt[I]>(in, p, v), ...); }(std::make_index_sequence<sizeof...(A)>{});
-        if constexpr (!kGround) {
+        if constexpr (!kGround && !kLit) {
             if constexpr (kColor0 && !kColor1) std::memcpy(v.color1, v.color0, 4);  // one colour: both channels are it
             if constexpr (kColor1 && !kColor0) std::memcpy(v.color0, v.color1, 4);
         }
@@ -756,18 +758,23 @@ struct Fused {
     decltype(Plan::fused_small) small;
     decltype(Plan::fused_tiny) tiny;
     decltype(Plan::fused_ground) ground;
+    decltype(Plan::fused_lit) lit;
     decltype(Plan::fused_full) full;
 };
 template <Attr... A>
 constexpr Fused fused() {
     constexpr unsigned kUvs = std::max({0u, (A.kind == Step::kUv ? A.slot + 1u : 0u)...});
-    Fused k{{A...}, sizeof...(A), nullptr, nullptr, nullptr, &decode_fused<Vertex, A...>};
+    Fused k{{A...}, sizeof...(A), nullptr, nullptr, nullptr, nullptr, &decode_fused<Vertex, A...>};
     if constexpr (kUvs <= kSmallUvs) k.small = &decode_fused<SmallVertex, A...>;
     if constexpr (kUvs <= kTinyUvs) k.tiny = &decode_fused<TinyVertex, A...>;
     // GroundVertex's: a position, colour 0 and texture coordinate 0 at most (nothing that differs
     // between vertices beyond those: no normal, no matrix index, no colour 1).
     constexpr bool kGround = ((A.kind == Step::kPos || (A.kind == Step::kColor && A.slot == 0) || (A.kind == Step::kUv && A.slot == 0)) && ...);
     if constexpr (kGround) k.ground = &decode_fused<GroundVertex, A...>;
+    // LitVertex's: those with a normal besides (the models': no matrix index, no colour 1).
+    constexpr bool kLit = ((A.kind == Step::kPos || A.kind == Step::kNormal || (A.kind == Step::kColor && A.slot == 0) ||
+                            (A.kind == Step::kUv && A.slot == 0)) && ...) && ((A.kind == Step::kNormal) || ...);
+    if constexpr (kLit) k.lit = &decode_fused<LitVertex, A...>;
     return k;
 }
 // Billy Hatcher's layouts, as counted in a stage's frame and the title's and logged in a run to stage 1
@@ -817,7 +824,7 @@ void choose_fused(Plan& pl) {
     attrs_of(pl, attrs);
     for (const Fused& k : kFused)
         if (k.n == pl.count && std::equal(attrs, attrs + pl.count, k.attrs)) {
-            pl.fused_small = k.small, pl.fused_tiny = k.tiny, pl.fused_ground = k.ground, pl.fused_full = k.full;
+            pl.fused_small = k.small, pl.fused_tiny = k.tiny, pl.fused_ground = k.ground, pl.fused_lit = k.lit, pl.fused_full = k.full;
             return;
         }
     // Said once a layout (up to 32): one to add to kFused if it's common.
@@ -837,9 +844,15 @@ void choose_fused(Plan& pl) {
 }
 // What each vertex of a primitive in a GroundVertex layout has besides (TinyVertex's members): the
 // normal last sent and the matrix indices the plan gives (decode_fused's), the same for them all.
+// A LitVertex layout's: the matrix indices (each vertex has its normal; zero here, so draws join).
 Draw::Constants ground_constants(const Plan& pl) {
     Draw::Constants c;
     std::memcpy(c.normal, g_last_normal, 12);
+    std::memcpy(c.matrices, pl.mtx_words, 12);
+    return c;
+}
+Draw::Constants lit_constants(const Plan& pl) {
+    Draw::Constants c{};
     std::memcpy(c.matrices, pl.mtx_words, 12);
     return c;
 }
@@ -847,6 +860,8 @@ template <class V>
 size_t decode_best(const Registers& r, const Format& f, const Plan& pl, const uint8_t* data, uint32_t count, V* out) {
     if constexpr (std::is_same_v<V, GroundVertex>) {  // the only decoder for it (chosen only where there is one, and not while BILLY_DFF captures)
         return pl.fused_ground(r, f, pl, data, count, out);
+    } else if constexpr (std::is_same_v<V, LitVertex>) {  // (likewise)
+        return pl.fused_lit(r, f, pl, data, count, out);
     } else {
         if (!g_dff_use) [[likely]] {  // (the capture notes the elements read: decode_columns does)
             if constexpr (std::is_same_v<V, SmallVertex>) {
@@ -873,8 +888,8 @@ size_t decode_checked(const Registers& r, const Format& f, const Plan& pl, const
     float after[3][3];
     std::memcpy(after[0], g_last_normal, 12), std::memcpy(after[1], g_last_tangent, 12), std::memcpy(after[2], g_last_binormal, 12);
     std::memcpy(g_last_normal, last[0], 12), std::memcpy(g_last_tangent, last[1], 12), std::memcpy(g_last_binormal, last[2], 12);
-    // (A GroundVertex against TinyVertex's, with what its draw holds: ground_constants.)
-    using Ref = std::conditional_t<std::is_same_v<V, GroundVertex>, TinyVertex, V>;
+    // (A GroundVertex or a LitVertex against TinyVertex's, with what its draw holds: ground_constants, lit_constants.)
+    using Ref = std::conditional_t<std::is_same_v<V, GroundVertex> || std::is_same_v<V, LitVertex>, TinyVertex, V>;
     std::vector<Ref> ref(count);
     size_t ref_used = 0;
     for (uint32_t i = 0; i < count; ++i) ref_used += decode_vertex(r, f, pl, data + ref_used, ref[i]);
@@ -890,6 +905,15 @@ size_t decode_checked(const Registers& r, const Format& f, const Plan& pl, const
                 std::memcmp(t.color1, g.color0, 4) || std::memcmp(t.uv[1], kZero2, 8) || std::memcmp(t.normal, c.normal, 12) ||
                 std::memcmp(t.matrices, c.matrices, 12))
                 rt::fatal(nullptr, "BILLY_CHECK_DECODE: ground vertex %u of %u differs", i, count);
+        } else if constexpr (std::is_same_v<V, LitVertex>) {
+            const Draw::Constants c = lit_constants(pl);
+            const Ref& t = ref[i];
+            const LitVertex& g = out[i];
+            static constexpr float kZero2[2] = {};
+            if (std::memcmp(t.pos, g.pos, 12) || std::memcmp(t.normal, g.normal, 12) || std::memcmp(t.color0, g.color0, 4) ||
+                std::memcmp(t.uv[0], g.uv[0], 8) || std::memcmp(t.color1, g.color0, 4) || std::memcmp(t.uv[1], kZero2, 8) ||
+                std::memcmp(t.matrices, c.matrices, 12))
+                rt::fatal(nullptr, "BILLY_CHECK_DECODE: lit vertex %u of %u differs", i, count);
         } else if (std::memcmp(&ref[i], &out[i], sizeof(V)) != 0) {
             rt::fatal(nullptr, "BILLY_CHECK_DECODE: vertex %u of %u differs", i, count);
         }
@@ -1540,7 +1564,7 @@ static void record_primitive_timed(const Registers& r, uint8_t opcode, const uin
     };
     uint8_t small;
     uint32_t first;
-    Draw::Constants constants{};  // kLayoutGround's
+    Draw::Constants constants{};  // kLayoutGround's and kLayoutLit's
     const auto decode_into = [&](auto& vertices) {
         first = uint32_t(vertices.size());
         vertices.resize(first + count);
@@ -1551,7 +1575,9 @@ static void record_primitive_timed(const Registers& r, uint8_t opcode, const uin
         small = layout_of(has, no_last_nbt);
         // (Not while BILLY_DFF captures: decode_columns notes the memory read, and has no GroundVertex.)
         if (small == kLayoutTiny && plan.fused_ground && !g_dff_use) small = kLayoutGround, constants = ground_constants(plan);
+        else if (small == kLayoutTiny && plan.fused_lit && !g_dff_use) small = kLayoutLit, constants = lit_constants(plan);
         if (small == kLayoutGround) decode_into(f.ground);
+        else if (small == kLayoutLit) decode_into(f.lit);
         else if (small == kLayoutTiny) decode_into(f.tiny);
         else if (small == kLayoutSmall) decode_into(f.small);
         else decode_into(f.vertices);
@@ -1639,7 +1665,7 @@ static void record_primitive_timed(const Registers& r, uint8_t opcode, const uin
     // BILLY_JOIN=0 gives every primitive its own draw.)
     if (g_join_on && type <= 4 && !g_dirty && g_join.valid && g_join.has == has && g_join.small == small && !g_dff_use &&
         !f.packets.empty() && f.packets.back().kind == Packet::kDraw && f.packets.back().index == g_join.draw &&
-        (small != kLayoutGround || f.draws[g_join.draw].constants == constants)) {
+        ((small != kLayoutGround && small != kLayoutLit) || f.draws[g_join.draw].constants == constants)) {
         Draw& d = f.draws[g_join.draw];
         if (d.direct) {  // the first to join it: its own vertices as indices
             const uint32_t v0 = d.first_index, n = d.index_count;
@@ -1838,6 +1864,7 @@ void survey(const Frame& f, uint64_t frame_number) {
             const float* p;
             uint32_t row;
             if (d.pipeline.small_vertices == kLayoutGround) p = f.ground[i].pos, row = d.constants.matrices[0] & 0xFFu;
+            else if (d.pipeline.small_vertices == kLayoutLit) p = f.lit[i].pos, row = d.constants.matrices[0] & 0xFFu;
             else if (d.pipeline.small_vertices == kLayoutTiny) p = f.tiny[i].pos, row = f.tiny[i].matrices[0] & 0xFFu;
             else if (d.pipeline.small_vertices) p = f.small[i].pos, row = f.small[i].matrices[0] & 0xFFu;
             else p = f.vertices[i].pos, row = f.vertices[i].matrices[0] & 0xFFu;

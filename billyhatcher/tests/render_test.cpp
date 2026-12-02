@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <set>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -1351,6 +1352,68 @@ void between_textures(Target& t, Stream& st) {
               std::to_string(edge(newer)) + ")");
 }
 
+// The blended states as blocks (Blender::place: what the renderer hands the GPU for a picture
+// between) are the whole states (Blender::states) byte for byte, at phases from 0 to 1: draws
+// sharing a matrix (their states share its blocks), models that move, turn, jump and appear, a
+// scrolling texture matrix, and flat drawing after the scene; only blocks blending changes are
+// made anew, each once.
+void between_blocks(Stream& st) {
+    std::vector<std::unique_ptr<gx::Frame>> frames;
+    const auto frame = [&](int n) {
+        stream_begin(st);
+        perspective(st);
+        const Mat cam = camera_at(n ? 0.4f : 0.0f);
+        Mat mv = model_at(n ? -1.0f : -2.0f, 3.0f);
+        for (int r = 0; r < 3; ++r) mv.m[4 * r + 3] += cam.m[4 * r + 3];
+        st.tagged(0, mv.m, 0x80100000u, cam.m);
+        for (uint32_t k = 0; k < 3; ++k) st.bp(0xE0, 40 * k), stream_quad(st, -0.25f, 0.25f, 0.25f, -0.25f, 0, 0xFFFFFFFFu);
+        object(st, cam, model_at(2.0f, 3.0f, n ? 170.0f : 0.0f), 0x80100040u, 0.5f, 0.05f);
+        object(st, cam, model_at(n ? 3.0f : -3.0f, -1.5f), 0x80100080u);
+        if (n) object(st, cam, model_at(0.0f, -3.5f), 0x801000C0u);
+        else object(st, cam, model_at(3.0f, -3.5f), 0x80100100u);
+        st.xff(30 * 4, {1, 0, 0, n ? 0.2f : 0.0f, 0, 1, 0, 0, 0, 0, 1, 0});
+        object(st, cam, model_at(0.0f, 0.0f), 0x80300000u);
+        st.bp(0xE0, 7), stream_quad(st, -0.25f, 0.25f, 0.25f, -0.25f, 0, 0xFFFFFFFFu);
+        st.port(0, 0, 640, 480);
+        stream_quad(st, 10, 10, 20, 20, 0, 0xFFFFFFFFu);
+        st.end_frame();
+        st.send();
+        while (auto f = gx::next_frame(0)) frames.push_back(std::move(f));
+    };
+    frame(0), frame(1);
+    if (frames.size() != 2) return check(false, "between as blocks: two frames recorded (" + std::to_string(frames.size()) + ")");
+    const gx::Frame& cur = *frames[1];
+    billy::interp::Blender b;
+    const bool paired = b.pair(*frames[0], cur);
+    const auto& c = b.counts();
+    check(paired && c.paired >= 3 && c.textures == 2,  // (the texture matrix in the model's state and the next)
+          "between as blocks: the scene pairs (" + std::to_string(c.paired) + " matrices, " + std::to_string(c.textures) + " texture matrix; loads " +
+              std::to_string(c.loads) + ", alone " + std::to_string(c.alone) + ", views " + std::to_string(c.views) + ", cuts " + std::to_string(c.cuts) + ")");
+    const size_t n = cur.states.size(), own = cur.states.blocks();
+    std::vector<gx::State> whole(n);
+    for (float phase : {0.0f, 0.3f, 0.5f, 0.999f, 1.0f}) {
+        b.states(cur, phase, whole.data());
+        b.place(cur, phase);
+        size_t differ = 0;
+        const size_t made = b.made().size();
+        for (size_t i = 0; i < n; ++i) {
+            const auto* want = reinterpret_cast<const uint8_t*>(&whole[i]);
+            const uint32_t* at = b.placed(i);
+            for (size_t k = 0; k < gx::States::kBlocks; ++k) {
+                const size_t bytes = std::min(gx::States::kBlock, sizeof(gx::State) - k * gx::States::kBlock);
+                const uint8_t* got = at[k] < own ? cur.states.block_bytes(at[k]) : b.made()[at[k] - own].bytes;
+                differ += std::memcmp(got, want + k * gx::States::kBlock, bytes) != 0;
+            }
+        }
+        std::set<std::vector<uint8_t>> distinct;
+        for (const auto& m : b.made()) distinct.insert(std::vector<uint8_t>(m.bytes, m.bytes + gx::States::kBlock));
+        check(differ == 0 && distinct.size() == made && (phase < 1.0f) == (made > 0),
+              "between as blocks at " + std::to_string(phase).substr(0, 5) + ": " + std::to_string(n) + " states, " + std::to_string(differ) +
+                  " blocks differ from the whole states, " + std::to_string(made) + " made anew (" + std::to_string(distinct.size()) + " different)");
+    }
+    for (auto& f : frames) gx::recycle_frame(std::move(f));
+}
+
 // A picture shown wider than drawn for (16:9 and 21:9 on the game's 4:3) gets more columns
 // than lines: enough whole ones for the stretch (Renderer::request_widening). The console's
 // pixel positions must hold in them: a copy's rectangle, the Z the CPU reads, the dither's
@@ -1521,7 +1584,7 @@ int bench(host::Gpu& gpu, unsigned players, unsigned frames, unsigned strip, uns
         const uint64_t t1 = gx::now_ns();
         double drawn = 0;
         while (auto f = gx::next_frame(0)) {
-            draws = f->draws.size(), vertices = f->vertices.size() + f->small.size() + f->tiny.size() + f->ground.size(), states = f->states.size();
+            draws = f->draws.size(), vertices = f->vertices.size() + f->small.size() + f->tiny.size() + f->ground.size() + f->lit.size(), states = f->states.size();
             const uint64_t r0 = gx::now_ns();
             if (pictures) {  // held, and that many pictures between it and the frame before
                 t.renderer.render_held(std::move(f));
@@ -1730,6 +1793,7 @@ int hash_dff(const char* path, unsigned loops) {
         v.bytes(f.small.data(), f.small.size() * sizeof(gx::SmallVertex));
         v.bytes(f.tiny.data(), f.tiny.size() * sizeof(gx::TinyVertex));
         v.bytes(f.ground.data(), f.ground.size() * sizeof(gx::GroundVertex));
+        v.bytes(f.lit.data(), f.lit.size() * sizeof(gx::LitVertex));
         ix.bytes(f.indices.data(), f.indices.size() * 4);
         for (size_t i = 0; i < f.states.size(); ++i) {
             const gx::State s = f.states[i];
@@ -1749,7 +1813,7 @@ int hash_dff(const char* path, unsigned loops) {
                               int(s.max_lod), int(s.max_aniso)})
                     dr.value(b);
             dr.value(d.primitive), dr.value(d.tag), dr.value(d.context);
-            if (d.pipeline.small_vertices == gx::kLayoutGround) dr.value(d.constants);
+            if (d.pipeline.small_vertices == gx::kLayoutGround || d.pipeline.small_vertices == gx::kLayoutLit) dr.value(d.constants);
         }
         for (const gx::Copy& c : f.copies) {
             rest.value(c.src), rest.value(c.dest), rest.value(c.dest_width), rest.value(c.dest_height), rest.value(c.format);
@@ -1764,8 +1828,9 @@ int hash_dff(const char* path, unsigned loops) {
         for (const gx::Load& l : f.loads) rest.value(l.tag), rest.value(l.id), rest.value(l.context), rest.value(l.slot), rest.value(l.view), rest.value(l.mv);
         for (const gx::View& w : f.views) rest.value(w.m), rest.value(w.projection), rest.value(w.has_projection);
         rest.value(f.alpha_target), rest.value(f.z_at);
-        char ground[32] = "";  // (only where there are any: hashes of frames without stay as they were)
+        char ground[48] = "";  // (only where there are any: hashes of frames without stay as they were)
         if (!f.ground.empty()) std::snprintf(ground, sizeof ground, " ground %zu", f.ground.size());
+        if (!f.lit.empty()) std::snprintf(ground + std::strlen(ground), sizeof ground - std::strlen(ground), " lit %zu", f.lit.size());
         std::printf("frame %u: vertices %016llX (%zu %zu %zu%s) indices %016llX (%zu) states %016llX (%zu) draws %016llX (%zu) rest %016llX\n", n++,
                     static_cast<unsigned long long>(v.h), f.vertices.size(), f.small.size(), f.tiny.size(), ground, static_cast<unsigned long long>(ix.h),
                     f.indices.size(), static_cast<unsigned long long>(st.h), f.states.size(), static_cast<unsigned long long>(dr.h), f.draws.size(),
@@ -2545,6 +2610,7 @@ int main(int argc, char** argv) {
         between_four_views(t, st);
         between_copies_and_screen(t, st);
         between_textures(t, st);
+        between_blocks(st);
         between_real_copy(t, st);
         widened(t, st);
         marks_follow(t, st);

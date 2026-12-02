@@ -80,7 +80,18 @@ public:
     // `cur`'s states for a picture at `phase` (0 to 1) into `out` (room for
     // cur.states.size()): position and normal matrices, lights and
     // projections moved towards the frame before; at 1, cur's own, bit for bit.
+    // Whole states: the plain form, which the tests hold place() to.
     void states(const gx::Frame& cur, float phase, gx::State* out);
+    // The same as blocks, as the frame keeps its states (gx::States): placed(i)
+    // gives state i's kBlocks blocks, numbered as the frame's own below
+    // cur.states.blocks() and from there the blocks of made() (made anew for this
+    // picture: only those blending changes, each once where states share it).
+    void place(const gx::Frame& cur, float phase);
+    const uint32_t* placed(size_t state) const { return index_.data() + state * gx::States::kBlocks; }
+    struct Block {
+        alignas(16) uint8_t bytes[gx::States::kBlock];
+    };
+    const std::vector<Block, gx::Unfilled<Block>>& made() const { return made_; }
     // What the last pair() found (the tests, the stats line).
     struct Counts {
         uint32_t loads = 0, paired = 0, alone = 0, jumped = 0, views = 0, cuts = 0;
@@ -90,6 +101,15 @@ public:
 
 private:
     void pair_textures(const gx::Frame& prev, const gx::Frame& cur);
+    struct TexBlend;
+    struct Slots {
+        bool moved, on_screen;
+    };
+    bool begin_picture(const gx::Frame& cur, float phase);
+    void blend_matrices(const gx::State& was, gx::State& s, const gx::StateInfo& info, const TexBlend* tb) const;
+    void blend_scene(const gx::State& was, gx::State& s, uint16_t view) const;
+    Slots slots_of(const gx::StateInfo& info) const;
+    void emit(const gx::States& states, uint32_t mask, const gx::State& s, uint32_t* row, uint32_t own);
     struct Key {
         uint64_t key;  // tag and id
         uint32_t slot, index;
@@ -135,7 +155,12 @@ private:
     std::vector<Prepared> prepared_;  // one for each of cur's loads
     std::vector<ViewPair> views_;
     std::vector<float> last_step_;    // each view's eye movement in the pair before (below 0: not known)
-    std::vector<float> blended_;      // scratch: twelve floats a load, then a view
+    std::vector<float> blended_;      // scratch: twelve floats a load, then two a view (begin_picture)
+    float t_ = 1.0f;                  // the picture's phase (begin_picture)
+    std::vector<uint32_t> index_;     // place(): kBlocks a state
+    std::vector<Block, gx::Unfilled<Block>> made_;
+    uint32_t last_made_[gx::States::kBlocks];  // of made_: the last made at each place in a state
+    gx::State was_, now_;             // scratch: the blocks of one state being blended, before and after
     Counts counts_;
 };
 
