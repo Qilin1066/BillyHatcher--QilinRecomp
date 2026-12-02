@@ -56,7 +56,7 @@ namespace billy {
 uint64_t time_base() { return 0; }
 void wake_idle() {}
 void raise_interrupt(uint32_t) {}
-void add_timer_source(std::function<void()>, std::function<uint64_t()>) {}
+void add_timer_source(std::function<void()>, std::function<uint64_t()>, bool) {}
 void on_wpar_write(void (*)()) {}
 std::vector<MmioRange> g_mapped;  // (--mtxtag writes the FIFO's registers through these)
 void map_mmio(const MmioRange& range) { g_mapped.push_back(range); }
