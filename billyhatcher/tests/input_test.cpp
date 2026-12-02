@@ -256,6 +256,22 @@ int main() {
             check(!billy::script_reset(script, 9.5) && billy::script_reset(script, 10.5) && !billy::script_reset(script, 11.0),
                   "a mark after a mark is due from the one before (here at once)");
         }
+        check(billy::parse_input_script("Mark:80001000>4>8=7@1,A@1", script, e) && script.size() == 2 && script[0].mark_depth == 2, "a mark through pointers reads");
+        {
+            static uint32_t words[8];
+            const auto peek = [](uint32_t a) { return a >= 0x80001000u && a < 0x80001020u ? words[(a - 0x80001000u) / 4] : 0u; };
+            words[0] = 0x80001008u, words[3] = 0x80001010u, words[6] = 0;  // [80001000]+4 = 8000100C -> 80001010; +8 = 80001018
+            const auto tick = [&](double now) {
+                GcPad g{};
+                billy::update_script_marks(script, now, peek);
+                billy::apply_input_script(script, now, g);
+                return g;
+            };
+            check(tick(1.5).buttons == 0, "a mark through pointers waits");
+            words[6] = 7;
+            check(tick(2).buttons == 0 && tick(3.1).buttons == billy::kGcA, "and comes when the word it reaches is the value");
+        }
+        check(billy::parse_input_script("Mark:80001000>z=1@1", script, e) == false, "a mark's offset is hexadecimal");
         check(billy::parse_input_script("Poke:80001004=2A@3,Poke:80001000!=1@1", script, e) == false, "a poke is never unequal");
         check(billy::parse_input_script("Mark:80001000=5@1,Poke:80001004=2A@3", script, e) && script.size() == 2, "pokes read");
         {

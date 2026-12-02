@@ -68,7 +68,8 @@ bool reset_held(const std::vector<BoundInput>& bound, const qilin::host::PadStat
 //   Reset                                    the console's reset button (script_reset), whichever port's script
 //   Mark:addr=v   Mark:addr!=v               (hexadecimal) the first frame from its time on when the
 //                                            game's word at addr is (or isn't) v; the items after it
-//                                            count their times from then, and wait until it comes
+//                                            count their times from then, and wait until it comes;
+//                                            addr>off (up to 3) reads through pointers, as BILLY_WATCH
 //   Poke:addr=v                              (hexadecimal) writes the word v at addr once, at its time
 //                                            (development: to put the game where a test wants it)
 // "Start@12,A@14.5,Stick:-100:0@20+3,R@20+3,B@30*5/1.5,Mark:80279800!=0@100,A@2".
@@ -83,6 +84,8 @@ struct ScriptStep {
     bool mark = false, mark_unequal = false;  // Mark: the word at mark_address against mark_value
     bool poke = false;                        // Poke: mark_value written at mark_address
     uint32_t mark_address = 0, mark_value = 0;
+    uint32_t mark_offsets[3] = {};            // Mark:address>offset...: the pointers it goes through
+    uint8_t mark_depth = 0;                   // (how many)
     int after = -1;                           // the Mark this step's time counts from (its index), or none
     double came = -1;                         // a Mark's: when it came (update_script_marks), or not yet
 };
