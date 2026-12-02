@@ -718,8 +718,12 @@ int main(int argc, char** argv) {
             // The reset button, held while its input is; the game's own reset (ResetAgent) does the rest.
             bool reset = billy::reset_held(bound_reset, states, billy::kPlayers, keys);
             for (unsigned p = 0; p < billy::kPlayers; ++p) {
-                if (billy::update_script_marks(scripts[p], now, [](uint32_t a) { return a >= 0x80000000u && a < 0x817FFFFCu ? rt::peek32(a) : 0u; }))
-                    rt::log("input script %u: a mark came at %.2f s", p + 1, now);
+                if (billy::update_script_marks(
+                        scripts[p], now, [](uint32_t a) { return a >= 0x80000000u && a < 0x817FFFFCu ? rt::peek32(a) : 0u; },
+                        [](uint32_t a, uint32_t v) {
+                            if (a >= 0x80000000u && a < 0x817FFFFCu) rt::poke32(a, v);
+                        }))
+                    rt::log("input script %u: a mark came or a poke was written at %.2f s", p + 1, now);
                 reset = reset || billy::script_reset(scripts[p], now);
             }
             any = any || reset;
