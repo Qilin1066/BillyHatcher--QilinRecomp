@@ -2204,7 +2204,9 @@ int decode_test() {
         }
         const gx::Draw& d = f->draws[0];
         const bool nbt_now = l.attrs.end() != std::find_if(l.attrs.begin(), l.attrs.end(), [](const Attr& x) { return x.kind == kNrm && x.n == 3; });
-        const bool nbt_before = std::any_of(&last[1][0], &last[2][0] + 3, [](float v) { return v != 0; });
+        bool nbt_before = false;
+        for (int k = 1; k < 3; ++k)
+            for (int j = 0; j < 3; ++j) nbt_before |= last[k][j] != 0;
         uint8_t layout = !any_uv ? gx::kLayoutTiny : max_uv >= 4 ? gx::kLayoutFull : max_uv >= 2 ? gx::kLayoutSmall : gx::kLayoutTiny;
         if (force_full || nbt_now || nbt_before) layout = gx::kLayoutFull;
         if (layout == gx::kLayoutTiny && l.ground) layout = gx::kLayoutGround;
