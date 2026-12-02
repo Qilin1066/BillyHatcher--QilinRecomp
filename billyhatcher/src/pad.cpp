@@ -138,6 +138,7 @@ void PADRead(Cpu& c) {  // (PADStatus[4]) -> the ports whose controllers can rum
 }
 void PADControlMotor(Cpu& c) {  // (port, command): 0 stop, 1 rumble, 2 stop hard
     const uint32_t port = port_of(c, "PADControlMotor");
+    if (c.r[4] > 2) rt::fatal(&c, "PADControlMotor(%u, %u): not a motor command (0 stop, 1 rumble, 2 stop hard)", port, c.r[4]);
     if (devices_log()) {
         static uint32_t last[kPorts] = {~0u, ~0u, ~0u, ~0u};
         if (last[port] != c.r[4]) rt::log("pad: port %u motor %u%s", port, c.r[4], g_enabled & bit(port) ? "" : " (no controller)");

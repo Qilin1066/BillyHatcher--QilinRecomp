@@ -570,6 +570,8 @@ static int32_t texture_lookup(const uint32_t*, unsigned map, Frame& frame, uint3
         palette = g_tmem + ((tlut & 0x3FF) << 9);
         const uint32_t entries = format == 8 ? 16 : format == 9 ? 256 : 16384;
         if ((tlut & 0x3FF) * 512u + entries * 2 > sizeof g_tmem) rt::fatal(nullptr, "a palette runs past TMEM");
+        static bool said = false;  // (format 3 isn't one of GX's: decoded as RGB5A3, as 2)
+        if (tf == 3 && !said) said = true, rt::log("textures: a palette in format 3, not one of GX's (IA8, RGB565, RGB5A3): read as RGB5A3");
         palette_hash = hash_bytes(palette, entries * 2) ^ tf;
     }
     RecorderStats& st = recorder_stats();
