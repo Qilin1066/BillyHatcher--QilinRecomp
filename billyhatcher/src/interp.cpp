@@ -223,8 +223,8 @@ Probe* const g_probe = [] () -> Probe* {
 
 // ---- pairing
 
-// The rules for what isn't blended, from the attract mode's demo races (BILLY_INTERP_LOG,
-// 2026-11-26; docs/graphics.md has the distributions), as shares of the view's far distance:
+// The rules for what isn't blended, from Mario Kart's attract-mode demo races (its interpolation
+// log, 2026-11-26), as shares of the view's far distance:
 // a camera's eye moves about 1/4000 of it a tick in a race and never 1/500, and turns under
 // 10 degrees; at the demos' cuts it moves 1/64 to 1/16 or turns over 45 degrees. A model's
 // own movement is mostly under 1/2000 and tails off by 1/250; what is beyond is a rescue, a
@@ -331,7 +331,7 @@ bool Blender::pair(const gx::Frame& prev, const gx::Frame& cur) {
     keys_of(prev, prev_keys_, prev_models_), keys_of(cur, cur_keys_, cur_models_);
     for (size_t i = 0; i < loads; ++i)
         if (mtxtag::on_screen(cur.loads[i].tag)) prepared_[i].how = 3;
-    // A jump (a rescue, a cannon, an item changing hands): more than a 128th of the view's depth in
+    // A jump (a respawn, a cannon, a teleport): more than a 128th of the view's depth in
     // a tick. It keeps its new place.
     const auto reach = [&](uint16_t view) {
         const ViewPair& vp = views_[view];

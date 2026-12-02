@@ -295,7 +295,7 @@ void reschedule(Cpu& c) {
 
 // ---- alarms: by guest address; an OSAlarm keeps its handler at +0, the time
 // it fires at +8, its period at +0x18 and a periodic alarm's start at +0x20
-// (OSSetAlarm, 801D2C38; OSSetPeriodicAlarm, 800E66E4), for code that reads them.
+// (OSSetAlarm, 801D2C38; the SDK's OSSetPeriodicAlarm, not linked here), for code that reads them.
 struct Alarm {
     uint64_t fire = 0, period = 0;
     uint32_t handler = 0;

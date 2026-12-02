@@ -3,8 +3,8 @@
 // GameCube controller while the host has one for it (input.hpp: the player's
 // pad or keyboard through the host's bindings), empty otherwise.
 //
-// Replaced at the library's API, so there is no serial hardware: the game's
-// JUTGamePad (lifted) calls PADRead once a frame and does the rest itself,
+// Replaced at the library's API, so there is no serial hardware: the game
+// (lifted) calls PADRead once a frame and does the rest itself,
 // including the SDK's clamps (PADClamp, PADClampCircle: pure, lifted).
 //
 // A port follows the SDK's states. It starts disabled; PADInit, PADReset and
@@ -13,10 +13,6 @@
 // as not ready; a disabled port reads as "no controller", which is what makes
 // the game reset it again, so a controller plugged in later is found on the
 // game's next try. One that goes away is disabled by the read that misses it.
-//
-// The Logitech wheel library (linked into the SDK and used by JUTGamePad
-// when SIProbe names a wheel) sits on the SI steering calls: no port ever
-// holds a wheel, and they say so.
 #include <algorithm>
 #include <cstring>
 
@@ -198,60 +194,6 @@ void SIGetTypeAsync(Cpu& c) {
 void SISetSamplingRate(Cpu&) {}
 void SIRefreshSamplingRate(Cpu&) {}
 
-// ---- the steering wheel. Its sampling callback runs on the serial
-// interface's polling interrupt, which comes twice a field while any port is
-// being polled.
-uint32_t g_steering_sampling = 0, g_steering_reset[kPorts] = {};
-uint64_t g_next_sampling = 0;
-bool g_sampling_source = false;
-uint64_t sampling_ticks() { return kTimerHz * 1001 / 120000; }
-
-void poll_sampling() {
-    if (!g_steering_sampling || !g_enabled) return;
-    const uint64_t now = time_base();
-    if (now < g_next_sampling) return;
-    g_next_sampling += sampling_ticks();
-    if (g_next_sampling <= now) g_next_sampling = now + sampling_ticks();  // late: the samples missed aren't made up
-    post_interrupt([](Cpu& c) {
-        if (g_steering_sampling) guest_callback(c, g_steering_sampling, 0, 0);
-    });
-}
-uint64_t sampling_deadline() { return g_steering_sampling && g_enabled ? g_next_sampling : UINT64_MAX; }
-
-void SIResetSteeringAsync(Cpu& c) {  // (port, callback(port, err)) -> 0, or -2 while one is in flight
-    const uint32_t port = port_of(c, "SIResetSteeringAsync"), cb = c.r[4];
-    if (devices_log()) rt::log("pad: wheel reset asked of port %u", port);
-    if (g_steering_reset[port]) {
-        c.r[3] = static_cast<uint32_t>(kErrNotReady);
-        return;
-    }
-    if (cb) {
-        g_steering_reset[port] = cb;
-        run_after(reset_ticks(), [port](Cpu& cc) {
-            const uint32_t fn = g_steering_reset[port];
-            g_steering_reset[port] = 0;
-            guest_callback(cc, fn, port, static_cast<uint32_t>(kErrNoController));
-        });
-    }
-    c.r[3] = 0;
-}
-void SIReadSteering(Cpu& c) {  // (port, status*) -> err; the status's err is its ninth byte
-    port_of(c, "SIReadSteering");
-    if (c.r[4]) rt::poke8(c.r[4] + 8, static_cast<uint8_t>(kErrNoController));
-    c.r[3] = static_cast<uint32_t>(kErrNoController);
-}
-void SISetSteeringSamplingCallback(Cpu& c) {  // (callback) -> the one before
-    const uint32_t was = g_steering_sampling;
-    g_steering_sampling = c.r[3];
-    g_next_sampling = time_base() + sampling_ticks();
-    if (!g_sampling_source) {
-        g_sampling_source = true;
-        add_timer_source(poll_sampling, sampling_deadline);
-    }
-    c.r[3] = was;
-}
-void SIControlSteering(Cpu& c) { port_of(c, "SIControlSteering"); }  // (port, command, force): nothing to command
-
 const rt::Provided kReplacements[] = {
     {0x801E1DCCu, "PADReset", PADReset},
     {0x801E1ECCu, "PADRecalibrate", PADRecalibrate},
@@ -270,7 +212,7 @@ const rt::Provided kReplacements[] = {
 
 // Seeded with the rest and not registered for Billy Hatcher: kept, and listed so that GCC and
 // Clang see them used.
-[[maybe_unused]] const rt::Replacement kUnregistered[] = {PADSetAnalogMode, SIResetSteeringAsync, SIReadSteering, SISetSteeringSamplingCallback, SIControlSteering};
+[[maybe_unused]] const rt::Replacement kUnregistered[] = {PADSetAnalogMode};
 
 }  // namespace
 

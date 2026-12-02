@@ -4,7 +4,7 @@
 // one-at-a-time command queue with a drive's timing.
 //
 // Guest structures, from this SDK's code (DVDReadAbsAsyncPrio, 801DE2A0;
-// DVDFastOpen, 800AB860; DVDReadPrio, 801DC50C): a DVDCommandBlock is 0x30
+// DVDReadPrio, 801DC50C): a DVDCommandBlock is 0x30
 // bytes, with the command at +0x08, the state at +0x0C (0 done, 1 busy,
 // 2 waiting, 10 cancelled, -1 fatal error), the disc offset at +0x10, the
 // length at +0x14, the buffer at +0x18, the bytes transferred at +0x20 and the
@@ -53,7 +53,7 @@ bool same_name(const std::string& a, std::string_view b) {
 
 // The SDK's lookup: from the current directory, or the root after a leading
 // '/'; "." and ".." step in place and up; names compare without case. (Long
-// names are allowed: OSInit sets the flag for it, 800E5C8C.)
+// names are allowed: OSInit sets the flag for it, 801D2254.)
 int32_t path_to_entry(std::string_view path) {
     const auto& entries = fst();
     uint32_t dir = kCurrentDir;
