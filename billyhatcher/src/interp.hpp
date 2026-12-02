@@ -38,6 +38,12 @@ bool installed();
 // For hud::set_follows_world: a flat draw that follows something in the 3D scene, as far
 // as the tags tell (a load's context; nothing in this game sets one yet).
 bool follows_world(const gx::Frame& frame, const gx::Draw& draw);
+// Tests (input scripts' Walk): the current camera's heading on the ground, from
+// its eye to what it looks at, x and z normalised. False with no camera set up.
+// Read from the game's memory on the caller's thread, unsynchronised.
+bool camera_heading(float& x, float& z);
+// Tests (input scripts' Goto): where the first player is, x and z. False before a stage.
+bool player_position(float& x, float& z);
 // The game's 2D drawn through the perspective (80217248: a screen-space matrix that lands on
 // the same pixels whatever the camera): the tag of its load (the call at 8021730C, bit 1 set).
 // Not blended between frames, and flat for the HUD's placing (enhance.cpp).

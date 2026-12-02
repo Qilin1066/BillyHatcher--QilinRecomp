@@ -54,23 +54,53 @@ bool reset_held(const std::vector<BoundInput>& bound, const qilin::host::PadStat
 
 // A script for one port (BILLY_INPUT for the first, BILLY_INPUT2 to BILLY_INPUT4):
 // items separated by commas, each `what@seconds` or `what@seconds+duration`
-// (0.2 s without one), in seconds of game time:
+// (0.2 s without one), in seconds of game time, either followed by *count/gap
+// for that many presses `gap` seconds apart:
 //   A B X Y Z L R Start Up Down Left Right   a button (L and R: the trigger all the way, with its click)
 //   Stick:x:y   C:x:y                        a stick held there, -128 to 127 each way (y up)
 //   LT:n   RT:n                              a trigger at n, 0 to 255, without its click
+//   Walk:deg[:n]                             the stick held toward a direction in the game's world,
+//                                            degrees from +z toward +x, whatever the camera's
+//                                            heading (n: how far, 100 without one); untouched
+//                                            while the game has no camera
+//   Goto:x:z[:r]                             the stick held toward that place in the world, from
+//                                            where the player is, until within r (15 without one)
 //   Reset                                    the console's reset button (script_reset), whichever port's script
-// "Start@12,A@14.5,Stick:-100:0@20+3,R@20+3".
+//   Mark:addr=v   Mark:addr!=v               (hexadecimal) the first frame from its time on when the
+//                                            game's word at addr is (or isn't) v; the items after it
+//                                            count their times from then, and wait until it comes
+//   Poke:addr=v                              (hexadecimal) writes the word v at addr once, at its time
+//                                            (development: to put the game where a test wants it)
+// "Start@12,A@14.5,Stick:-100:0@20+3,R@20+3,B@30*5/1.5,Mark:80279800!=0@100,A@2".
 struct ScriptStep {
     double at = 0, duration = 0.2;
     uint16_t buttons = 0;
-    bool stick = false, c = false, lt = false, rt = false, reset = false;
+    bool stick = false, c = false, lt = false, rt = false, reset = false, walk = false, go = false;
     int8_t x = 0, y = 0;
+    float yaw = 0;               // Walk: radians from +z toward +x; x is how far
+    float to[2] = {}, near = 0;  // Goto: the place (x, z) and how near is there
     uint8_t trigger = 0;
+    bool mark = false, mark_unequal = false;  // Mark: the word at mark_address against mark_value
+    bool poke = false;                        // Poke: mark_value written at mark_address
+    uint32_t mark_address = 0, mark_value = 0;
+    int after = -1;                           // the Mark this step's time counts from (its index), or none
+    double came = -1;                         // a Mark's: when it came (update_script_marks), or not yet
 };
 // False, with `error`, for an item that doesn't read.
 bool parse_input_script(const std::string& text, std::vector<ScriptStep>& out, std::string& error);
-// The steps due at `now`, onto `pad`.
-void apply_input_script(const std::vector<ScriptStep>& script, double now, GcPad& pad);
+// What Walk and Goto steer by, read from the game (mtxtag::camera_heading, player_position).
+struct ScriptWorld {
+    bool camera = false, player = false;
+    float heading[2] = {};  // the camera's on the ground, x and z, normalised
+    float at[2] = {};       // where the player is, x and z
+};
+// The Marks due at `now` that hold, by `peek` (a guest word): their times are taken. The
+// Pokes due are written, once, by `poke`. True when a Mark came or a Poke was written (the
+// caller logs it).
+bool update_script_marks(std::vector<ScriptStep>& script, double now, uint32_t (*peek)(uint32_t), void (*poke)(uint32_t, uint32_t) = nullptr);
+// The steps due at `now`, onto `pad`. Walk and Goto do nothing without `world`'s camera
+// (Goto without its player too).
+void apply_input_script(const std::vector<ScriptStep>& script, double now, GcPad& pad, const ScriptWorld* world = nullptr);
 // Whether the script holds the reset button at `now`.
 bool script_reset(const std::vector<ScriptStep>& script, double now);
 

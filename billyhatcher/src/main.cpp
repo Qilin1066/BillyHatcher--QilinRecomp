@@ -7,7 +7,7 @@
 // guest records (renderer.cpp) and shows the frame buffer VI names.
 // --headless runs without a window, GPU or sound; --offscreen draws without a
 // window (with BILLY_DUMP=<folder>, every 60th frame shown is saved there as
-// PPM; BILLY_DUMP_EVERY=n changes the 60).
+// PPM; BILLY_DUMP_EVERY=n changes the 60, BILLY_DUMP_FROM=s starts at s seconds of game time).
 // billy.ini in the game's data folder holds the settings (settings.hpp),
 // which the settings menu (F1 or Esc, menu.hpp) changes; BILLY_SCALE
 // overrides the render resolution.
@@ -441,6 +441,8 @@ int main(int argc, char** argv) {
     rt::provide(billy::rel_replacements());  // the movie module, wherever the game links it
     rt::provide(billy::enhance::replacements());  // the cameras' aspect (a wider picture)
     rt::provide(billy::mtxtag::replacements());   // tagged matrix loads (pictures between frames)
+    // BILLY_SPEED=n: the game's clock at n times the host's, for scripted test runs (os.hpp); never with a window or sound.
+    if (const char* e = std::getenv("BILLY_SPEED"); e && (headless || offscreen) && !std::getenv("BILLY_AUDIO")) billy::set_clock_speed(std::atof(e));
     billy::init_hardware();
     if (bench_dff) {  // then out at once: the GPU thread is waiting, and exit's destructors would wait for it
         const int code = billy::bench_recording(bench_dff, bench_times);
@@ -616,6 +618,8 @@ int main(int argc, char** argv) {
     }
     const char* every_text = std::getenv("BILLY_DUMP_EVERY");
     const uint64_t every = every_text ? std::max<uint64_t>(1, std::strtoull(every_text, nullptr, 10)) : 60;
+    const char* from_text = std::getenv("BILLY_DUMP_FROM");  // seconds of game time before which nothing is saved
+    const uint32_t dump_from = from_text ? uint32_t(std::max(0.0, std::atof(from_text)) * 60.0) : 0;
     const uint32_t dump_w = 1280, dump_h = 960;  // the offscreen target's size (above)
     const uint32_t dump_burst = [] {  // BILLY_DUMP_BURST=n: see the dump, at the end of the loop
         const char* t = std::getenv("BILLY_DUMP_BURST");
@@ -765,16 +769,29 @@ int main(int argc, char** argv) {
             }
             // The reset button, held while its input is; the game's own reset (ResetAgent) does the rest.
             bool reset = billy::reset_held(bound_reset, states, billy::kPlayers, keys);
-            for (unsigned p = 0; p < billy::kPlayers; ++p) reset = reset || billy::script_reset(scripts[p], now);
+            for (unsigned p = 0; p < billy::kPlayers; ++p) {
+                if (billy::update_script_marks(
+                        scripts[p], now, [](uint32_t a) { return a >= 0x80000000u && a < 0x817FFFFCu ? rt::peek32(a) : 0u; },
+                        [](uint32_t a, uint32_t v) {
+                            if (a >= 0x80000000u && a < 0x817FFFFCu) rt::poke32(a, v);
+                        }))
+                    rt::log("input script %u: a mark came or a poke was written at %.2f s", p + 1, now);
+                reset = reset || billy::script_reset(scripts[p], now);
+            }
             any = any || reset;
             // After the menu: nothing reaches the game until everything is let go (the press that closed it).
             if (wait_control_release && !any) wait_control_release = false;
             if (wait_control_release) reset = false;
             if (billy::g_reset_button.exchange(reset, std::memory_order_relaxed) != reset)
                 rt::log("the reset button %s", reset ? "pressed" : "let go");
+            billy::ScriptWorld world;  // (a script's Walk and Goto)
+            if (std::any_of(scripted, scripted + billy::kPlayers, [](bool s) { return s; })) {
+                world.camera = billy::mtxtag::camera_heading(world.heading[0], world.heading[1]);
+                world.player = billy::mtxtag::player_position(world.at[0], world.at[1]);
+            }
             for (unsigned p = 0; p < billy::kPlayers; ++p) {
                 if (wait_control_release) pads[p] = billy::GcPad{pads[p].connected, 0, 0, 0, 0, 0, 0, 0};
-                billy::apply_input_script(scripts[p], now, pads[p]);
+                billy::apply_input_script(scripts[p], now, pads[p], &world);
                 if (p == 0) billy::latency::sample(pads[p], now);  // BILLY_LATENCY: the probe's press
                 billy::set_gc_pad(int(p), pads[p]);
                 if (display) display->rumble_pad(int(p), settings.players[p].rumble && billy::gc_rumble_wanted(int(p)));
@@ -1011,7 +1028,7 @@ int main(int argc, char** argv) {
                 }
             }
         }
-        if (dump && ++shown % every == 0) {
+        if (dump && ++shown % every == 0 && billy::frame_count() >= dump_from) {
             const auto write = [&](const char* name, const std::vector<uint8_t>& px, double phase) {
                 FILE* fp = std::fopen(name, "wb");
                 if (!fp) return;
