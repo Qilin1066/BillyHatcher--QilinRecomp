@@ -320,8 +320,8 @@ bool vulkan_13_device() {
 // ---- the scenarios
 
 // Multisampling (Renderer::set_msaa): 4x mixes the pixels along a diagonal edge, which 1x never
-// does; a quad on pixel edges is the same either way. A change carries the EFB's picture over,
-// both ways (from the samples, into the samples).
+// does, and along an alpha test's edge; a quad on pixel edges is the same either way. A change
+// carries the EFB's picture over, both ways (from the samples, into the samples).
 void multisampling(Target& t, Gx& g) {
     const unsigned before = t.renderer.msaa();
     t.renderer.set_msaa(4);
@@ -349,6 +349,29 @@ void multisampling(Target& t, Gx& g) {
         check(at(more, 500, 200)[0] > 40 && at(more, 500, 200)[0] < 215, "multisampling: a pixel on the edge is between the colours (" + rgb(at(more, 500, 200)) + ")");
     }
     check(same, "multisampling: a quad on pixel edges is the same as without");
+    // A cut-out's edge (the alpha test, gx.frag's COVERAGE): a band whose alpha rises 10.75 a line down
+    // and 40 across its 500 columns (from 0 at its top left), drawn where it passes "greater than 128":
+    // a shallow slope. Without multisampling the edge is hard; with it, the pixels it crosses between
+    // their samples are mixed (the test made for each sample), and nothing else is.
+    const auto cut = [&](unsigned n, int& mixed) {
+        t.renderer.set_msaa(n);
+        g.BP(0xF3, 128u | (4u << 16) | (7u << 19));
+        draw(g, 0x80, {{100, 200, -0.5f, 255, 255, 255, 0}, {600, 200, -0.5f, 255, 255, 255, 40}, {600, 220, -0.5f, 255, 255, 255, 255},
+                       {100, 220, -0.5f, 255, 255, 255, 215}});
+        g.BP(0xF3, (7u << 16) | (7u << 19));
+        const auto px = t.finish(g);
+        mixed = 0;
+        for (int y = 190; y < 230; ++y)
+            for (int x = 90; x < 610; ++x) mixed += at(px, x, y)[0] > 0 && at(px, x, y)[0] < 255;
+        return px;
+    };
+    int cut1 = 0, cut4 = 0;
+    const auto hard = cut(1, cut1), soft = cut(4, cut4);
+    check(cut1 == 0 && near(at(hard, 300, 203), 0, 0, 0) && near(at(hard, 300, 217), 255, 255, 255),
+          "multisampling off: the alpha test's edge is hard (" + std::to_string(cut1) + " pixels mixed)");
+    if (four > 1)
+        check(cut4 >= 200 && cut4 <= 1000 && near(at(soft, 300, 203), 0, 0, 0) && near(at(soft, 300, 217), 255, 255, 255),
+              "multisampling: the alpha test's edge is smoothed, one pixel deep (" + std::to_string(cut4) + " pixels mixed)");
     // Carried over: a frame left in the EFB (not cleared), the samples changed, half of it drawn over.
     const auto carried = [&](unsigned to, const char* how) {
         quad(g, 0, 0, 640, 528, -0.5f, 200, 40, 90);

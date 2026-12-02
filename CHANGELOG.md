@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Multisampling smooths cut-outs' edges too (leaves, grass, fences, outlined text: draws whose alpha test can drop pixels): the test is made for each sample, each with the pixel's alpha moved along its slope to the sample's place, so the TEV still runs once a pixel (`gx.frag`'s COVERAGE modules, chosen only with `msaa` above off; no device feature needed). Off draws exactly as before. At 4x on a GTX 1080 Ti the GPU's time rises a tenth to a fifth on the title and stage 1 (title at 2x resolution 0.62 to 0.75 ms, stage 0.56 to 0.62 ms).
+
 - **Reload texture pack** on the menu's Display page (beside Load texture packs, as Toy Commander QilinRecomp's): `textures/load` read again while the game runs; files added, edited (their time or size changed) or removed are drawn as they now are once the menu closes, and the textures whose files didn't change are not made again. `billyhatcher_pack_test` checks all three.
 
 ## [0.2.1] - 2026-12-02
