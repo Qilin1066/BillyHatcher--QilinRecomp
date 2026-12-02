@@ -701,6 +701,15 @@ void test_lift() {
     CHECK(pl.ok && pl.code.contains("const double t0 = fp::single(fp::add(f1, f2)); const double t1 = fp::single(fp::add(p1, p2)); f1 = t0; p1 = t1;"));
     std::string why;
     CHECK(!in_slice(ppc::decode(0x7C632614u), &why) && why.contains("overflow-enable"));  // addo r3,r3,r4
+    // Single mode with fmr to itself (a no-op, naming no register): it isn't a read of the
+    // register, which would check a float the function never declares (qilin_seqtest found it).
+    LiftInput self;
+    self.start = 0x80003000;
+    self.insns = {{0x80003000, ppc::decode(0xFCA02890u)},   // fmr f5,f5
+                  {0x80003004, ppc::decode(0xEC22182Au)},   // fadds f1,f2,f3
+                  {0x80003008, ppc::decode(0x4E800020u)}};  // blr
+    const Lifted sl = lift(self);
+    CHECK(sl.ok && sl.code.contains("fp::add_s(f2, f3)") && !sl.code.contains("c.ps0[5]"));
 }
 
 // The floating-point primitives lifted code and the differential test's
