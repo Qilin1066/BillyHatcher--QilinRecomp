@@ -130,6 +130,47 @@ std::string stack_accesses(std::string s) {
                 break;
             }
     }
+    // The same where the address is named first: "{ const uint32_t ea = r1 + 272u; write64(m, ea, ...); }"
+    // (a prologue's stfd and psq_st of the registers it saves, stwu, lmw and stmw, and their
+    // loads in the epilogue). Inside that block, each access through ea is the stack's.
+    static constexpr std::string_view kEaNames[] = {"read8", "read16", "read32", "read64", "write8", "write16", "write32", "write64",
+                                                    "psq_load", "psq_store", "psq_load_s", "psq_store_s"};
+    static constexpr std::string_view kHead = "{ const uint32_t ea = r1";
+    for (size_t at = s.find(kHead); at != std::string::npos; at = s.find(kHead, at + 1)) {
+        size_t k = at + kHead.size();
+        if (s.compare(k, 3, " + ") == 0 || s.compare(k, 3, " - ") == 0) {
+            const size_t digits = k + 3;
+            k = digits;
+            while (k < s.size() && s[k] >= '0' && s[k] <= '9') ++k;
+            if (k == digits || k >= s.size() || s[k] != 'u') continue;
+            ++k;
+        }
+        if (k >= s.size() || s[k] != ';') continue;
+        size_t end = k, depth = 1;  // the block's closing brace
+        while (++end < s.size() && depth) depth += s[end] == '{' ? 1 : s[end] == '}' ? -1 : 0;
+        std::string block = s.substr(k, end - k);
+        for (size_t p = 0; p < block.size(); ++p) {
+            if (block.compare(p, 12, "is_slow_n(ea") == 0 && (p == 0 || !(std::isalnum(static_cast<unsigned char>(block[p - 1])) || block[p - 1] == '_'))) {
+                block.replace(p, 9, "is_slow_stack");
+                continue;
+            }
+            for (std::string_view n : kEaNames) {
+                if (block.compare(p, n.size(), n) != 0 || (p > 0 && (std::isalnum(static_cast<unsigned char>(block[p - 1])) || block[p - 1] == '_')))
+                    continue;
+                const size_t q = p + n.size();
+                if (block.compare(q, 7, "(m, ea,") == 0 || block.compare(q, 7, "(m, ea)") == 0) {
+                    block.insert(q, "_stack");
+                } else if (n.starts_with("write") && block.compare(q, 7, "(c, ea,") == 0) {  // stwu and the like
+                    block.replace(q, 2, "_stack(m");
+                } else {
+                    continue;
+                }
+                p = q;
+                break;
+            }
+        }
+        s.replace(k, end - k, block);
+    }
     return s;
 }
 
