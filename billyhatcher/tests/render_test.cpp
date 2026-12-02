@@ -1855,6 +1855,23 @@ int watch_test() {
     const uint64_t faults = w.faults();
     base[3] = 1, base[5 * page] = 1;
     check(w.faults() == faults, "watch: stopped, the pages are writable without faults");
+    // What start refuses, and two watches at once.
+    check(!w.start(base + 1, page) && !w.start(base, page + 1) && !w.start(base, 0) && !w.on(),
+          "watch: a region not of whole pages isn't watched");
+    check(w.start(base, 4 * page) && !w.start(base, 4 * page), "watch: started again after stopping; not twice");
+    gx::PageWatch other;
+    check(other.start(base + 4 * page, 4 * page), "watch: a second watch over other pages");
+    const uint64_t a = w.protect(base + page - 8, 16), o = other.protect(base + 4 * page, 4 * page);  // (16 bytes across pages 0 and 1)
+    reinterpret_cast<volatile uint8_t*>(base)[page + 3] = 9;
+    reinterpret_cast<volatile uint8_t*>(base)[6 * page] = 9;
+    check(w.written_since(base + page - 8, 16, a) && w.written_since(base + page, 1, a) && !w.written_since(base, page, a),
+          "watch: a range across a page boundary protects both pages; the write to the second is seen there");
+    check(other.written_since(base + 6 * page, page, o) && !other.written_since(base + 4 * page, 2 * page, o) && other.faults() == 1,
+          "watch: the second watch sees its own write, and only that");
+    check(!w.fault(base + 4 * page) && !w.fault(base - 1) && !other.fault(base + 3 * page), "watch: a fault outside a watch isn't its");
+    reinterpret_cast<volatile uint8_t*>(base)[2 * page] = 9;
+    check(!w.written_since(base + 2 * page, page, a), "watch: a page never protected isn't marked when written");
+    other.stop(), w.stop();
     std::puts(g_failures ? "FAILED" : "all passed");
     return g_failures ? 1 : 0;
 }
