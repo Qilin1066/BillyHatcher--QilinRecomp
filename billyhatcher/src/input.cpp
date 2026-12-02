@@ -191,9 +191,9 @@ bool parse_input_script(const std::string& text, std::vector<ScriptStep>& out, s
             // A mark's address may go on through pointers (as BILLY_WATCH): 807372F8>10 is the word 0x10
             // past where the word at 807372F8 points.
             while (head == "Mark" && *stop == '>' && step.mark_depth < std::size(step.mark_offsets)) {
-                const char* at = stop + 1;
-                step.mark_offsets[step.mark_depth++] = uint32_t(std::strtoul(at, &stop, 16));
-                if (stop == at) break;
+                const char* offset = stop + 1;
+                step.mark_offsets[step.mark_depth++] = uint32_t(std::strtoul(offset, &stop, 16));
+                if (stop == offset) break;
             }
             if (*stop) return fail("a mark is Mark:address=value or Mark:address!=value (the address may go on >offset through pointers, up to 3), a poke Poke:address=value, in hexadecimal");
             step.mark_value = uint32_t(std::strtoul(value.c_str(), &stop, 16));
