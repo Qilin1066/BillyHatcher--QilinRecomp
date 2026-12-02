@@ -686,7 +686,7 @@ void Blender::emit(const gx::States& states, const uint8_t* block, uint32_t coun
 // those its blended slots' position and normal rows and its blended texture matrices are in; states
 // with the same such blocks and loads (most draws change a colour or a texture, not a matrix) take
 // one group's, as states under one view with the same light and projection blocks take one scene's.
-// A state with blended texture matrices has a group of its own (the older frame's are its alone).
+// With blended texture matrices, the older frame's (TexBlend::from) must be the same too.
 void Blender::plan(const gx::Frame& cur) {
     const gx::States& states = cur.states;
     const size_t n = states.size();
@@ -725,16 +725,29 @@ void Blender::plan(const gx::Frame& cur) {
                 h = mix(mix(h, b), row[b]);
             }
             for (uint32_t l : info.load) h = mix(h, l);
-            const auto same = [&](const MatrixJob& o) {
-                return o.tex == kNone && o.count == job.count && std::memcmp(o.block, job.block, job.count) == 0 &&
-                       std::memcmp(o.from, job.from, job.count * sizeof(uint32_t)) == 0 &&
-                       std::memcmp(cur.state_info[o.state].load, info.load, sizeof info.load) == 0;
-            };
-            if (tex == kNone) {
-                const auto [it, fresh] = matrices.try_emplace(h, uint32_t(matrix_jobs_.size()));
-                if (!fresh && same(matrix_jobs_[it->second])) use.matrices = it->second;
+            const TexBlend* tb = tex != kNone ? &tex_[tex] : nullptr;
+            if (tb) {
+                h = mix(h, tb->groups);
+                for (unsigned g = 0; g < 10; ++g)
+                    if ((tb->groups >> g) & 1)
+                        for (unsigned r = 3 * g; r < 3 * g + 3; ++r)
+                            for (unsigned k = 0; k < 4; ++k) h = mix(h, std::bit_cast<uint32_t>(tb->from[r][k]));
             }
-            if (use.matrices == kNone) use.matrices = uint32_t(matrix_jobs_.size()), matrix_jobs_.push_back(job);
+            const auto same = [&](const MatrixJob& o) {
+                if ((o.tex == kNone) != (tex == kNone) || o.count != job.count || std::memcmp(o.block, job.block, job.count) != 0 ||
+                    std::memcmp(o.from, job.from, job.count * sizeof(uint32_t)) != 0 ||
+                    std::memcmp(cur.state_info[o.state].load, info.load, sizeof info.load) != 0)
+                    return false;
+                if (!tb) return true;
+                const TexBlend& ob = tex_[o.tex];
+                if (ob.groups != tb->groups) return false;
+                for (unsigned g = 0; g < 10; ++g)
+                    if (((tb->groups >> g) & 1) && std::memcmp(ob.from[3 * g], tb->from[3 * g], 3 * sizeof(float[4])) != 0) return false;
+                return true;
+            };
+            const auto [it, fresh] = matrices.try_emplace(h, uint32_t(matrix_jobs_.size()));
+            if (!fresh && same(matrix_jobs_[it->second])) use.matrices = it->second;
+            else use.matrices = uint32_t(matrix_jobs_.size()), matrix_jobs_.push_back(job);
         }
         if (!slots.on_screen && info.view != gx::kNoView && views_[info.view].blend) {
             SceneJob job{{row[kSceneFirst], row[kSceneFirst + 1], row[kSceneFirst + 2]}, {}, info.view};
