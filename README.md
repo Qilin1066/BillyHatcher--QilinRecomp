@@ -103,6 +103,16 @@ The keyboard plays the first port (X is A, Z is B, Enter is Start, the arrow key
 
 The menu, carried over from the Mario Kart recompilation, has three pages: **Controls** (which controller plays which port, every control's inputs, dead zones, rumble, the console's reset button), **Display** (full screen, scaling, render resolution, SMAA, FSR 1, a CRT look, vsync, anisotropic filtering, colour depth, the graphics device) and **Game** (volume, sound device, the console's own settings, previous saves). Like the rest, it has only been tested offscreen and by unit tests.
 
+### Texture packs
+
+Replacement textures, as PNG files, drawn in place of the game's own at any size. To make a pack:
+
+1. Set `texture_dump = true` in `billy.ini` (or tick **Dump textures** on the menu's Display page) and play the parts you want to change. Each texture the game draws is saved once to `textures/dump` in the data folder (a file already there is kept). A texture the game rewrites every frame, such as the movies', is saved a few times and then skipped while it keeps changing.
+2. Copy the files you want to change to `textures/load` (folders inside it are fine: one per stage, say) and edit them, keeping their names. Any size works: a picture twice as wide and high is drawn with twice the detail. Turn dumping off again.
+3. Start the game: every file in `textures/load` is read at start-up (`texture_load = true`, the default; switching it off in the menu, closing the menu and switching it on again reads the folder again), and each replacement is drawn from the first time its texture is, a frame or two after the original while the file is read on a thread of its own.
+
+A file's name is the texture's identity, `<hash>_<format>_<width>x<height>.png`: a hash of the texture's bytes as the game gives them to the GPU (with its format, size and mip level count), its GX format (`I4`, `I8`, `IA4`, `IA8`, `RGB565`, `RGB5A3`, `RGBA8`, `C4`, `C8`, `C14X2`, `CMPR`) and its size. The palette formats (`C4`, `C8`, `C14X2`) add `_<palette hash>`, so the same picture with another palette (a recoloured enemy) is a texture of its own. The names are the same on every system and in every version. Two files for one texture, or a file that can't be read, stop the game naming them; other files in the folder are ignored. With nothing in `textures/load` and dumping off, textures aren't hashed at all; with a pack, each texture is hashed once when it is loaded, not every frame (the log's `texture packs:` line every five seconds gives the cost and counts).
+
 ### Tests
 
 ```sh
