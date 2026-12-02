@@ -1530,6 +1530,25 @@ struct Renderer::Impl {
         set_stencil(cmd, Stencil::kMark, ++stencil_ref);
         return stencil_ref;
     }
+    // A GX draw's push constants: all of them where `all` (the first draw, or the first after
+    // something with another layout was bound, or a new command buffer), else the words from the
+    // first that differs from the last draw's to the last that does (the rest keep their values
+    // across the GX pipelines, which share gx_layout); nothing if none differs. Most draws change a
+    // block or two of their state's twenty.
+    void push_draw(VkCommandBuffer cmd, const Push& p, bool all) {
+        constexpr uint32_t kWords = sizeof(Push) / 4;
+        uint32_t now[kWords];
+        std::memcpy(now, &p, sizeof now);
+        uint32_t first = 0, end = kWords;
+        if (!all) {
+            while (first < kWords && now[first] == last_push[first]) ++first;
+            if (first == kWords) return;
+            while (now[end - 1] == last_push[end - 1]) --end;
+        }
+        vkCmdPushConstants(cmd, gx_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, first * 4, (end - first) * 4, now + first);
+        std::memcpy(last_push, now, sizeof now);
+    }
+    uint32_t last_push[sizeof(Push) / 4] = {};  // (what push_draw pushed last)
     // A BP register as a draw's state has it (read from the frame's blocks: the GPU's copy is slow to read back).
     static uint32_t state_bp(const gx::Frame& f, uint32_t state, unsigned reg) {
         uint32_t v;
@@ -2352,6 +2371,7 @@ struct Renderer::Impl {
             }
             const gx::Draw& d = f.draws[pk.index];
             if (d.viewport[2] <= 0.0f || d.viewport[3] <= 0.0f || d.scissor[2] <= 0 || d.scissor[3] <= 0) continue;
+            const bool push_all = need_bind;  // (set once anything else was bound: the push constants too)
             const DrawBlend db = draw_blend(f, d);
             VkPipeline p = gx_pipeline(db.key, d.shape, db.flags);
             if (p != bound) {
@@ -2438,7 +2458,7 @@ struct Renderer::Impl {
             }
             Push push{{}, d.has, db.flags, sc, point, float(xscale)};
             f.states.place(d.state, push.blocks);
-            vkCmdPushConstants(cmd, gx_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof push, &push);
+            push_draw(cmd, push, push_all);
             if (db.second_pass) begin_mark(cmd);
             else if (!stencil_valid) set_stencil(cmd, Stencil::kOff, 0);
             if (d.direct) {
@@ -2709,7 +2729,7 @@ struct Renderer::Impl {
             const uint32_t* blocks = blender.placed(d.state);
             for (size_t b = 0; b < gx::States::kBlocks; ++b)
                 push.blocks[b] = (blocks[b] < own_blocks ? blocks[b] : blocks[b] - own_blocks + made_block) * uint32_t(gx::States::kBlockVectors);
-            vkCmdPushConstants(cmd, gx_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof push, &push);
+            push_draw(cmd, push, fresh);
             if (db.second_pass) begin_mark(cmd);
             else if (!stencil_valid) set_stencil(cmd, Stencil::kOff, 0);
             static constexpr VkPrimitiveTopology kStrip[3] = {VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, VK_PRIMITIVE_TOPOLOGY_LINE_STRIP,
