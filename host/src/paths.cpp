@@ -34,7 +34,11 @@ std::filesystem::path user_folder() {
     static const std::filesystem::path folder = [] {
         std::filesystem::path p;
         std::error_code ec;
-        if (const char* env = std::getenv("BILLY_SAVE_DIR"); env && *env) {
+        // BILLY_SAVE_DIR, or QILIN_SAVE_DIR, which the player kit's launcher takes for the same folder
+        // (tools/player-kit/launcher/kit.hpp): its disc choice and build cache stay beside the saves.
+        const char* env = std::getenv("BILLY_SAVE_DIR");
+        if (!env || !*env) env = std::getenv("QILIN_SAVE_DIR");
+        if (env && *env) {
             p = env;
         } else {
             const std::filesystem::path base = user_data_base();

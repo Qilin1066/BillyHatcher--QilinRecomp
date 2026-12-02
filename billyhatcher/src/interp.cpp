@@ -169,6 +169,7 @@ struct Probe {
     std::unordered_map<uint32_t, Tag> tags;
     static unsigned bucket(float ratio) {  // [2^(i-15), 2^(i-14)); 0 below, 13 above 1/4
         if (!(ratio > 0)) return 0;
+        if (!(ratio < 0.25f)) return 13;  // (infinity too: its log2 has no int)
         return unsigned(std::clamp(int(std::floor(std::log2(ratio))) + 15, 0, 13));
     }
     void turn(float dot) {
@@ -268,7 +269,10 @@ bool Blender::pair(const gx::Frame& prev, const gx::Frame& cur) {
         counts_.cuts = uint32_t(views);
         return false;
     }
-    if (last_step_.size() != views) last_step_.assign(views, -1.0f);
+    // A step is known only from the pair just before, ending at this pair's older frame: after a
+    // frame that wasn't paired (the renderer had no pictures between for it, or it returned above)
+    // the step before is a frame or more older, and its rule would let a cut through.
+    if (last_step_.size() != views || prev.serial != stepped_serial_) last_step_.assign(views, -1.0f);
     const auto from_parts = [](const PoseParts& p, Pose& o) {
         std::memcpy(o.q, p.q, sizeof o.q), std::memcpy(o.s, p.s, sizeof o.s), std::memcpy(o.t, p.t, sizeof o.t);
         o.rigid = p.rigid;
@@ -306,6 +310,7 @@ bool Blender::pair(const gx::Frame& prev, const gx::Frame& cur) {
         if (cut) ++counts_.cuts;
         any |= !cut;
     }
+    stepped_serial_ = cur.serial;
     if (!any) return false;
     if (g_probe) ++g_probe->blendable;
     // Loads pair by tag, id and slot. Of several of one kind (one model drawn many times, a

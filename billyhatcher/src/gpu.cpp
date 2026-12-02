@@ -247,6 +247,12 @@ void pe_token(uint16_t token, bool interrupt) {
     wake_idle();
 }
 
+// The CPU a decoding error is reported with. On the GPU thread, none: the guest's thread runs on
+// beside it, so its registers can't be read from here (and would say nothing of where the
+// commands came from); the report names the GPU thread instead (rt::set_thread_role).
+thread_local bool tl_gpu_thread = false;
+Cpu* reported(Cpu& c) { return tl_gpu_thread ? nullptr : &c; }
+
 void on_bp(Cpu& c, uint32_t reg, uint32_t value) {
     // A BP write is masked by the mask register (0xFE), which then resets.
     const uint32_t before = g_bp[reg];
@@ -278,7 +284,7 @@ void on_bp(Cpu& c, uint32_t reg, uint32_t value) {
         gx::record_copy(regs(), value);
         break;
     case 0x63:                                                      // TMEM preload
-        if (value & 0x7FFF) rt::fatal(&c, "GX preloads TMEM (BP 63 = %06X): not handled", value);
+        if (value & 0x7FFF) rt::fatal(reported(c), "GX preloads TMEM (BP 63 = %06X): not handled", value);
         break;
     case 0x65: gx::record_tlut_load(regs(), value); break;          // palette load
     default: break;
@@ -294,7 +300,7 @@ void call_display_list(Cpu& c, uint32_t address, uint32_t size) {
     // caller's pointer) reaches the same memory.
     const uint32_t physical = address & 0x03FFFFE0u;
     size &= ~31u;
-    if (!gx::in_memory(physical, size)) rt::fatal(&c, "GX display list at %08X (%u bytes) is outside MEM1", address, size);
+    if (!gx::in_memory(physical, size)) rt::fatal(reported(c), "GX display list at %08X (%u bytes) is outside MEM1", address, size);
     ++g_stats.display_lists;
     size_t used = 0;
     g_dl_address = physical;
@@ -321,7 +327,7 @@ unsigned g_cp_write_count = 0;
     const uint8_t* at = base + used;
     char before[3 * 48 + 1] = {}, bytes[3 * 16 + 1] = {};
     const size_t back = used < 48 ? used : 48;
-    for (size_t i = 0; i < back; ++i) std::snprintf(before + 3 * i, 4, "%02X ", at[i - back]);
+    for (size_t i = 0; i < back; ++i) std::snprintf(before + 3 * i, 4, "%02X ", base[used - back + i]);
     for (size_t i = 0; i < left && i < 16; ++i) std::snprintf(bytes + 3 * i, 4, "%02X ", at[i]);
     const LastPrimitive& l = g_last_primitive;
     char cp[8 * 24 + 1] = {};
@@ -329,7 +335,7 @@ unsigned g_cp_write_count = 0;
         const CpWrite& w = g_cp_writes[(g_cp_write_count - std::min(g_cp_write_count, 8u) + i) % 8];
         n += static_cast<unsigned>(std::snprintf(cp + n, sizeof cp - n, "%02X=%08X%s ", w.reg, w.value, w.in_display_list ? "(DL)" : ""));
     }
-    rt::fatal(&c,
+    rt::fatal(reported(c),
               "GX command stream: unknown command %02X %s(before: %s| from it: %s); the decoder has lost its place. "
               "The last primitive: %02X, %u vertices of %u bytes (VCD %08X %08X, VAT %08X %08X %08X); the last CP writes: %s",
               at[0], in_display_list ? "in a display list " : "", before, bytes, l.op, l.count, l.size, l.vcd_lo, l.vcd_hi,
@@ -696,7 +702,7 @@ void decode(Cpu& c, const uint8_t* data, size_t size, size_t& used, bool in_disp
             const uint32_t v = be32(p + 1), index = v >> 16, words = ((v >> 12) & 15) + 1, addr = v & 0xFFF;
             const unsigned array = 12 + (op - 0x20) / 8;
             const uint32_t src = (g_cpmem[0xA0 + array] + index * g_cpmem[0xB0 + array]) & 0x03FFFFFFu;
-            if (!gx::in_memory(src, 4 * words)) rt::fatal(&c, "GX indexed load from %08X is outside MEM1", src);
+            if (!gx::in_memory(src, 4 * words)) rt::fatal(reported(c), "GX indexed load from %08X is outside MEM1", src);
             if (g_dff_recording) gx::dff_use_memory(src, 4 * words);
             const uint8_t* m = rt::guest_ptr(0x80000000u | src);
             bool changed = false;
@@ -714,7 +720,7 @@ void decode(Cpu& c, const uint8_t* data, size_t size, size_t& used, bool in_disp
         }
         case kCall:  // CALL_DL: address, size
             if (left < 9) return stop();
-            if (in_display_list) rt::fatal(&c, "GX display list calls another display list");
+            if (in_display_list) rt::fatal(reported(c), "GX display list calls another display list");
             if (g_dff_recording) {
                 char line[96];
                 g_dl_call_at = g_dff->bytes.size();
@@ -827,7 +833,8 @@ std::condition_variable& g_gpu_cv = *new std::condition_variable;
 bool g_gpu_busy = false;  // the GPU thread is decoding a batch (under g_gpu_lock)
 std::atomic<uint64_t> g_fifo_wait_ns{0}, g_fifo_waits{0};
 std::vector<uint8_t> g_incoming;  // bursts not yet decoded
-Cpu* g_guest_cpu = nullptr;       // for the decoder's error reports
+// The guest's CPU the bursts come from, which the GPU thread passes on without reading it (reported).
+std::atomic<Cpu*> g_guest_cpu{nullptr};
 std::mutex g_stats_lock;
 Stats g_stats_seen;  // g_stats as of the last batch, for other threads
 
@@ -888,7 +895,7 @@ void send_burst(Cpu& c) {
     if (!g_gpu_threaded) return consume(c, g_gather, 32);
     // To the GPU thread, a few bursts at a time: a fight's frame is 13,000 of
     // them, and each trip takes the queue's lock and may wake the thread.
-    g_guest_cpu = &c;
+    g_guest_cpu.store(&c, std::memory_order_relaxed);
     std::memcpy(g_outgoing + g_outgoing_size, g_gather, 32);
     if ((g_outgoing_size += 32) == sizeof g_outgoing) hand_over();
 }
@@ -918,7 +925,7 @@ void hand_over() {
 void consume(Cpu& c, const uint8_t* bytes, size_t n) {
     g_fifo.insert(g_fifo.end(), bytes, bytes + n);
     g_stats.fifo_bytes += n;
-    gx::g_bp_source = bp_source, gx::g_decoding_cpu = &c;
+    gx::g_bp_source = bp_source, gx::g_decoding_cpu = reported(c);
     {  // (timed here, a batch at a time, less any wait for the main thread inside)
         auto& st = gx::recorder_stats();
         const uint64_t t0 = gx::now_ns(), w0 = st.wait_ns.load(std::memory_order_relaxed);
@@ -941,6 +948,7 @@ void consume(Cpu& c, const uint8_t* bytes, size_t n) {
 void gpu_thread() {
     set_this_thread_priority(Priority::high);  // a frame's draws wait on it
     rt::set_thread_role("the GPU thread (decoding the game's commands)");
+    tl_gpu_thread = true;
     std::vector<uint8_t> batch;
     for (;;) {
         Cpu* c;
@@ -950,7 +958,7 @@ void gpu_thread() {
             g_gpu_cv.wait(l, [] { return !g_incoming.empty(); });
             batch.swap(g_incoming);
             g_gpu_busy = true;
-            c = g_guest_cpu;
+            c = g_guest_cpu.load(std::memory_order_relaxed);
         }
         g_gpu_cv.notify_all();  // room again
         consume(*c, batch.data(), batch.size());

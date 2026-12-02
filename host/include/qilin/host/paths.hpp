@@ -11,7 +11,8 @@ namespace qilin::host {
 // qilin/billy in the platform's per-user application data (Windows:
 // %LOCALAPPDATA%; macOS: ~/Library/Application Support; iPadOS and iOS: the
 // app's Documents, which the Files app shows; elsewhere $XDG_DATA_HOME or
-// ~/.local/share), or BILLY_SAVE_DIR if set. Created if missing.
+// ~/.local/share), or BILLY_SAVE_DIR if set, else QILIN_SAVE_DIR (the launcher's
+// name for it). Created if missing.
 std::filesystem::path user_folder();
 
 }  // namespace qilin::host
