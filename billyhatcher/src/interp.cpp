@@ -236,6 +236,7 @@ constexpr float kCutStep = 1.0f / 256.0f;
 constexpr float kJump = 1.0f / 128.0f;
 
 bool Blender::pair(const gx::Frame& prev, const gx::Frame& cur) {
+    ++pairs_;
     counts_ = {};
     tex_.clear();
     const size_t loads = cur.loads.size(), views = cur.views.size();
@@ -589,6 +590,17 @@ Blender::Slots Blender::slots_of(const gx::StateInfo& info) const {
     return r;
 }
 
+// Every state's slots_of, made once a pair() (a frame's thousands of states, ten slots each,
+// for each picture between it and the next).
+const Blender::Slots* Blender::frame_slots(const gx::Frame& cur) {
+    if (slots_pair_ != pairs_ || state_slots_.size() != cur.state_info.size()) {
+        state_slots_.resize(cur.state_info.size());
+        for (size_t i = 0; i < state_slots_.size(); ++i) state_slots_[i] = slots_of(cur.state_info[i]);
+        slots_pair_ = pairs_;
+    }
+    return state_slots_.data();
+}
+
 namespace {
 constexpr float kPerspective = -1.0f;  // projection[3][2] of a perspective projection (flat drawing isn't blended)
 constexpr size_t kFlatAt = offsetof(gx::State, projection) + 14 * sizeof(float);
@@ -628,6 +640,8 @@ constexpr uint32_t kMatrixBlocks = blocks_over(offsetof(gx::State, posmtx), 60 *
 constexpr uint32_t kSceneBlocks = blocks_over(offsetof(gx::State, lights), sizeof(gx::State::lights)) |
                                   blocks_over(offsetof(gx::State, projection), sizeof(gx::State::projection));
 static_assert((kMatrixBlocks & kSceneBlocks) == 0 && ((kSceneBlocks >> (kFlatAt / kBlock)) & 1) != 0);
+// The renderer keeps the frame's draw constants for its pictures (renderer.cpp): none is blended.
+static_assert(((kMatrixBlocks | kSceneBlocks) & gx::kConstantBlocks) == 0);
 }  // namespace
 
 // A group of blocks blended: each that comes out changed is made anew, or shared with the one
@@ -689,6 +703,7 @@ void Blender::place(const gx::Frame& cur, float phase) {
             std::memcpy(bytes + b * kBlock, states.block_bytes(row[b]), kBlock);
         }
     };
+    const Slots* const state_slots = frame_slots(cur);
     size_t next_tex = 0;
     for (size_t i = 0; i < n; ++i) {
         uint32_t* row = index_.data() + i * kBlocks;
@@ -697,7 +712,7 @@ void Blender::place(const gx::Frame& cur, float phase) {
         std::memcpy(&w, states.block_bytes(row[kFlatAt / kBlock]) + kFlatAt % kBlock, sizeof w);
         if (w != kPerspective) continue;
         const gx::StateInfo& info = cur.state_info[i];
-        const Slots slots = slots_of(info);
+        const Slots slots = state_slots[i];
         uint32_t from[kBlocks];
         std::memcpy(from, row, sizeof from);
         if (tb || slots.moved) {

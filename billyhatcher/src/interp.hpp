@@ -109,6 +109,7 @@ private:
     void blend_matrices(const gx::State& was, gx::State& s, const gx::StateInfo& info, const TexBlend* tb) const;
     void blend_scene(const gx::State& was, gx::State& s, uint16_t view) const;
     Slots slots_of(const gx::StateInfo& info) const;
+    const Slots* frame_slots(const gx::Frame& cur);
     void emit(const gx::States& states, uint32_t mask, const gx::State& s, uint32_t* row, uint32_t own);
     struct Key {
         uint64_t key;  // tag and id
@@ -153,6 +154,9 @@ private:
     std::vector<uint32_t> match_;
     std::vector<uint8_t> taken_;
     std::vector<Prepared> prepared_;  // one for each of cur's loads
+    // Each of cur's states' slots_of, made once a pair() (frame_slots) for every picture after it.
+    std::vector<Slots> state_slots_;
+    uint64_t pairs_ = 0, slots_pair_ = ~uint64_t{0};  // pair() calls, and the one state_slots_ is of
     std::vector<ViewPair> views_;
     std::vector<float> last_step_;    // each view's eye movement in the pair before (below 0: not known)
     std::vector<float> blended_;      // scratch: twelve floats a load, then two a view (begin_picture)

@@ -922,6 +922,17 @@ size_t decode_checked(const Registers& r, const Format& f, const Plan& pl, const
         rt::fatal(nullptr, "BILLY_CHECK_DECODE: the last normals differ");
     return used;
 }
+// A primitive's vertices decoded onto the end of `vertices`: where they start. (A function, not a
+// lambda: the lambda's captures, stored to the stack and read back as one 16-byte copy, stalled
+// every primitive.)
+template <class Vec>
+QILIN_RECORDER_INLINE uint32_t decode_into(Vec& vertices, const Registers& r, const Format& f, const Plan& pl, const uint8_t*& data,
+                                           uint32_t count) {
+    const uint32_t first = uint32_t(vertices.size());
+    vertices.resize(first + count);
+    data += decode_checked(r, f, pl, data, count, vertices.data() + first);
+    return first;
+}
 
 // ---- state
 
@@ -1564,23 +1575,27 @@ static void record_primitive_timed(const Registers& r, uint8_t opcode, const uin
     };
     uint8_t small;
     uint32_t first;
-    Draw::Constants constants{};  // kLayoutGround's and kLayoutLit's
-    const auto decode_into = [&](auto& vertices) {
-        first = uint32_t(vertices.size());
-        vertices.resize(first + count);
-        data += decode_checked(r, fmt, plan, data, count, vertices.data() + first);
+    // kLayoutGround's and kLayoutLit's constants (ground_constants, lit_constants) where they are: the
+    // normal last sent (no vertex of a GroundVertex layout sends one) or none, and the plan's matrix
+    // indices. (Not a Draw::Constants made for each primitive: read back as wider words than were
+    // stored, it stalled every one.)
+    const float* constant_normal = kZero3;
+    const auto same_constants = [&](const Draw::Constants& c) {  // (as Constants' ==)
+        for (int i = 0; i < 3; ++i)
+            if (!(c.normal[i] == constant_normal[i]) || c.matrices[i] != plan.mtx_words[i]) return false;
+        return true;
     };
     if (plan.usable) {  // straight into the frame's vertices
         has = plan.has;
         small = layout_of(has, no_last_nbt);
         // (Not while BILLY_DFF captures: decode_columns notes the memory read, and has no GroundVertex.)
-        if (small == kLayoutTiny && plan.fused_ground && !g_dff_use) small = kLayoutGround, constants = ground_constants(plan);
-        else if (small == kLayoutTiny && plan.fused_lit && !g_dff_use) small = kLayoutLit, constants = lit_constants(plan);
-        if (small == kLayoutGround) decode_into(f.ground);
-        else if (small == kLayoutLit) decode_into(f.lit);
-        else if (small == kLayoutTiny) decode_into(f.tiny);
-        else if (small == kLayoutSmall) decode_into(f.small);
-        else decode_into(f.vertices);
+        if (small == kLayoutTiny && plan.fused_ground && !g_dff_use) small = kLayoutGround, constant_normal = g_last_normal;
+        else if (small == kLayoutTiny && plan.fused_lit && !g_dff_use) small = kLayoutLit;
+        if (small == kLayoutGround) first = decode_into(f.ground, r, fmt, plan, data, count);
+        else if (small == kLayoutLit) first = decode_into(f.lit, r, fmt, plan, data, count);
+        else if (small == kLayoutTiny) first = decode_into(f.tiny, r, fmt, plan, data, count);
+        else if (small == kLayoutSmall) first = decode_into(f.small, r, fmt, plan, data, count);
+        else first = decode_into(f.vertices, r, fmt, plan, data, count);
     } else {  // the general reader (rare formats), then the layout
         thread_local std::vector<Vertex> decoded;
         decoded.resize(count);
@@ -1665,7 +1680,7 @@ static void record_primitive_timed(const Registers& r, uint8_t opcode, const uin
     // BILLY_JOIN=0 gives every primitive its own draw.)
     if (g_join_on && type <= 4 && !g_dirty && g_join.valid && g_join.has == has && g_join.small == small && !g_dff_use &&
         !f.packets.empty() && f.packets.back().kind == Packet::kDraw && f.packets.back().index == g_join.draw &&
-        ((small != kLayoutGround && small != kLayoutLit) || f.draws[g_join.draw].constants == constants)) {
+        ((small != kLayoutGround && small != kLayoutLit) || same_constants(f.draws[g_join.draw].constants))) {
         Draw& d = f.draws[g_join.draw];
         if (d.direct) {  // the first to join it: its own vertices as indices
             const uint32_t v0 = d.first_index, n = d.index_count;
@@ -1737,7 +1752,8 @@ static void record_primitive_timed(const Registers& r, uint8_t opcode, const uin
     if (!g_look.valid || g_look.epoch != textures_epoch()) make_look(r);
     d.pipeline = g_look.pipeline;
     d.pipeline.small_vertices = small;
-    d.constants = constants;
+    if (small == kLayoutGround || small == kLayoutLit)
+        std::memcpy(d.constants.normal, constant_normal, 12), std::memcpy(d.constants.matrices, plan.mtx_words, 12);
     d.pipeline.topology = type <= 4 ? 0 : type <= 6 ? 1 : 2;
     d.shape = g_look.shape;
     f.alpha_target = g_look.alpha_target;
