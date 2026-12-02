@@ -71,6 +71,11 @@ uint32_t frame_count() { return 0; }
 namespace {
 
 int g_failures = 0;
+// BILLY_MSAA=n: the renderers here multisample (Renderer::set_msaa), as the setting would.
+unsigned env_msaa() {
+    const char* e = std::getenv("BILLY_MSAA");
+    return e ? unsigned(std::clamp(std::atoi(e), 1, 8)) : 1u;
+}
 
 void check(bool ok, const std::string& what) {
     std::printf("%s %s\n", ok ? "ok  " : "FAIL", what.c_str());
@@ -204,7 +209,7 @@ void quad(Gx& g, float x0, float y0, float x1, float y1, float z, uint8_t r, uin
 struct Target {
     host::Gpu& gpu;
     billy::Renderer renderer;
-    Target(host::Gpu& g) : gpu(g), renderer(g, 1) {}
+    Target(host::Gpu& g) : gpu(g), renderer(g, 1, 1, env_msaa()) {}
 
     std::vector<uint8_t> finish(Gx& g, bool clear_after = true) {
         g.BP(0x49, 0), g.BP(0x4A, 639u | (527u << 10));
@@ -313,6 +318,52 @@ bool vulkan_13_device() {
 }
 
 // ---- the scenarios
+
+// Multisampling (Renderer::set_msaa): 4x mixes the pixels along a diagonal edge, which 1x never
+// does; a quad on pixel edges is the same either way. A change carries the EFB's picture over,
+// both ways (from the samples, into the samples).
+void multisampling(Target& t, Gx& g) {
+    const unsigned before = t.renderer.msaa();
+    t.renderer.set_msaa(4);
+    const unsigned four = t.renderer.msaa();
+    check(four == std::min(4u, t.renderer.max_msaa()) && four <= 4, "multisampling: 4x, or the device's most below it (" + std::to_string(four) + ")");
+    const auto drawn = [&](unsigned n, int& mixed) {
+        t.renderer.set_msaa(n);
+        quad(g, 100, 100, 300, 300, -0.5f, 255, 255, 255);  // (on pixel edges)
+        draw(g, 0x90, {{400, 100, -0.5f, 255, 255, 255, 255}, {600, 300, -0.5f, 255, 255, 255, 255}, {400, 300, -0.5f, 255, 255, 255, 255}});
+        const auto px = t.finish(g);
+        mixed = 0;
+        for (int y = 90; y < 310; ++y)
+            for (int x = 390; x < 610; ++x) mixed += at(px, x, y)[0] > 0 && at(px, x, y)[0] < 255;
+        return px;
+    };
+    int mixed1 = 0, mixed4 = 0;
+    const auto one = drawn(1, mixed1), more = drawn(4, mixed4);
+    bool same = true;
+    for (int y = 90; y < 310; ++y)
+        for (int x = 90; x < 310; ++x) same = same && std::memcmp(at(one, x, y), at(more, x, y), 3) == 0;
+    check(mixed1 == 0, "multisampling off: no pixel between the colours on a diagonal edge (" + std::to_string(mixed1) + ")");
+    if (four > 1) {
+        check(mixed4 >= 150 && mixed4 <= 260, "multisampling: a 200-pixel diagonal edge's pixels mixed (" + std::to_string(mixed4) + ")");
+        // The middle of a mixed pixel: about half (at 4x a pixel the edge crosses through its centre has 2 of 4, or 1 or 3).
+        check(at(more, 500, 200)[0] > 40 && at(more, 500, 200)[0] < 215, "multisampling: a pixel on the edge is between the colours (" + rgb(at(more, 500, 200)) + ")");
+    }
+    check(same, "multisampling: a quad on pixel edges is the same as without");
+    // Carried over: a frame left in the EFB (not cleared), the samples changed, half of it drawn over.
+    const auto carried = [&](unsigned to, const char* how) {
+        quad(g, 0, 0, 640, 528, -0.5f, 200, 40, 90);
+        t.finish(g, false);
+        t.renderer.set_msaa(to);
+        quad(g, 0, 0, 320, 528, -0.5f, 10, 220, 30);
+        const auto px = t.finish(g);
+        check(near(at(px, 160, 264), 10, 220, 30) && near(at(px, 480, 264), 200, 40, 90) && near(at(px, 639, 527), 200, 40, 90),
+              std::string("multisampling: the EFB's picture is carried over ") + how + " (" + rgb(at(px, 480, 264)) + ")");
+    };
+    t.renderer.set_msaa(1);
+    carried(4, "into the samples");
+    carried(1, "from the samples");
+    t.renderer.set_msaa(before);
+}
 
 void sanity(Target& t, Gx& g) {
     quad(g, 0, 0, 640, 528, -0.5f, 200, 40, 90);
@@ -2726,7 +2777,7 @@ int render_dff(const char* path, const char* out, unsigned loops) {
     host::Display display(o);
     unsigned scale = 1;
     if (const char* e = std::getenv("BILLY_SCALE")) scale = static_cast<unsigned>(std::clamp(std::atoi(e), 1, 8));
-    billy::Renderer renderer(display.gpu(), scale, 1);
+    billy::Renderer renderer(display.gpu(), scale, 1, env_msaa());
     renderer.set_true_color(std::getenv("BILLY_TRUE_COLOR") != nullptr);
     if (const char* e = std::getenv("BILLY_LOD_BIAS")) renderer.set_lod_bias(float(std::atof(e)));  // (the setting's, to compare)
     uint32_t shown_w = 0, shown_h = 0;
@@ -2764,7 +2815,7 @@ int bench_render_dff(const char* path, unsigned times) {
     host::Display display(o);
     unsigned scale = 1;
     if (const char* e = std::getenv("BILLY_SCALE")) scale = static_cast<unsigned>(std::clamp(std::atoi(e), 1, 8));
-    billy::Renderer renderer(display.gpu(), scale, 1);
+    billy::Renderer renderer(display.gpu(), scale, 1, env_msaa());
     auto& st = gx::recorder_stats();
     std::vector<double> cpu, upload;
     uint64_t bytes = 0, state_bytes = 0, gpu_ns = 0, gpu_timed = 0, frames = 0;
@@ -2806,7 +2857,7 @@ int bench_between_dff(const char* path, unsigned times) {
     host::Display display(o);
     unsigned scale = 1;
     if (const char* e = std::getenv("BILLY_SCALE")) scale = static_cast<unsigned>(std::clamp(std::atoi(e), 1, 8));
-    billy::Renderer renderer(display.gpu(), scale, 1);
+    billy::Renderer renderer(display.gpu(), scale, 1, env_msaa());
     // (A capture keeps no views or tags, mtxtag.cpp's: one still view is given, and every load a tag
     // of its own under it, so the frames pair load for load, as a stage's still frames would.)
     billy::replay_dff(path, 3, [&](gx::Frame& f) {
@@ -2840,7 +2891,7 @@ int between_picture_dff(const char* path, const char* out, float phase, unsigned
     o.headless = true;
     o.width = 640, o.height = 528;
     host::Display display(o);
-    billy::Renderer renderer(display.gpu(), scale, 1);
+    billy::Renderer renderer(display.gpu(), scale, 1, env_msaa());
     float step = 0.0f;
     billy::replay_dff(path, 3, [&](gx::Frame& f) {
         f.views.assign(1, gx::View{{1, 0, 0, step, 0, 1, 0, 0, 0, 0, 1, 0}, {}, false});
@@ -2945,6 +2996,7 @@ int main(int argc, char** argv) {
         g.setup();
         sanity(t, g);
         scale_change(t, g);
+        multisampling(t, g);
         presented_phases();
         copy_filter(t, g);
         if (gpu.logic_op) logic_ops(t, g, false, "the GPU's");
