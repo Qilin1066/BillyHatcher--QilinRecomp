@@ -219,6 +219,19 @@ if(BUILD_TESTING)
         set_source_files_properties("${test_cases}" PROPERTIES COMPILE_OPTIONS "-w")
     endif()
     add_test(NAME qilin_difftest COMMAND qilin_difftest)
+    # Small programs (calls, loops, branches, single mode across instructions) against the same reference.
+    add_executable(qilin_seqtest_gen recomp/tests/difftest/seqgen.cpp)
+    target_include_directories(qilin_seqtest_gen PRIVATE recomp/tests/difftest runtime/include)
+    target_link_libraries(qilin_seqtest_gen PRIVATE qilin_core qilin_warnings)
+    set(seq_cases "${CMAKE_CURRENT_BINARY_DIR}/seqtest_cases.cpp")
+    add_custom_command(OUTPUT "${seq_cases}"
+        COMMAND qilin_seqtest_gen "${seq_cases}"
+        DEPENDS qilin_seqtest_gen VERBATIM)
+    add_executable(qilin_seqtest recomp/tests/difftest/seqrun.cpp recomp/tests/difftest/ref.cpp "${seq_cases}")
+    target_include_directories(qilin_seqtest PRIVATE recomp/tests/difftest)
+    target_link_libraries(qilin_seqtest PRIVATE qilin_core qilin_rt qilin_warnings)
+    set_source_files_properties("${seq_cases}" PROPERTIES COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/w;/bigobj,-w>")
+    add_test(NAME qilin_seqtest COMMAND qilin_seqtest)
 
     # The source tree's scripts (Play and Update Billy Hatcher.bat run build-billy.ps1;
     # billy.sh and the player kit's packaging scripts are POSIX sh): they parse.

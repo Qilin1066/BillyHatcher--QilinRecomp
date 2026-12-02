@@ -69,7 +69,7 @@ bool in_slice(const Insn& in, std::string* why) {
         if (why) *why = std::move(w);
         return false;
     };
-    if (!in.valid()) return no("an invalid word");
+    if (!in.valid()) return no(std::format("an invalid word ({:08X})", in.word));
     const ppc::Spec& s = ppc::spec(in.op);
     if (s.flags & ppc::kPaired) {
         if ((s.flags & ppc::kRc) && in.rc()) return no(std::format("paired-single record form ({}.)", s.name));
@@ -199,7 +199,11 @@ bool single_effect(const Insn& in, uint64_t& use, uint64_t& def) {
     case Op::fmuls: use = F0(a) | F0(c), def = FP(d); return true;
     case Op::fmadds: case Op::fmsubs: case Op::fnmadds: case Op::fnmsubs: use = F0(a) | F0(b) | F0(c), def = FP(d); return true;
     case Op::frsp: case Op::fres: use = F0(b), def = FP(d); return true;
-    case Op::fmr: case Op::fneg: case Op::fabs: case Op::fnabs: use = F0(b), def = F0(d); return true;  // ps1 stays
+    case Op::fmr:
+        if (d == b) return true;  // (a move to itself reads and writes nothing: the emitter names no float for it)
+        use = F0(b), def = F0(d);
+        return true;
+    case Op::fneg: case Op::fabs: case Op::fnabs: use = F0(b), def = F0(d); return true;  // ps1 stays
     case Op::fsel: use = F0(a) | F0(b) | F0(c), def = F0(d); return true;
     case Op::fcmpu: case Op::fcmpo: case Op::ps_cmpu0: case Op::ps_cmpo0: use = F0(a) | F0(b); return true;
     case Op::ps_cmpu1: case Op::ps_cmpo1: use = P1(a) | P1(b); return true;
