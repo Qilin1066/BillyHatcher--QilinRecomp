@@ -329,7 +329,7 @@ unsigned Core::accelerator_samples(uint16_t* out, unsigned n) {
     const uint32_t start = acc_start, end = acc_end;
     uint32_t at = acc_current;
     uint16_t predictor_scale = ifx[0xDA], y1 = ifx[0xDB], y2 = ifx[0xDC];
-    const auto reg = [&](unsigned r) { return int64_t{std::bit_cast<int16_t>(ifx[r])}; };
+    const auto reg = [&](unsigned at_reg) { return int64_t{std::bit_cast<int16_t>(ifx[at_reg])}; };
     const auto s16 = [](uint16_t v) { return int64_t{std::bit_cast<int16_t>(v)}; };
     uint64_t reads = 0;
     unsigned k = 0;
