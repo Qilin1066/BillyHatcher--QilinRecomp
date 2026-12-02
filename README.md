@@ -19,8 +19,8 @@ Every check so far is a run with `--headless` (no window, GPU or sound) or `--of
 
 - Anything after the start of stage 1: playing a stage, the other worlds, bosses, the battle mode for two to four players, the ending.
 - Looking at it and listening to it on a real display; comparing pictures and sound with Dolphin.
-- Enhancements. The runtime came from the Mario Kart: Double Dash!! recompilation with its wider pictures and frame rates above 59.94, but those hook Mario Kart's own code. Billy Hatcher's counterparts aren't written, so the picture is 4:3 at the game's own rate whatever the settings say.
-- A released download. The player kit (below, "Play") is written but has not been built: no release is tagged yet, and its packaging has not run. For now you build from source.
+- Seeing the enhancements on a real display. Wider pictures (Hor+, with the HUD, menus and movies kept in proportion) and frame rates above the game's own (pictures made between the game's frames: its logic is a fixed 1/60 s step, so it isn't run faster) are written and checked in frame dumps only. The **original** preset keeps 4:3 at the console's rate.
+- Playing a download. The downloads (below, "Play") are built by CI for every system, but nobody has played the game from one yet.
 - Measuring anything on a Raspberry Pi 4, or running on Linux, macOS or ARM64. The game has only been built and run on Windows x64 with MSVC. CI builds and tests everything except the game's own code (which needs the disc) on Windows, Linux and macOS.
 
 ## Play
@@ -31,7 +31,7 @@ Your disc must be an image: `.iso`, `.gcm` or `.ciso` (GameCube discs aren't enc
 
 ### Downloads
 
-Each tagged release (`vX.Y.Z`) is to have these attached, built by `.github/workflows/player-kit.yml` (which has not run yet):
+Each tagged release (`vX.Y.Z`) is to have these attached, built by `.github/workflows/player-kit.yml`:
 
 | System | Download | Start |
 |---|---|---|

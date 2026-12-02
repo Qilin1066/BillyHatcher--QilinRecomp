@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-02
+
+- Wider pictures (Hor+) through the game's perspective setter, with its 2D (HUD, menus, movies) kept in proportion and frames without a scene shown 4:3; frame rates above the game's own by pictures made between its frames (camera and tagged matrices). The original preset forces 4:3 at the console's rate; a low-end preset for small computers.
+- Native audio: the AX microcode's mixing in C++ (`host/src/dsp_ax.cpp`), bit-exact against the lifted microcode (`BILLY_AX=native|lifted|check`).
+- Native GX recording: vertex decoders per layout, cached draw state, shared state blocks, 24-byte vertices for the ground, a table-driven command decoder and texture writes tracked by page protection (`BILLY_TEXTURE_WATCH=0` to turn it off).
+- Every SDK function the game can reach implemented natively or proven unreachable (asynchronous memory card, rumble, controller probes, DVD cancel, ARAM free, thread priorities, the IPL font).
+- The downloads for Windows, Linux x86-64 and ARM64, macOS and the iOS kit, built by CI.
 - iPad and iPhone (iOS 16 or newer) through the Mac download, as Toy Commander QilinRecomp's: the Mac app carries the runtime built for iPadOS (`tools/player-kit/package-ios-kit.sh`, `ios.cmake`, the Xcode project in `ios/`), from which its launcher's Play on iPad builds the game with the player's own Apple ID. The runtime on iPadOS (`QILIN_IOS`): SDL3 for UIKit, MoltenVK linked in, the disc image from the app's Documents, the data folder and `billy.log` there, fatal errors shown, the game parked in the background, the menu in the safe area. CI builds the kit for a device and the Simulator and runs a self test in an iPad Simulator. Untested on a real iPad.
 - Retire the boot probe. The `billyhatcher` executable, built on Mario Kart QilinRecomp's native host (`billyhatcher/src`), has replaced the hardware-level probe: `billyhatcher_boot_probe`, `qilin-vulkan`, their renderer, shaders, tests and lift plan are gone. The probe's milestones are below for the record.
 - The game, from the disc in offscreen runs: the start-up prompts, the title, a save made on the memory card in slot A, New Game, the opening movie (the movie module linked wherever the game puts it) and into stage 1. EFB depth peeks answer from a frame the renderer keeps.

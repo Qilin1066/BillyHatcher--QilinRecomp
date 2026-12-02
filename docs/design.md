@@ -59,6 +59,6 @@ The shaders are committed as SPIR-V word arrays (`billyhatcher/src/shaders.inc`,
 ## What isn't done
 
 - Gameplay past the start of stage 1 is unverified; so is everything seen or heard on a real display.
-- The enhancements (wider pictures, frame rates above the game's own) need Billy Hatcher's cameras, HUD and matrices found and hooked.
-- The player kit's downloads (Windows, Linux, macOS with the iOS kit) have not been built by CI yet.
+- The enhancements (wider pictures through the perspective setter 8020CD80, `enhance.cpp` and `hud.cpp`; pictures between frames through the camera look-at 8020CC6C and tagged matrix loads, `interp.cpp` and `mtxtag.cpp`) are checked in frame dumps only. A true frame-rate unlock is out of reach: the game steps everything by a fixed 1/60 s.
+- The player kit's downloads (Windows, Linux, macOS with the iOS kit) are built by CI; none has been played yet.
 - The pipeline seed (`billyhatcher/src/pipeline_seed.inc`) is empty: a first run compiles its pipelines as the game needs them.
