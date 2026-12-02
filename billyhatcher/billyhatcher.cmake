@@ -43,6 +43,34 @@ target_link_libraries(qilin_imgui PUBLIC SDL3::SDL3-static Vulkan::Headers)
 target_compile_options(qilin_imgui PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/W0,-w>)
 # The downloads' launcher, `Play Billy Hatcher` (tools/player-kit/launcher/launcher.cmake).
 qilin_launcher_program(IMGUI_DIR ${imgui_SOURCE_DIR} LIBRARIES qilin_imgui qilin_volk SDL3::SDL3-static Threads::Threads)
+# The same launcher over this checkout, for "Play Billy Hatcher.bat" (Windows, from the
+# source): it builds with tools/build-billy.ps1 and updates with Git
+# (tools/player-kit/source-launcher.cpp). launcher/Play Billy Hatcher.exe in the build
+# folder, with the kit/game.txt it reads beside it.
+if(WIN32 AND NOT QILIN_PLAYER_KIT AND NOT CMAKE_CROSSCOMPILING)
+    add_executable(billyhatcher_launcher WIN32 ${QILIN_LAUNCHER_DIR}/main.cpp ${QILIN_LAUNCHER_DIR}/vulkan_check.cpp
+                   tools/player-kit/source-launcher.cpp)
+    target_link_libraries(billyhatcher_launcher PRIVATE qilin_launcher_core qilin_imgui_sdlrenderer qilin_imgui qilin_volk
+                          SDL3::SDL3-static Threads::Threads)
+    qilin_launcher_target(billyhatcher_launcher)
+    target_compile_definitions(billyhatcher_launcher PRIVATE BILLY_LAUNCHER_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+                               BILLY_LAUNCHER_QILIN="$<TARGET_FILE:qilin>")
+    if(QILIN_WINDOWS_RESOURCES)
+        target_sources(billyhatcher_launcher PRIVATE ${QILIN_LAUNCHER_DIR}/launcher.rc)
+        if(MSVC)
+            target_link_options(billyhatcher_launcher PRIVATE /MANIFEST:NO)  # (launcher.rc's)
+        endif()
+    endif()
+    add_dependencies(billyhatcher_launcher qilin)
+    set_target_properties(billyhatcher_launcher PROPERTIES OUTPUT_NAME "Play Billy Hatcher"
+                          RUNTIME_OUTPUT_DIRECTORY "$<1:${CMAKE_BINARY_DIR}/launcher>")
+    file(WRITE "${CMAKE_BINARY_DIR}/launcher/kit/game.txt"
+         "# Written by CMake for the source launcher (billyhatcher.cmake): tools/player-kit/launcher/ADOPTING.md.\n"
+         "game=billy\ntitle=Billy Hatcher\nexe=billyhatcher.exe\nbuild=Billy Hatcher and the Giant Egg (USA)\n"
+         "product=disc GEZE8P revision 0\ninput=file\ninput_extensions=iso;gcm;ciso\ninput_noun=disc\n"
+         "input_hint=Choose your disc's .iso, .gcm or .ciso file.\n")
+    file(WRITE "${CMAKE_BINARY_DIR}/launcher/kit/VERSION" "${PROJECT_VERSION}\n")
+endif()
 
 # SMAA's tables and AMD FSR 1's constants (both MIT), pinned in host/shaders/post/third_party.txt.
 set(QILIN_POST_SOURCES ${CMAKE_BINARY_DIR}/_deps/qilin_post)
@@ -124,6 +152,8 @@ function(billy_game_target target)
         target_link_options(${target} PRIVATE /STACK:16777216)
         # Bounded: a lifted file's compiler takes up to about 1 GB.
         target_compile_options(${target} PRIVATE /MP6 /utf-8)
+    elseif(WIN32)
+        target_link_options(${target} PRIVATE -Wl,--stack,16777216)  # (MinGW: the same 16 MB main stack)
     endif()
 endfunction()
 

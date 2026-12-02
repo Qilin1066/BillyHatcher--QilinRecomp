@@ -3,8 +3,9 @@
 #   tools/player-kit/package.sh <version> <out.zip>
 #
 # Cross-compiles on Linux with llvm-mingw, then lays out:
-#   BillyHatcher--QilinRecomp/Play Billy Hatcher.exe, README.txt, LICENSES/
-#   BillyHatcher--QilinRecomp/kit/  qilin.exe, qilin-disc.exe, qilin-dsp.exe,
+#   BillyHatcher--QilinRecomp/Play Billy Hatcher.exe, README.txt, LICENSES/,
+#                   Check controls and performance.bat
+#   BillyHatcher--QilinRecomp/kit/  qilin.exe, qilin-disc.exe, qilin-dsp.exe, check-controls.ps1,
 #                   lib/libbilly_kit.a, lib/game.o, include/, plan.tsv,
 #                   build-flags.txt, game.txt, files.txt, VERSION,
 #                   toolchain/ (llvm-mingw, trimmed)
@@ -41,6 +42,9 @@ done
 
 "$here/trim-toolchain.sh" "$LLVM_MINGW_WINDOWS" "$pkg/kit/toolchain"
 cp "$build/qilin_launcher.exe" "$pkg/Play $TITLE.exe"
+# The hardware check: the .bat beside the launcher, its script in the kit.
+cp "$root/Check controls and performance.bat" "$pkg/"
+cp "$here/check-controls.ps1" "$pkg/kit/"
 # What the launcher needs to know about the game (game.sh), and the compiler:
 # the bundled llvm-mingw.
 GAME_TXT_CRLF=1 write_game_txt "$pkg/kit/game.txt" "$EXE" "toolchain/bin/x86_64-w64-mingw32-clang++.exe"

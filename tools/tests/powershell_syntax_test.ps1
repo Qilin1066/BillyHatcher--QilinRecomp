@@ -2,7 +2,7 @@
 # without game files (as Mario Kart QilinRecomp's).
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
-foreach ($relative in @("tools/build-billy.ps1")) {
+foreach ($relative in @("tools/build-billy.ps1", "tools/player-kit/check-controls.ps1")) {
     $tokens = $null
     $parseErrors = $null
     $null = [System.Management.Automation.Language.Parser]::ParseFile(
