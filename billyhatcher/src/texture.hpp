@@ -98,7 +98,9 @@ public:
     void stop();  // every page writable again, the handler no longer looks here
     bool on() const { return base_ != nullptr; }
     // Protect the pages under [p, p + bytes) (inside the region); the mark to give written_since.
-    // Read the bytes after this: what is written once it returns is seen.
+    // Read the bytes after this: what is written once it returns is seen. The pages it protects
+    // are a run: a write to one of them marks every one of them still protected written (and
+    // makes them writable), so one fault covers a texture the CPU rewrites whole.
     uint64_t protect(const uint8_t* p, size_t bytes);
     // Whether a page under [p, p + bytes) was written since protect returned `mark`.
     bool written_since(const uint8_t* p, size_t bytes, uint64_t mark) const;
@@ -113,6 +115,10 @@ private:
     size_t pages_ = 0, page_ = 0;
     std::unique_ptr<std::atomic<uint64_t>[]> written_;  // each page's last write (a tick of ticks_), 0 none
     std::unique_ptr<std::atomic<uint8_t>[]> protected_;
+    struct Run {
+        uint32_t first, last;  // the pages the protect() call that protected a page covered (under lock_)
+    };
+    std::unique_ptr<Run[]> run_;
     std::atomic<uint64_t> ticks_{1}, faults_{0};
     mutable std::atomic_flag lock_ = ATOMIC_FLAG_INIT;  // (a spin lock: the handler may take it, as signal handlers may)
 };
