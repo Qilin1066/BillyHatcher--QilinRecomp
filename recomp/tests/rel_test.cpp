@@ -195,10 +195,10 @@ void test_rejections() {
         {"a section chosen without file data", [](auto& b, auto&, auto&) { b[0xF3] = 3; }, "without file data"},
         {"a patch past its section", [](auto& b, auto&, auto&) { b[0xF8] = 0x01; }, "outside or misaligned in its section"},
         {"a target past its section", [](auto& b, auto&, auto&) { put_be32(b, 0xFC, 0x100); }, "target is outside its section"},
-        {"an unknown relocation type", [&](auto& b, auto&, auto&) { type_at(b, 0x138, 99); }, "unsupported REL relocation type 99"},
+        {"an unknown relocation type", [&](auto& b, auto&, auto&) { type_at(b, 0x138, 99); }, "unsupported REL relocation type 99 (relocation record at file offset 0x138)"},
         {"REL24 on an instruction that isn't a branch", [](auto& b, auto&, auto&) { put_be32(b, kText + 0x24, 0x60000000u); },
          "does not target a relative branch"},
-        {"a stream without its end", [&](auto& b, auto&, auto&) { type_at(b, 0x170, 201); }, "missing its end marker"},
+        {"a stream without its end", [&](auto& b, auto&, auto&) { type_at(b, 0x170, 201); }, "missing its end marker (module 0, from file offset 0x150)"},
     };
     for (const Case& c : cases) {
         std::vector<uint8_t> b = rel_bytes();

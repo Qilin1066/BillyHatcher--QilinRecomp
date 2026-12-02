@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <format>
 #include <set>
 
 namespace qilin {
@@ -53,7 +54,7 @@ std::expected<RelImage, std::string> RelImage::link(std::span<const uint8_t> byt
         if (!size) continue;
         if ((descriptor & 2u) || (offset && (offset < header_size || !fits(offset, size, bytes.size()))) ||
             (text && (!offset || size % 4)))
-            return std::unexpected("REL section has invalid file bounds or alignment");
+            return std::unexpected(std::format("REL section {} has invalid file bounds or alignment (offset 0x{:X}, {} bytes)", i, offset, size));
         if (!offset) {
             image.bss_section = static_cast<uint8_t>(i);
             if (found_bss || (bytes[0x33] && i != bytes[0x33]) || size != bss_size)
@@ -63,7 +64,7 @@ std::expected<RelImage, std::string> RelImage::link(std::span<const uint8_t> byt
         DolSection section{text, i, offset, offset ? address + offset : bss, size};
         for (const auto& previous : std::span{image.sections}.first(i))
             if (previous.size && section.address < previous.end() && previous.address < section.end())
-                return std::unexpected("REL sections overlap");
+                return std::unexpected(std::format("REL sections overlap (section {} at {:08X})", i, section.address));
         image.sections[i] = section;
     }
     if (bss_size && !found_bss) return std::unexpected("REL BSS section is missing");
@@ -73,7 +74,7 @@ std::expected<RelImage, std::string> RelImage::link(std::span<const uint8_t> byt
         const auto offset = word(0x34 + i * 4);
         if (!index && !offset) continue;
         if (index >= section_count || !image.sections[index].text || offset % 4 || offset >= image.sections[index].size)
-            return std::unexpected("REL entry point is outside an executable section");
+            return std::unexpected(std::format("REL entry point is outside an executable section (entry {}: section {}, offset 0x{:X})", i, index, offset));
         image.entries[i] = image.sections[index].address + offset;
     }
 
@@ -81,37 +82,39 @@ std::expected<RelImage, std::string> RelImage::link(std::span<const uint8_t> byt
     for (uint32_t imp = imports; imp < imports + imports_size; imp += 8) {
         const auto module = word(imp);
         if ((module && module != id) || !seen_modules.insert(module).second)
-            return std::unexpected("REL import module is missing or repeated");
+            return std::unexpected(std::format("REL import module is missing or repeated (module {} at file offset 0x{:X})", module, imp));
         const auto start = word(imp + 4);
         if (start < header_size || start % 4)
-            return std::unexpected("REL relocation stream starts at an invalid offset");
+            return std::unexpected(std::format("REL relocation stream starts at an invalid offset (0x{:X})", start));
         const DolSection* patch_section = nullptr;
         uint64_t offset = 0;
         bool ended = false;
         for (std::size_t r = start; fits(r, 8, bytes.size()); r += 8) {
             const uint8_t type = bytes[r + 2], index = bytes[r + 3];
+            // (Each refusal names the record, by its offset in the file.)
+            const auto bad = [r](std::string_view why) { return std::unexpected(std::format("{} (relocation record at file offset 0x{:X})", why, r)); };
             if (type == end_stream) {
                 ended = true;
                 break;
             }
             if (type == change_section) {
                 if (index >= section_count || !image.sections[index].offset)
-                    return std::unexpected("REL relocation selects a section without file data");
+                    return bad("REL relocation selects a section without file data");
                 patch_section = &image.sections[index];
                 offset = 0;
                 continue;
             }
-            if (!patch_section) return std::unexpected("REL relocation precedes its section");
+            if (!patch_section) return bad("REL relocation precedes its section");
             offset += (uint32_t{bytes[r]} << 8) | bytes[r + 1];
             if (type == nop || type == 0) continue;
             const unsigned width = type == addr16_lo || type == addr16_ha ? 2 : 4;
             if (!fits(offset, width, patch_section->size) || offset % width)
-                return std::unexpected("REL relocation patch is outside or misaligned in its section");
+                return bad("REL relocation patch is outside or misaligned in its section");
 
             uint32_t target = word(r + 4);
             if (module) {
                 if (index >= section_count || !image.sections[index].size || target > image.sections[index].size)
-                    return std::unexpected("REL relocation target is outside its section");
+                    return bad("REL relocation target is outside its section");
                 target += image.sections[index].address;
             }
             auto* out = image.file.data() + patch_section->offset + offset;
@@ -128,14 +131,14 @@ std::expected<RelImage, std::string> RelImage::link(std::span<const uint8_t> byt
                 const auto delta = int64_t{target} - (int64_t{patch_section->address} + static_cast<int64_t>(offset));
                 const auto insn = read_be32(out);
                 if (delta < -0x02000000 || delta > 0x01FFFFFC || delta % 4 || (insn & 0xFC000002u) != 0x48000000u)
-                    return std::unexpected("REL24 relocation is out of range or does not target a relative branch");
+                    return bad("REL24 relocation is out of range or does not target a relative branch");
                 put_be(out, (insn & 0xFC000003u) | (static_cast<uint32_t>(delta) & 0x03FFFFFCu), 4);
                 break;
             }
-            default: return std::unexpected("unsupported REL relocation type " + std::to_string(type));
+            default: return bad("unsupported REL relocation type " + std::to_string(type));
             }
         }
-        if (!ended) return std::unexpected("REL relocation stream is missing its end marker");
+        if (!ended) return std::unexpected(std::format("REL relocation stream is missing its end marker (module {}, from file offset 0x{:X})", module, start));
     }
     return image;
 }

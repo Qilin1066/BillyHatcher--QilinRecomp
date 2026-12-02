@@ -1,0 +1,307 @@
+// qilin_seqtest_gen: writes the sequence test's cases as C++ (run at build time; the
+// output is compiled into qilin_seqtest).
+//
+// The differential test (gen.cpp) lifts one instruction at a time, which checks each
+// instruction's wiring but none of what the lifter does across instructions: the
+// registers kept in locals and written back only where dirty, a call's write-backs cut
+// down to what the callee may touch (RegSet), single mode's floats with their "written"
+// flags and the double version taking over after a call, the stack's plain accesses,
+// the GQR locals, CTR loops and their safe points. Each case here is a small program: a
+// caller of random slice instructions with forward branches, conditional returns, a CTR
+// loop and calls (or a tail call) to a callee of random instructions, lifted as the
+// lifter lifts a game's functions, and run against the reference interpreter.
+//
+// Memory instructions take their base from registers the programs never write (r1, the
+// stack pointer, and r29-r31), or r27, which only update forms move; their index from
+// r28. r25 holds a loop count and r26 a valid GQR value for mtspr.
+//
+//   qilin_seqtest_gen <out.cpp> [cases] [seed]
+#include <cstdio>
+#include <cstdlib>
+#include <format>
+#include <fstream>
+#include <map>
+#include <print>
+#include <random>
+#include <string>
+#include <vector>
+
+#include "decoder.hpp"
+#include "lift.hpp"
+#include "seq_cases.hpp"
+
+using namespace qilin;
+using ppc::Insn;
+using ppc::Op;
+using ppc::Opnd;
+
+namespace {
+
+using qilin::seqtest::kCaseStride;
+using qilin::seqtest::kCalleeOffset;
+using qilin::seqtest::kMaxWords;
+using qilin::seqtest::kSeqBase;
+
+std::mt19937 g_rng(20261202);
+unsigned below(unsigned n) { return static_cast<unsigned>(g_rng() % n); }
+
+bool is_protected(unsigned r) { return r == 1 || r >= 25; }
+// The registers instructions compute with: few, so that one's result is often the next one's operand.
+unsigned any_gpr() {
+    static const unsigned pool[] = {0, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    return pool[below(std::size(pool))];
+}
+unsigned any_fpr() { return below(8) ? below(6) : below(32); }
+unsigned base_reg() {
+    static const unsigned bases[] = {1, 29, 30, 31};
+    return bases[below(4)];
+}
+
+uint32_t set_field(uint32_t w, unsigned shift, unsigned v) { return (w & ~(31u << shift)) | ((v & 31u) << shift); }
+
+bool has(const ppc::Spec& s, Opnd o) {
+    for (Opnd x : s.operands)
+        if (x == o) return true;
+    return false;
+}
+bool updates(const ppc::Spec& s) { return (s.flags & (ppc::kRaNonZero | ppc::kRaNotZeroOrRd)) != 0; }
+
+// The GPR an instruction writes, if any (besides an update form's base).
+int gpr_written(const Insn& in) {
+    const ppc::Spec& s = ppc::spec(in.op);
+    if ((s.flags & ppc::kStore) || in.op == Op::mtmsr || in.op == Op::dcbz_l) return -1;
+    if (s.operands[0] == Opnd::rD) return static_cast<int>(in.rd());
+    if (s.operands[0] == Opnd::rA) return static_cast<int>(in.ra());
+    return -1;
+}
+
+// The instructions a program may use: the slice's, but for lmw (it would write the bases).
+std::vector<const ppc::Spec*> g_pool;
+
+// One random instruction for a program (a callee leaves LR alone: its blr must return).
+uint32_t random_insn(bool callee) {
+    for (;;) {
+        const ppc::Spec& s = *g_pool[below(static_cast<unsigned>(g_pool.size()))];
+        uint32_t w = s.match;
+        for (Opnd o : s.operands) {
+            switch (o) {
+            case Opnd::rD: w = set_field(w, 21, any_gpr()); break;
+            case Opnd::rA: case Opnd::rA0: w = set_field(w, 16, any_gpr()); break;
+            case Opnd::rB: w = set_field(w, 11, any_gpr()); break;
+            case Opnd::fD: w = set_field(w, 21, any_fpr()); break;
+            case Opnd::fA: w = set_field(w, 16, any_fpr()); break;
+            case Opnd::fB: w = set_field(w, 11, any_fpr()); break;
+            case Opnd::fC: w = set_field(w, 6, any_fpr()); break;
+            default: w |= static_cast<uint32_t>(g_rng()) & ppc::field_mask(o); break;
+            }
+        }
+        if (s.flags & ppc::kRc) w |= g_rng() & 1;
+        if (s.op == Op::mfspr || s.op == Op::mtspr || s.op == Op::mftb) {
+            // (Not CTR: the loops count with it. Not LR in a callee. A GQR is written from r26.)
+            static const unsigned from[] = {1, 8, 9, 22, 268, 269, 912, 913, 914, 915, 916, 917, 918, 919, 920, 952, 953, 1008, 1017};
+            static const unsigned to[] = {1, 8, 22, 912, 913, 914, 915, 916, 917, 918, 919, 920, 953, 1008, 1017};
+            unsigned n = s.op == Op::mftb ? 268u + below(2) : s.op == Op::mfspr ? from[below(std::size(from))] : to[below(std::size(to))];
+            if (s.op == Op::mtspr && callee && n == 8) n = 1;
+            w = (w & ~0x001FF800u) | ((n & 31) << 16) | ((n >> 5) << 11);
+            if (s.op == Op::mtspr && n >= 912 && n < 920) w = set_field(w, 21, 26);
+        }
+        // Memory: a protected base and a small displacement, or the index register.
+        const bool update = updates(s);
+        if (has(s, Opnd::d_rA0)) {
+            w = set_field(w, 16, update ? 27 : base_reg());
+            const int range = update ? 256 : 512;
+            w = (w & 0xFFFF0000u) | (static_cast<uint32_t>(static_cast<int32_t>(below(2 * range + 1)) - range) & 0xFFFFu);
+        } else if (has(s, Opnd::psq_d_rA0)) {
+            w = set_field(w, 16, update ? 27 : base_reg());
+            if (update) w = (w & ~0xFFFu) | (static_cast<uint32_t>(static_cast<int32_t>(below(513)) - 256) & 0xFFFu);
+        } else if ((has(s, Opnd::rA) || has(s, Opnd::rA0)) && has(s, Opnd::rB) && (s.flags & (ppc::kLoad | ppc::kStore | ppc::kCache))) {
+            if (update) {
+                w = set_field(set_field(w, 16, 27), 11, 28);
+            } else if (has(s, Opnd::rA0) && below(4) == 0) {
+                w = set_field(set_field(w, 16, 0), 11, base_reg());
+            } else {
+                w = set_field(set_field(w, 16, base_reg()), 11, 28);
+            }
+        }
+        const Insn in = ppc::decode(w);
+        if (in.op != s.op || !in_slice(in, nullptr)) continue;
+        // (Rarer: a trap or a change of privilege ends most of what follows.)
+        if ((in.op == Op::tw || in.op == Op::twi || in.op == Op::mtmsr) && below(4)) continue;
+        if (const int r = gpr_written(in); r >= 0 && is_protected(static_cast<unsigned>(r))) continue;
+        if (in.op == Op::lwzux || in.op == Op::lbzux || in.op == Op::lhzux || in.op == Op::lhaux || in.op == Op::lwzu || in.op == Op::lbzu ||
+            in.op == Op::lhzu || in.op == Op::lhau)
+            if (in.rd() == 27) continue;
+        return w;
+    }
+}
+
+constexpr uint32_t kBlr = 0x4E800020u;
+uint32_t branch(uint32_t from, uint32_t to, bool link) { return 0x48000000u | ((to - from) & 0x03FFFFFCu) | (link ? 1u : 0u); }
+uint32_t bc(unsigned bo, unsigned bi, int32_t words) { return 0x40000000u | (bo << 21) | (bi << 16) | (static_cast<uint32_t>(words * 4) & 0xFFFCu); }
+unsigned cond_bo() {
+    static const unsigned bos[] = {4, 12, 20};
+    return bos[below(3)];
+}
+
+// The callee: random instructions, a conditional return now and then, a forward branch, blr.
+std::vector<uint32_t> make_callee() {
+    std::vector<uint32_t> w;
+    const unsigned n = 1 + below(10);
+    for (unsigned k = 0; k < n; ++k) {
+        if (below(8) == 0) w.push_back(0x4C000020u | (cond_bo() & 12u) << 21 | below(32) << 16);  // bclr 4/12, bi
+        else w.push_back(random_insn(true));
+    }
+    if (n >= 3 && below(2)) {  // a forward branch over part of it
+        const unsigned at = below(n - 1), over = 1 + below(n - at);
+        w.insert(w.begin() + at, bc(cond_bo(), below(32), static_cast<int32_t>(over) + 1));
+    }
+    w.push_back(kBlr);
+    return w;
+}
+
+// The caller: [A] mtctr r25 [B] bdnz B [C], forward branches that don't enter the loop from
+// outside, conditional returns, calls, and blr or a tail call at the end.
+std::vector<uint32_t> make_caller(uint32_t start, bool has_callee, uint32_t callee) {
+    enum Kind { kPlain, kCall, kLoopTop, kLoopEnd, kEnd };
+    struct Entry {
+        Kind kind;
+        uint32_t word;
+        int region;  // 0 before the loop (and its mtctr), 1 its body and bdnz, 2 after it
+    };
+    std::vector<Entry> e;
+    auto block = [&](unsigned n, int region) {
+        for (unsigned k = 0; k < n; ++k) {
+            const unsigned pick = below(16);
+            if (pick == 0 && has_callee) e.push_back({kCall, 0, region});
+            else if (pick == 1) e.push_back({kPlain, 0x4C000020u | (cond_bo() & 12u) << 21 | below(32) << 16, region});
+            else e.push_back({kPlain, random_insn(false), region});
+        }
+    };
+    const bool loop = below(3) == 0;
+    block(below(10), 0);
+    size_t body = 0;
+    if (loop) {
+        e.push_back({kPlain, 0x7F2903A6u, 0});  // mtctr r25
+        body = e.size();
+        block(1 + below(6), 1);
+        e.push_back({kLoopEnd, 0, 1});
+    }
+    block(below(loop ? 6 : 12), 2);
+    e.push_back({kEnd, 0, 2});
+    // Forward branches: inserted before entry `at`, to entry `to`.
+    struct Fwd {
+        size_t at, to;
+        uint32_t bo, bi;
+    };
+    std::vector<Fwd> fwd;
+    for (unsigned k = below(4); k-- > 0;) {
+        const size_t at = below(static_cast<unsigned>(e.size())), to = at + 1 + below(static_cast<unsigned>(e.size() - at));
+        if (to >= e.size() || !(e[to].region == e[at].region || e[to].region == 2)) continue;
+        fwd.push_back({at, to, cond_bo(), below(32)});
+    }
+    // Layout.
+    std::vector<size_t> index(e.size());
+    size_t n = 0;
+    for (size_t k = 0; k < e.size(); ++k) {
+        for (const Fwd& f : fwd) n += f.at == k;
+        index[k] = n++;
+    }
+    std::vector<uint32_t> w(n, 0);
+    for (size_t k = 0, pos = 0; k < e.size(); ++k) {
+        for (const Fwd& f : fwd)
+            if (f.at == k) {
+                w[pos] = bc(f.bo, f.bi, static_cast<int32_t>(index[f.to] - pos));
+                ++pos;
+            }
+        const uint32_t pc = start + 4 * static_cast<uint32_t>(pos);
+        switch (e[k].kind) {
+        case kPlain: w[pos] = e[k].word; break;
+        case kCall: w[pos] = branch(pc, callee, true); break;
+        case kLoopTop: break;
+        case kLoopEnd: w[pos] = bc(16, 0, static_cast<int32_t>(index[body]) - static_cast<int32_t>(pos)); break;  // bdnz
+        case kEnd: w[pos] = has_callee && below(4) == 0 ? branch(pc, callee, false) : kBlr; break;
+        }
+        ++pos;
+    }
+    return w;
+}
+
+LiftInput input_for(uint32_t start, const std::vector<uint32_t>& words, uint32_t callee) {
+    LiftInput in;
+    in.start = start;
+    for (size_t i = 0; i < words.size(); ++i) in.insns.emplace_back(start + 4 * static_cast<uint32_t>(i), ppc::decode(words[i]));
+    in.is_function = [callee](uint32_t a) { return callee && a == callee; };
+    return in;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    if (argc < 2) {
+        std::println(stderr, "usage: qilin_seqtest_gen <out.cpp> [cases] [seed]");
+        return 2;
+    }
+    const unsigned count = argc > 2 ? static_cast<unsigned>(std::atoi(argv[2])) : 1500;
+    if (argc > 3) g_rng.seed(static_cast<unsigned>(std::strtoul(argv[3], nullptr, 10)));
+    for (const ppc::Spec& s : ppc::specs()) {
+        if (s.op == Op::invalid || (s.flags & ppc::kBranch) || s.op == Op::lmw) continue;
+        Insn bare;
+        bare.op = s.op;
+        bare.word = s.match;
+        if (in_slice(bare, nullptr) || s.op == Op::mfspr || s.op == Op::mtspr || s.op == Op::mftb) g_pool.push_back(&s);
+    }
+    std::string fns, table;
+    for (unsigned k = 0; k < count; ++k) {
+        const uint32_t start = kSeqBase + kCaseStride * k, callee = below(3) ? start + kCalleeOffset : 0;
+        const std::vector<uint32_t> cw = callee ? make_callee() : std::vector<uint32_t>{};
+        const std::vector<uint32_t> w = make_caller(start, callee != 0, callee);
+        if (w.size() > kMaxWords || cw.size() > kMaxWords) {
+            --k;
+            continue;
+        }
+        // As the lifter lifts a game: each function's summary, closed over the calls, cuts a
+        // call's write-backs down to what the callee may touch.
+        LiftInput caller_in = input_for(start, w, callee), callee_in = input_for(callee, cw, 0);
+        std::map<uint32_t, CallSummary> summaries;
+        summaries[start] = summarize(caller_in);
+        if (callee) summaries[callee] = summarize(callee_in);
+        const std::map<uint32_t, RegSet> effects = close_over_calls(summaries);
+        const auto regs = [&effects](uint32_t a) {
+            const auto it = effects.find(a);
+            return it == effects.end() ? nullptr : &it->second;
+        };
+        caller_in.callee_regs = regs;
+        callee_in.callee_regs = regs;
+        std::string words = "{", cwords = "{";
+        for (uint32_t x : w) words += std::format("0x{:08X}u,", x);
+        for (uint32_t x : cw) cwords += std::format("0x{:08X}u,", x);
+        words += "}", cwords += "}";
+        if (callee) {
+            const Lifted l = lift(callee_in);
+            if (!l.ok) {
+                std::println(stderr, "seqtest_gen: case {}: callee: {} at {:08X}", k, l.why, l.why_at);
+                return 1;
+            }
+            fns += l.code + "\n";
+        }
+        const Lifted l = lift(caller_in);
+        if (!l.ok) {
+            std::println(stderr, "seqtest_gen: case {}: {} at {:08X}", k, l.why, l.why_at);
+            return 1;
+        }
+        fns += l.code + "\n";
+        table += std::format("    {{0x{:08X}u, {}u, {}, {}u, {}, ::qilin::gen::{}}},\n", start, w.size(), words, cw.size(), cwords, fn_name(start));
+    }
+    std::ofstream f(argv[1], std::ios::binary);
+    f << "// Generated by qilin_seqtest_gen: the sequence test's cases.\n"
+         "#include \"qilin/rt/cpu.hpp\"\n#include \"seq_cases.hpp\"\n\n"
+         "namespace qilin::gen {\nusing namespace ::qilin::rt;\n\n"
+      << fns << "}  // namespace qilin::gen\n\nnamespace qilin::seqtest {\nextern const Case kCases[] = {\n" << table
+      << std::format("}};\nextern const unsigned kCaseCount = {};\n}}  // namespace qilin::seqtest\n", count);
+    if (!f) {
+        std::println(stderr, "seqtest_gen: cannot write {}", argv[1]);
+        return 1;
+    }
+    std::println("seqtest_gen: {} programs", count);
+    return 0;
+}
