@@ -185,7 +185,7 @@ int iround(float x) { return int(round(x)); }
 ivec4 iround(vec4 x) { return ivec4(round(x)); }
 
 ivec4 sample_tex(uint map, ivec2 uv) {
-    vec2 size = vec2(S.texdims[map].xy * 128);
+    vec2 size = vec2(st_texdims(map).xy * 128);
     vec2 coords = vec2(uv) / size;
     uint mode0 = bp((map < 4u ? 0x80u : 0xA0u) + (map & 3u));
     float lod_bias = float(int(bits(mode0, 9u, 8u) << 24) >> 24) / 32.0;
@@ -195,7 +195,7 @@ ivec4 sample_tex(uint map, ivec2 uv) {
 ivec2 tex_coord(uint i) {
     vec3 t = tex[i];
     vec2 c = t.z == 0.0 ? t.xy : t.xy / t.z;
-    return ivec2(c * vec2(S.texdims[i].zw * 128));
+    return ivec2(c * vec2(st_texdims(i).zw * 128));
 }
 
 ivec4 swizzle(uint s, ivec4 c) {
@@ -258,13 +258,13 @@ const int kFractions[8] = int[8](255, 223, 191, 159, 128, 96, 64, 32);  // 1, 7/
 ivec4 konst_color(uint sel) {
     if (sel < 8u) return ivec4(kFractions[sel]);
     if (sel < 12u) return ivec4(0);
-    if (sel < 16u) return S.konst[sel - 12u];
-    return ivec4(S.konst[(sel - 16u) & 3u][(sel - 16u) >> 2]);  // K0-3 _R, _G, _B, _A
+    if (sel < 16u) return st_konst(sel - 12u);
+    return ivec4(st_konst((sel - 16u) & 3u)[(sel - 16u) >> 2]);  // K0-3 _R, _G, _B, _A
 }
 int konst_alpha(uint sel) {
     if (sel < 8u) return kFractions[sel];
     if (sel < 16u) return 0;
-    return S.konst[(sel - 16u) & 3u][(sel - 16u) >> 2];
+    return st_konst((sel - 16u) & 3u)[(sel - 16u) >> 2];
 }
 
 ivec4 Reg[4];
@@ -357,9 +357,9 @@ void tev_stage(uint stage, uint genmode, inout ivec3 tevcoord) {
             }
             if (matrix_index != 0u) {
                 uint m = 2u * (matrix_index - 1u);
-                int shift = S.indmtx[m].w;
+                int shift = st_indmtx(m).w;
                 if (matrix_id == 0u) {
-                    ivec3 r0 = S.indmtx[m].xyz, r1 = S.indmtx[m + 1u].xyz;
+                    ivec3 r0 = st_indmtx(m).xyz, r1 = st_indmtx(m + 1u).xyz;
                     indtevtrans = ivec2(r0.x * indcoord.x + r0.y * indcoord.y + r0.z * indcoord.z,
                                         r1.x * indcoord.x + r1.y * indcoord.y + r1.z * indcoord.z) >> 3;
                 } else if (matrix_id == 1u) {
@@ -436,7 +436,7 @@ void tev_stage(uint stage, uint genmode, inout ivec3 tevcoord) {
 void main() {
     uint genmode = bp(0x00u);
     uint num_stages = bits(genmode, 10u, 4u);
-    for (int i = 0; i < 4; i++) Reg[i] = S.tev_regs[i];
+    for (int i = 0; i < 4; i++) Reg[i] = st_tev_regs(i);
     TexColor = ivec4(0);
     RawTexColor = ivec4(0);
     AlphaBump = 0;
@@ -547,23 +547,23 @@ void main() {
     if (fog_function != 0u) {
         float ze;
         if (bits(f3, 20u, 1u) == 0u)
-            ze = (S.fog[0].x * 16777216.0) / float(S.misc[0].x - (zCoord >> S.misc[0].y));
+            ze = (st_fog(0).x * 16777216.0) / float(st_misc(0).x - (zCoord >> st_misc(0).y));
         else
-            ze = S.fog[0].x * float(zCoord) / 16777216.0;
+            ze = st_fog(0).x * float(zCoord) / 16777216.0;
         if (bits(bp(0xE8u), 10u, 1u) != 0u) {
-            float offset = (2.0 * ((gl_FragCoord.x / pc.scale_x) / S.fog[0].w)) - 1.0 - S.fog[0].z;
+            float offset = (2.0 * ((gl_FragCoord.x / pc.scale_x) / st_fog(0).w)) - 1.0 - st_fog(0).z;
             float floatindex = clamp(9.0 - abs(offset) * 9.0, 0.0, 9.0);
             uint lo = uint(floatindex), hi = lo + 1u;
-            float k = mix(S.fog_range[lo >> 2u][lo & 3u], S.fog_range[hi >> 2u][hi & 3u], fract(floatindex));
+            float k = mix(st_fog_range(lo >> 2u)[lo & 3u], st_fog_range(hi >> 2u)[hi & 3u], fract(floatindex));
             ze *= sqrt(offset * offset + k * k) / k;
         }
-        float fog = clamp(ze - S.fog[0].y, 0.0, 1.0);
+        float fog = clamp(ze - st_fog(0).y, 0.0, 1.0);
         if (fog_function == 4u) fog = 1.0 - exp2(-8.0 * fog);
         else if (fog_function == 5u) fog = 1.0 - exp2(-8.0 * fog * fog);
         else if (fog_function == 6u) fog = exp2(-8.0 * (1.0 - fog));
         else if (fog_function == 7u) { fog = 1.0 - fog; fog = exp2(-8.0 * fog * fog); }
         int ifog = iround(fog * 256.0);
-        TevResult.rgb = (TevResult.rgb * (256 - ifog) + S.misc[1].rgb * ifog) >> 8;
+        TevResult.rgb = (TevResult.rgb * (256 - ifog) + st_misc(1).rgb * ifog) >> 8;
     }
 
     if (rgba6) ocol0.rgb = vec3(TevResult.rgb >> 2) / 63.0;

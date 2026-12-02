@@ -20,6 +20,7 @@
 #include "video.hpp"
 #include "os.hpp"
 #include "threads.hpp"
+#include "texture.hpp"
 
 namespace billy {
 namespace rt = qilin::rt;
@@ -99,22 +100,25 @@ void report() {
     // Drawing: per frame, the guest thread's recording and the main thread's drawing.
     struct Drawing {
         uint64_t frames, record, wait, lookups, hash, decoded, bytes, decode, rendered, render, gpu, made, gpu_ns, gpu_timed;
+        uint64_t faults, uploaded;  // writes the texture watch caught; bytes the main thread wrote to the GPU's buffers
     };
     const gx::RecorderStats& g = gx::recorder_stats();
     const auto rd = [](const std::atomic<uint64_t>& v) { return v.load(std::memory_order_relaxed); };
     const Drawing now{rd(g.frames),   rd(g.record_ns), rd(g.wait_ns), rd(g.texture_lookups), rd(g.hash_ns),
                       rd(g.textures_decoded), rd(g.texture_bytes), rd(g.decode_ns), rd(g.rendered), rd(g.render_ns), rd(g.gpu_wait_ns), rd(g.images_made),
-                      rd(g.gpu_ns), rd(g.gpu_timed)};
+                      rd(g.gpu_ns), rd(g.gpu_timed), gx::texture_watch_faults(), rd(g.upload_bytes)};
     static Drawing d_last{};
     if (now.frames != d_last.frames) {
         const double frames = double(now.frames - d_last.frames), rendered = double(std::max<uint64_t>(1, now.rendered - d_last.rendered));
         const auto ms = [&](uint64_t later, uint64_t earlier, double n) { return double(later - earlier) / 1e6 / n; };
         rt::log("  drawing, per frame: recording %.2f ms (checking %.0f textures %.2f ms, decoding %.1f %.2f ms), "
                 "waiting for the main thread %.2f ms; the main thread drawing %.2f ms, of which waiting for the GPU %.2f ms; "
-                "%llu KB of textures decoded; %llu textures on the GPU, %llu spare, %llu images made",
+                "%llu KB of textures decoded, %.1f writes to watched texture pages caught; %llu KB written to the GPU's buffers; "
+                "%llu textures on the GPU, %llu spare, %llu images made",
                 ms(now.record, d_last.record, frames), double(now.lookups - d_last.lookups) / frames, ms(now.hash, d_last.hash, frames),
                 double(now.decoded - d_last.decoded) / frames, ms(now.decode, d_last.decode, frames), ms(now.wait, d_last.wait, frames),
                 ms(now.render, d_last.render, rendered), ms(now.gpu, d_last.gpu, rendered), static_cast<unsigned long long>((now.bytes - d_last.bytes) / 1024),
+                double(now.faults - d_last.faults) / frames, static_cast<unsigned long long>((now.uploaded - d_last.uploaded) / 1024 / uint64_t(rendered)),
                 static_cast<unsigned long long>(rd(g.gpu_textures)), static_cast<unsigned long long>(rd(g.gpu_spares)),
                 static_cast<unsigned long long>(now.made - d_last.made));
         if (now.gpu_timed != d_last.gpu_timed)
