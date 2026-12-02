@@ -90,6 +90,8 @@ Everything lives in `qilin/billy` in your per-user application data (Windows: `%
 - `card-a/`: the memory card in slot A, one `.gci` file per save. Slot B holds a card while a `card-b/` folder exists. `save-backups/` keeps the previous versions of each save.
 - `billy.log` (and `billy.old.log`, the run before): send it with any bug report.
 
+For controller or performance trouble on Windows, **`Check controls and performance.bat`** (in the download's folder and the project's, once the game is built; as APB QilinRecomp's) starts the game with the disc it remembers, logging every button change and the controllers' ports and rumble (`BILLY_INPUT_LOG`, `BILLY_DEVICES_LOG`), and shows a checklist. When the game ends, a new folder under `Hardware checks` holds the log (with its five-second performance reports), the settings, any F9 captures taken meanwhile, `system.txt` (Windows, the processor, the graphics driver) and `performance.txt` (the reports as a table, and the game's work a retrace, frame rates, late retraces and the sound's late buffers over the run). Nothing is uploaded. `tools/player-kit/check-controls.ps1 -Summarise <log>` makes that table from any log.
+
 ### Keys and the settings menu
 
 The keyboard plays the first port (X is A, Z is B, Enter is Start, the arrow keys the stick); controllers take the ports in the order each first has a button pressed. Everything can be rebound.

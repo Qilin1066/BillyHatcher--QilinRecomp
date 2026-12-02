@@ -65,6 +65,12 @@ resolution, SMAA, FSR 1, a CRT look), full screen, sound.
 F3: frame times. F9: capture frames for a bug report. Alt+Enter or F11:
 full screen.
 
+Controller or performance trouble? Double-click "Check controls and
+performance.bat" once the game is built: it starts the game with every
+button press logged, shows a checklist to go through, and when you quit
+leaves the log, a performance summary and your settings in a new folder
+under "Hardware checks", to send with your report. Nothing is uploaded.
+
 Settings, memory card saves and billy.log are kept in
 %LOCALAPPDATA%\qilin\@GAME@, with the disc you chose and the build's cache of
 compiled files (build-cache).
@@ -82,6 +88,8 @@ kit\lib, include    the prebuilt rest of the game: its runtime, the renderer,
                     sound, the window and controls (SDL3), the menu (Dear ImGui)
 kit\toolchain       LLVM-MinGW, a C++ compiler for Windows (Clang)
 kit\files.txt       every file this release holds (see below)
+Check controls and performance.bat, kit\check-controls.ps1
+                    the hardware check (above)
 work\               made when building: the game (@EXE@), built from your
                     disc, the recompiled code, the build's files and the logs
 LICENSES\           the licences of everything included
