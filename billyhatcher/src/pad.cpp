@@ -40,7 +40,6 @@ constexpr uint32_t kStatusSize = 12;  // PADStatus: buttons, four stick bytes, t
 constexpr uint32_t bit(uint32_t port) { return 0x80000000u >> port; }  // PAD_CHANn_BIT
 
 uint32_t g_enabled = 0, g_resetting = 0;
-uint32_t g_analog_mode = 0;
 uint64_t g_reset_free = 0;  // when the reset in flight ends: the next one starts then
 
 // A reset asks the port what is there and, of a controller, its origin: two
@@ -71,23 +70,15 @@ void reset(uint32_t mask) {
     }
 }
 
-// A stick or trigger the controller sends with four bits in this analogue mode.
+// A trigger the controller sends with four bits in analogue mode 0.
 uint8_t coarse(uint8_t v) { return v & 0xF0; }
-int8_t coarse_stick(int8_t v) { return static_cast<int8_t>(coarse(static_cast<uint8_t>(v + 128)) - 128); }
 
-// PADSetAnalogMode chooses what the controller's last four bytes carry: the C
-// stick, the triggers and the pressure of A and B, at eight bits or four. A
-// standard controller's A and B have no pressure sensors and read 0.
+// The controller's last four bytes in analogue mode 0, the SDK's default (Billy Hatcher links
+// no PADSetAnalogMode): the C stick at eight bits, the triggers at four, and the pressure of A
+// and B, which a standard controller lacks: 0.
 void write_status(uint32_t s, const GcPad& p) {
-    int8_t cx = p.c_x, cy = p.c_y;
-    uint8_t l = p.l, r = p.r;
-    switch (g_analog_mode) {
-    case 1: cx = coarse_stick(cx), cy = coarse_stick(cy); break;
-    case 2: cx = coarse_stick(cx), cy = coarse_stick(cy), l = coarse(l), r = coarse(r); break;
-    case 3: break;
-    case 4: l = r = 0; break;
-    default: l = coarse(l), r = coarse(r); break;  // 0, 5, 6, 7 (and what a controller makes of a mode it doesn't know)
-    }
+    const int8_t cx = p.c_x, cy = p.c_y;
+    const uint8_t l = coarse(p.l), r = coarse(p.r);
     rt::poke16(s, p.buttons & kButtons);
     rt::poke8(s + 2, static_cast<uint8_t>(p.stick_x));
     rt::poke8(s + 3, static_cast<uint8_t>(p.stick_y));
@@ -166,11 +157,6 @@ void PADControlAllMotors(Cpu& c) {  // (const u32 commands[4]), as four PADContr
 // (spec): how the SDK unpacks old controllers' reports. PADRead fills the status
 // from the host's controllers in the final format whatever the spec, so it changes nothing.
 void PADSetSpec(Cpu&) {}
-void PADSetAnalogMode(Cpu& c) {  // (mode): as in the SDK, every port is disabled until its next reset
-    g_analog_mode = c.r[3];
-    for (uint32_t port = 0; port < kPorts; ++port)
-        if (g_enabled & bit(port)) disable(port);
-}
 
 // ---- SI
 void SIInit(Cpu&) {}
@@ -209,10 +195,6 @@ const rt::Provided kReplacements[] = {
     {0x8023C310u, "SIGetTypeAsync", SIGetTypeAsync},
     {0x8023C5B8u, "SIProbe", SIProbe},
 };
-
-// Seeded with the rest and not registered for Billy Hatcher: kept, and listed so that GCC and
-// Clang see them used.
-[[maybe_unused]] const rt::Replacement kUnregistered[] = {PADSetAnalogMode};
 
 }  // namespace
 

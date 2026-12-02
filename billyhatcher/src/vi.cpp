@@ -33,7 +33,7 @@ constexpr uint64_t kRetraceTicks = kTimerHz * 1001 / 60000;  // 59.94 Hz until t
 std::atomic<uint64_t> g_period{kRetraceTicks};
 constexpr uint32_t kRetraceQueue = 0x00000100u;  // threads in VIWaitForRetrace (a key of our own)
 
-uint32_t g_pre_cb = 0, g_post_cb = 0;
+uint32_t g_post_cb = 0;
 uint32_t g_retraces = 0;       // VIGetRetraceCount
 uint64_t g_next_retrace = 0;   // time base of the next retrace
 std::atomic<uint64_t> g_next_retrace_seen{0};  // the same, for the main thread (next_retrace_ns)
@@ -177,7 +177,6 @@ void poll_retrace() {
                                 rt::peek32(at + 4 * i + 12));
             }
             if (g_retraces % 300 == 0) report();
-            if (g_pre_cb) guest_callback(c, g_pre_cb, g_retraces, 0);
             if (g_flush_pending) g_shown = g_flushed, g_flush_pending = false;
             show_frame(g_shown.black ? 0 : g_shown.fb, g_shown.width, g_shown.height);
             if (g_post_cb) guest_callback(c, g_post_cb, g_retraces, 0);
@@ -192,11 +191,6 @@ void VIInit(Cpu&) {
     add_timer_source(poll_retrace, [] { return g_next_retrace; }, true);  // it paces the frames
 }
 
-void VISetPreRetraceCallback(Cpu& c) {
-    const uint32_t was = g_pre_cb;
-    g_pre_cb = c.r[3];
-    c.r[3] = was;
-}
 void VISetPostRetraceCallback(Cpu& c) {
     const uint32_t was = g_post_cb;
     g_post_cb = c.r[3];
@@ -229,8 +223,6 @@ void VISetNextFrameBuffer(Cpu& c) {
     ++g_frames;
     g_frames_seen.store(g_frames, std::memory_order_relaxed);
 }
-void VIGetNextFrameBuffer(Cpu& c) { c.r[3] = g_set.fb; }
-void VIGetCurrentFrameBuffer(Cpu& c) { c.r[3] = g_shown.fb; }
 void VISetBlack(Cpu& c) { g_set.black = c.r[3] != 0; }
 void VIGetRetraceCount(Cpu& c) { c.r[3] = g_retraces; }
 // The field after the one being shown: they alternate with the retraces. With
@@ -267,9 +259,6 @@ const rt::Provided kReplacements[] = {
     {0x801E0F98u, "VIGetTvFormat", VIGetTvFormat},
     {0x801E1000u, "VIGetDTVStatus", VIGetDTVStatus},
 };
-
-// Billy Hatcher links none of these: kept, unregistered, for the SDK's other games.
-[[maybe_unused]] const rt::Replacement kUnregistered[] = {VISetPreRetraceCallback, VIGetNextFrameBuffer, VIGetCurrentFrameBuffer};
 
 }  // namespace
 
