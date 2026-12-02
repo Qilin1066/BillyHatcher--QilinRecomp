@@ -2398,6 +2398,10 @@ struct Renderer::Impl {
         bool fresh = true;  // nothing set since the pass began or a copy
         gx::PipelineKey blend_key{};
         uint8_t bound_small = 0;
+        VkViewport last_viewport{};
+        VkRect2D last_scissor{};
+        uint8_t last_cull = 0, last_depth_test = 0, last_depth_write = 0, last_depth_func = 0;
+        VkPrimitiveTopology last_topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
         const float sc = float(scale);
         for (const gx::Packet& pk : f.packets) {
             if (pk.kind == gx::Packet::kCopy) {
@@ -2427,16 +2431,16 @@ struct Renderer::Impl {
             }
             if (rp.textures != bound_textures)
                 vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, gx_layout, 1, 1, &rp.textures, 0, nullptr), bound_textures = rp.textures;
-            // (The dynamic state is set for every draw here: a few hundred a picture once primitives are joined.)
+            // The dynamic state where it changes, as render() sets it (`fresh`: all of it again).
             const float sx = float(xscale);
             const VkViewport vp{d.viewport[0] * sx, d.viewport[1] * sc, d.viewport[2] * sx, d.viewport[3] * sc,
                                 std::clamp(d.viewport[4], 0.0f, 1.0f), std::clamp(d.viewport[5], 0.0f, 1.0f)};
-            vkCmdSetViewport(cmd, 0, 1, &vp);
-            vkCmdSetScissor(cmd, 0, 1, &r);
-            vkCmdSetCullMode(cmd, VkCullModeFlags(d.cull));
-            vkCmdSetDepthTestEnable(cmd, d.depth_test);
-            vkCmdSetDepthWriteEnable(cmd, d.depth_write);
-            vkCmdSetDepthCompareOp(cmd, VkCompareOp(d.depth_func));
+            if (fresh || std::memcmp(&vp, &last_viewport, sizeof vp) != 0) vkCmdSetViewport(cmd, 0, 1, &vp), last_viewport = vp;
+            if (fresh || std::memcmp(&r, &last_scissor, sizeof r) != 0) vkCmdSetScissor(cmd, 0, 1, &r), last_scissor = r;
+            if (fresh || d.cull != last_cull) vkCmdSetCullMode(cmd, VkCullModeFlags(d.cull)), last_cull = d.cull;
+            if (fresh || d.depth_test != last_depth_test) vkCmdSetDepthTestEnable(cmd, d.depth_test), last_depth_test = d.depth_test;
+            if (fresh || d.depth_write != last_depth_write) vkCmdSetDepthWriteEnable(cmd, d.depth_write), last_depth_write = d.depth_write;
+            if (fresh || d.depth_func != last_depth_func) vkCmdSetDepthCompareOp(cmd, VkCompareOp(d.depth_func)), last_depth_func = d.depth_func;
             float point = 1.0f;
             if (d.pipeline.topology == 1 && gpu.wide_lines) vkCmdSetLineWidth(cmd, std::clamp(float(d.line_width) / 6.0f * sc, 1.0f, gpu.max_line_width));
             else if (d.pipeline.topology == 2) point = std::clamp(float(d.point_size) / 6.0f * sc, 1.0f, gpu.max_point_size);
@@ -2449,7 +2453,8 @@ struct Renderer::Impl {
             else if (!stencil_valid) set_stencil(cmd, Stencil::kOff, 0);
             static constexpr VkPrimitiveTopology kStrip[3] = {VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, VK_PRIMITIVE_TOPOLOGY_LINE_STRIP,
                                                               VK_PRIMITIVE_TOPOLOGY_POINT_LIST};
-            vkCmdSetPrimitiveTopology(cmd, d.direct == 2 ? kStrip[d.pipeline.topology] : kTopologyLists[d.pipeline.topology]);
+            const VkPrimitiveTopology topology = d.direct == 2 ? kStrip[d.pipeline.topology] : kTopologyLists[d.pipeline.topology];
+            if (fresh || topology != last_topology) vkCmdSetPrimitiveTopology(cmd, topology), last_topology = topology;
             if (d.direct) vkCmdDraw(cmd, d.index_count, 1, d.first_index, ground_instance[pk.index]);
             else vkCmdDrawIndexed(cmd, d.index_count, 1, d.first_index, 0, ground_instance[pk.index]);
             fresh = false;
