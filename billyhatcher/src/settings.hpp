@@ -128,9 +128,6 @@ struct Settings {
     // component_cable is the console's hardware, not SRAM (VIGetDTVStatus).
     unsigned language = 0;            // OS_LANG_*: 0 English, the only one offered
     unsigned sound = 1;               // OSGetSoundMode: 0 mono, 1 stereo
-    bool progressive = true;          // OSGetProgressiveMode: 480p rather than 480i (the game saves its own choice here)
-    bool component_cable = true;      // VIGetDTVStatus: the game offers progressive scan only with one
-    bool ask_progressive = false;     // the game's question at start-up with progressive on; false: 480p without it (B held asks)
     bool eu_rgb60 = false;            // OSGetEuRgb60Mode: PAL consoles only; never set for this disc, and not in the file
 };
 

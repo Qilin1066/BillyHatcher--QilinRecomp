@@ -143,8 +143,7 @@ void OSSetSoundMode(Cpu& c) {
 }
 void OSGetProgressiveMode(Cpu& c) { c.r[3] = sram_flags() >> 7; }
 void OSSetProgressiveMode(Cpu& c) {
-    set_sram_flag(0x80, c.r[3] & 1);
-    g_game_set_progressive.store(c.r[3] & 1, std::memory_order_relaxed);
+    set_sram_flag(0x80, c.r[3] & 1);  // (the game's own; progressive scan is set at every start anyway: vi.cpp)
 }
 void OSGetWirelessID(Cpu& c) { c.r[3] = rt::peek16(kSram + 0x30 + 2 * (c.r[3] & 3)); }  // (channel)
 void OSSetWirelessID(Cpu& c) { rt::poke16(kSram + 0x30 + 2 * (c.r[3] & 3), static_cast<uint16_t>(c.r[4])); }

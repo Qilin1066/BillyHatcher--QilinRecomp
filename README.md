@@ -108,7 +108,7 @@ Some of the settings (each in `billy.ini` with its comment, and in the menu):
 - `[display] frame_rate`: original, 60, display, unlimited, or a number of pictures a second from 31 to 1000 (pictures between the game's frames at that rate; the game itself always runs at 59.94).
 - `[display] interpolation_delay`: how far those pictures trail the game's newest frame, 0 to 100 percent of a frame (100, the default: all between its two newest; less: sooner, carried on past it).
 - `[display] texture_lod_bias`: -2 to 2 in quarters, added to each mipmapped texture's own LOD bias (below 0, sharper in the distance; 0, the default, the game's).
-- `[console] ask_progressive`: with the saved progressive scan setting on, the game starts in 480p without asking (false, the default), or asks every time as the console does. Holding B at start-up always brings the question.
+- Progressive scan (480p) is always on: the game never asks about it, and it isn't a setting.
 
 ### Texture packs
 

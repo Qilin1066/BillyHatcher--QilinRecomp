@@ -522,10 +522,8 @@ int main(int argc, char** argv) {
 
     const std::filesystem::path data = qilin::host::user_folder();
     billy::Settings settings = billy::load_settings(data);
-    // SRAM's language, sound mode and progressive flag; the component cable is the console's hardware (VIGetDTVStatus).
-    billy::set_console(settings.language, settings.sound != 0, settings.progressive);
-    billy::g_component_cable.store(settings.component_cable, std::memory_order_relaxed);
-    billy::g_ask_progressive.store(settings.ask_progressive, std::memory_order_relaxed);  // (vi.cpp: the question at start-up)
+    // SRAM's language and sound mode; progressive scan always (its flag on, a component cable in: vi.cpp takes the yes).
+    billy::set_console(settings.language, settings.sound != 0, true);
     // The picture's shape (enhance.hpp: the cameras' aspect widened); 4:3 by default.
     float aspect = 4.0f / 3.0f;
     std::unique_ptr<qilin::host::Display> display;
@@ -690,14 +688,10 @@ int main(int argc, char** argv) {
         g_main_passes.fetch_add(1, std::memory_order_relaxed);
         {  // What the game itself set in SRAM (os.hpp) goes into the settings file, as the console keeps it.
             const int stereo = billy::g_game_set_stereo.exchange(-1, std::memory_order_relaxed);
-            const int progressive = billy::g_game_set_progressive.exchange(-1, std::memory_order_relaxed);
             const bool sound_changed = stereo >= 0 && settings.sound != unsigned(stereo);
-            const bool progressive_changed = progressive >= 0 && settings.progressive != (progressive != 0);
-            if (sound_changed) settings.sound = unsigned(stereo);
-            if (progressive_changed) settings.progressive = progressive != 0;
-            if (sound_changed || progressive_changed) {
-                rt::log("the game changed the console's settings: sound %s, progressive scan %s (saved)", settings.sound ? "stereo" : "mono",
-                        settings.progressive ? "on" : "off");
+            if (sound_changed) {
+                settings.sound = unsigned(stereo);
+                rt::log("the game changed the console's sound mode: %s (saved)", settings.sound ? "stereo" : "mono");
                 if (!billy::save_settings(data, settings)) rt::log("the settings can't be saved");
             }
         }

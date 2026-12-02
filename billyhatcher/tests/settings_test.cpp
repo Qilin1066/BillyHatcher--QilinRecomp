@@ -27,8 +27,8 @@ bool same(const billy::Settings& a, const billy::Settings& b) {
         a.variable_refresh != b.variable_refresh || a.volume != b.volume || a.mute_unfocused != b.mute_unfocused ||
         a.sound_output != b.sound_output || a.sound_device != b.sound_device || a.stick_deadzone != b.stick_deadzone ||
         a.stick_threshold != b.stick_threshold || a.trigger_threshold != b.trigger_threshold ||
-        a.rumble_strength != b.rumble_strength || a.language != b.language || a.sound != b.sound || a.progressive != b.progressive ||
-        a.eu_rgb60 != b.eu_rgb60 || a.component_cable != b.component_cable || a.ask_progressive != b.ask_progressive || a.reset != b.reset ||
+        a.rumble_strength != b.rumble_strength || a.language != b.language || a.sound != b.sound ||
+        a.eu_rgb60 != b.eu_rgb60 || a.reset != b.reset ||
         a.texture_dump != b.texture_dump || a.texture_load != b.texture_load)
         return false;
     for (unsigned p = 0; p < billy::kPlayers; ++p) {
@@ -83,8 +83,7 @@ int main() {
             for (const Binding& b : four[c]) keys = keys || b.kind != Binding::kPad;
         check(!keys && four[billy::kCtlA].size() == 1 && four[billy::kCtlA][0].pad == host::kPadA,
               "the other players have the pad's defaults and no keys");
-        check(d.language == 0 && d.sound == 1 && d.progressive && !d.eu_rgb60, "the console's defaults: English, stereo, progressive");
-        check(d.component_cable, "a component cable by default (the game offers progressive scan)");
+        check(d.language == 0 && d.sound == 1 && !d.eu_rgb60, "the console's defaults: English, stereo");
         check(d.reset.empty(), "the reset button isn't bound by default");
         check(d.frame_rate == billy::FrameRate::display && d.aspect_w == 0 && d.hud == billy::Hud::edges && d.low_latency && !d.smaa && !d.fsr,
               "the display's defaults");
@@ -305,35 +304,24 @@ int main() {
     {
         billy::Settings s;
         std::string e;
-        check(billy::parse_settings("[console]\nlanguage = English\nsound = mono\nprogressive = false\n", s, e) && s.language == 0 &&
-                  s.sound == 0 && !s.progressive,
+        check(billy::parse_settings("[console]\nlanguage = English\nsound = mono\n", s, e) && s.language == 0 && s.sound == 0,
               "the console's settings");
     }
     check(error_has("[console]\nlanguage = german\n", "language is english"), "a language not on the disc");
     check(error_has("[console]\nlanguage = 1\n", "language is english"), "nor a number for one");
     check(error_has("[console]\nsound = surround\n", "sound is mono or stereo"), "the console's sound is mono or stereo");
-    check(error_has("[console]\nprogressive = 480p\n", "progressive is true or false"), "progressive scan is a switch");
     {
-        // The cable is the hardware and progressive the SRAM flag: each on its own.
+        // Progressive scan is always on (vi.cpp): an earlier version's keys for it are read past,
+        // whatever they say, and not written again.
         billy::Settings s;
         std::string e;
-        check(billy::parse_settings("[console]\nprogressive = false\n", s, e) && !s.progressive && s.component_cable,
-              "progressive off leaves the cable plugged in");
-        check(billy::parse_settings("[console]\ncomponent_cable = false\n", s, e) && !s.component_cable && s.progressive,
-              "no cable leaves the saved progressive flag as it is");
-        billy::Settings back;
-        check(billy::parse_settings(billy::settings_text(s), back, e) && !back.component_cable && back.progressive,
-              "both read back as written");
-    }
-    check(error_has("[console]\ncomponent_cable = yes\n", "component_cable is true or false"), "the cable is a switch");
-    {
-        // The progressive-scan question: not asked by default (vi.cpp), asked when set.
-        billy::Settings s, back;
-        std::string e;
-        check(!d.ask_progressive, "the progressive-scan question is skipped by default");
-        check(billy::parse_settings("[console]\nask_progressive = true\n", s, e) && s.ask_progressive &&
-                  billy::parse_settings(billy::settings_text(s), back, e) && back.ask_progressive,
-              "ask_progressive reads and reads back as written");
+        check(billy::parse_settings("[console]\nprogressive = false\ncomponent_cable = no\nask_progressive = 1\nsound = mono\n", s, e) &&
+                  s.sound == 0,
+              "the old progressive-scan keys are read past");
+        const std::string text = billy::settings_text(s);
+        check(text.find("progressive =") == std::string::npos && text.find("component_cable") == std::string::npos &&
+                  text.find("ask_progressive") == std::string::npos,
+              "and not written again");
     }
     {
         // frame_rate: the words, "60", or a number of pictures a second from 31 to 1000.
@@ -373,7 +361,6 @@ int main() {
     }
     for (const char* bad : {"30", "1001", "0", "12a", "-50"})
         check(error_has(std::string("[display]\nframe_rate = ") + bad + "\n", "from 31 to 1000"), "a frame rate out of range or not a number");
-    check(error_has("[console]\nask_progressive = 1\n", "ask_progressive is true or false"), "the question is a switch");
     {
         // The reset button: a list of inputs, as a player's control.
         billy::Settings s;
@@ -411,7 +398,7 @@ int main() {
         s.players[3].controls[billy::kCtlCUp] = {{Binding::kMouse, 0, {}}, {Binding::kPad, host::kPadRSDown, {}}, {Binding::kKey, 0, "#"}};
         s.players[3].controller = "guid:n:23#:0", s.gpu = " #GPU";
         s.players[2].controls[billy::kCtlStart].clear();
-        s.sound = 0, s.progressive = false, s.component_cable = false;
+        s.sound = 0;
         s.reset = {{Binding::kKey, 0, "Right Ctrl"}, {Binding::kPad, host::kPadGuide, {}}, {Binding::kMouse, 0, {}}};
         billy::Settings back;
         std::string e;
