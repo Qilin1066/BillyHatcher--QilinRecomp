@@ -1573,6 +1573,21 @@ void record_primitive(const Registers& r, uint8_t opcode, const uint8_t* data, u
 }
 void record_copy(const Registers& r, uint32_t command) { record_copy_timed(r, command); }
 
+// BILLY_CHECK_DECODE: the state last pushed, built from the one before, is the same as built whole.
+// (Not inline: its two states on the stack would have every primitive probe 10 KB of stack.)
+#if defined(_MSC_VER) && !defined(__clang__)
+__declspec(noinline)
+#else
+[[gnu::noinline]]
+#endif
+static void check_state_built(const Registers& r, const States& states, uint32_t parts) {
+    State whole, kept;
+    build_state(r, whole, kPartAll);
+    states.resolve(states.size() - 1, kept);
+    if (std::memcmp(&whole, &kept, sizeof whole) != 0)
+        rt::fatal(nullptr, "BILLY_CHECK_DECODE: a state built from the one before differs (parts %X)", parts);
+}
+
 static void record_primitive_timed(const Registers& r, uint8_t opcode, const uint8_t* data, uint32_t count) {
     if (count == 0) return;
     Frame& f = *g_frame;
@@ -1744,13 +1759,7 @@ static void record_primitive_timed(const Registers& r, uint8_t opcode, const uin
             const uint32_t known = build_changed(r, g_built, parts, maybe);
             f.states.push(g_built, maybe & ~known, known);
         }
-        if (g_check_decode && parts != kPartAll) [[unlikely]] {  // BILLY_CHECK_DECODE: the same as built whole
-            State whole, kept;
-            build_state(r, whole, kPartAll);
-            f.states.resolve(f.states.size() - 1, kept);
-            if (std::memcmp(&whole, &kept, sizeof whole) != 0)
-                rt::fatal(nullptr, "BILLY_CHECK_DECODE: a state built from the one before differs (parts %X)", parts);
-        }
+        if (g_check_decode && parts != kPartAll) [[unlikely]] check_state_built(r, f.states, parts);
         g_state = uint32_t(f.states.size() - 1);
         g_dirty = false, g_parts = 0;
         // Its info: the slots' loads and the view; the view's projection, if this is the first perspective one under it.
