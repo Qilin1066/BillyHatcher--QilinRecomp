@@ -1946,7 +1946,7 @@ int watch_test() {
 // compiled for them, and others the general decoder takes: every component and colour format,
 // both colours, matrix indices, eight texture coordinates, NBT) draws one primitive of random
 // vertices, direct or by 8- and 16-bit indices into arrays with gaps between elements; the frame
-// it ends must hold them, in the layout the rules choose (GroundVertex, TinyVertex, SmallVertex
+// it ends must hold them, in the layout the rules choose (GroundVertex, LitVertex, TinyVertex, SmallVertex
 // or Vertex), decoded as worked out here from the hardware's formats. The commands go in pieces
 // of random sizes (a command split between two calls waits for the rest), with NOP runs and
 // vertex-cache invalidations between them, every third primitive from a display list, and one
@@ -1972,6 +1972,7 @@ struct Layout {
     std::vector<Attr> attrs;
     bool ground = false;  // one of recorder.cpp's kFused that GroundVertex holds
     bool dequant = false, nbt3 = false;
+    bool lit = false;  // one of kFused that LitVertex holds (a normal, no matrix index or colour 1)
 };
 
 unsigned component_bytes(unsigned fmt) { return fmt <= 1 ? 1 : fmt <= 3 ? 2 : 4; }
@@ -2044,23 +2045,23 @@ const std::vector<Layout>& layouts() {
     static const std::vector<Layout> all = {
         // recorder.cpp's kFused, in its order.
         {"ground: indexed f32 position, RGBA8, s16 coordinates", {P(kI16, kF32), C(0, kI16, 5), U(0, kI16, kS16, 2, 10)}, true},
-        {"title scenery: 8-bit indices", {P(kI8, kF32), N(kI8, kF32), C(0, kI8, 5), U(0, kI8, kS16, 2, 8)}},
-        {"16-bit indices, normal", {P(kI16, kF32), N(kI16, kF32), C(0, kI16, 5), U(0, kI16, kS16, 2, 12)}},
-        {"16-bit indices, 8-bit coordinate index", {P(kI16, kF32), N(kI16, kF32), C(0, kI16, 5), U(0, kI8, kS16, 2, 7)}},
-        {"16-bit indices, no coordinates", {P(kI16, kF32), N(kI16, kF32), C(0, kI16, 5)}},
-        {"character: s16 position and normal", {P(kI16, kS16, 3, 9), N(kI16, kS16), U(0, kI16, kS16, 2, 11)}},
-        {"character, 8-bit coordinate index", {P(kI16, kS16, 3, 6), N(kI16, kS16), U(0, kI8, kS16, 2, 13)}},
-        {"character, 8-bit position index", {P(kI8, kS16, 3, 4), N(kI8, kS16), U(0, kI16, kS16, 2, 10)}},
-        {"character, 8-bit indices", {P(kI8, kS16, 3, 12), N(kI8, kS16), U(0, kI8, kS16, 2, 9)}},
-        {"8-bit indices, f32 normal, coordinates", {P(kI8, kF32), N(kI8, kF32), U(0, kI8, kS16, 2, 6)}},
-        {"8-bit indices, f32 normal", {P(kI8, kF32), N(kI8, kF32)}},
+        {"title scenery: 8-bit indices", {P(kI8, kF32), N(kI8, kF32), C(0, kI8, 5), U(0, kI8, kS16, 2, 8)}, false, false, false, true},
+        {"16-bit indices, normal", {P(kI16, kF32), N(kI16, kF32), C(0, kI16, 5), U(0, kI16, kS16, 2, 12)}, false, false, false, true},
+        {"16-bit indices, 8-bit coordinate index", {P(kI16, kF32), N(kI16, kF32), C(0, kI16, 5), U(0, kI8, kS16, 2, 7)}, false, false, false, true},
+        {"16-bit indices, no coordinates", {P(kI16, kF32), N(kI16, kF32), C(0, kI16, 5)}, false, false, false, true},
+        {"character: s16 position and normal", {P(kI16, kS16, 3, 9), N(kI16, kS16), U(0, kI16, kS16, 2, 11)}, false, false, false, true},
+        {"character, 8-bit coordinate index", {P(kI16, kS16, 3, 6), N(kI16, kS16), U(0, kI8, kS16, 2, 13)}, false, false, false, true},
+        {"character, 8-bit position index", {P(kI8, kS16, 3, 4), N(kI8, kS16), U(0, kI16, kS16, 2, 10)}, false, false, false, true},
+        {"character, 8-bit indices", {P(kI8, kS16, 3, 12), N(kI8, kS16), U(0, kI8, kS16, 2, 9)}, false, false, false, true},
+        {"8-bit indices, f32 normal, coordinates", {P(kI8, kF32), N(kI8, kF32), U(0, kI8, kS16, 2, 6)}, false, false, false, true},
+        {"8-bit indices, f32 normal", {P(kI8, kF32), N(kI8, kF32)}, false, false, false, true},
         {"8-bit indices, colour, coordinates", {P(kI8, kF32), C(0, kI8, 5), U(0, kI8, kS16, 2, 10)}, true},
-        {"8-bit indices, 16-bit coordinate index", {P(kI8, kF32), N(kI8, kF32), C(0, kI8, 5), U(0, kI16, kS16, 2, 8)}},
-        {"8-bit indices, colour, no coordinates", {P(kI8, kF32), N(kI8, kF32), C(0, kI8, 5)}},
+        {"8-bit indices, 16-bit coordinate index", {P(kI8, kF32), N(kI8, kF32), C(0, kI8, 5), U(0, kI16, kS16, 2, 8)}, false, false, false, true},
+        {"8-bit indices, colour, no coordinates", {P(kI8, kF32), N(kI8, kF32), C(0, kI8, 5)}, false, false, false, true},
         {"matrix index, inline position and normal", {PM, P(kD, kF32), N(kD, kF32)}},
         {"matrix index, inline position", {PM, P(kD, kF32)}},
         {"16-bit indices, coordinates", {P(kI16, kF32), U(0, kI16, kS16, 2, 10)}, true},
-        {"16-bit indices, normal, coordinates", {P(kI16, kF32), N(kI16, kF32), U(0, kI16, kS16, 2, 10)}},
+        {"16-bit indices, normal, coordinates", {P(kI16, kF32), N(kI16, kF32), U(0, kI16, kS16, 2, 10)}, false, false, false, true},
         {"2D: inline position, indexed f32 coordinates", {P(kD, kF32), U(0, kI8, kF32)}, true},
         {"2D: inline position and coordinates", {P(kD, kF32), U(0, kD, kF32)}, true},
         {"2D: inline, colour, s16 coordinates", {P(kD, kF32), C(0, kD, 5), U(0, kD, kS16, 2, 8)}, true},
@@ -2116,7 +2117,7 @@ int decode_test() {
     gx::set_rendering(true);
     Random r{2026};
     float last[3][3] = {{0, 0, 1}};  // the last normal, tangent and binormal sent (before any: +z, the recorder's)
-    unsigned index = 0, layouts_seen[4] = {};
+    unsigned index = 0, layouts_seen[gx::kLayouts] = {};
     for (const Layout& l : layouts()) {
         const unsigned vat = index % 8;
         Stream st;
@@ -2275,6 +2276,7 @@ int decode_test() {
         uint8_t layout = !any_uv ? gx::kLayoutTiny : max_uv >= 4 ? gx::kLayoutFull : max_uv >= 2 ? gx::kLayoutSmall : gx::kLayoutTiny;
         if (force_full || nbt_now || nbt_before) layout = gx::kLayoutFull;
         if (layout == gx::kLayoutTiny && l.ground) layout = gx::kLayoutGround;
+        if (layout == gx::kLayoutTiny && l.lit) layout = gx::kLayoutLit;
         ++layouts_seen[layout];
         bool same = d.pipeline.small_vertices == layout;
         std::string why = same ? "" : " (layout " + std::to_string(d.pipeline.small_vertices) + ", not " + std::to_string(layout) + ")";
@@ -2299,6 +2301,14 @@ int decode_test() {
                          eq(t.color1, w.color1, 4) && eq(t.uv, w.uv, sizeof t.uv) && eq(t.matrices, w.matrices, 12);
                     break;
                 }
+                case gx::kLayoutLit: {
+                    if (!(ok = at < f->lit.size())) break;
+                    const gx::LitVertex& g = f->lit[at];
+                    static constexpr float kZero2[2] = {};
+                    ok = eq(g.pos, w.pos, 12) && eq(g.normal, w.normal, 12) && eq(g.color0, w.color0, 4) && eq(g.uv[0], w.uv[0], 8) &&
+                         eq(w.color1, w.color0, 4) && eq(w.uv[1], kZero2, 8) && eq(d.constants.matrices, w.matrices, 12);
+                    break;
+                }
                 default: {
                     if (!(ok = at < f->ground.size())) break;
                     const gx::GroundVertex& g = f->ground[at];
@@ -2321,9 +2331,10 @@ int decode_test() {
         ++index;
     }
     check(force_full ? layouts_seen[gx::kLayoutFull] == layouts().size()
-                     : layouts_seen[0] && layouts_seen[1] && layouts_seen[2] && layouts_seen[3],
+                     : layouts_seen[0] && layouts_seen[1] && layouts_seen[2] && layouts_seen[3] && layouts_seen[4],
           "decode: every vertex layout was met (full " + std::to_string(layouts_seen[0]) + ", small " + std::to_string(layouts_seen[1]) +
-              ", tiny " + std::to_string(layouts_seen[2]) + ", ground " + std::to_string(layouts_seen[3]) + ")");
+              ", tiny " + std::to_string(layouts_seen[2]) + ", ground " + std::to_string(layouts_seen[3]) +
+              ", lit " + std::to_string(layouts_seen[4]) + ")");
     std::puts(g_failures ? "FAILED" : "all passed");
     return g_failures ? 1 : 0;
 }
