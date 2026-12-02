@@ -1769,6 +1769,91 @@ int hash_dff(const char* path, unsigned loops) {
     return 0;
 }
 
+// billy_render_test --watch-test: texture.hpp's PageWatch, which tells the texture cache which
+// pages of guest memory were written since it last read them (by protecting them and taking the
+// fault of the first write): a write after protect() is seen, pages not written stay clean, and
+// with writers on other threads while pages are protected again and again, no write is missed.
+int watch_test() {
+    const size_t page = gx::PageWatch::page_size();
+    constexpr size_t kPages = 9;
+    std::vector<uint8_t> memory((kPages + 1) * page);  // (whole pages of its own inside it)
+    uint8_t* const base = memory.data() + (page - reinterpret_cast<uintptr_t>(memory.data()) % page) % page;
+    gx::PageWatch w;
+    if (!w.start(base, kPages * page)) {
+        std::puts("watch: write protection can't be used here: skipped");
+        return 77;
+    }
+    check(gx::PageWatch::page_size() % 4096 == 0, "watch: the page size is the system's (" + std::to_string(page) + " bytes)");
+    const uint64_t m = w.protect(base, kPages * page);
+    check(!w.written_since(base, kPages * page, m), "watch: nothing written, nothing seen");
+    uint8_t sum = 0;
+    for (size_t i = 0; i < kPages * page; i += 64) sum = uint8_t(sum + base[i]);  // (reading protected pages doesn't fault)
+    check(w.faults() == 0 && sum == 0, "watch: reads don't fault");
+    reinterpret_cast<volatile uint8_t*>(base)[2 * page + 5] = 7;
+    check(base[2 * page + 5] == 7 && w.faults() == 1, "watch: a write to a protected page goes on after its fault");
+    check(w.written_since(base + 2 * page + 100, 8, m) && w.written_since(base, kPages * page, m), "watch: the write is seen");
+    check(!w.written_since(base, 2 * page, m) && !w.written_since(base + 3 * page, 6 * page, m), "watch: pages not written stay clean");
+    reinterpret_cast<volatile uint8_t*>(base)[2 * page + 6] = 8;
+    check(w.faults() == 1, "watch: a page written since its fault is writable until protected again");
+    const uint64_t m2 = w.protect(base + 2 * page, 1);
+    check(!w.written_since(base + 2 * page, page, m2) && w.written_since(base + 2 * page, page, m), "watch: protected again, clean from the new mark");
+    // Four writers, two pages each (page 8 left alone), while this thread protects every page again
+    // and again and reads it, as the texture cache hashes: a page found clean since its mark must
+    // hold what was read then.
+    constexpr unsigned kWriters = 4;
+    std::atomic<bool> go{false}, done{false};
+    std::vector<std::thread> writers;
+    for (unsigned t = 0; t < kWriters; ++t)
+        writers.emplace_back([&, t] {
+            while (!go.load()) std::this_thread::yield();
+            for (uint64_t n = 1; n <= 20000; ++n) {
+                const size_t at = (2 * t + (n & 1)) * page + 8 * (n % 16);
+                std::atomic_ref<uint64_t>(*reinterpret_cast<uint64_t*>(base + at)).store(n * kWriters + t, std::memory_order_relaxed);
+                if (n % 64 == 0) std::this_thread::yield();
+            }
+        });
+    struct Seen {
+        uint64_t mark;
+        uint64_t words[16];
+    } seen[kPages];
+    const auto read = [&](size_t p, Seen& s) {
+        s.mark = w.protect(base + p * page, page);
+        for (unsigned k = 0; k < 16; ++k) s.words[k] = std::atomic_ref<uint64_t>(*reinterpret_cast<uint64_t*>(base + p * page + 8 * k)).load(std::memory_order_relaxed);
+    };
+    for (size_t p = 0; p < kPages; ++p) read(p, seen[p]);
+    go = true;
+    unsigned missed = 0, rounds = 0;
+    const auto check_all = [&] {
+        for (size_t p = 0; p < kPages; ++p) {
+            // The words first, then whether the page was written: a write that lands before the words
+            // are read was marked before it landed.
+            uint64_t now[16];
+            for (unsigned k = 0; k < 16; ++k) now[k] = std::atomic_ref<uint64_t>(*reinterpret_cast<uint64_t*>(base + p * page + 8 * k)).load(std::memory_order_seq_cst);
+            if (!w.written_since(base + p * page, page, seen[p].mark)) {
+                for (unsigned k = 0; k < 16; ++k) missed += now[k] != seen[p].words[k];
+            } else {
+                read(p, seen[p]);
+            }
+        }
+    };
+    std::thread watcher([&] {
+        while (!done.load()) check_all(), ++rounds;
+    });
+    for (auto& t : writers) t.join();
+    done = true;
+    watcher.join();
+    check_all();
+    check(missed == 0, "watch: four writers on other threads, pages protected again " + std::to_string(rounds) + " times: no write missed (" +
+                           std::to_string(w.faults()) + " faults)");
+    check(!w.written_since(base + 8 * page, page, m), "watch: the page no writer touched stays clean");
+    w.stop();
+    const uint64_t faults = w.faults();
+    base[3] = 1, base[5 * page] = 1;
+    check(w.faults() == faults, "watch: stopped, the pages are writable without faults");
+    std::puts(g_failures ? "FAILED" : "all passed");
+    return g_failures ? 1 : 0;
+}
+
 // billy_render_test --zwait-dff <file.dff> [loops]: what answering the copies the CPU reads costs
 // on a captured frame. Each loop's frame is drawn while another thread, as the game's would,
 // waits for every one of them (texture.hpp); the times from the start of drawing to the last
@@ -1919,6 +2004,7 @@ const rt::FunctionEntry kNoFunctions[] = {{0x80004000u, [](rt::Cpu&) {}}};
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc >= 2 && std::strcmp(argv[1], "--watch-test") == 0) return watch_test();  // (no GPU needed)
     if (!vulkan_13_device()) {
         std::puts("render_test: no Vulkan 1.3 device here: skipped");
         return std::getenv("QILIN_REQUIRE_GRAPHICS") ? 1 : 77;

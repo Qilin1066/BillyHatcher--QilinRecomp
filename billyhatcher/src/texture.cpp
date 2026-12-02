@@ -8,16 +8,30 @@
 #include "texture.hpp"
 #include "recorder.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <bit>
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <map>
 #include <mutex>
 #include <unordered_map>
 #include <tuple>
+
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <signal.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 #include "qilin/rt/system.hpp"
 
@@ -155,6 +169,223 @@ void decode_texture(unsigned format, const uint8_t* src, uint32_t w, uint32_t h,
         }
 }
 
+// ---- texture memory watched for writes (texture.hpp's PageWatch)
+//
+// The fault handler finds the watch a faulting address is in among those started (a fixed table,
+// read without locks: a handler may not allocate or block). For a write to a protected page it
+// marks the page written, then makes it writable, both under the watch's spin lock, and the write
+// is retried. Marking first means no write can land unseen: a write that doesn't fault comes after
+// the mark. protect() takes the same lock, so a page is never protected between the two steps.
+namespace {
+constexpr unsigned kWatches = 4;
+std::atomic<PageWatch*> g_watches[kWatches];
+
+bool os_protect(uint8_t* p, size_t bytes, bool writable) {
+#if defined(_WIN32)
+    DWORD old;
+    return VirtualProtect(p, bytes, writable ? PAGE_READWRITE : PAGE_READONLY, &old) != 0;
+#else
+    return mprotect(p, bytes, writable ? PROT_READ | PROT_WRITE : PROT_READ) == 0;
+#endif
+}
+
+bool fault_ours(const void* address) {
+    for (auto& w : g_watches)
+        if (PageWatch* p = w.load(std::memory_order_acquire); p && p->fault(address)) return true;
+    return false;
+}
+
+#if defined(_WIN32)
+LONG CALLBACK on_access_violation(EXCEPTION_POINTERS* e) {
+    const EXCEPTION_RECORD* r = e->ExceptionRecord;
+    if (r->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && r->NumberParameters >= 2 && r->ExceptionInformation[0] == 1 &&
+        fault_ours(reinterpret_cast<const void*>(r->ExceptionInformation[1])))
+        return EXCEPTION_CONTINUE_EXECUTION;
+    return EXCEPTION_CONTINUE_SEARCH;  // (report.cpp's crash report, in the end)
+}
+#else
+struct sigaction g_old_segv, g_old_bus;
+void on_fault(int sig, siginfo_t* info, void* context) {
+    if (info && fault_ours(info->si_addr)) return;
+    // Not ours: whatever handled it before (report.cpp's crash report), or the default.
+    const struct sigaction& old = sig == SIGBUS ? g_old_bus : g_old_segv;
+    if ((old.sa_flags & SA_SIGINFO) && old.sa_sigaction) return old.sa_sigaction(sig, info, context);
+    if (old.sa_handler != SIG_DFL && old.sa_handler != SIG_IGN) return old.sa_handler(sig);
+    signal(sig, SIG_DFL);  // (returning runs the access again, which now ends the program)
+}
+#endif
+
+bool install_handler() {
+    static const bool installed = [] {
+#if defined(_WIN32)
+        return AddVectoredExceptionHandler(1, on_access_violation) != nullptr;
+#else
+        struct sigaction sa;
+        std::memset(&sa, 0, sizeof sa);
+        sa.sa_sigaction = on_fault;
+        sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+        sigemptyset(&sa.sa_mask);
+        return sigaction(SIGSEGV, &sa, &g_old_segv) == 0 && sigaction(SIGBUS, &sa, &g_old_bus) == 0;
+#endif
+    }();
+    return installed;
+}
+
+constexpr bool kSanitized =
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+    true;
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer) || __has_feature(memory_sanitizer)
+    true;
+#else
+    false;
+#endif
+#else
+    false;
+#endif
+
+// One page of its own, protected and written: whether the handler sees it and lets the write on.
+bool self_test() {
+    const size_t page = PageWatch::page_size();
+#if defined(_WIN32)
+    auto* p = static_cast<uint8_t*>(VirtualAlloc(nullptr, page, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+#else
+    void* m = mmap(nullptr, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    auto* p = m == MAP_FAILED ? nullptr : static_cast<uint8_t*>(m);
+#endif
+    if (!p) return false;
+    bool ok = false;
+    {
+        PageWatch w;
+        if (w.start(p, page)) {
+            const uint64_t mark = w.protect(p, page);
+            *reinterpret_cast<volatile uint8_t*>(p + 7) = 0x5A;
+            ok = w.written_since(p, page, mark) && w.faults() == 1 && p[7] == 0x5A;
+            w.stop();
+        }
+    }
+#if defined(_WIN32)
+    VirtualFree(p, 0, MEM_RELEASE);
+#else
+    munmap(p, page);
+#endif
+    return ok;
+}
+}  // namespace
+
+size_t PageWatch::page_size() {
+    static const size_t size = [] {
+#if defined(_WIN32)
+        SYSTEM_INFO si;
+        GetSystemInfo(&si);
+        return size_t(si.dwPageSize);
+#else
+        return size_t(sysconf(_SC_PAGESIZE));
+#endif
+    }();
+    return size;
+}
+
+bool PageWatch::start(uint8_t* base, size_t bytes) {
+    const size_t page = page_size();
+    if (on() || kSanitized || !base || page == 0 || bytes == 0 || reinterpret_cast<uintptr_t>(base) % page || bytes % page) return false;
+    if (!install_handler()) return false;
+    pages_ = bytes / page, page_ = page;
+    written_ = std::make_unique<std::atomic<uint64_t>[]>(pages_);
+    protected_ = std::make_unique<std::atomic<uint8_t>[]>(pages_);
+    for (size_t i = 0; i < pages_; ++i) written_[i].store(0), protected_[i].store(0);
+    for (auto& w : g_watches) {
+        PageWatch* none = nullptr;
+        if (w.compare_exchange_strong(none, this)) {
+            base_ = base;
+            return true;
+        }
+    }
+    return false;  // (all in use)
+}
+
+void PageWatch::stop() {
+    if (!on()) return;
+    while (lock_.test_and_set(std::memory_order_acquire)) {}
+    os_protect(base_, pages_ * page_, true);
+    for (size_t i = 0; i < pages_; ++i) protected_[i].store(0, std::memory_order_relaxed);
+    lock_.clear(std::memory_order_release);
+    for (auto& w : g_watches) {
+        PageWatch* me = this;
+        w.compare_exchange_strong(me, nullptr);
+    }
+    base_ = nullptr;
+}
+
+uint64_t PageWatch::protect(const uint8_t* p, size_t bytes) {
+    const size_t first = size_t(p - base_) / page_, last = (size_t(p - base_) + std::max<size_t>(bytes, 1) - 1) / page_;
+    while (lock_.test_and_set(std::memory_order_acquire)) {}
+    const uint64_t mark = ticks_.load(std::memory_order_relaxed);
+    for (size_t i = first; i <= last && i < pages_;) {  // (runs of pages not yet protected, a call each)
+        if (protected_[i].load(std::memory_order_relaxed)) {
+            ++i;
+            continue;
+        }
+        size_t end = i;
+        while (end <= last && end < pages_ && !protected_[end].load(std::memory_order_relaxed)) protected_[end++].store(1, std::memory_order_relaxed);
+        if (!os_protect(base_ + i * page_, (end - i) * page_, false))
+            rt::fatal(nullptr, "the texture cache can't write-protect guest memory (pages %zu-%zu): BILLY_TEXTURE_WATCH=0 hashes instead", i, end - 1);
+        i = end;
+    }
+    lock_.clear(std::memory_order_release);
+    return mark;
+}
+
+bool PageWatch::written_since(const uint8_t* p, size_t bytes, uint64_t mark) const {
+    const size_t first = size_t(p - base_) / page_, last = (size_t(p - base_) + std::max<size_t>(bytes, 1) - 1) / page_;
+    for (size_t i = first; i <= last && i < pages_; ++i)
+        if (written_[i].load(std::memory_order_acquire) > mark) return true;
+    return false;
+}
+
+bool PageWatch::fault(const void* address) {
+    const auto* a = static_cast<const uint8_t*>(address);
+    uint8_t* base = base_;
+    if (!base || a < base || a >= base + pages_ * page_) return false;
+    const size_t i = size_t(a - base) / page_;
+    while (lock_.test_and_set(std::memory_order_acquire)) {}
+    if (protected_[i].load(std::memory_order_relaxed)) {
+        // Marked first, then writable (see above).
+        written_[i].store(ticks_.fetch_add(1, std::memory_order_relaxed) + 1, std::memory_order_release);
+        faults_.fetch_add(1, std::memory_order_relaxed);
+        protected_[i].store(0, std::memory_order_relaxed);
+        if (!os_protect(base + i * page_, page_, true)) {
+            lock_.clear(std::memory_order_release);
+            return false;  // (the crash report then says where)
+        }
+    }
+    lock_.clear(std::memory_order_release);
+    return true;  // (made writable here, or by another thread's fault just before: the write goes on)
+}
+
+namespace {
+// The texture cache's watch over MEM1, started at its first use (BILLY_TEXTURE_WATCH=0: never).
+PageWatch g_watch;
+bool watching() {
+    static const bool on = [] {
+        const char* e = std::getenv("BILLY_TEXTURE_WATCH");
+        if (e && *e == '0') return false;
+        if (!self_test()) {
+            rt::log("textures: write protection can't be used here; textures are hashed again after each cache invalidation");
+            return false;
+        }
+        if (!g_watch.start(rt::guest_ptr(0x80000000u), kMem1Size)) {
+            rt::log("textures: guest memory can't be watched for writes; textures are hashed again after each cache invalidation");
+            return false;
+        }
+        return true;
+    }();
+    return on;
+}
+}  // namespace
+
+uint64_t texture_watch_faults() { return g_watch.faults(); }
+
 namespace {
 
 // Whether texture data changed: four independent lanes of 8 bytes, so the
@@ -184,18 +415,29 @@ uint64_t hash_bytes(const uint8_t* p, size_t n) {
     return h;
 }
 
-// Texture data already hashed since the GPU's texture cache was last
-// invalidated (BP 0x66) or the frame began, by address and length. On the
-// Wii the GPU keeps what it fetched until told to drop it, so a game that
-// changes a texture in memory invalidates before drawing with it again: until
-// then the data the GPU would use is the data hashed.
-std::unordered_map<uint64_t, uint64_t> g_hashed;
+// Texture data hashed, by address and length. Watching (PageWatch), a hash
+// holds until a page under the data is written. Else it holds until the GPU's
+// texture cache is invalidated (BP 0x66) or the frame ends: the GPU keeps what
+// it fetched until told to drop it, so a game that changes a texture in memory
+// invalidates before drawing with it again, and until then the data the GPU
+// would use is the data hashed.
+struct Hashed {
+    uint64_t hash, mark;  // mark: the watch's, when it was hashed
+    uint64_t frame;       // last used (watching: kept ten seconds unused)
+};
+std::unordered_map<uint64_t, Hashed> g_hashed;
+uint64_t g_hash_frame = 0;
 uint64_t hash_texture(uint32_t address, const uint8_t* src, uint32_t bytes) {
     const uint64_t key = uint64_t(address) << 32 | bytes;
-    if (const auto it = g_hashed.find(key); it != g_hashed.end()) return it->second;
+    const bool watch = watching();
+    if (const auto it = g_hashed.find(key); it != g_hashed.end() && (!watch || !g_watch.written_since(src, bytes, it->second.mark))) {
+        it->second.frame = g_hash_frame;
+        return it->second.hash;
+    }
+    const uint64_t mark = watch ? g_watch.protect(src, bytes) : 0;  // (before reading: a write from now on is seen)
     recorder_stats().hashed_bytes.fetch_add(bytes, std::memory_order_relaxed);
     const uint64_t h = hash_bytes(src, bytes);
-    g_hashed.emplace(key, h);
+    g_hashed[key] = {h, mark, g_hash_frame};
     return h;
 }
 
@@ -374,7 +616,10 @@ int32_t texture_from_copy(uint32_t address, uint32_t w, uint32_t h, uint32_t for
 }
 
 uint64_t textures_epoch() { return g_epoch; }
-void textures_invalidated() { g_hashed.clear(), forget_memo(); }
+void textures_invalidated() {
+    if (!watching()) g_hashed.clear();  // (watching: a hash holds until its pages are written)
+    forget_memo();
+}
 
 // ---- copies the CPU reads (texture.hpp)
 namespace {
@@ -515,7 +760,9 @@ void z_kept(const uint8_t* rgba) {
 
 void textures_end_frame(Frame& frame) {
     ++g_frame;
-    g_hashed.clear();
+    if (!watching()) g_hashed.clear();
+    else std::erase_if(g_hashed, [](const auto& e) { return g_hash_frame - e.second.frame > 600; });
+    ++g_hash_frame;
     forget_memo();
     constexpr uint64_t kKeep = 600;  // ten seconds unused
     for (auto it = g_cache.begin(); it != g_cache.end();)
