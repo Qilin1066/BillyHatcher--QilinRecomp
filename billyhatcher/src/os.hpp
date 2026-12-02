@@ -78,6 +78,9 @@ void set_clock_speed(double speed);
 // Whether a component cable is plugged in: the console's hardware, apart from
 // SRAM's progressive flag (the settings' [console] component_cable). VIGetDTVStatus.
 inline std::atomic<bool> g_component_cable{true};
+// The settings' [console] ask_progressive: the game asks about progressive scan at start-up as on
+// the console, its saved flag on; off, the flag alone sets 480p without the question (vi.cpp).
+inline std::atomic<bool> g_ask_progressive{false};
 // SRAM settings the game itself changed (OSSetSoundMode, OSSetProgressiveMode):
 // 0 or 1 once it has, -1 otherwise. The main loop takes them (exchange with
 // -1) and writes them to the settings file, as the console keeps them in SRAM.

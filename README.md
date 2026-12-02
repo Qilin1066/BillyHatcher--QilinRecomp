@@ -103,6 +103,10 @@ The keyboard plays the first port (X is A, Z is B, Enter is Start, the arrow key
 
 The menu, carried over from the Mario Kart recompilation, has three pages: **Controls** (which controller plays which port, every control's inputs, dead zones, rumble, the console's reset button), **Display** (full screen, scaling, render resolution, SMAA, FSR 1, a CRT look, vsync, anisotropic filtering, colour depth, the graphics device) and **Game** (volume, sound device, the console's own settings, previous saves). Like the rest, it has only been tested offscreen and by unit tests.
 
+Some of the settings (each in `billy.ini` with its comment, and in the menu):
+
+- `[console] ask_progressive`: with the saved progressive scan setting on, the game starts in 480p without asking (false, the default), or asks every time as the console does. Holding B at start-up always brings the question.
+
 ### Tests
 
 ```sh

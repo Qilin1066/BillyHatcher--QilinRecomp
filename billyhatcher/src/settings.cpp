@@ -442,8 +442,10 @@ bool parse_settings(const std::string& text, Settings& out, std::string& error) 
                 if (!boolean(s.progressive)) return false;
             } else if (name == "component_cable") {
                 if (!boolean(s.component_cable)) return false;
+            } else if (name == "ask_progressive") {
+                if (!boolean(s.ask_progressive)) return false;
             } else {
-                return fail("[console] has no '" + name + "' (language sound progressive component_cable)");
+                return fail("[console] has no '" + name + "' (language sound progressive component_cable ask_progressive)");
             }
             continue;
         }
@@ -497,7 +499,7 @@ bool parse_settings(const std::string& text, Settings& out, std::string& error) 
 }
 
 // (Billy Hatcher asks about progressive scan with a component cable and either SRAM's flag set or B
-// held: 8000F59C.)
+// held: 8000F59C, which vi.cpp wraps for ask_progressive.)
 std::string settings_text(const Settings& s) {
     const auto b = [](bool v) { return v ? "true" : "false"; };
     // A value as the file holds it: in quotes where it has a # (else a comment), opens with a
@@ -634,13 +636,16 @@ std::string settings_text(const Settings& s) {
          "language = english\n"
          "# sound: mono or stereo.\n"
          "sound = " + std::string(s.sound == 0 ? "mono" : "stereo") + "\n"
-         "# progressive: true, the game asks at start-up whether to use progressive scan (480p); false,\n"
-         "# interlaced, as on a television, unless B is held at start-up (then it asks). The game saves the\n"
-         "# player's answer here, as the console keeps it in its SRAM.\n"
+         "# progressive: true, progressive scan (480p), set at start-up without the game's question (unless\n"
+         "# ask_progressive, below); false, interlaced, as on a television. Holding B at start-up brings the\n"
+         "# question either way. The game saves the player's answer here, as the console keeps it in its SRAM.\n"
          "progressive = " + b(s.progressive) + "\n"
          "# component_cable: whether the console has a component cable (its hardware, not a saved setting). The\n"
          "# game asks about progressive scan only with one; without one it stays interlaced.\n"
-         "component_cable = " + b(s.component_cable) + "\n";
+         "component_cable = " + b(s.component_cable) + "\n"
+         "# ask_progressive: true, the game asks about progressive scan at every start while progressive is on,\n"
+         "# as on the console; false, it doesn't ask and starts in 480p.\n"
+         "ask_progressive = " + b(s.ask_progressive) + "\n";
     return t;
 }
 
