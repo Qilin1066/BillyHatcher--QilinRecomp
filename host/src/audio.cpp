@@ -8,6 +8,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
+#include <string>
+#include <string_view>
 
 namespace qilin::host {
 
@@ -78,9 +80,47 @@ bool AudioOut::open(bool fallback) {
     const SDL_AudioSpec spec{SDL_AUDIO_S16, static_cast<int>(channels_), static_cast<int>(rate_)};
     surround_.set_rate(rate_);
     // The device asks for sound as it needs it (feed): nothing waits inside SDL.
-    stream_ = SDL_OpenAudioDeviceStream(id, &spec, [](void* self, SDL_AudioStream* stream, int additional, int) {
+    const SDL_AudioStreamCallback feed_it = [](void* self, SDL_AudioStream* stream, int additional, int) {
         static_cast<AudioOut*>(self)->feed(stream, additional);
-    }, this);
+    };
+#if defined(_WIN32)
+    // Exclusive mode first where it's asked for (settings: [sound] exclusive), on the device SDL
+    // would open. Only with SDL's WASAPI driver: a run with SDL_AUDIO_DRIVER=dummy or disk never
+    // takes the real device.
+    if (options_.exclusive) {
+        const char* driver = SDL_GetCurrentAudioDriver();
+        std::string why = "SDL's sound driver isn't WASAPI";
+        if (driver && std::string_view(driver) == "wasapi")
+            exclusive_ = wasapi::Exclusive::open(id == SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK ? std::string() : device_name_, spec, why);
+        if (exclusive_) {
+            stream_ = exclusive_->stream();
+            device_name_ = exclusive_->description();
+            device_period_ms_ = exclusive_->period_ms();
+            if (!SDL_SetAudioStreamGetCallback(stream_, feed_it, this)) fail("the exclusive sound stream can't be fed");
+            set_target();
+            exclusive_->set_gain(gain_);
+            exclusive_->set_paused(paused_);
+            return true;
+        }
+        if (why != exclusive_refused_)  // (said once, not at every retry for a lost device)
+            std::fprintf(stderr, "billy: sound: no exclusive mode on %s (%s): sharing it through SDL\n", device_name_.c_str(), why.c_str());
+        exclusive_refused_ = why;
+    }
+#endif
+    // A latency under the default needs a device that takes less at a time than the system's usual
+    // 10 ms (the target is at least twice a period and 10 ms: audio_limits): a period that fits the
+    // latency asked for, 2 to 10 ms in whole milliseconds of the device's rate, which WASAPI's shared
+    // mode grants down to its driver's least (IAudioClient3) and the other systems' drivers likewise.
+    // One that refuses it is opened with its own. (SDL_AUDIO_DEVICE_SAMPLE_FRAMES set by hand wins.)
+    if (options_.latency_ms < kDefaultLatencyMs && !SDL_GetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES)) {
+        SDL_AudioSpec own{};
+        const int freq = SDL_GetAudioDeviceFormat(id, &own, nullptr) && own.freq > 0 ? own.freq : 48000;
+        const int ms = std::clamp((int(options_.latency_ms) - 10) / 2, 2, 10);
+        SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, std::to_string(freq * ms / 1000).c_str());
+        stream_ = SDL_OpenAudioDeviceStream(id, &spec, feed_it, this);
+        SDL_ResetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES);
+    }
+    if (!stream_) stream_ = SDL_OpenAudioDeviceStream(id, &spec, feed_it, this);
     if (!stream_) return false;
     // A device that takes its sound in large pieces needs more queued than one that takes 10 ms at a time.
     SDL_AudioSpec device{};
@@ -88,12 +128,7 @@ bool AudioOut::open(bool fallback) {
     device_period_ms_ = 0;
     if (SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(stream_), &device, &piece) && device.freq > 0 && piece > 0)
         device_period_ms_ = double(piece) * 1000.0 / double(device.freq);
-    target_ms_ = std::max(kTargetMs, 2.0 * device_period_ms_ + 10.0);
-    smoothed_ms_ = target_ms_;
-    ratio_ = 1.0;
-    ratio_ppm_.store(1000000, std::memory_order_relaxed);
-    queue_.clear();
-    queue_.set_limits(frames_of(target_ms_, rate_), frames_of(2.0 * target_ms_, rate_));
+    set_target();
     if (gain_ != 1.0f) SDL_SetAudioStreamGain(stream_, gain_);
     if (!SDL_ResumeAudioStreamDevice(stream_)) {
         SDL_DestroyAudioStream(stream_);
@@ -105,8 +140,32 @@ bool AudioOut::open(bool fallback) {
 }
 
 AudioOut::~AudioOut() {
-    if (stream_) SDL_DestroyAudioStream(stream_);
+    close();
     SDL_QuitSubSystem(SDL_INIT_AUDIO);
+}
+
+// The stream and its device gone (exclusive: its thread stopped first, which owns the stream).
+void AudioOut::close() {
+#if defined(_WIN32)
+    if (exclusive_) {
+        exclusive_.reset();
+        stream_ = nullptr;
+        return;
+    }
+#endif
+    if (stream_) SDL_DestroyAudioStream(stream_);
+    stream_ = nullptr;
+}
+
+// The queue's target and cap for the latency asked for on this device, the queue emptied (open).
+void AudioOut::set_target() {
+    const AudioLimits limits = audio_limits(double(std::clamp(options_.latency_ms, kLeastLatencyMs, kMostLatencyMs)), device_period_ms_);
+    target_ms_ = limits.target_ms, cap_ms_ = limits.cap_ms;
+    smoothed_ms_ = target_ms_;
+    ratio_ = 1.0;
+    ratio_ppm_.store(1000000, std::memory_order_relaxed);
+    queue_.clear();
+    queue_.set_limits(frames_of(target_ms_, rate_), frames_of(cap_ms_, rate_));
 }
 
 // The main thread, each pass: a device that has stopped asking for sound (its
@@ -137,8 +196,7 @@ std::string AudioOut::keep_playing() {
     retry_ns_ = now;
     const std::string was = device_name_;
     const std::lock_guard l(device_lock_);
-    if (stream_) SDL_DestroyAudioStream(stream_);
-    stream_ = nullptr;
+    close();
     silent_ = 0;
     if (!open(true)) {
         device_name_ = "none";
@@ -149,6 +207,9 @@ std::string AudioOut::keep_playing() {
 
 void AudioOut::stop_device_for_test() {
     const std::lock_guard l(device_lock_);
+#if defined(_WIN32)
+    if (exclusive_) return exclusive_->set_paused(true);
+#endif
     if (stream_) SDL_PauseAudioStreamDevice(stream_);
 }
 
@@ -189,7 +250,7 @@ void AudioOut::push(const int16_t* lr, size_t frames, unsigned rate) {
             rate_ = rate;
             surround_.set_rate(rate_);
             queue_.clear();
-            queue_.set_limits(frames_of(target_ms_, rate_), frames_of(2.0 * target_ms_, rate_));
+            queue_.set_limits(frames_of(target_ms_, rate_), frames_of(cap_ms_, rate_));
         }
         before = queue_.size();
         dropped = queue_.push(lr, frames);
@@ -222,9 +283,12 @@ void AudioOut::set_volume(unsigned percent, bool muted) {
         gain_ = gain;  // (a device opened later takes it)
         return;
     }
+    gain_ = gain;
+#if defined(_WIN32)
+    if (exclusive_) return exclusive_->set_gain(gain);  // (with Windows' own volume where the device doesn't apply it)
+#endif
     const StreamLock stream_lock(stream_);
     if (!SDL_SetAudioStreamGain(stream_, gain)) fail("sound volume cannot change");
-    gain_ = gain;
 }
 
 void AudioOut::set_paused(bool paused) {
@@ -232,6 +296,9 @@ void AudioOut::set_paused(bool paused) {
     if (paused == paused_) return;
     paused_ = paused;
     if (!stream_) return;  // (a device opened later takes it: open)
+#if defined(_WIN32)
+    if (exclusive_) return exclusive_->set_paused(paused);
+#endif
     if (!(paused ? SDL_PauseAudioStreamDevice(stream_) : SDL_ResumeAudioStreamDevice(stream_)))
         std::fprintf(stderr, "billy: the sound device can't be %s: %s\n", paused ? "paused" : "resumed", SDL_GetError());
 }

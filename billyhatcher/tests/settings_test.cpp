@@ -25,7 +25,7 @@ bool same(const billy::Settings& a, const billy::Settings& b) {
         a.frame_rate != b.frame_rate || a.frame_rate_hz != b.frame_rate_hz || a.interpolation_delay != b.interpolation_delay || a.low_latency != b.low_latency || a.gpu != b.gpu ||
         a.performance_overlay != b.performance_overlay || a.match_refresh != b.match_refresh ||
         a.variable_refresh != b.variable_refresh || a.volume != b.volume || a.mute_unfocused != b.mute_unfocused ||
-        a.sound_output != b.sound_output || a.sound_device != b.sound_device || a.stick_deadzone != b.stick_deadzone ||
+        a.sound_output != b.sound_output || a.sound_device != b.sound_device || a.sound_latency_ms != b.sound_latency_ms || a.sound_exclusive != b.sound_exclusive || a.stick_deadzone != b.stick_deadzone ||
         a.stick_threshold != b.stick_threshold || a.trigger_threshold != b.trigger_threshold ||
         a.rumble_strength != b.rumble_strength || a.language != b.language || a.sound != b.sound ||
         a.eu_rgb60 != b.eu_rgb60 || a.reset != b.reset ||
@@ -282,6 +282,15 @@ int main() {
     check(error_has("[sound]\noutput = 7.1\n", "output is stereo, surround or device"), "an unknown output");
     check(error_has("[sound]\nmute_unfocused = sometimes\n", "true or false"), "muting is a switch");
     check(error_has("[sound]\nbass = 3\n", "[sound] has no 'bass'"), "an unknown sound setting");
+    {
+        billy::Settings s;
+        std::string e;
+        check(s.sound_latency_ms == 40 && billy::parse_settings("[sound]\nlatency = 12\n", s, e) && s.sound_latency_ms == 12,
+              "sound latency: 40 ms by default (as before the setting), any from 10");
+        check(!s.sound_exclusive && billy::parse_settings("[sound]\nexclusive = true\n", s, e) && s.sound_exclusive,
+              "exclusive sound: off by default, a switch");
+    }
+    check(error_has("[sound]\nlatency = 9\n", "from 10 to 200") && error_has("[sound]\nlatency = 201\n", "from 10 to 200"), "sound latency's range");
     check(error_of("[sound]\ndevice = \"Speakers #2\n").rfind("line 2: a value that opens with a quote needs its closing quote", 0) == 0 &&
               error_has("[sound]\ndevice = \"a\"\"\n", "closing quote"),
           "a quote left open is an error, not a guess");
@@ -390,7 +399,7 @@ int main() {
         s.frame_rate = billy::FrameRate::unlimited, s.low_latency = false, s.gpu = "AMD Radeon RX 6600", s.performance_overlay = true;
         s.match_refresh = false, s.variable_refresh = true;
         s.texture_dump = true, s.texture_load = false;
-        s.volume = 65, s.mute_unfocused = true, s.sound_output = host::SoundOutput::device, s.sound_device = "Speakers (Realtek Audio) #2";
+        s.volume = 65, s.mute_unfocused = true, s.sound_output = host::SoundOutput::device, s.sound_device = "Speakers (Realtek Audio) #2"; s.sound_latency_ms = 15, s.sound_exclusive = true;
         s.stick_deadzone = 5, s.stick_threshold = 20, s.trigger_threshold = 30, s.rumble_strength = 45;
         s.players[0].controller = "guid:n:70616431:0", s.players[1].controller = "guid:n:70616432:0", s.players[3].controller = "none";
         s.players[2].rumble = false;

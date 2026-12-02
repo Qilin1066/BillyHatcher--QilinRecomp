@@ -56,9 +56,12 @@ foreach(pin IN LISTS post_pins)
 endforeach()
 
 add_library(qilin_host STATIC host/src/vulkan.cpp host/src/display.cpp host/src/post.cpp host/src/fsr_constants.cpp
-            host/src/capture.cpp host/src/audio.cpp host/src/paths.cpp host/src/image.cpp)
+            host/src/capture.cpp host/src/audio.cpp host/src/wasapi.cpp host/src/paths.cpp host/src/image.cpp)
 target_include_directories(qilin_host PUBLIC host/include PRIVATE ${QILIN_POST_SOURCES})
 target_link_libraries(qilin_host PUBLIC qilin_volk PRIVATE SDL3::SDL3-static qilin_warnings)
+if(WIN32)  # (WASAPI's exclusive mode: COM, wasapi.cpp)
+    target_link_libraries(qilin_host PRIVATE ole32)
+endif()
 if(QILIN_IOS)  # iPadOS and iOS: the app's side (host/include/qilin/host/ios.hpp), MoltenVK linked in
     target_sources(qilin_host PRIVATE host/src/ios.cpp host/src/moltenvk.cpp)
 endif()
@@ -174,6 +177,11 @@ if(NOT MSVC)
 endif()
 
 if(BUILD_TESTING)
+    # The sound output on SDL's dummy driver (never heard): its queue, the latency setting, running dry.
+    add_executable(qilin_audio_test host/tests/audio_callback_test.cpp)
+    target_link_libraries(qilin_audio_test PRIVATE qilin_host SDL3::SDL3-static qilin_warnings)
+    add_test(NAME qilin_audio_test COMMAND qilin_audio_test)
+    set_tests_properties(qilin_audio_test PROPERTIES TIMEOUT 120 ENVIRONMENT SDL_AUDIO_DRIVER=dummy)
     add_executable(billyhatcher_render_test billyhatcher/tests/render_test.cpp ${billy_src}/recorder.cpp ${billy_src}/latency.cpp
                    ${billy_src}/texture.cpp ${billy_src}/renderer.cpp ${billy_src}/priority.cpp ${billy_src}/gpu.cpp
                    ${billy_src}/interp.cpp ${billy_src}/mtxtag.cpp ${billy_src}/hud.cpp)
