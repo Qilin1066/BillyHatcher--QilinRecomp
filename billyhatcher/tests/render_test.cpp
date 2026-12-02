@@ -2116,6 +2116,31 @@ void filler(Stream& st, Random& r) {
 
 }  // namespace decode
 
+// A primitive too short to draw anything (a triangle list of two vertices) after a change of state:
+// the new state is recorded for it, and the primitive after it must not join the draw before the
+// change, which has the old state.
+void degenerate_after_change() {
+    Stream st;
+    stream_begin(st);
+    const auto triangles = [&](uint16_t n, float x) {
+        stream_format(st, false);
+        st.u8(0x90), st.u16(n);
+        for (uint16_t i = 0; i < n; ++i) st.u32(f2u(x + float(i))), st.u32(f2u(float(i % 2))), st.u32(f2u(-0.5f)), st.u32(0xFFFFFFFFu);
+    };
+    triangles(3, 10);
+    st.bp(0xF3, (7u << 16) | (7u << 19) | 0x40);  // the alpha test: another state
+    triangles(2, 20);
+    triangles(3, 30);
+    st.end_frame();
+    st.send();
+    std::unique_ptr<gx::Frame> f = gx::next_frame(0);
+    const size_t draws = f ? f->draws.size() : 0;
+    check(draws == 2 && f->draws[0].state != f->draws[1].state,
+          "decode: a primitive after a change of state and one with nothing to draw is a draw of its own, with the new state (" +
+              std::to_string(draws) + " draws)");
+    if (f) gx::recycle_frame(std::move(f));
+}
+
 int decode_test() {
     using namespace decode;
     const bool force_full = [] { const char* e = std::getenv("BILLY_FULL_VERTICES"); return e && *e && *e != '0'; }();
@@ -2336,6 +2361,7 @@ int decode_test() {
         gx::recycle_frame(std::move(f));
         ++index;
     }
+    degenerate_after_change();
     check(force_full ? layouts_seen[gx::kLayoutFull] == layouts().size()
                      : layouts_seen[0] && layouts_seen[1] && layouts_seen[2] && layouts_seen[3] && layouts_seen[4],
           "decode: every vertex layout was met (full " + std::to_string(layouts_seen[0]) + ", small " + std::to_string(layouts_seen[1]) +

@@ -1757,7 +1757,10 @@ static void record_primitive_timed(const Registers& r, uint8_t opcode, const uin
         default: d.direct = 1, d.first_index = first, d.index_count = count; break;                  // points
     }
     if (!d.direct) d.index_count = uint32_t(ix.size()) - d.first_index;
-    if (d.index_count == 0) return;
+    if (d.index_count == 0) {  // nothing to draw; but the state may be new (g_dirty, above), so nothing joins the draw before it
+        g_join.valid = false;
+        return;
+    }
     // What the BP and XF registers and the texture cache give the draw: made again only when one of
     // them may have changed since (between most draws only matrices are loaded).
     if (!g_look.valid || g_look.epoch != textures_epoch()) make_look(r);
