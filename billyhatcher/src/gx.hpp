@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -430,21 +431,20 @@ public:
     // A new state, last. `changed`: a bit for each block that may differ from the state before's (the
     // others are taken as the same without looking); each of those is compared, and shared if it is.
     // `known`: blocks that do differ, made anew without comparing.
+    // (The state before's blocks taken whole, then only the blocks named visited: a draw's new state
+    // names two or three of the 21.)
     void push(const State& s, uint32_t changed = (1u << kBlocks) - 1, uint32_t known = 0) {
+        constexpr uint32_t kAll = (1u << kBlocks) - 1;
         const auto* from = reinterpret_cast<const uint8_t*>(&s);
         const size_t n = index_.size();
-        const bool first = n == 0;
         index_.resize(n + kBlocks);
         uint32_t* at = index_.data() + n;
-        const uint32_t* before = first ? nullptr : at - kBlocks;
-        for (size_t b = 0; b < kBlocks; ++b) {
+        if (n == 0) changed = known = kAll;
+        else std::memcpy(at, at - kBlocks, kBlocks * sizeof(uint32_t));
+        for (uint32_t m = (changed | known) & kAll; m; m &= m - 1) {
+            const unsigned b = unsigned(std::countr_zero(m));
             const size_t bytes = b + 1 < kBlocks ? kBlock : sizeof(State) - b * kBlock;
-            if (!first && !((known >> b) & 1)) {
-                if (!((changed >> b) & 1) || std::memcmp(blocks_[before[b]].bytes, from + b * kBlock, bytes) == 0) {
-                    at[b] = before[b];
-                    continue;
-                }
-            }
+            if (!((known >> b) & 1) && std::memcmp(blocks_[at[b]].bytes, from + b * kBlock, bytes) == 0) continue;
             at[b] = uint32_t(blocks_.size());
             Block& k = blocks_.emplace_back();
             std::memcpy(k.bytes, from + b * kBlock, bytes);
@@ -456,7 +456,7 @@ private:
         alignas(16) uint8_t bytes[kBlock];
     };
     std::vector<Block, Unfilled<Block>> blocks_;  // (each written as it is made)
-    std::vector<uint32_t> index_;  // kBlocks a state
+    std::vector<uint32_t, Unfilled<uint32_t>> index_;  // kBlocks a state (each written as it is made)
 };
 static_assert(States::kBlocks <= 32, "a block mask is 32 bits");
 
