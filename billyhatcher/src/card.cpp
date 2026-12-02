@@ -4,9 +4,8 @@
 // made at the first start); slot B holds one while a card-b folder exists.
 //
 // A card is the 251-block one: 16 megabits in 8 KiB sectors, five of them the
-// card's own, 127 files at most. The game takes any card with 8 KiB sectors;
-// its own file is 3 blocks and each ghost 5, so this is the size with room
-// for both, and the commonest card of its day.
+// card's own, 127 files at most: the commonest card of its day, with 8 KiB
+// sectors as the game asks.
 //
 // Each file on the card is one host file in the standard .gci form, so it can
 // be given to an emulator or a card manager as it is, and one from there can
@@ -22,9 +21,9 @@
 // stop mid-write are deleted when the card is next looked at.
 //
 // The API is the SDK's, results and all. A call that would use the card
-// takes the time a card takes (rough figures, below): the synchronous forms,
-// which are what the game uses from its own card thread, sleep the calling
-// thread; the asynchronous ones return and call back as an interrupt. A read
+// takes the time a card takes (rough figures, below): the asynchronous forms
+// (all of Billy Hatcher's card calls that use the card) return and call back
+// as an interrupt; the synchronous ones sleep the calling thread. A read
 // fills the guest's buffer when the call is made; a change reaches the host
 // file when the card's time is over, and only if the card is still in: one
 // pulled out meanwhile ends the call with NOCARD, as the SDK's does, and the
@@ -75,7 +74,7 @@ constexpr uint8_t kPublic = 0x04;  // CARD_ATTR_PUBLIC
 constexpr const char* kSuffix = ".gci";
 constexpr const char* kTempSuffix = ".tmp";
 
-// CARDStat (0x6C bytes): what CARDGetStatus fills and CARDSetStatus takes.
+// CARDStat (0x6C bytes): what CARDGetStatus fills and CARDSetStatusAsync takes.
 constexpr uint32_t kStatLength = 0x20, kStatTime = 0x24, kStatGame = 0x28, kStatBannerFormat = 0x2E, kStatIconAddr = 0x30,
                    kStatIconFormat = 0x34, kStatIconSpeed = 0x36, kStatCommentAddr = 0x38, kStatOffsetBanner = 0x3C,
                    kStatOffsetBannerTlut = 0x40, kStatOffsetIcon = 0x44, kStatOffsetIconTlut = 0x64, kStatOffsetData = 0x68;
@@ -290,7 +289,7 @@ Entry* entry_at(uint32_t slot, uint32_t no) {
 }
 
 // Development (BILLY_CARD_PULL_AT=<n>[:<seconds>]): the card is pulled out
-// halfway through the nth CARDWrite of the run, its folder renamed to
+// halfway through the nth CARDWriteAsync of the run, its folder renamed to
 // card-a.pulled (or card-b.pulled) so that what it holds can be looked at;
 // with seconds, it goes back in (renamed back) that long after.
 uint32_t g_pull_at = 0, g_writes = 0;
@@ -433,17 +432,6 @@ Outcome do_open(uint32_t slot, const std::string& name, uint32_t info) {
     fill_info(info, slot, static_cast<uint32_t>(no), f);
     return refuse(kReady);
 }
-Outcome do_fast_open(uint32_t slot, uint32_t no, uint32_t info) {
-    if (no >= kMaxFiles) return refuse(kFatal);
-    Card* k = nullptr;
-    if (const int32_t r = card_for(slot, k); r < 0) return refuse(r);
-    if (!k->dir[no]) return refuse(kNoFile);
-    Entry& f = *k->dir[no];
-    if (const int32_t r = readable(f); r < 0) return refuse(r);
-    f.kept = false;
-    fill_info(info, slot, no, f);
-    return refuse(kReady);
-}
 Outcome do_close(uint32_t info) {
     Card* k = nullptr;
     if (const int32_t r = card_for(rt::peek32(info + kInfoChan), k); r < 0) return refuse(r);
@@ -492,7 +480,7 @@ Outcome do_create(Cpu& c, uint32_t slot, const std::string& name, uint32_t size,
         return kReady;
     });
 }
-// CARDRead works in 512-byte segments, CARDWrite in whole sectors.
+// CARDReadAsync works in 512-byte segments, CARDWriteAsync in whole sectors.
 Outcome do_read(uint32_t info, uint32_t buffer, uint32_t length, uint32_t offset) {
     if (offset % kSegment || length % kSegment) return refuse(kFatal);
     Card* k = nullptr;
@@ -560,12 +548,6 @@ Outcome do_delete_name(uint32_t slot, const std::string& name) {
     if (const int32_t r = card_for(slot, k); r < 0) return refuse(r);
     const int32_t no = find(*k, name);
     return no < 0 ? refuse(kNoFile) : do_delete(*k, static_cast<uint32_t>(no));
-}
-Outcome do_delete_number(uint32_t slot, uint32_t no) {
-    if (no >= kMaxFiles) return refuse(kFatal);
-    Card* k = nullptr;
-    if (const int32_t r = card_for(slot, k); r < 0) return refuse(r);
-    return !k->dir[no] ? refuse(kNoFile) : do_delete(*k, no);
 }
 
 // Where a file's banner, icons and their palettes lie in its data, from the
@@ -654,36 +636,6 @@ Outcome do_set_status(Cpu& c, uint32_t slot, uint32_t no, uint32_t stat) {
         return keep(*entry) && rewrite(*entry, e) ? kReady : kIoError;
     });
 }
-Outcome do_rename(Cpu& c, uint32_t slot, uint32_t old_at, uint32_t new_at) {
-    const uint8_t o = *rt::guest_ptr(old_at), n = *rt::guest_ptr(new_at);
-    if (o == 0xFF || n == 0xFF || o == 0 || n == 0) return refuse(kFatal);
-    const std::string old_name = guest_string(old_at), new_name = guest_string(new_at);
-    if (old_name.size() > kNameLength || new_name.size() > kNameLength) return refuse(kNameTooLong);
-    Card* k = nullptr;
-    if (const int32_t r = card_for(slot, k); r < 0) return refuse(r);
-    const int32_t no = find(*k, old_name);
-    if (no < 0) return refuse(kNoFile);
-    if (find(*k, new_name) >= 0) return refuse(kExist);
-    Entry& f = *k->dir[static_cast<uint32_t>(no)];
-    Entry next;
-    next.e = f.e;
-    std::memset(next.e.data() + kName, 0, kNameLength);
-    std::memcpy(next.e.data() + kName, new_name.data(), new_name.size());
-    put32(next, kTime, now_seconds(c));
-    return after(write_ticks(1), [slot, no = static_cast<uint32_t>(no), e = next.e] {
-        Entry* entry = entry_at(slot, no);
-        if (!entry) return kNoCard;
-        if (!rewrite(*entry, e)) return kIoError;
-        // The host file's name follows; it is only a label, so failing to change it loses nothing.
-        const fs::path to = card_folder(slot) / (host_name(*entry) + kSuffix);
-        std::error_code ec;
-        if (!fs::exists(to, ec)) {
-            fs::rename(entry->host, to, ec);
-            if (!ec) entry->host = to;
-        }
-        return kReady;
-    });
-}
 
 // ---- ending a call
 // A transfer's result once the card's time is over: NOCARD if it was pulled out
@@ -759,13 +711,10 @@ void CARDInit(Cpu&) {
             card_present(1) ? ", and there is a card B beside it" : "");
 }
 void CARDProbeEx(Cpu& c) { finish(c, c.r[3], do_probe(c.r[3], c.r[4], c.r[5]), "CARDProbeEx"); }  // (slot, memSize*, sectorSize*)
-void CARDMount(Cpu& c) { finish(c, c.r[3], do_mount(c.r[3], c.r[5]), "CARDMount"); }             // (slot, workArea, detach)
 void CARDMountAsync(Cpu& c) { finish_async(c, c.r[3], do_mount(c.r[3], c.r[5]), c.r[6]); }       // (..., attach)
 void CARDUnmount(Cpu& c) { finish(c, c.r[3], do_unmount(c.r[3]), "CARDUnmount"); }
-void CARDCheck(Cpu& c) { finish(c, c.r[3], do_check(c.r[3], 0), "CARDCheck"); }
 void CARDCheckExAsync(Cpu& c) { finish_async(c, c.r[3], do_check(c.r[3], c.r[4]), c.r[5]); }     // (slot, transferred*, cb)
 void CARDFreeBlocks(Cpu& c) { finish(c, c.r[3], do_free_blocks(c.r[3], c.r[4], c.r[5]), "CARDFreeBlocks"); }
-void CARDFormat(Cpu& c) { finish(c, c.r[3], do_format(c.r[3]), "CARDFormat"); }
 // Billy Hatcher's SDK: CARDCheckAsync(slot, cb) and CARDFormatAsync(slot, cb) wrap the two above
 // (801ECFD4, 801EE210); CARDGetResultCode(slot) reads the control block's result (801EA3A8).
 void CARDCheckAsync(Cpu& c) { finish_async(c, c.r[3], do_check(c.r[3], 0), c.r[4]); }
@@ -775,56 +724,28 @@ void CARDGetResultCode(Cpu& c) {
 }
 void CARDFormatRegionAsync(Cpu& c) { finish_async(c, c.r[3], do_format(c.r[3]), c.r[5]); }       // (slot, encoding, cb)
 void CARDOpen(Cpu& c) { finish(c, c.r[3], do_open(c.r[3], guest_string(c.r[4]), c.r[5]), "CARDOpen"); }
-void CARDFastOpen(Cpu& c) { finish(c, c.r[3], do_fast_open(c.r[3], c.r[4], c.r[5]), "CARDFastOpen"); }
 void CARDClose(Cpu& c) {
     const uint32_t slot = info_slot(c.r[3]);
     finish(c, slot, do_close(c.r[3]), "CARDClose");
 }
 // (Those that stamp the file's time call the OS's clock, which leaves its answer in r3: the slot is read first.)
-void CARDCreate(Cpu& c) {  // (slot, name, size, info)
-    const uint32_t slot = c.r[3];
-    finish(c, slot, do_create(c, slot, guest_string(c.r[4]), c.r[5], c.r[6]), "CARDCreate");
-}
 void CARDCreateAsync(Cpu& c) {  // (slot, name, size, info, cb)
     const uint32_t slot = c.r[3], cb = c.r[7];
     finish_async(c, slot, do_create(c, slot, guest_string(c.r[4]), c.r[5], c.r[6]), cb);
-}
-void CARDRead(Cpu& c) {  // (info, buffer, length, offset)
-    const uint32_t slot = info_slot(c.r[3]);
-    finish(c, slot, do_read(c.r[3], c.r[4], c.r[5], c.r[6]), "CARDRead");
 }
 void CARDReadAsync(Cpu& c) {
     const uint32_t slot = info_slot(c.r[3]), cb = c.r[7];
     finish_async(c, slot, do_read(c.r[3], c.r[4], c.r[5], c.r[6]), cb);
 }
-void CARDWrite(Cpu& c) {
-    const uint32_t slot = info_slot(c.r[3]);
-    finish(c, slot, do_write(c, c.r[3], c.r[4], c.r[5], c.r[6]), "CARDWrite");
-}
 void CARDWriteAsync(Cpu& c) {
     const uint32_t slot = info_slot(c.r[3]), cb = c.r[7];
     finish_async(c, slot, do_write(c, c.r[3], c.r[4], c.r[5], c.r[6]), cb);
 }
-void CARDDelete(Cpu& c) { finish(c, c.r[3], do_delete_name(c.r[3], guest_string(c.r[4])), "CARDDelete"); }
 void CARDDeleteAsync(Cpu& c) { finish_async(c, c.r[3], do_delete_name(c.r[3], guest_string(c.r[4])), c.r[5]); }
-void CARDFastDelete(Cpu& c) { finish(c, c.r[3], do_delete_number(c.r[3], c.r[4]), "CARDFastDelete"); }
-void CARDFastDeleteAsync(Cpu& c) { finish_async(c, c.r[3], do_delete_number(c.r[3], c.r[4]), c.r[5]); }
 void CARDGetStatus(Cpu& c) { finish(c, c.r[3], do_get_status(c.r[3], c.r[4], c.r[5]), "CARDGetStatus"); }
-void CARDSetStatus(Cpu& c) {
-    const uint32_t slot = c.r[3];
-    finish(c, slot, do_set_status(c, slot, c.r[4], c.r[5]), "CARDSetStatus");
-}
 void CARDSetStatusAsync(Cpu& c) {  // (slot, fileNo, stat, cb)
     const uint32_t slot = c.r[3], cb = c.r[6];
     finish_async(c, slot, do_set_status(c, slot, c.r[4], c.r[5]), cb);
-}
-void CARDRename(Cpu& c) {
-    const uint32_t slot = c.r[3];
-    finish(c, slot, do_rename(c, slot, c.r[4], c.r[5]), "CARDRename");
-}
-void CARDRenameAsync(Cpu& c) {  // (slot, old, new, cb)
-    const uint32_t slot = c.r[3], cb = c.r[6];
-    finish_async(c, slot, do_rename(c, slot, c.r[4], c.r[5]), cb);
 }
 
 const rt::Provided kReplacements[] = {
@@ -847,10 +768,6 @@ const rt::Provided kReplacements[] = {
     {0x801EF6A0u, "CARDGetStatus", CARDGetStatus},
     {0x801EF7B4u, "CARDSetStatusAsync", CARDSetStatusAsync},
 };
-
-// Seeded with the rest and not registered for Billy Hatcher: kept, and listed so that GCC and
-// Clang see them used.
-[[maybe_unused]] const rt::Replacement kUnregistered[] = {CARDMount, CARDCheck, CARDFormat, CARDFastOpen, CARDCreate, CARDRead, CARDWrite, CARDDelete, CARDFastDelete, CARDFastDeleteAsync, CARDSetStatus, CARDRename, CARDRenameAsync};
 
 }  // namespace
 

@@ -33,9 +33,9 @@ static_assert(in_memory(0, kMem1Size) && in_memory(kMem1Size - 32, 32) && !in_me
 // A BP register that holds an address (a texture's, a palette's source, a copy's
 // destination) holds it over 32 in its low 21 bits: the GameCube's 26-bit physical
 // address. GX stores (pointer & 0x3FFFFFFF) >> 5 in 24, and the GPU has no use for the
-// top three: this game loads a palette with one of them set (BP 0x64 = 831280 for the
-// palette at 80625000, from JUTTexture::load at a Grand Prix's start), which the console
-// reads as the address below it.
+// top three: Mario Kart: Double Dash!!, where this renderer comes from, loads a palette with
+// one of them set (BP 0x64 = 831280 for the palette at 80625000), which the console reads as
+// the address below it.
 constexpr uint32_t bp_address(uint32_t value) { return (value & 0x1FFFFFu) << 5; }
 static_assert(bp_address(0x831280u) == 0x00625000u && bp_address(0x0BFFFFu) == 0x017FFFE0u);
 
@@ -66,9 +66,9 @@ struct SmallVertex {
 };
 static_assert(sizeof(SmallVertex) == 76);
 constexpr unsigned kSmallUvs = 4;  // texture coordinates SmallVertex has
-// The race's layout: no layout in a race frame has more than two texture coordinates (the
-// captures, work/rec2/layouts.py), so its draws take 60 bytes a vertex, every attribute exact
-// (no packing): 2.2 MB less to write and upload a four-view frame than SmallVertex.
+// Two texture coordinates at most (made for Mario Kart's race frames, where no layout had more):
+// 60 bytes a vertex, every attribute exact (no packing): 2.2 MB less to write and upload than
+// SmallVertex for a four-view race frame.
 struct TinyVertex {
     float pos[3];
     float normal[3];
@@ -200,9 +200,9 @@ struct Sampler {
 // ---- for pictures between two frames (interp.hpp, docs/graphics.md)
 //
 // Position matrices are loaded into ten slots (XF rows 0, 3, ... 27: GX_PNMTX0-9).
-// Every load of one in a frame is recorded with who loaded it (its tag: the J3D
-// shape packet, or GXLoadPosMtxImm's caller with bit 1 set, or for an indexed
-// load the matrix's own address with bit 0 set; 0: unknown) and the camera's
+// Every load of one in a frame is recorded with who loaded it (its tag:
+// GXLoadPosMtxImm's caller with bit 1 set, or for an indexed load (none in
+// this game) the matrix's own address with bit 0 set; 0: unknown) and the camera's
 // view matrix as it was then, so the same load can be found in the frame before
 // and the two blended.
 constexpr unsigned kMatrixSlots = 10;
@@ -219,7 +219,7 @@ struct Load {
     uint16_t slot, view;  // view: index into the frame's views (kNoView: not known)
     float mv[12];         // the matrix loaded (model and view), three rows of four
 };
-// A camera's view matrix (j3dSys's when a tagged matrix was loaded), and the
+// A camera's view matrix (the look-at current when a tagged matrix was loaded: mtxtag.cpp), and the
 // perspective projection first drawn with under it (XF 0x1020-0x1025).
 struct View {
     float m[12];
@@ -262,8 +262,8 @@ struct Draw {
 template <class V>
 const uint32_t* vertex_matrices(const Draw&, const V& v) { return v.matrices; }
 inline const uint32_t* vertex_matrices(const Draw& d, const GroundVertex&) { return d.constants.matrices; }
-// Who loaded a draw's position matrix: a J3D shape packet's address, the
-// address GXLoadPosMtxImm was called from with bit 1 set (0x800C....2), an
+// Who loaded a draw's position matrix: the address GXLoadPosMtxImm was called
+// from with bit 1 set (mtxtag.cpp), an
 // indexed load's source address with bit 0 set, or 0 when not known (no tagged
 // loader in the build, or a matrix left from an earlier frame).
 inline uint32_t draw_tag(const Draw& d) { return d.tag; }

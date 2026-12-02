@@ -24,7 +24,7 @@ Stats gpu_stats();
 // How long the guest has waited for room in the GPU thread's queue, in all.
 uint64_t fifo_wait_ns();
 
-// A position matrix load as J3DFifoLoadPosMtxImm and GXLoadPosMtxImm write it (mtxtag.cpp, the
+// A position matrix load as GXLoadPosMtxImm writes it (mtxtag.cpp, the
 // guest's thread): command 0x10, eleven more words than one, the XF address, and the twelve words
 // at guest address `matrix`, to the pipe; and for the recorder, who loads it (gx.hpp's Load::tag)
 // and the view matrix now at guest address `view` (twelve floats).

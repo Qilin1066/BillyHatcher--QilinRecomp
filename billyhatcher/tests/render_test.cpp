@@ -10,6 +10,7 @@
 // device.
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -1854,6 +1855,410 @@ int watch_test() {
     const uint64_t faults = w.faults();
     base[3] = 1, base[5 * page] = 1;
     check(w.faults() == faults, "watch: stopped, the pages are writable without faults");
+    // What start refuses, and two watches at once.
+    check(!w.start(base + 1, page) && !w.start(base, page + 1) && !w.start(base, 0) && !w.on(),
+          "watch: a region not of whole pages isn't watched");
+    check(w.start(base, 4 * page) && !w.start(base, 4 * page), "watch: started again after stopping; not twice");
+    gx::PageWatch other;
+    check(other.start(base + 4 * page, 4 * page), "watch: a second watch over other pages");
+    const uint64_t a = w.protect(base + page - 8, 16), o = other.protect(base + 4 * page, 4 * page);  // (16 bytes across pages 0 and 1)
+    reinterpret_cast<volatile uint8_t*>(base)[page + 3] = 9;
+    reinterpret_cast<volatile uint8_t*>(base)[6 * page] = 9;
+    check(w.written_since(base + page - 8, 16, a) && w.written_since(base + page, 1, a) && !w.written_since(base, page, a),
+          "watch: a range across a page boundary protects both pages; the write to the second is seen there");
+    check(other.written_since(base + 6 * page, page, o) && !other.written_since(base + 4 * page, 2 * page, o) && other.faults() == 1,
+          "watch: the second watch sees its own write, and only that");
+    check(!w.fault(base + 4 * page) && !w.fault(base - 1) && !other.fault(base + 3 * page), "watch: a fault outside a watch isn't its");
+    reinterpret_cast<volatile uint8_t*>(base)[2 * page] = 9;
+    check(!w.written_since(base + 2 * page, page, a), "watch: a page never protected isn't marked when written");
+    other.stop(), w.stop();
+    std::puts(g_failures ? "FAILED" : "all passed");
+    return g_failures ? 1 : 0;
+}
+
+// billy_render_test --decode-test: vertices through the command decoder (gpu.cpp) and the
+// recorder's decoders, without a GPU. Each layout below (Billy Hatcher's own, which have decoders
+// compiled for them, and others the general decoder takes: every component and colour format,
+// both colours, matrix indices, eight texture coordinates, NBT) draws one primitive of random
+// vertices, direct or by 8- and 16-bit indices into arrays with gaps between elements; the frame
+// it ends must hold them, in the layout the rules choose (GroundVertex, TinyVertex, SmallVertex
+// or Vertex), decoded as worked out here from the hardware's formats. The commands go in pieces
+// of random sizes (a command split between two calls waits for the rest), with NOP runs and
+// vertex-cache invalidations between them, every third primitive from a display list, and one
+// position matrix by an indexed load. Run again with BILLY_CHECK_DECODE=1 (the compiled decoders
+// checked against the per-vertex one, byte for byte) and BILLY_FULL_VERTICES=1 (every draw in
+// the full layout).
+namespace decode {
+
+enum Kind : uint8_t { kPm, kTm, kPos, kNrm, kCol, kUv };
+constexpr uint8_t kD = 1, kI8 = 2, kI16 = 3;                       // inline, 8- or 16-bit index
+constexpr uint8_t kU8 = 0, kS8 = 1, kU16 = 2, kS16 = 3, kF32 = 4;  // component formats
+struct Attr {
+    uint8_t kind, how, fmt, n, slot, shift;  // n: position 2 or 3, normal 1 or 3 (NBT), coordinates 1 or 2
+};
+constexpr Attr PM{kPm, kD, 0, 0, 0, 0};
+constexpr Attr TM(uint8_t slot) { return {kTm, kD, 0, 0, slot, 0}; }
+constexpr Attr P(uint8_t how, uint8_t fmt, uint8_t n = 3, uint8_t shift = 0) { return {kPos, how, fmt, n, 0, shift}; }
+constexpr Attr N(uint8_t how, uint8_t fmt, uint8_t n = 1) { return {kNrm, how, fmt, n, 0, 0}; }
+constexpr Attr C(uint8_t slot, uint8_t how, uint8_t fmt) { return {kCol, how, fmt, 0, slot, 0}; }
+constexpr Attr U(uint8_t slot, uint8_t how, uint8_t fmt, uint8_t n = 2, uint8_t shift = 0) { return {kUv, how, fmt, n, slot, shift}; }
+struct Layout {
+    const char* name;
+    std::vector<Attr> attrs;
+    bool ground = false;  // one of recorder.cpp's kFused that GroundVertex holds
+    bool dequant = false, nbt3 = false;
+};
+
+unsigned component_bytes(unsigned fmt) { return fmt <= 1 ? 1 : fmt <= 3 ? 2 : 4; }
+unsigned color_bytes(unsigned fmt) { return fmt == 0 || fmt == 3 ? 2 : fmt == 1 || fmt == 4 ? 3 : 4; }
+unsigned element_bytes(const Attr& a) {
+    switch (a.kind) {
+        case kPos: case kUv: return component_bytes(a.fmt) * a.n;
+        case kNrm: return component_bytes(a.fmt) * 3 * a.n;
+        case kCol: return color_bytes(a.fmt);
+        default: return 1;
+    }
+}
+unsigned array_of(const Attr& a) { return a.kind == kPos ? 0 : a.kind == kNrm ? 1 : a.kind == kCol ? 2 + a.slot : 4 + a.slot; }
+
+uint32_t be(const uint8_t* p, unsigned n) {
+    uint32_t v = 0;
+    for (unsigned i = 0; i < n; ++i) v = v << 8 | p[i];
+    return v;
+}
+// A component as the vertex attribute table describes it (bytes scaled only with BYTEDEQUANT).
+float component(const uint8_t* p, unsigned fmt, unsigned shift, bool dequant) {
+    const float scale = 1.0f / float(1u << shift);
+    switch (fmt) {
+        case kU8: return dequant ? float(p[0]) * scale : float(p[0]);
+        case kS8: return dequant ? float(int8_t(p[0])) * scale : float(int8_t(p[0]));
+        case kU16: return float(be(p, 2)) * scale;
+        case kS16: return float(int16_t(be(p, 2))) * scale;
+        default: return std::bit_cast<float>(be(p, 4));
+    }
+}
+// A normal's: the fraction is the type's (6 bits for s8, 14 for s16; u8 7, u16 15).
+float normal_component(const uint8_t* p, unsigned fmt) {
+    switch (fmt) {
+        case kU8: return float(p[0]) / 128.0f;
+        case kS8: return float(int8_t(p[0])) / 64.0f;
+        case kU16: return float(be(p, 2)) / 32768.0f;
+        case kS16: return float(int16_t(be(p, 2))) / 16384.0f;
+        default: return std::bit_cast<float>(be(p, 4));
+    }
+}
+uint8_t expand(unsigned v, unsigned bits) { return uint8_t((v << (8 - bits)) | (v >> (2 * bits - 8))); }
+void color(const uint8_t* p, unsigned fmt, uint8_t out[4]) {
+    switch (fmt) {
+        case 0: { const unsigned v = be(p, 2); out[0] = expand(v >> 11, 5), out[1] = expand((v >> 5) & 63, 6), out[2] = expand(v & 31, 5), out[3] = 255; break; }
+        case 1: case 2: out[0] = p[0], out[1] = p[1], out[2] = p[2], out[3] = 255; break;
+        case 3: { const unsigned v = be(p, 2); for (int i = 0; i < 4; ++i) out[i] = uint8_t(((v >> (12 - 4 * i)) & 15) * 17); break; }
+        case 4: { const unsigned v = be(p, 3); for (int i = 0; i < 4; ++i) out[i] = expand((v >> (18 - 6 * i)) & 63, 6); break; }
+        default: std::memcpy(out, p, 4); break;
+    }
+}
+
+struct Random {
+    uint32_t s;
+    uint32_t next() { return s = s * 1664525u + 1013904223u, s >> 8; }
+};
+// Random element bytes: floats small and exact (so a wrong conversion shows), integers anything.
+void fill(Random& r, const Attr& a, uint8_t* p) {
+    const unsigned n = element_bytes(a);
+    if (a.kind != kCol && a.fmt == kF32) {
+        for (unsigned i = 0; i < n; i += 4) {
+            const uint32_t f = f2u(float(int(r.next() % 4096) - 2048) / 256.0f);
+            p[i] = uint8_t(f >> 24), p[i + 1] = uint8_t(f >> 16), p[i + 2] = uint8_t(f >> 8), p[i + 3] = uint8_t(f);
+        }
+    } else {
+        for (unsigned i = 0; i < n; ++i) p[i] = uint8_t(r.next());
+    }
+}
+
+const std::vector<Layout>& layouts() {
+    static const std::vector<Layout> all = {
+        // recorder.cpp's kFused, in its order.
+        {"ground: indexed f32 position, RGBA8, s16 coordinates", {P(kI16, kF32), C(0, kI16, 5), U(0, kI16, kS16, 2, 10)}, true},
+        {"title scenery: 8-bit indices", {P(kI8, kF32), N(kI8, kF32), C(0, kI8, 5), U(0, kI8, kS16, 2, 8)}},
+        {"16-bit indices, normal", {P(kI16, kF32), N(kI16, kF32), C(0, kI16, 5), U(0, kI16, kS16, 2, 12)}},
+        {"16-bit indices, 8-bit coordinate index", {P(kI16, kF32), N(kI16, kF32), C(0, kI16, 5), U(0, kI8, kS16, 2, 7)}},
+        {"16-bit indices, no coordinates", {P(kI16, kF32), N(kI16, kF32), C(0, kI16, 5)}},
+        {"character: s16 position and normal", {P(kI16, kS16, 3, 9), N(kI16, kS16), U(0, kI16, kS16, 2, 11)}},
+        {"character, 8-bit coordinate index", {P(kI16, kS16, 3, 6), N(kI16, kS16), U(0, kI8, kS16, 2, 13)}},
+        {"character, 8-bit position index", {P(kI8, kS16, 3, 4), N(kI8, kS16), U(0, kI16, kS16, 2, 10)}},
+        {"character, 8-bit indices", {P(kI8, kS16, 3, 12), N(kI8, kS16), U(0, kI8, kS16, 2, 9)}},
+        {"8-bit indices, f32 normal, coordinates", {P(kI8, kF32), N(kI8, kF32), U(0, kI8, kS16, 2, 6)}},
+        {"8-bit indices, f32 normal", {P(kI8, kF32), N(kI8, kF32)}},
+        {"8-bit indices, colour, coordinates", {P(kI8, kF32), C(0, kI8, 5), U(0, kI8, kS16, 2, 10)}, true},
+        {"8-bit indices, 16-bit coordinate index", {P(kI8, kF32), N(kI8, kF32), C(0, kI8, 5), U(0, kI16, kS16, 2, 8)}},
+        {"8-bit indices, colour, no coordinates", {P(kI8, kF32), N(kI8, kF32), C(0, kI8, 5)}},
+        {"matrix index, inline position and normal", {PM, P(kD, kF32), N(kD, kF32)}},
+        {"matrix index, inline position", {PM, P(kD, kF32)}},
+        {"16-bit indices, coordinates", {P(kI16, kF32), U(0, kI16, kS16, 2, 10)}, true},
+        {"16-bit indices, normal, coordinates", {P(kI16, kF32), N(kI16, kF32), U(0, kI16, kS16, 2, 10)}},
+        {"2D: inline position, indexed f32 coordinates", {P(kD, kF32), U(0, kI8, kF32)}, true},
+        {"2D: inline position and coordinates", {P(kD, kF32), U(0, kD, kF32)}, true},
+        {"2D: inline, colour, s16 coordinates", {P(kD, kF32), C(0, kD, 5), U(0, kD, kS16, 2, 8)}, true},
+        {"2D: inline, colour, f32 coordinates", {P(kD, kF32), C(0, kD, 5), U(0, kD, kF32)}, true},
+        {"2D: inline, colour", {P(kD, kF32), C(0, kD, 5)}, true},
+        {"2D: inline, colour, indexed coordinates", {P(kD, kF32), C(0, kD, 5), U(0, kI8, kF32)}, true},
+        {"2D: matrix index, colour, indexed coordinates", {PM, P(kD, kF32), C(0, kD, 5), U(0, kI8, kF32)}},
+        {"2D: two colours", {P(kD, kF32), C(0, kD, 5), C(1, kD, 5), U(0, kD, kF32)}},
+        // The general decoder's: every format of each attribute.
+        {"u8 position (x, y), RGB565, one u8 coordinate", {P(kD, kU8, 2, 3), C(0, kD, 0), U(0, kD, kU8, 1, 2)}},
+        {"s8 position, bytes scaled", {P(kI8, kS8, 3, 5), N(kD, kS8), C(0, kI8, 1), U(0, kD, kS8, 2, 3)}, false, true},
+        {"u16 position, u16 normal, RGBX8", {P(kI16, kU16, 3, 7), N(kI16, kU16), C(0, kD, 2), U(0, kI16, kU16, 2, 15)}},
+        {"u8 normal, RGBA4, s8 coordinates unscaled", {P(kD, kS16, 3, 14), N(kD, kU8), C(0, kI16, 3), U(0, kD, kS8, 2, 4)}},
+        {"RGBA6, colour 1 only", {P(kD, kF32), C(1, kD, 4), U(0, kD, kF32, 1)}},
+        {"two colours, different formats", {P(kD, kF32), C(0, kI8, 4), C(1, kI16, 3)}},
+        {"three coordinates (SmallVertex)", {P(kD, kF32), C(0, kD, 5), U(0, kD, kF32), U(1, kI8, kS16, 2, 9), U(2, kI16, kU16, 1, 3)}},
+        {"coordinate 3 alone (SmallVertex)", {P(kD, kF32), U(3, kD, kS16, 2, 10)}},
+        {"texture matrix indices", {PM, TM(0), TM(2), TM(7), P(kD, kF32), U(0, kD, kF32), U(1, kD, kF32)}},
+        {"eight coordinates (full)", {P(kD, kF32), U(0, kD, kF32), U(1, kD, kS16, 2, 1), U(2, kD, kU8, 2, 0), U(3, kI8, kU16, 2, 2),
+                                      U(4, kD, kS16, 2, 3), U(5, kI16, kF32, 1), U(6, kD, kS8, 2, 5), U(7, kD, kS16, 2, 15)}},
+        // NBT last: tangents sent once are read by later draws (emboss), so from then on every draw is full.
+        {"NBT, inline s16", {P(kD, kF32), N(kD, kS16, 3), U(0, kD, kF32)}},
+        {"NBT, three indices (the general decoder only)", {P(kI16, kF32), N(kI16, kS8, 3), C(0, kD, 5)}, false, false, true},
+    };
+    return all;
+}
+
+constexpr uint32_t kArrays = 0x00C00000u, kList = 0x00D00000u, kMatrices = 0x00D80000u;
+uint8_t* mem(uint32_t physical) { return rt::guest_ptr(0x80000000u | physical); }
+
+// The commands so far, given to the decoder in pieces of 1-40 bytes.
+void send_in_pieces(Stream& st, Random& r) {
+    size_t at = 0;
+    while (at < st.b.size()) {
+        const size_t n = std::min<size_t>(st.b.size() - at, 1 + r.next() % 40);
+        billy::decode_commands(st.b.data() + at, n);
+        at += n;
+    }
+    Stream::sent += st.b.size();
+    st.b.clear();
+}
+void filler(Stream& st, Random& r) {
+    for (uint32_t n = r.next() % 4 == 0 ? r.next() % 20 : 0; n; --n) st.u8(0x00);
+    if (r.next() % 4 == 0) st.u8(0x48);
+}
+
+}  // namespace decode
+
+int decode_test() {
+    using namespace decode;
+    const bool force_full = [] { const char* e = std::getenv("BILLY_FULL_VERTICES"); return e && *e && *e != '0'; }();
+    billy::init_gpu();
+    gx::set_rendering(true);
+    Random r{2026};
+    float last[3][3] = {{0, 0, 1}};  // the last normal, tangent and binormal sent (before any: +z, the recorder's)
+    unsigned index = 0, layouts_seen[4] = {};
+    for (const Layout& l : layouts()) {
+        const unsigned vat = index % 8;
+        Stream st;
+        stream_begin(st);
+        // The format.
+        uint32_t lo = 0, hi = 0, a = 0, b = 0, c = 0;
+        if (l.dequant) a |= 1u << 30;
+        if (l.nbt3) a |= 1u << 31;
+        unsigned max_uv = 0;
+        bool any_uv = false;
+        for (const Attr& x : l.attrs) {
+            switch (x.kind) {
+                case kPm: lo |= 1; break;
+                case kTm: lo |= 2u << x.slot; break;
+                case kPos: lo |= uint32_t(x.how) << 9, a |= (x.n == 3 ? 1u : 0u) | uint32_t(x.fmt) << 1 | uint32_t(x.shift) << 4; break;
+                case kNrm: lo |= uint32_t(x.how) << 11, a |= (x.n == 3 ? 1u << 9 : 0u) | uint32_t(x.fmt) << 10; break;
+                case kCol: lo |= uint32_t(x.how) << (13 + 2 * x.slot), a |= (1u | uint32_t(x.fmt) << 1) << (13 + 4 * x.slot); break;
+                case kUv: {
+                    hi |= uint32_t(x.how) << (2 * x.slot);
+                    const uint32_t cnt = x.n == 2 ? 1u : 0u, fmt = x.fmt, sh = x.shift;
+                    switch (x.slot) {
+                        case 0: a |= cnt << 21 | fmt << 22 | sh << 25; break;
+                        case 1: b |= cnt | fmt << 1 | sh << 4; break;
+                        case 2: b |= cnt << 9 | fmt << 10 | sh << 13; break;
+                        case 3: b |= cnt << 18 | fmt << 19 | sh << 22; break;
+                        case 4: b |= cnt << 27 | fmt << 28, c |= sh; break;
+                        case 5: c |= cnt << 5 | fmt << 6 | sh << 9; break;
+                        case 6: c |= cnt << 14 | fmt << 15 | sh << 18; break;
+                        default: c |= cnt << 23 | fmt << 24 | sh << 27; break;
+                    }
+                    max_uv = std::max<unsigned>(max_uv, x.slot), any_uv = true;
+                    break;
+                }
+            }
+        }
+        // The default matrix indices: position, then texture 0-7.
+        uint8_t defaults[9];
+        for (uint8_t& d : defaults) d = uint8_t(r.next() % 64);
+        uint32_t m30 = defaults[0], m40 = 0;
+        for (int i = 0; i < 4; ++i) m30 |= uint32_t(defaults[1 + i]) << (6 + 6 * i), m40 |= uint32_t(defaults[5 + i]) << (6 * i);
+        st.cp(0x30, m30), st.cp(0x40, m40);
+        st.cp(0x50, lo), st.cp(0x60, hi), st.cp(0x70 + vat, a), st.cp(0x80 + vat, b), st.cp(0x90 + vat, c);
+        filler(st, r);
+        // Arrays: elements with a gap after each, at different places for every layout.
+        uint32_t base_of[12] = {}, stride_of[12] = {};
+        uint32_t next = kArrays + (index % 4) * 0x4000;
+        for (const Attr& x : l.attrs) {
+            if (x.how == kD || x.kind == kPm || x.kind == kTm) continue;
+            const unsigned arr = array_of(x);
+            stride_of[arr] = element_bytes(x) + 4 * (1 + r.next() % 3);
+            base_of[arr] = next;
+            next += stride_of[arr] * 1024 + 64;
+            st.cp(0xA0 + arr, base_of[arr] | (index % 2 ? 0x80000000u : 0u));  // (the GPU ignores the top bits)
+            st.cp(0xB0 + arr, stride_of[arr]);
+        }
+        // An indexed position matrix load (array 12) before the first draw.
+        uint32_t loaded_from = 0;
+        float loaded[12];
+        if (index == 0) {
+            loaded_from = kMatrices + 48 * 5;
+            for (int i = 0; i < 12; ++i) loaded[i] = float(i + 1) * 0.5f, rt::poke32(0x80000000u | (loaded_from + 4 * uint32_t(i)), f2u(loaded[i]));
+            st.cp(0xAC, kMatrices), st.cp(0xBC, 48);
+            st.u8(0x20), st.u32(5u << 16 | 11u << 12 | 3 * 4);  // element 5, 12 words, to position matrix 1
+        }
+        // The vertices, and what they decode to.
+        constexpr uint32_t kCount = 6;
+        std::vector<uint8_t> data;
+        std::vector<gx::Vertex> want(kCount);
+        for (uint32_t v = 0; v < kCount; ++v) {
+            gx::Vertex& w = want[v];
+            std::memset(&w, 0, sizeof w);
+            uint8_t mtx[9];
+            std::memcpy(mtx, defaults, 9);
+            uint8_t col[2][4] = {{255, 255, 255, 255}, {255, 255, 255, 255}};
+            bool has_col[2] = {}, has_nrm = false, has_nbt = false;
+            for (const Attr& x : l.attrs) {
+                if (x.kind == kPm || x.kind == kTm) {
+                    const uint8_t m = uint8_t(r.next() % 64);
+                    data.push_back(m);
+                    mtx[x.kind == kPm ? 0 : 1 + x.slot] = m;
+                    continue;
+                }
+                // The element(s): one, or for NBT3 by index three, each read for its own vector.
+                const unsigned elems = l.nbt3 && x.kind == kNrm ? 3 : 1, eb = element_bytes(x);
+                uint8_t bytes[3][64];
+                for (unsigned k = 0; k < elems; ++k) {
+                    fill(r, x, bytes[k]);
+                    if (x.how == kD) {
+                        data.insert(data.end(), bytes[k], bytes[k] + eb);
+                    } else {
+                        const unsigned arr = array_of(x);
+                        const uint32_t i = x.how == kI8 ? 1 + v * 37 + k * 7 : 300 + v * 101 + k * 13;  // (16-bit ones past 255)
+                        std::memcpy(mem(base_of[arr] + i * stride_of[arr]), bytes[k], eb);
+                        if (x.how == kI8) data.push_back(uint8_t(i));
+                        else data.push_back(uint8_t(i >> 8)), data.push_back(uint8_t(i));
+                    }
+                }
+                const unsigned cs = component_bytes(x.fmt);
+                switch (x.kind) {
+                    case kPos:
+                        for (unsigned k = 0; k < x.n; ++k) w.pos[k] = component(bytes[0] + k * cs, x.fmt, x.shift, l.dequant);
+                        break;
+                    case kNrm: {
+                        float* to[3] = {w.normal, w.tangent, w.binormal};
+                        for (unsigned k = 0; k < x.n; ++k)
+                            for (unsigned j = 0; j < 3; ++j) to[k][j] = normal_component(bytes[elems == 3 ? k : 0] + (3 * k + j) * cs, x.fmt);
+                        has_nrm = true, has_nbt = x.n == 3;
+                        break;
+                    }
+                    case kCol: color(bytes[0], x.fmt, col[x.slot]), has_col[x.slot] = true; break;
+                    default:
+                        for (unsigned k = 0; k < x.n; ++k) w.uv[x.slot][k] = component(bytes[0] + k * cs, x.fmt, x.shift, l.dequant);
+                        break;
+                }
+            }
+            if (has_nrm) std::memcpy(last[0], w.normal, 12);
+            else std::memcpy(w.normal, last[0], 12);
+            if (has_nbt) std::memcpy(last[1], w.tangent, 12), std::memcpy(last[2], w.binormal, 12);
+            else std::memcpy(w.tangent, last[1], 12), std::memcpy(w.binormal, last[2], 12);
+            if (has_col[0] && !has_col[1]) std::memcpy(col[1], col[0], 4);
+            if (has_col[1] && !has_col[0]) std::memcpy(col[0], col[1], 4);
+            std::memcpy(w.color0, col[0], 4), std::memcpy(w.color1, col[1], 4);
+            w.matrices[0] = mtx[0] | uint32_t(mtx[1]) << 8 | uint32_t(mtx[2]) << 16 | uint32_t(mtx[3]) << 24;
+            w.matrices[1] = mtx[4] | uint32_t(mtx[5]) << 8 | uint32_t(mtx[6]) << 16 | uint32_t(mtx[7]) << 24;
+            w.matrices[2] = mtx[8];
+        }
+        // The primitive (triangles), inline or from a display list padded with NOPs to 32 bytes.
+        const uint8_t opcode = uint8_t(0x90 | vat);
+        if (index % 3 == 2) {
+            std::vector<uint8_t> dl = {opcode, 0, uint8_t(kCount)};
+            dl.insert(dl.end(), data.begin(), data.end());
+            while (dl.size() % 32) dl.push_back(0);
+            std::memcpy(mem(kList), dl.data(), dl.size());
+            st.call(0x80000000u | kList, uint32_t(dl.size()));
+        } else {
+            st.u8(opcode), st.u16(kCount);
+            st.b.insert(st.b.end(), data.begin(), data.end());
+        }
+        filler(st, r);
+        st.end_frame();
+        send_in_pieces(st, r);
+        // The frame it ended.
+        std::unique_ptr<gx::Frame> f = gx::next_frame(0);
+        const std::string name = std::string("decode: ") + l.name;
+        if (!f || f->draws.size() != 1) {
+            check(false, name + ": a frame of one draw (" + (f ? std::to_string(f->draws.size()) + " draws" : "no frame") + ")");
+            if (f) gx::recycle_frame(std::move(f));
+            ++index;
+            continue;
+        }
+        const gx::Draw& d = f->draws[0];
+        const bool nbt_now = l.attrs.end() != std::find_if(l.attrs.begin(), l.attrs.end(), [](const Attr& x) { return x.kind == kNrm && x.n == 3; });
+        bool nbt_before = false;
+        for (int k = 1; k < 3; ++k)
+            for (int j = 0; j < 3; ++j) nbt_before |= last[k][j] != 0;
+        uint8_t layout = !any_uv ? gx::kLayoutTiny : max_uv >= 4 ? gx::kLayoutFull : max_uv >= 2 ? gx::kLayoutSmall : gx::kLayoutTiny;
+        if (force_full || nbt_now || nbt_before) layout = gx::kLayoutFull;
+        if (layout == gx::kLayoutTiny && l.ground) layout = gx::kLayoutGround;
+        ++layouts_seen[layout];
+        bool same = d.pipeline.small_vertices == layout;
+        std::string why = same ? "" : " (layout " + std::to_string(d.pipeline.small_vertices) + ", not " + std::to_string(layout) + ")";
+        const auto eq = [](const void* x, const void* y, size_t n) { return std::memcmp(x, y, n) == 0; };
+        for (uint32_t v = 0; v < kCount && same; ++v) {
+            const gx::Vertex& w = want[v];
+            const uint32_t at = d.first_index + v;
+            bool ok;
+            switch (layout) {
+                case gx::kLayoutFull: ok = at < f->vertices.size() && eq(&f->vertices[at], &w, sizeof w); break;
+                case gx::kLayoutSmall: {
+                    if (!(ok = at < f->small.size())) break;
+                    const gx::SmallVertex& s = f->small[at];
+                    ok = eq(s.pos, w.pos, 12) && eq(s.normal, w.normal, 12) && eq(s.color0, w.color0, 4) &&
+                         eq(s.color1, w.color1, 4) && eq(s.uv, w.uv, sizeof s.uv) && eq(s.matrices, w.matrices, 12);
+                    break;
+                }
+                case gx::kLayoutTiny: {
+                    if (!(ok = at < f->tiny.size())) break;
+                    const gx::TinyVertex& t = f->tiny[at];
+                    ok = eq(t.pos, w.pos, 12) && eq(t.normal, w.normal, 12) && eq(t.color0, w.color0, 4) &&
+                         eq(t.color1, w.color1, 4) && eq(t.uv, w.uv, sizeof t.uv) && eq(t.matrices, w.matrices, 12);
+                    break;
+                }
+                default: {
+                    if (!(ok = at < f->ground.size())) break;
+                    const gx::GroundVertex& g = f->ground[at];
+                    static constexpr float kZero2[2] = {};
+                    ok = eq(g.pos, w.pos, 12) && eq(g.color0, w.color0, 4) && eq(g.uv[0], w.uv[0], 8) &&
+                         eq(w.color1, w.color0, 4) && eq(w.uv[1], kZero2, 8) && eq(d.constants.normal, w.normal, 12) &&
+                         eq(d.constants.matrices, w.matrices, 12);
+                    break;
+                }
+            }
+            if (!ok) same = false, why = " (vertex " + std::to_string(v) + " differs)";
+        }
+        check(same, name + why);
+        if (loaded_from) {
+            bool found = false;
+            for (const gx::Load& ld : f->loads) found |= ld.tag == (loaded_from | 1u) && ld.slot == 1 && eq(ld.mv, loaded, sizeof loaded);
+            check(found, "decode: an indexed position matrix load (LOAD_INDX_A) is recorded, tagged by its source");
+        }
+        gx::recycle_frame(std::move(f));
+        ++index;
+    }
+    check(force_full ? layouts_seen[gx::kLayoutFull] == layouts().size()
+                     : layouts_seen[0] && layouts_seen[1] && layouts_seen[2] && layouts_seen[3],
+          "decode: every vertex layout was met (full " + std::to_string(layouts_seen[0]) + ", small " + std::to_string(layouts_seen[1]) +
+              ", tiny " + std::to_string(layouts_seen[2]) + ", ground " + std::to_string(layouts_seen[3]) + ")");
     std::puts(g_failures ? "FAILED" : "all passed");
     return g_failures ? 1 : 0;
 }
@@ -2051,14 +2456,16 @@ const rt::FunctionEntry kNoFunctions[] = {{0x80004000u, [](rt::Cpu&) {}}};
 
 int main(int argc, char** argv) {
     if (argc >= 2 && std::strcmp(argv[1], "--watch-test") == 0) return watch_test();  // (no GPU needed)
+    rt::init({kNoFunctions, {}});  // guest memory, for textures
+    // (These need no GPU either.)
+    if (argc >= 2 && std::strcmp(argv[1], "--decode-test") == 0) return decode_test();
+    if (argc >= 2 && std::strcmp(argv[1], "--mtxtag") == 0) return mtxtag_bytes();
+    if (argc >= 2 && std::strcmp(argv[1], "--mtxtag-check") == 0) return mtxtag_check();
+    if (argc >= 2 && std::strcmp(argv[1], "--pipe") == 0) return pipe_bytes(argc >= 3 && std::strcmp(argv[2], "bench") == 0);
     if (!vulkan_13_device()) {
         std::puts("render_test: no Vulkan 1.3 device here: skipped");
         return std::getenv("QILIN_REQUIRE_GRAPHICS") ? 1 : 77;
     }
-    rt::init({kNoFunctions, {}});  // guest memory, for textures
-    if (argc >= 2 && std::strcmp(argv[1], "--mtxtag") == 0) return mtxtag_bytes();
-    if (argc >= 2 && std::strcmp(argv[1], "--mtxtag-check") == 0) return mtxtag_check();
-    if (argc >= 2 && std::strcmp(argv[1], "--pipe") == 0) return pipe_bytes(argc >= 3 && std::strcmp(argv[2], "bench") == 0);
     if (argc >= 3 && std::strcmp(argv[1], "--bench-dff") == 0) {
         gx::set_rendering(true);
         return bench_dff(argv[2], argc >= 4 ? unsigned(std::atoi(argv[3])) : 200);

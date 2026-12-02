@@ -1,5 +1,5 @@
-// Threads, mutexes, message queues and alarms (dolphin/os's OSThread,
-// OSMutex, OSMessage, OSAlarm), natively.
+// Threads and alarms (dolphin/os's OSThread and OSAlarm), natively. (Billy
+// Hatcher links no OSMutex or OSMessage.)
 //
 // Each guest thread runs on a host thread of its own, with its own registers
 // (a Cpu), and exactly one of them runs at a time: the scheduler hands the
@@ -13,7 +13,7 @@
 // Guest structures stay up to date where the game can read them: an OSThread's
 // state, suspend count, priority and exit value, the current thread at
 // 0x800000E4 and its context at 0x800000D4, the list of active threads from
-// 0x800000DC, a mutex's owner and count, a message queue's ring. Who waits on
+// 0x800000DC. Who waits on
 // what is kept here, by the guest address of the queue waited on.
 #include <algorithm>
 #include <bit>
@@ -24,7 +24,6 @@
 #include <cstdio>
 #include <map>
 #include <string>
-#include <set>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -77,8 +76,7 @@ struct Thread {
     uint32_t guest = 0;
     Cpu* cpu = nullptr;          // the main thread's lives in start_game
     std::unique_ptr<Cpu> own;    // other threads' here
-    int priority = 16;           // the one it runs at: its own, or a higher one lent by a mutex's waiter
-    int wanted_priority = 16;
+    int priority = 16;           // the one it runs at: its own (no mutexes lend one here)
     int base = 16;               // its own
     int suspend = 0;
     uint16_t state = kReady;
@@ -89,7 +87,6 @@ struct Thread {
     bool started = false, go = false;
     bool cancelled = false;  // under g_lock: wake a parked host so it can unwind
     std::condition_variable cv;
-    std::vector<uint32_t> mutexes;  // held, for OSExitThread's unlock
     uint64_t ran_ns = 0;            // the time it has had the guest CPU, less idle waits (log_threads)
 };
 
@@ -100,7 +97,6 @@ std::map<uint32_t, std::shared_ptr<Thread>>& g_threads = *new std::map<uint32_t,
 Thread* g_current = nullptr;
 std::deque<Thread*> g_ready[32];
 std::map<uint32_t, std::deque<Thread*>> g_waiters;
-std::set<uint32_t> g_owned;  // the mutexes that have an owner
 int g_scheduler_off = 0;     // OSDisableScheduler's count: no switch while it's above 0
 
 // The OS's list of active threads (__OSActiveThreadQueue), through each
@@ -156,7 +152,6 @@ Thread* best_ready() {
 }
 
 void host_main(Thread* t);
-void recompute_priorities();
 
 void start_host(Thread* t) {
     t->started = true;
@@ -267,7 +262,6 @@ bool wake_waiters(uint32_t queue) {
     g_waiters.erase(it);
     for (Thread* t : woken)
         if (t->state == kWaiting) make_ready(t);
-    if (g_owned.contains(queue)) recompute_priorities();
     return true;
 }
 
@@ -277,7 +271,6 @@ void sleep_on(Cpu& c, uint32_t queue) {
     me->waiting_on = queue;
     store(me);
     g_waiters[queue].push_back(me);
-    if (g_owned.contains(queue)) recompute_priorities();
     block(c);
 }
 
@@ -294,10 +287,10 @@ void reschedule(Cpu& c) {
 }
 
 // ---- alarms: by guest address; an OSAlarm keeps its handler at +0, the time
-// it fires at +8, its period at +0x18 and a periodic alarm's start at +0x20
-// (OSSetAlarm, 801D2C38; OSSetPeriodicAlarm, 800E66E4), for code that reads them.
+// it fires at +8 and its period at +0x18 (OSSetAlarm, 801D2C38: 0; Billy Hatcher links
+// no OSSetPeriodicAlarm), for code that reads them.
 struct Alarm {
-    uint64_t fire = 0, period = 0;
+    uint64_t fire = 0;
     uint32_t handler = 0;
     uint64_t generation = 0;
 };
@@ -310,17 +303,11 @@ void poll_alarms() {
         if (al.handler == 0 || al.fire > now) continue;
         const uint64_t gen = al.generation;
         const uint32_t handler = al.handler, alarm = a;
-        if (al.period) {
-            al.fire += al.period * ((now - al.fire) / al.period + 1);
-            rt::poke32(a + 8, static_cast<uint32_t>(al.fire >> 32));
-            rt::poke32(a + 12, static_cast<uint32_t>(al.fire));
-        } else {
-            al.handler = 0;  // one-shot: disarmed before its handler runs
-        }
+        al.handler = 0;  // disarmed before its handler runs
         post_interrupt([alarm, handler, gen](Cpu& c) {
             const auto it = g_alarms.find(alarm);
             if (it == g_alarms.end() || it->second.generation != gen) return;  // cancelled or set again since
-            if (!it->second.period) rt::poke32(alarm, 0);
+            rt::poke32(alarm, 0);
             guest_callback(c, handler, alarm, g_current ? g_current->guest : 0);
         });
     }
@@ -332,15 +319,15 @@ uint64_t alarm_deadline() {
     return t;
 }
 
-void arm(uint32_t a, uint64_t fire, uint64_t period, uint32_t handler) {
+void arm(uint32_t a, uint64_t fire, uint32_t handler) {
     Alarm& al = g_alarms[a];
-    al = {fire, period, handler, ++g_generation};
+    al = {fire, handler, ++g_generation};
     note_deadline(fire);  // for a lifted loop running when it comes (the poll clock)
     rt::poke32(a, handler);
     rt::poke32(a + 8, static_cast<uint32_t>(fire >> 32));
     rt::poke32(a + 12, static_cast<uint32_t>(fire));
-    rt::poke32(a + 0x18, static_cast<uint32_t>(period >> 32));
-    rt::poke32(a + 0x1C, static_cast<uint32_t>(period));
+    rt::poke32(a + 0x18, 0);  // no period
+    rt::poke32(a + 0x1C, 0);
 }
 uint64_t arg64(const Cpu& c, unsigned r) { return uint64_t{c.r[r]} << 32 | c.r[r + 1]; }
 
@@ -400,7 +387,6 @@ void OSResumeThread(Cpu& c) {  // (thread) -> the suspend count before
     const int was = t->suspend;
     if (t->suspend > 0 && --t->suspend == 0 && t->state == kReady) make_ready(t);
     store(t);
-    recompute_priorities();
     c.r[3] = static_cast<uint32_t>(was);
     reschedule(c);
 }
@@ -413,7 +399,6 @@ void OSSuspendThread(Cpu& c) {  // (thread) -> the suspend count before
         if (t == g_current) {
             t->state = kReady;  // ready, but held until resumed
             store(t);
-            recompute_priorities();
             block(c);
             c.r[3] = static_cast<uint32_t>(was);
             return;
@@ -421,28 +406,14 @@ void OSSuspendThread(Cpu& c) {  // (thread) -> the suspend count before
         if (t->state == kReady) unready(t);
     }
     store(t);
-    recompute_priorities();
     reschedule(c);
 }
 
-void OSYieldThread(Cpu& c) {
-    // A yield is how the guest waits for others in a loop: a safe point, so an
-    // interrupt (a read finishing, the retrace) can arrive, as it would mid-loop.
-    deliver_interrupts(c);
-    Thread* me = g_current;
-    Thread* best = best_ready();
-    if (best && best->priority <= me->priority && g_scheduler_off <= 0) {
-        make_ready(me);
-        switch_to(best);
-    }
-}
 
 void OSExitThread(Cpu& c) {
     if (g_current->guest == kDefaultThread) rt::fatal(&c, "the main thread called OSExitThread");
     throw ThreadExit{c.r[3]};
 }
-
-void release_mutex(Thread* me, uint32_t m);
 
 void OSCancelThread(Cpu& c) {
     Thread* t = thread_at(c, c.r[3]);
@@ -456,11 +427,6 @@ void OSCancelThread(Cpu& c) {
                 break;
             }
     }
-    // Unlock and wake without switching until cancellation is fully recorded.
-    for (uint32_t m : std::vector(t->mutexes)) {
-        release_mutex(t, m);
-        wake_waiters(m);
-    }
     t->state = kMoribund;
     t->waiting_on = 0;
     if (t->detached) active_remove(t->guest);
@@ -471,24 +437,10 @@ void OSCancelThread(Cpu& c) {
     }
     t->cv.notify_one();
     wake_waiters(t->guest + kQueueJoin);
-    recompute_priorities();
     reschedule(c);
 }
 
-void OSDetachThread(Cpu& c) {  // nobody will join it: a finished one leaves the active list now
-    Thread* t = thread_at(c, c.r[3]);
-    const bool was = t->detached;
-    t->detached = true;
-    rt::poke16(t->guest + kAttr, rt::peek16(t->guest + kAttr) | 1);
-    if (t->state == kMoribund && !was) active_remove(t->guest);
-    store(t);
-    wake_all(c, t->guest + kQueueJoin);
-}
 
-void OSIsThreadTerminated(Cpu& c) {  // moribund, or finished and detached (0)
-    const uint16_t state = rt::peek16(c.r[3] + kState);
-    c.r[3] = state == kMoribund || state == 0;
-}
 
 // While the count is above 0 the running thread keeps the CPU whatever is
 // readied; as on the OS, enabling again doesn't itself switch (the next
@@ -509,14 +461,6 @@ void OSInitThreadQueue(Cpu& c) {
     rt::poke32(c.r[3] + 4, 0);
 }
 
-// ---- mutexes: queue (+0), owner (+8), count (+0xC).
-// Priority inheritance, as the OS's (__OSPromoteThread, __OSGetEffectivePriority): a thread
-// that blocks on a mutex lends its priority to the owner, and on through whatever mutex the
-// owner is itself waiting for, so a thread in between can't keep the owner (and with it the
-// waiter) off the CPU; releasing a mutex takes the owner back to its own priority, or the
-// best still lent to it through the mutexes it keeps.
-
-
 void set_priority(Thread* t, int priority) {
     if (t->priority == priority) return;
     const bool queued = t->state == kReady && t->suspend == 0;
@@ -525,29 +469,10 @@ void set_priority(Thread* t, int priority) {
     if (queued) g_ready[priority].push_back(t);
     store(t);
 }
-// Rebuild effective priorities from base priorities and current live waiters.
-// Starting afresh also withdraws donations after cancellation/suspension, and
-// propagates that withdrawal through a chain of mutex owners. No allocation.
-void recompute_priorities() {
-    for (auto& [address, t] : g_threads) t->wanted_priority = t->base;
-    for (size_t pass = 0; pass < g_threads.size(); ++pass) {
-        bool changed = false;
-        for (const auto& [address, waiter] : g_threads) {
-            if (waiter->state != kWaiting || waiter->suspend || !g_owned.contains(waiter->waiting_on)) continue;
-            const auto owner = g_threads.find(rt::peek32(waiter->waiting_on + 8));
-            if (owner != g_threads.end() && owner->second->wanted_priority > waiter->wanted_priority) {
-                owner->second->wanted_priority = waiter->wanted_priority;
-                changed = true;
-            }
-        }
-        if (!changed) break;
-    }
-    for (auto& [address, t] : g_threads) set_priority(t.get(), t->wanted_priority);
-}
 
 // OSSetThreadPriority(thread, priority) -> BOOL and OSGetThreadPriority(thread): Billy Hatcher's
 // sound library changes its threads' priorities (801D9744, 801D9804). The base priority is the
-// thread's own at +0x2D4; the one it runs at follows (lent priorities included) and the CPU goes
+// thread's own at +0x2D4; the one it runs at follows and the CPU goes
 // to whoever is now best.
 void OSSetThreadPriority(Cpu& c) {
     const uint32_t priority = c.r[4];
@@ -559,116 +484,12 @@ void OSSetThreadPriority(Cpu& c) {
     if (t->base != static_cast<int>(priority)) {
         t->base = static_cast<int>(priority);
         rt::poke32(t->guest + kBase, priority);
-        recompute_priorities();
+        set_priority(t, t->base);
         reschedule(c);
     }
     c.r[3] = 1;
 }
 void OSGetThreadPriority(Cpu& c) { c.r[3] = static_cast<uint32_t>(thread_at(c, c.r[3])->base); }
-
-void OSInitMutex(Cpu& c) {
-    std::memset(rt::guest_ptr(c.r[3]), 0, 0x18);
-    g_waiters.erase(c.r[3]);
-    g_owned.erase(c.r[3]);
-}
-void lock_mutex(Cpu& c, uint32_t m) {
-    Thread* me = g_current;
-    for (;;) {
-        const uint32_t owner = rt::peek32(m + 8);
-        if (owner == 0) {
-            rt::poke32(m + 8, me->guest);
-            rt::poke32(m + 0xC, 1);
-            me->mutexes.push_back(m);
-            g_owned.insert(m);
-            return;
-        }
-        if (owner == me->guest) {
-            rt::poke32(m + 0xC, rt::peek32(m + 0xC) + 1);
-            return;
-        }
-        sleep_on(c, m);
-    }
-}
-void release_mutex(Thread* me, uint32_t m) {
-    rt::poke32(m + 8, 0);
-    rt::poke32(m + 0xC, 0);
-    std::erase(me->mutexes, m);
-    g_owned.erase(m);
-    if (me->priority != me->base) recompute_priorities();
-}
-void OSLockMutex(Cpu& c) { lock_mutex(c, c.r[3]); }
-void OSUnlockMutex(Cpu& c) {
-    const uint32_t m = c.r[3];
-    Thread* me = g_current;
-    if (rt::peek32(m + 8) != me->guest) return;  // as the OS: only the owner unlocks
-    const uint32_t n = rt::peek32(m + 0xC) - 1;
-    if (n) {
-        rt::poke32(m + 0xC, n);
-        return;
-    }
-    release_mutex(me, m);
-    wake_all(c, m);
-}
-
-// ---- message queues: send queue (+0), receive queue (+8), msgArray (+0x10),
-// msgCount (+0x14), firstIndex (+0x18), usedCount (+0x1C).
-void OSInitMessageQueue(Cpu& c) {  // (mq, msgArray, msgCount)
-    const uint32_t mq = c.r[3];
-    std::memset(rt::guest_ptr(mq), 0, 0x20);
-    rt::poke32(mq + 0x10, c.r[4]);
-    rt::poke32(mq + 0x14, c.r[5]);
-    g_waiters.erase(mq);
-    g_waiters.erase(mq + 8);
-}
-void OSSendMessage(Cpu& c) {  // (mq, msg, flags) -> BOOL; flags & 1: block
-    const uint32_t mq = c.r[3], msg = c.r[4], flags = c.r[5];
-    const uint32_t count = rt::peek32(mq + 0x14);
-    while (rt::peek32(mq + 0x1C) >= count) {
-        if (!(flags & 1)) {
-            c.r[3] = 0;
-            return;
-        }
-        sleep_on(c, mq);
-    }
-    const uint32_t used = rt::peek32(mq + 0x1C);
-    rt::poke32(rt::peek32(mq + 0x10) + 4 * ((rt::peek32(mq + 0x18) + used) % count), msg);
-    rt::poke32(mq + 0x1C, used + 1);
-    c.r[3] = 1;
-    wake_all(c, mq + 8);
-}
-void OSJamMessage(Cpu& c) {  // (mq, msg, flags): to the front
-    const uint32_t mq = c.r[3], msg = c.r[4], flags = c.r[5];
-    const uint32_t count = rt::peek32(mq + 0x14);
-    while (rt::peek32(mq + 0x1C) >= count) {
-        if (!(flags & 1)) {
-            c.r[3] = 0;
-            return;
-        }
-        sleep_on(c, mq);
-    }
-    const uint32_t first = (rt::peek32(mq + 0x18) + count - 1) % count;
-    rt::poke32(mq + 0x18, first);
-    rt::poke32(rt::peek32(mq + 0x10) + 4 * first, msg);
-    rt::poke32(mq + 0x1C, rt::peek32(mq + 0x1C) + 1);
-    c.r[3] = 1;
-    wake_all(c, mq + 8);
-}
-void OSReceiveMessage(Cpu& c) {  // (mq, msg*, flags) -> BOOL
-    const uint32_t mq = c.r[3], out = c.r[4], flags = c.r[5];
-    while (rt::peek32(mq + 0x1C) == 0) {
-        if (!(flags & 1)) {
-            c.r[3] = 0;
-            return;
-        }
-        sleep_on(c, mq + 8);
-    }
-    const uint32_t first = rt::peek32(mq + 0x18);
-    if (out) rt::poke32(out, rt::peek32(rt::peek32(mq + 0x10) + 4 * first));
-    rt::poke32(mq + 0x18, (first + 1) % rt::peek32(mq + 0x14));
-    rt::poke32(mq + 0x1C, rt::peek32(mq + 0x1C) - 1);
-    c.r[3] = 1;
-    wake_all(c, mq);
-}
 
 // ---- alarms
 void OSCreateAlarm(Cpu& c) {
@@ -676,15 +497,7 @@ void OSCreateAlarm(Cpu& c) {
     rt::poke32(c.r[3], 0);
     rt::poke32(c.r[3] + 4, 0);
 }
-void OSSetAlarm(Cpu& c) { arm(c.r[3], time_base() + arg64(c, 5), 0, c.r[7]); }  // (alarm, ticks, handler)
-void OSSetPeriodicAlarm(Cpu& c) {  // (alarm, start, period, handler)
-    const uint64_t start = arg64(c, 5), period = arg64(c, 7), now = time_base();
-    if (period == 0) rt::fatal(&c, "OSSetPeriodicAlarm with a period of 0");
-    const uint64_t fire = start > now ? start : start + period * ((now - start) / period + 1);
-    arm(c.r[3], fire, period, c.r[9]);
-    rt::poke32(c.r[3] + 0x20, static_cast<uint32_t>(start >> 32));
-    rt::poke32(c.r[3] + 0x24, static_cast<uint32_t>(start));
-}
+void OSSetAlarm(Cpu& c) { arm(c.r[3], time_base() + arg64(c, 5), c.r[7]); }  // (alarm, ticks, handler)
 void OSCancelAlarm(Cpu& c) {
     g_alarms.erase(c.r[3]);
     rt::poke32(c.r[3], 0);
@@ -707,7 +520,7 @@ const rt::Provided kReplacements[] = {
     {0x801D9804u, "OSGetThreadPriority", OSGetThreadPriority},
     {0x801D8CA4u, "__OSReschedule", OSReschedule},
     // (Billy Hatcher links no OSMutex.c or OSMessage.c, nor OSYieldThread, OSDetachThread,
-    // OSIsThreadTerminated or OSSetPeriodicAlarm: their replacements stay, unregistered.)
+    // OSIsThreadTerminated or OSSetPeriodicAlarm.)
     // OSAlarm.c. OSInitAlarm (Billy Hatcher's EXI code calls it again) installs the decrementer's
     // handler and empties the queue: the alarms here are native and always ready.
     {0x801D298Cu, "OSInitAlarm", [](Cpu&) {}},
@@ -715,10 +528,6 @@ const rt::Provided kReplacements[] = {
     {0x801D2C38u, "OSSetAlarm", OSSetAlarm},
     {0x801D2CA0u, "OSCancelAlarm", OSCancelAlarm},
 };
-
-// Seeded with the rest and not registered for Billy Hatcher: kept, and listed so that GCC and
-// Clang see them used.
-[[maybe_unused]] const rt::Replacement kUnregistered[] = {OSYieldThread, OSDetachThread, OSIsThreadTerminated, OSInitMutex, OSLockMutex, OSUnlockMutex, OSInitMessageQueue, OSSendMessage, OSJamMessage, OSReceiveMessage, OSSetPeriodicAlarm};
 
 }  // namespace
 
@@ -830,10 +639,6 @@ void finish_thread(Cpu& c, uint32_t value) {
     rt::poke32(me->guest + kVal, value);
     // Wake without switching: a thread switched away from here would be put
     // back as ready, and a joiner would find it not yet finished.
-    for (uint32_t m : std::vector(me->mutexes)) {  // the OS unlocks what an exiting thread holds
-        release_mutex(me, m);
-        wake_waiters(m);
-    }
     me->state = kMoribund;
     if (me->detached) active_remove(me->guest);
     store(me);

@@ -135,7 +135,7 @@ bool anchor_of(Place p, float left, float right, float x0, float x1, bool follow
     const float centre = 0.5f * (x0 + x1), middle = 0.5f * (left + right), reach = kReaches * width;
     if (follows_world) anchor = centre;
     else if (p == Place::middle) anchor = middle;
-    // Mostly at a side but reaching the view's middle (the countdown's speed lines trail its number
+    // Mostly at a side but reaching the view's middle (Mario Kart's countdown: speed lines trail its number
     // from the left to the middle): about the middle, so the inner end stays where it was drawn and
     // what it leads to (the number: perspective, never squeezed) keeps it. Pulled to the edge, the
     // lines were left as stray bands across the view.
@@ -143,7 +143,7 @@ bool anchor_of(Place p, float left, float right, float x0, float x1, bool follow
     else if (centre > right - width / 3) anchor = x0 <= middle + reach ? middle : right;
     // In the middle third: about the view's middle, so what is laid out around it stays
     // together. About each part's own centre, parts kept their stretched places and drifted
-    // apart (the end-of-race menu's stars, each with its trail, stood far out from the text).
+    // apart (Mario Kart's end-of-race menu: its stars, each with its trail, stood far out from the text).
     else anchor = middle;
     return true;
 }
