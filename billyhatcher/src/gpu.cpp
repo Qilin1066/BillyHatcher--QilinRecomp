@@ -171,7 +171,8 @@ void cp_written() {
 // the loads themselves: a race frame changes array 12's base 600 times, between shapes of one format.
 void cp_register_written(uint32_t reg) {
     if (reg >= 0x50 && reg < 0xA0) g_vertex_size_known = 0;
-    if (reg == 0x30 || reg == 0x40 || (reg >= 0x50 && reg < 0xA0) || (reg & 0xEF) - 0xA0 < 12) gx::cp_changed();
+    if (reg == 0x30 || reg == 0x40 || (reg >= 0x50 && reg < 0xA0)) gx::cp_changed();
+    else if ((reg & 0xEF) - 0xA0 < 12) gx::cp_arrays_changed();
 }
 static_assert((0xACu & 0xEF) - 0xA0 >= 12 && (0xBBu & 0xEF) - 0xA0 < 12 && (0xBCu & 0xEF) - 0xA0 >= 12 && (0xA0u & 0xEF) - 0xA0 == 0);
 
@@ -488,9 +489,10 @@ int bench_recording(const char* dff_path, unsigned times) {
     Cpu c = rt::new_cpu();
     gx::set_rendering(true);  // frames are queued (and taken back below), as when drawing
     std::vector<double> ms;
-    uint64_t draws = 0, vertices = 0, states = 0, state_bytes = 0, hashed_before = 0;
+    uint64_t draws = 0, vertices = 0, states = 0, state_bytes = 0, hashed_before = 0, hash_ns_before = 0;
     for (unsigned i = 0; i < times + 5; ++i) {
-        if (i == 5) hashed_before = gx::recorder_stats().hashed_bytes.load();  // five to warm the caches up, not counted
+        if (i == 5)  // five to warm the caches up, not counted
+            hashed_before = gx::recorder_stats().hashed_bytes.load(), hash_ns_before = gx::recorder_stats().hash_ns.load();
         dff.registers();
         gx::state_changed();
         const uint64_t t0 = gx::now_ns();
@@ -507,11 +509,12 @@ int bench_recording(const char* dff_path, unsigned times) {
     double sum = 0;
     for (double v : ms) sum += v;
     std::printf("recording %s, %u times: median %.3f ms, fastest %.3f, slowest %.3f, mean %.3f; "
-                "%llu draws, %llu vertices and %llu states (%llu KB) a frame, %llu KB of textures checked\n",
+                "%llu draws, %llu vertices and %llu states (%llu KB) a frame, %llu KB of textures checked (%.3f ms)\n",
                 dff_path, times, ms[ms.size() / 2], ms.front(), ms.back(), sum / double(ms.size()),
                 static_cast<unsigned long long>(draws / times), static_cast<unsigned long long>(vertices / times),
                 static_cast<unsigned long long>(states / times), static_cast<unsigned long long>(state_bytes / times / 1024),
-                static_cast<unsigned long long>((gx::recorder_stats().hashed_bytes.load() - hashed_before) / times / 1024));
+                static_cast<unsigned long long>((gx::recorder_stats().hashed_bytes.load() - hashed_before) / times / 1024),
+                double(gx::recorder_stats().hash_ns.load() - hash_ns_before) / 1e6 / times);
     return 0;
 }
 

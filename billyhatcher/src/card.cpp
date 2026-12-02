@@ -502,8 +502,13 @@ Outcome do_read(uint32_t info, uint32_t buffer, uint32_t length, uint32_t offset
     if (size <= offset || size < uint64_t{offset} + length) return refuse(kLimit);
     if (const int32_t r = readable(*f); r < 0) return refuse(r);
     FILE* in = open_file(f->host, "rb");
+    // Into a host buffer, then guest memory: the C library may have the kernel write a large read
+    // straight to its destination, and the kernel can't write a page the texture cache has
+    // write-protected (texture.cpp's watch), where a store from this thread just faults and goes on.
+    std::vector<uint8_t> bytes(length);
     const bool ok = in && rt::seek_file(in, static_cast<int64_t>(kEntrySize + offset), SEEK_SET) &&
-                    std::fread(rt::guest_ptr(buffer), 1, length, in) == length;
+                    std::fread(bytes.data(), 1, length, in) == length;
+    if (ok) std::memcpy(rt::guest_ptr(buffer), bytes.data(), length);
     if (in) std::fclose(in);
     if (!ok) {
         rt::log("saves: %s can't be read", f->host.string().c_str());

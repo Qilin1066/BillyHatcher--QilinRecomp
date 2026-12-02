@@ -26,6 +26,8 @@ void state_changed();
 // A CP register changed (vertex descriptors, attribute tables, array bases
 // and strides, matrix indices): the next primitive reads its format again.
 void cp_changed();
+// Only the CP's vertex array registers changed (bases and strides of arrays 0-11).
+void cp_arrays_changed();
 // XF memory or registers [address, address + count) changed: the next draw
 // snapshots what that affects.
 void xf_changed(uint32_t address, uint32_t count);
