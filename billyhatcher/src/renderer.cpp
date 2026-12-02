@@ -958,6 +958,14 @@ struct Renderer::Impl {
             const uint8_t kind = p[0];
             gx::PipelineKey k;
             std::memcpy(&k, p + 1, sizeof k);
+            // A record cut short (the program stopped, or the disk full, mid-append) puts every one
+            // appended after it out of step: its fields would index the tables here (kTopology,
+            // kLogicBlend, the vertex layouts) and reach Vulkan as invalid enums. Stop there.
+            const auto factor = [](uint8_t f) { return f <= VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA; };
+            if (k.topology >= 3 || k.blend > 1 || !factor(k.src) || !factor(k.dst) || !factor(k.src_alpha) || !factor(k.dst_alpha) ||
+                k.op > VK_BLEND_OP_MAX || k.op_alpha > VK_BLEND_OP_MAX || k.write_mask > 15 || k.logic > 16 || k.depth_out > 2 ||
+                k.small_vertices >= gx::kLayouts || k.no_clip > 1)
+                return;
             k = base_key(k);
             const auto src1 = [](uint8_t factor) { return factor >= VK_BLEND_FACTOR_SRC1_COLOR && factor <= VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA; };
             if (!dual && (src1(k.src) || src1(k.dst))) k.src = k.dst = VK_BLEND_FACTOR_ONE;  // (remembered on a GPU with dual-source blending: not buildable here)

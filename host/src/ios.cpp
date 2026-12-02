@@ -4,7 +4,9 @@
 #include <SDL3/SDL.h>
 #include <TargetConditionals.h>
 #include <execinfo.h>
+#include <fcntl.h>
 #include <sys/mman.h>
+#include <unistd.h>
 
 #include <csignal>
 #include <cstdio>
@@ -98,8 +100,14 @@ std::filesystem::path start() {
     const std::filesystem::path file = data / "billy.log";
     std::error_code ec;
     std::filesystem::rename(file, data / "billy.old.log", ec);
-    if (!std::freopen(file.string().c_str(), "w", stderr)) return {};
-    std::setvbuf(stderr, nullptr, _IONBF, 0);
+    // (Not freopen: failing, it would close stderr all the same, and every later message
+    // would write to a closed stream. Opened first, then put under stderr's descriptor.)
+    const int fd = open(file.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return {};
+    std::fflush(stderr);
+    const bool moved = dup2(fd, STDERR_FILENO) >= 0;
+    close(fd);
+    if (!moved) return {};  // (stderr is unbuffered already: the same stream, a new file under it)
     return file;
 }
 

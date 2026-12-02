@@ -117,16 +117,18 @@ void push_tag(uint64_t at, uint32_t tag, const float* view, uint32_t id = 0, uin
     g_tags_written.store(w + 1, std::memory_order_release);
 }
 // The tag for the load at stream offset `at`, if there is one (tags for places already passed are dropped).
-const MatrixTag* take_tag(uint64_t at) {
+// Copied out before the entries are handed back: with the ring full, the writer's next push_tag
+// reuses the found entry at once.
+bool take_tag(uint64_t at, MatrixTag& out) {
     uint64_t r = g_tags_read.load(std::memory_order_relaxed);
     const uint64_t w = g_tags_written.load(std::memory_order_acquire);
-    const MatrixTag* found = nullptr;
+    bool found = false;
     while (r != w && g_tag_ring[r % kTagRing].at <= at) {
-        if (g_tag_ring[r % kTagRing].at == at) found = &g_tag_ring[r % kTagRing];
+        if (g_tag_ring[r % kTagRing].at == at) out = g_tag_ring[r % kTagRing], found = true;
         ++r;
     }
     g_tags_read.store(r, std::memory_order_release);
-    return found;  // (the writer can't reuse the entry before the next take_tag frees more)
+    return found;
 }
 
 unsigned component_size(unsigned fmt) { return fmt <= 1 ? 1 : fmt <= 3 ? 2 : 4; }  // u8/s8, u16/s16, float
@@ -680,7 +682,8 @@ void decode(Cpu& c, const uint8_t* data, size_t size, size_t& used, bool in_disp
             if (addr + count > g_xf.size()) [[unlikely]] xf_past_end(addr, count);
             if (changed) gx::xf_changed(addr, count);  // the same values again change nothing
             if (addr < 120 && count == 12) {  // a position matrix: with its tag, if the loader gave one
-                const MatrixTag* t = in_display_list || data != g_fifo.data() ? nullptr : take_tag(g_stream_base + at);
+                MatrixTag tag;
+                const MatrixTag* t = !in_display_list && data == g_fifo.data() && take_tag(g_stream_base + at, tag) ? &tag : nullptr;
                 gx::matrix_loaded(addr, &g_xf[addr], t ? t->tag : 0, t ? t->view : nullptr, t ? t->id : 0, t ? t->context : uint8_t(0));
             }
             n = 5 + 4 * count;
