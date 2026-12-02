@@ -149,6 +149,26 @@ static_assert(sizeof(State) == 312 * 16 && offsetof(State, nrmmtx) == 64 * 16 &&
               offsetof(State, indmtx) == 297 * 16 && offsetof(State, misc) == 303 * 16 && offsetof(State, fog) == 307 * 16 &&
               offsetof(State, fog_range) == 309 * 16);
 
+// A draw's constants for the pixel shader: copies of its state's members that gx.frag reads, and
+// the BP registers it reads that a shape (below) doesn't fix. The renderer makes one a state (the
+// same as the state before's where the blocks they come from are: kConstantBlocks) and binds it
+// at the draw's own offset in a uniform buffer, so each of the specialised modules' reads has a
+// constant offset: a driver keeps them in uniform registers, or reads them once a group of
+// pixels, where the states' buffer is read for every pixel at an offset the push constants give.
+struct DrawConstants {
+    int32_t texdims[8][4];
+    int32_t tev_regs[4][4];
+    int32_t konst[4][4];
+    int32_t indmtx[6][4];
+    int32_t misc[2][4];
+    float fog[4];  // State::fog[0]
+    float fog_range[3][4];
+    uint32_t bp[4][4];  // 0x80-0x83, 0xA0-0xA3 (the textures' LOD bias), 0x41-0x43, 0xE8, then 0xF1, 0xF3, 0xF4, 0
+};
+static_assert(sizeof(DrawConstants) == 512 && offsetof(DrawConstants, fog) == 24 * 16 && offsetof(DrawConstants, bp) == 28 * 16);
+// texdims to misc[1], one run in both.
+static_assert(offsetof(State, misc) + 2 * 16 - offsetof(State, texdims) == offsetof(DrawConstants, fog));
+
 // What a pipeline is made from: everything Vulkan 1.3 can't change dynamically.
 struct PipelineKey {
     uint8_t topology = 0;     // 0 triangles, 1 lines, 2 points
@@ -425,6 +445,30 @@ private:
     std::vector<uint32_t> index_;  // kBlocks a state
 };
 static_assert(States::kBlocks <= 32, "a block mask is 32 bits");
+
+// The blocks a state's DrawConstants come from: two states with these the same have the same.
+constexpr uint32_t block_mask(size_t offset, size_t bytes) {
+    uint32_t m = 0;
+    for (size_t b = offset / States::kBlock; b <= (offset + bytes - 1) / States::kBlock; ++b) m |= 1u << b;
+    return m;
+}
+constexpr size_t bp_offset(unsigned reg) { return offsetof(State, bp) + 4 * reg; }
+constexpr uint32_t kConstantBlocks = block_mask(offsetof(State, texdims), offsetof(DrawConstants, fog)) |
+                                     block_mask(offsetof(State, fog), 16) | block_mask(offsetof(State, fog_range), 48) |
+                                     block_mask(bp_offset(0x80), 16) | block_mask(bp_offset(0xA0), 16) | block_mask(bp_offset(0x41), 12) |
+                                     block_mask(bp_offset(0xE8), 4) | block_mask(bp_offset(0xF1), 4) | block_mask(bp_offset(0xF3), 8);
+inline void draw_constants(const States& states, size_t i, DrawConstants& out) {
+    states.read(i, offsetof(State, texdims), offsetof(DrawConstants, fog), &out);
+    states.read(i, offsetof(State, fog), sizeof out.fog, out.fog);
+    states.read(i, offsetof(State, fog_range), sizeof out.fog_range, out.fog_range);
+    states.read(i, bp_offset(0x80), 16, out.bp[0]);
+    states.read(i, bp_offset(0xA0), 16, out.bp[1]);
+    states.read(i, bp_offset(0x41), 12, out.bp[2]);
+    states.read(i, bp_offset(0xE8), 4, &out.bp[2][3]);
+    states.read(i, bp_offset(0xF1), 4, &out.bp[3][0]);
+    states.read(i, bp_offset(0xF3), 8, &out.bp[3][1]);
+    out.bp[3][3] = 0;
+}
 
 // One frame: everything from one XFB copy to the next.
 struct Frame {

@@ -628,6 +628,8 @@ constexpr uint32_t kMatrixBlocks = blocks_over(offsetof(gx::State, posmtx), 60 *
 constexpr uint32_t kSceneBlocks = blocks_over(offsetof(gx::State, lights), sizeof(gx::State::lights)) |
                                   blocks_over(offsetof(gx::State, projection), sizeof(gx::State::projection));
 static_assert((kMatrixBlocks & kSceneBlocks) == 0 && ((kSceneBlocks >> (kFlatAt / kBlock)) & 1) != 0);
+// The renderer keeps the frame's draw constants for its pictures (renderer.cpp): none is blended.
+static_assert(((kMatrixBlocks | kSceneBlocks) & gx::kConstantBlocks) == 0);
 }  // namespace
 
 // A group of blocks blended: each that comes out changed is made anew, or shared with the one
