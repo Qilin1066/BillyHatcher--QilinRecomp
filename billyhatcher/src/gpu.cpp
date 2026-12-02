@@ -55,6 +55,7 @@ uint16_t g_pe[0x40] = {};  // pixel engine, at 0xCC001000
 uint32_t g_pi[0x40] = {};  // processor interface, 32-bit, at 0xCC003000
 uint16_t g_token = 0;
 bool g_finish_pending = false, g_token_pending = false;
+bool g_cp_written[0x40] = {}, g_pe_written[0x40] = {};  // by the guest (read_reg: one read first reads 0)
 
 constexpr unsigned kPeCtrl = 0x0A / 2, kPeToken = 0x0E / 2;
 constexpr unsigned kPiFifoBase = 0x0C / 4, kPiFifoEnd = 0x10 / 4, kPiFifoWrite = 0x14 / 4, kPiFifoReset = 0x18 / 4;
@@ -168,7 +169,7 @@ void cp_written() {
 // One CP register changed: only what reads it is made again. The vertex sizes read the descriptors and
 // the attribute tables (0x50-0x9F); the recorder's format and plan those, the matrix indices (0x30, 0x40)
 // and vertex arrays 0-11 (0xA0-0xAB, 0xB0-0xBB). Arrays 12-15 hold the indexed loads' matrices, read by
-// the loads themselves: a race frame changes array 12's base 600 times, between shapes of one format.
+// the loads themselves: a Mario Kart race frame changed array 12's base 600 times, between shapes of one format.
 void cp_register_written(uint32_t reg) {
     if (reg >= 0x50 && reg < 0xA0) g_vertex_size_known = 0;
     if (reg == 0x30 || reg == 0x40 || (reg >= 0x50 && reg < 0xA0)) gx::cp_changed();
@@ -343,7 +344,7 @@ uint32_t be32(const uint8_t* p) {  // (a load and a byte swap, which MSVC doesn'
 // Decode whole commands from data[used..size); stop at one that isn't complete.
 // ---- BILLY_DFF=<file>@<seconds>: the first whole frame after that much
 // game time (or @<address>=<hex>+<seconds>: that long after the word at the address first
-// holds the value, say a scene's start: 803CBDA0=8+6.5 is a race's countdown), as a Dolphin FIFO log (.dff, version 6), for Dolphin's FIFO
+// holds the value, say a scene's start), as a Dolphin FIFO log (.dff, version 6), for Dolphin's FIFO
 // player to render as the hardware would: a reference to compare our
 // renderer's picture with. It holds the registers at the frame's start, the
 // frame's commands from one XFB copy to the next, the console's RAM (MEM1)
@@ -619,6 +620,12 @@ constexpr std::array<uint8_t, 256> kCommands = [] {
     return t;
 }();
 
+// An XF load reaching past XF's registers (0x1057): the words there are dropped. Said once.
+void xf_past_end(uint32_t address, uint32_t words) {
+    static bool said = false;
+    if (!said) said = true, rt::log("gpu: an XF load of %u words at %04X reaches past XF's registers: those past 1057 are dropped", words, address);
+}
+
 void decode(Cpu& c, const uint8_t* data, size_t size, size_t& used, bool in_display_list) {
     // (Where it has got to, in a register: `used` is written when it stops.)
     size_t at = used;
@@ -665,6 +672,7 @@ void decode(Cpu& c, const uint8_t* data, size_t size, size_t& used, bool in_disp
                     changed |= g_xf[addr + i] != v;
                     g_xf[addr + i] = v;
                 }
+            if (addr + count > g_xf.size()) [[unlikely]] xf_past_end(addr, count);
             if (changed) gx::xf_changed(addr, count);  // the same values again change nothing
             if (addr < 120 && count == 12) {  // a position matrix: with its tag, if the loader gave one
                 const MatrixTag* t = in_display_list || data != g_fifo.data() ? nullptr : take_tag(g_stream_base + at);
@@ -690,6 +698,7 @@ void decode(Cpu& c, const uint8_t* data, size_t size, size_t& used, bool in_disp
                     changed |= g_xf[addr + i] != word;
                     g_xf[addr + i] = word;
                 }
+            if (addr + words > g_xf.size()) [[unlikely]] xf_past_end(addr, words);
             if (changed) gx::xf_changed(addr, words);
             if (addr < 120 && words == 12) gx::matrix_loaded(addr, &g_xf[addr], src | 1u, nullptr);  // tagged by where it comes from
             n = 5;
@@ -840,8 +849,8 @@ static_assert(next_write_pointer(0x00100FE0u, 0x00100000u, 0x00100FE0u) == (0x00
 
 // CP control bit 4 links the command processor to the CPU's FIFO: then the
 // GPU reads what the pipe writes. Unlinked (a CPU FIFO that isn't the GP's:
-// this game's SDK has no GXBeginDisplayList, J3D builds its lists in memory
-// itself, but GXSetCPUFifo allows it), the bursts go to memory only.
+// this game's SDK has no GXBeginDisplayList, and the game makes no lists of
+// its own through the pipe, but GXSetCPUFifo allows it), the bursts go to memory only.
 bool linked() { return (g_cp[kCpControl] & 0x10) != 0; }
 
 void send_burst(Cpu& c) {
@@ -954,6 +963,15 @@ void abort_fifo() {
     rt::log("GPU: the FIFO is reset (GXAbortFrame), %llu bytes of commands dropped", static_cast<unsigned long long>(dropped));
 }
 
+// A CP or PE register the game reads without having written it, other than those answered
+// above (the performance counters, say): it reads 0 here, which the hardware's may not. Said
+// once a register.
+void unwritten_read(uint32_t a) {
+    static bool said[0x80] = {};
+    bool& s = said[((a >> 12) & 1) * 0x40 + (a & 0x7F) / 2];
+    if (!s) s = true, rt::log("gpu: the game reads register %08X, never written: 0 (not modelled)", a);
+}
+
 uint32_t read_reg(Cpu& c, uint32_t a, unsigned size) {
     hand_over();
     const uint32_t off = a & 0xFFFF;
@@ -964,12 +982,14 @@ uint32_t read_reg(Cpu& c, uint32_t a, unsigned size) {
             if (off == 0x30 || off == 0x32) return 0;
             return g_cp[(off & 2) ? kCpWriteHi : kCpWriteLo];
         }
+        if (!g_cp_written[i]) unwritten_read(a);
         return g_cp[i];
     }
     if (a >= 0xCC001000u && a < 0xCC001080u && size == 2) {  // pixel engine
         const unsigned i = (off & 0x7F) / 2;
         if (i == kPeToken) return g_token;
         if (i == kPeCtrl) return (g_pe[i] & 3u) | (g_token_pending ? 4u : 0u) | (g_finish_pending ? 8u : 0u);
+        if (!g_pe_written[i]) unwritten_read(a);
         return g_pe[i];
     }
     if (a >= 0xCC003000u && a < 0xCC003100u && size == 4) return g_pi[(off & 0xFF) / 4];
@@ -981,10 +1001,12 @@ void write_reg(Cpu& c, uint32_t a, uint32_t v, unsigned size) {
     const uint32_t off = a & 0xFFFF;
     if (a >= 0xCC000000u && a < 0xCC000080u && size == 2) {
         g_cp[(off & 0x7F) / 2] = static_cast<uint16_t>(v);
+        g_cp_written[(off & 0x7F) / 2] = true;
         return;
     }
     if (a >= 0xCC001000u && a < 0xCC001080u && size == 2) {
         const unsigned i = (off & 0x7F) / 2;
+        g_pe_written[i] = true;
         if (i == kPeCtrl) {  // bits 2 and 3 acknowledge the token and finish interrupts
             if (v & 4) g_token_pending = false;
             if (v & 8) g_finish_pending = false;

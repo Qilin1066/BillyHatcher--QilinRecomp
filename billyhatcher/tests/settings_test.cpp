@@ -181,6 +181,26 @@ int main() {
                   billy::parse_settings("[display]\npreset = low-end\n", l, eo) && l.aspect_w == 0 &&
                   l.frame_rate == billy::FrameRate::original && l.look == host::Look::plain,
               "the original preset is 4:3 at the console's frame rate; low-end leaves the shape alone, not the rate");
+        // What each preset gives the renderer and the display, from settings that asked for more.
+        const std::string more = "[display]\nrender_resolution = 4\nanisotropy = 16\nsmaa = true\nfsr = true\naspect = 21:9\n"
+                                 "frame_rate = unlimited\nvsync = false\n";
+        check(billy::parse_settings(more + "preset = original\n", o, eo) && billy::render_scale(o, 2160) == 1 && o.anisotropy == 1 &&
+                  o.vsync && billy::aspect_ratio(o, 21.0f / 9.0f) == 4.0f / 3.0f && !billy::picture_of(o).smaa && !billy::picture_of(o).fsr,
+              "original on a 4K 21:9 screen: drawn at 1x, 4:3, unfiltered, with vsync");
+        check(billy::parse_settings(more + "preset = low-end\n", l, eo) && billy::render_scale(l, 2160) == 1 && l.anisotropy == 1 &&
+                  l.vsync && !l.smaa && !l.fsr && l.aspect_w == 21 && l.aspect_h == 9 && l.frame_rate == billy::FrameRate::original &&
+                  billy::picture_of(l).look == host::Look::plain,
+              "low-end: the native resolution (1x, never less), no extra passes, the game's frame rate; the shape kept");
+        billy::Settings k;
+        check(billy::parse_settings(more + "preset = desktop\n", k, eo) && billy::render_scale(k, 1080) == 3 && billy::render_scale(k, 480) == 1 &&
+                  k.anisotropy == 16 && k.smaa && k.frame_rate == billy::FrameRate::unlimited,
+              "desktop: the window's resolution (1080 lines: 3x), 16x filtering; what it doesn't set is kept");
+        for (const char* p : {"original", "low-end", "desktop"}) {
+            billy::Settings a = billy::default_settings(), back;
+            billy::apply_preset(a, p);
+            check(billy::parse_settings(billy::settings_text(a), back, eo) && same(back, a) && back.preset == p,
+                  (std::string("the ") + p + " preset reads back as written").c_str());
+        }
     }
     {
         // The picture's shape.

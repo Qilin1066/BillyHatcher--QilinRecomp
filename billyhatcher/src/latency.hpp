@@ -30,8 +30,6 @@ bool enabled();
 uint64_t now_ns();
 // Main thread, as it sets port 1: the probe's press, from its moment on.
 void sample(GcPad& pad, double game_seconds);
-// The probe's buttons (for the pilot, which otherwise owns port 1's pad).
-void probe_apply(GcPad& pad);
 // Guest, PADRead: port 1's pad as the game reads it.
 void pad_read(const GcPad& pad);
 // Recorder: a frame handed over (its number from 1, in order).

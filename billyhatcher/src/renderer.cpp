@@ -390,7 +390,7 @@ struct Renderer::Impl {
     std::unordered_map<int32_t, Spare> textures;  // by id, with the usage they were made for
     std::vector<Spare> spares;
     std::map<uint32_t, Image> xfbs;  // by guest address
-    // Frame buffers the CPU writes (JUTDirectPrint, JUTException's crash screen: pixels straight
+    // Frame buffers the CPU writes (a crash screen or debug print: pixels straight
     // into guest memory, the GPU stopped). Our copies to a frame buffer don't write guest memory,
     // so the memory a copy went to keeps what it held then unless the CPU writes it: its hash is
     // taken at the first copy (and again at the first after a look), and looked at again only

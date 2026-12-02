@@ -1,6 +1,5 @@
 // The audio RAM library's replacements (dolphin/ar): the 16 MB of ARAM behind
-// the DSP, which the game uses as a second store for files (JKRAram, lifted)
-// and for its sound data.
+// the DSP, which the game uses as a second store for its data (sound above all).
 //
 // ARQ, the queue of transfers above this, is plain code and stays lifted. It
 // starts one transfer at a time with ARStartDMA and is told of each one's end
@@ -67,7 +66,6 @@ void ARAlloc(Cpu& c) {  // (length) -> the block's address in ARAM
     --g_free_blocks;
     c.r[3] = at;
 }
-void ARGetSize(Cpu& c) { c.r[3] = kAramSize; }
 // (length*) -> the stack's new top: the last block ARAlloc gave is given back (Billy Hatcher, 801E3B5C).
 void ARFree(Cpu& c) {
     if (!g_initialised || g_block_lengths < 4) rt::fatal(&c, "ARFree with no block allocated");
@@ -117,10 +115,6 @@ const rt::Provided kReplacements[] = {
     {0x801E3B5Cu, "ARFree", ARFree},
     {0x801E3BD0u, "ARInit", ARInit},
 };
-
-// Seeded with the rest and not registered for Billy Hatcher: kept, and listed so that GCC and
-// Clang see them used.
-[[maybe_unused]] const rt::Replacement kUnregistered[] = {ARGetSize};
 
 }  // namespace
 

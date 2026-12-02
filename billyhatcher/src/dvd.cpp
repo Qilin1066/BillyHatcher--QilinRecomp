@@ -4,7 +4,7 @@
 // one-at-a-time command queue with a drive's timing.
 //
 // Guest structures, from this SDK's code (DVDReadAbsAsyncPrio, 801DE2A0;
-// DVDFastOpen, 800AB860; DVDReadPrio, 801DC50C): a DVDCommandBlock is 0x30
+// DVDReadPrio, 801DC50C): a DVDCommandBlock is 0x30
 // bytes, with the command at +0x08, the state at +0x0C (0 done, 1 busy,
 // 2 waiting, 10 cancelled, -1 fatal error), the disc offset at +0x10, the
 // length at +0x14, the buffer at +0x18, the bytes transferred at +0x20 and the
@@ -53,7 +53,7 @@ bool same_name(const std::string& a, std::string_view b) {
 
 // The SDK's lookup: from the current directory, or the root after a leading
 // '/'; "." and ".." step in place and up; names compare without case. (Long
-// names are allowed: OSInit sets the flag for it, 800E5C8C.)
+// names are allowed: OSInit sets the flag for it, 801D2254.)
 int32_t path_to_entry(std::string_view path) {
     const auto& entries = fst();
     uint32_t dir = kCurrentDir;
@@ -314,9 +314,6 @@ bool open_entry(uint32_t n, uint32_t fi) {
     rt::poke32(fi + kState, kEnd);
     return true;
 }
-void DVDFastOpen(Cpu& c) {  // (entrynum, fileInfo) -> TRUE, or FALSE for a directory or a bad number
-    c.r[3] = static_cast<int32_t>(c.r[3]) >= 0 && open_entry(c.r[3], c.r[4]);
-}
 void DVDOpen(Cpu& c) {  // (path, fileInfo) -> TRUE, or FALSE if there's no such file
     const char* path = reinterpret_cast<const char*>(rt::guest_ptr(c.r[3]));
     const int32_t n = path_to_entry(path);
@@ -420,10 +417,6 @@ const rt::Provided kReplacements[] = {
     {0x801DEB94u, "DVDGetCurrentDiskID", DVDGetCurrentDiskID},
     {0x801DEB9Cu, "DVDCheckDisk", DVDCheckDisk},
 };
-
-// Seeded with the rest and not registered for Billy Hatcher: kept, and listed so that GCC and
-// Clang see them used.
-[[maybe_unused]] const rt::Replacement kUnregistered[] = {DVDFastOpen};
 
 }  // namespace
 

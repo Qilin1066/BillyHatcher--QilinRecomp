@@ -168,6 +168,49 @@ std::vector<uint8_t> switch_rel_bytes() {
     return b;
 }
 
+// What RelImage::link refuses, one fault at a time in the first module: each with its reason
+// (the lifter stops on it rather than lift a module it can't place).
+void test_rejections() {
+    struct Case {
+        const char* what;
+        std::function<void(std::vector<uint8_t>&, uint32_t&, uint32_t&)> spoil;
+        const char* says;
+    };
+    // The first module's relocation records (rel_bytes): 0xF0 its own stream, 0x150 the DOL's.
+    const auto type_at = [](std::vector<uint8_t>& b, size_t record, uint8_t type) { b[record + 2] = type; };
+    const Case cases[] = {
+        {"a file shorter than its header", [](auto& b, auto&, auto&) { b.resize(0x40); }, "header or file size"},
+        {"version 2", [](auto& b, auto&, auto&) { put_be32(b, 0x1C, 2); }, "unsupported REL version"},
+        {"a misaligned section table", [](auto& b, auto&, auto&) { put_be32(b, 0x10, 0x4E); }, "section or import table is outside"},
+        {"an import table past the end", [](auto& b, auto&, auto&) { put_be32(b, 0x2C, 0x200); }, "section or import table is outside"},
+        {"a placement off the module's alignment", [](auto&, auto& at, auto&) { at += 4; }, "misaligned or outside MEM1"},
+        {"a BSS outside MEM1", [](auto&, auto&, auto& bss) { bss = 0x81800000u; }, "misaligned or outside MEM1"},
+        {"a BSS over the file", [](auto&, auto& at, auto& bss) { bss = at + 0x20; }, "BSS overlaps the loaded file"},
+        {"text not a whole number of words", [](auto& b, auto&, auto&) { put_be32(b, 0x4C + 12, 0x42); }, "invalid file bounds or alignment"},
+        {"two sections in the same bytes", [](auto& b, auto&, auto&) { put_be32(b, 0x4C + 16, kText + 0x10); }, "sections overlap"},
+        {"a BSS section of another size", [](auto& b, auto&, auto&) { put_be32(b, 0x20, 0x80); }, "unsupported REL BSS layout"},
+        {"an epilog past its section", [](auto& b, auto&, auto&) { put_be32(b, 0x38, 0x40); }, "entry point is outside"},
+        {"one module's relocations twice", [](auto& b, auto&, auto&) { put_be32(b, 0xE8, 7); }, "missing or repeated"},
+        {"a relocation before its section", [&](auto& b, auto&, auto&) { type_at(b, 0xF0, 1); }, "precedes its section"},
+        {"a section chosen without file data", [](auto& b, auto&, auto&) { b[0xF3] = 3; }, "without file data"},
+        {"a patch past its section", [](auto& b, auto&, auto&) { b[0xF8] = 0x01; }, "outside or misaligned in its section"},
+        {"a target past its section", [](auto& b, auto&, auto&) { put_be32(b, 0xFC, 0x100); }, "target is outside its section"},
+        {"an unknown relocation type", [&](auto& b, auto&, auto&) { type_at(b, 0x138, 99); }, "unsupported REL relocation type 99"},
+        {"REL24 on an instruction that isn't a branch", [](auto& b, auto&, auto&) { put_be32(b, kText + 0x24, 0x60000000u); },
+         "does not target a relative branch"},
+        {"a stream without its end", [&](auto& b, auto&, auto&) { type_at(b, 0x170, 201); }, "missing its end marker"},
+    };
+    for (const Case& c : cases) {
+        std::vector<uint8_t> b = rel_bytes();
+        uint32_t at = kLifted, bss = kLiftedBss;
+        c.spoil(b, at, bss);
+        const auto linked = RelImage::link(b, at, bss);
+        const bool refused = !linked && linked.error().find(c.says) != std::string::npos;
+        if (!refused) std::println(stderr, "{}: {}", c.what, linked ? "linked" : linked.error());
+        CHECK(refused);
+    }
+}
+
 // The switch module lifted at one placement and linked at another: the switch takes the
 // module's distance off the table's address before matching its cases.
 void test_jump_table() {
@@ -301,6 +344,7 @@ int main() {
     CHECK(call(text) == 1);
 
     test_jump_table();
+    test_rejections();
 
     if (failures) {
         std::println(stderr, "{} check(s) failed", failures);
