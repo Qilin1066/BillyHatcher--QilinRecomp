@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+- Pictures between frames cost less: the blended states are handed to the GPU as blocks, only those blending changes made anew (a stage-1 picture wrote 5.8 MB of whole states), and the dynamic state is set only where it changes; without vsync they are presented on time to a fraction of a millisecond (a high-resolution timer on Windows, not the 1 ms tick).
+- Models' vertices (position, normal, colour 0, texture coordinate 0: a stage's characters and objects) take 36 bytes instead of 60, the rest coming from the draw, as the ground's do: a stage-1 frame writes 2.8 MB to the GPU instead of 3.3 MB.
+
 ## [0.2.0] - 2026-12-02
 
 - Wider pictures (Hor+) through the game's perspective setter, with its 2D (HUD, menus, movies) kept in proportion and frames without a scene shown 4:3; frame rates above the game's own by pictures made between its frames (camera and tagged matrices). The original preset forces 4:3 at the console's rate; a low-end preset for small computers.
