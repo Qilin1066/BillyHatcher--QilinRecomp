@@ -64,9 +64,11 @@ struct Player {
 
 // Frames a second: the game's own 59.94 (original and sixty are the same
 // for this game: each frame is shown as it comes), the display's refresh
-// rate, or as many as the computer draws. Above the game's own they are
-// pictures drawn between its frames (interp.hpp; not yet for Billy Hatcher).
-enum class FrameRate : uint8_t { original, sixty, display, unlimited };
+// rate, as many as the computer draws, or a number of its own (custom:
+// Settings::frame_rate_hz). Above the game's own they are pictures drawn
+// between its frames (interp.hpp).
+enum class FrameRate : uint8_t { original, sixty, display, unlimited, custom };
+inline constexpr unsigned kFrameRateLeast = 31, kFrameRateMost = 1000;  // custom's range
 // The HUD where the picture is wider than 4:3: at the screen's edges, in the
 // middle 4:3, or stretched with the picture.
 enum class Hud : uint8_t { edges, middle, stretched };
@@ -94,6 +96,7 @@ struct Settings {
     bool true_color = true;           // 24-bit colour; false: the console's 18 bits, dithered (the "original" preset)
     bool vsync = true;                // at the display's refresh (no tearing); off: the lowest latency
     FrameRate frame_rate = FrameRate::display;
+    unsigned frame_rate_hz = 120;     // custom: pictures a second, kFrameRateLeast-kFrameRateMost (the file's frame_rate = 144)
     bool low_latency = true;          // with vsync: at most one frame waiting for the display
     std::string gpu;                  // the graphics device's name (empty: the best one)
     bool performance_overlay = false; // frame rate, 1% and 0.1% lows and frame times in a corner (F3 switches it)

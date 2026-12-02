@@ -1,5 +1,6 @@
 #include "settings.hpp"
 
+#include <algorithm>
 #include <cctype>
 #include <fstream>
 #include <initializer_list>
@@ -394,8 +395,17 @@ bool parse_settings(const std::string& text, Settings& out, std::string& error) 
             } else if (name == "vsync") {
                 if (!boolean(s.vsync)) return false;
             } else if (name == "frame_rate") {
-                if (!choice(kFrameRates, pick)) return false;
-                s.frame_rate = FrameRate(pick);
+                // A word, "60", or any other number of pictures a second in custom's range.
+                const bool digits = !v.empty() && v.size() <= 4 && std::all_of(v.begin(), v.end(), [](char ch) { return ch >= '0' && ch <= '9'; });
+                const unsigned hz = digits ? unsigned(std::stoul(v)) : 0;
+                const auto word = std::find(std::begin(kFrameRates), std::end(kFrameRates), v);
+                if (digits && hz != 60 && hz >= kFrameRateLeast && hz <= kFrameRateMost)
+                    s.frame_rate = FrameRate::custom, s.frame_rate_hz = hz;
+                else if (word != std::end(kFrameRates))
+                    s.frame_rate = FrameRate(word - std::begin(kFrameRates));
+                else
+                    return fail("frame_rate is original, 60, display, unlimited or a number of pictures a second from " +
+                                std::to_string(kFrameRateLeast) + " to " + std::to_string(kFrameRateMost));
             } else if (name == "low_latency") {
                 if (!boolean(s.low_latency)) return false;
             } else if (name == "gpu") {
@@ -558,10 +568,11 @@ std::string settings_text(const Settings& s) {
         "vsync = " + b(s.vsync) + "\n"
         "low_latency = " + b(s.low_latency) + "\n"
         "# Frames a second: original or 60 (the same here: each of the game's frames is shown as it comes),\n"
-        "# display (pictures drawn between the game's frames, one for each refresh of a faster display) or\n"
-        "# unlimited (as fast as they draw, without vsync). The last two show the game one frame (17 ms)\n"
-        "# later. Not yet: they need the game's matrices tagged, and until then it is the game's own rate.\n"
-        "frame_rate = " + kFrameRates[unsigned(s.frame_rate)] + "\n"
+        "# display (pictures drawn between the game's frames, one for each refresh of a faster display),\n"
+        "# unlimited (as fast as they draw, without vsync) or a number from 31 to 1000 (that many pictures\n"
+        "# between them a second: 120, 144, 240; vsync, if on, still waits for the display). The game itself\n"
+        "# always runs at 59.94; all but the first two show it one frame (17 ms) later.\n"
+        "frame_rate = " + (s.frame_rate == FrameRate::custom ? std::to_string(s.frame_rate_hz) : std::string(kFrameRates[unsigned(s.frame_rate)])) + "\n"
         "# The graphics device, by name (empty: the best one).\n"
         "gpu = " + q(s.gpu) + "\n"
         "# Frame rate, 1% and 0.1% lows and recent frame times in a corner (F3 switches it).\n"
