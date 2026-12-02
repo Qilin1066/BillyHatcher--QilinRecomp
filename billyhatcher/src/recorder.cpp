@@ -1774,14 +1774,15 @@ static void draw_done();
 static uint32_t g_bp_now[256] = {};  // the BP registers as written since the last copy to the frame buffer (draw_done foretells from them)
 // The BP registers a draw's look reads (make_look): the stage and texture orders and indirect
 // stages (0x00, 0x10-0x2F), depth, blending and the pixel format (0x40-0x43), the scissor's offset
-// (0x59), the texture maps (0x80-0xBF), the combiners (0xC0-0xDF), the alpha test (0xF3), the Z
-// texture, konstant and swap selects (0xF5-0xFD).
+// (0x59), the texture maps (0x80-0xBF), the combiners (0xC0-0xDF), the fog's range and kind (0xE8,
+// 0xF1: the shape's), the alpha test (0xF3), the Z texture, konstant and swap selects (0xF5-0xFD).
 static constexpr std::array<uint64_t, 4> kLookRegs = [] {
     std::array<uint64_t, 4> m{};
     const auto set = [&](unsigned lo, unsigned hi) {
         for (unsigned r = lo; r <= hi; ++r) m[r / 64] |= 1ull << (r % 64);
     };
-    set(0x00, 0x00), set(0x10, 0x2F), set(0x40, 0x43), set(0x59, 0x59), set(0x80, 0xBF), set(0xC0, 0xDF), set(0xF3, 0xF3), set(0xF5, 0xFD);
+    set(0x00, 0x00), set(0x10, 0x2F), set(0x40, 0x43), set(0x59, 0x59), set(0x80, 0xBF), set(0xC0, 0xDF), set(0xE8, 0xE8), set(0xF1, 0xF1), set(0xF3, 0xF3),
+        set(0xF5, 0xFD);
     return m;
 }();
 void bp_written(uint32_t reg, uint32_t value, bool changed) {

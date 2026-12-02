@@ -195,11 +195,24 @@ struct PipelineKey {
 // order), so a weak GPU runs straight-line code instead of interpreting the
 // registers per pixel. Masked to the bits the shader reads, so draws that
 // differ only elsewhere share one.
-constexpr unsigned kShapeWords = 70;
+constexpr unsigned kShapeWords = 71;
 using ShapeWords = std::array<uint32_t, kShapeWords>;
+// The last word: what the pixel does after the TEV (gx.frag's KOUT): bits 0-3 the fog's
+// projection and function (BP 0xF1 bits 20-23) and bit 4 its range adjustment (0xE8 bit 10),
+// both only with fog; bit 5 an EFB of six bits a channel (0x43 format 1) and bit 6 its dither
+// (0x41 bit 2), only then; bit 7 the constant destination alpha (0x42 bit 8).
+constexpr uint32_t kOutRgba6 = 1u << 5, kOutDstAlpha = 1u << 7;
+inline uint32_t out_shape(const uint32_t* bp) {
+    uint32_t w = 0;
+    if ((bp[0xF1] >> 21) & 7) w |= ((bp[0xF1] >> 20) & 0xFu) | (((bp[0xE8] >> 10) & 1u) << 4);
+    if ((bp[0x43] & 7) == 1) w |= kOutRgba6 | (((bp[0x41] >> 2) & 1u) << 6);
+    if ((bp[0x42] >> 8) & 1) w |= kOutDstAlpha;
+    return w;
+}
 // genmode (stage counts), 0x10-0x1F (indirect), 0x25-0x2F (indirect scales
 // and refs, orders), 0xC0-0xDF (combiners), 0xF5 (Z texture mode),
-// 0xF6-0xFD (konst and swap selects), 0xF3 bits 16-23 (alpha test functions).
+// 0xF6-0xFD (konst and swap selects), 0xF3 bits 16-23 (alpha test functions),
+// then out_shape's word.
 inline ShapeWords shape_of(const uint32_t* bp) {
     ShapeWords w{};
     unsigned n = 0;
@@ -210,6 +223,7 @@ inline ShapeWords shape_of(const uint32_t* bp) {
     w[n++] = bp[0xF5] & 0xFu;
     for (unsigned i = 0xF6; i < 0xFE; ++i) w[n++] = bp[i];
     w[n++] = (bp[0xF3] >> 16) & 0xFFu;
+    w[n++] = out_shape(bp);
     return w;
 }
 // The registry of shapes (recorder.cpp): the id for a draw's BP registers,
