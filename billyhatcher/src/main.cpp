@@ -347,9 +347,13 @@ static void report_timing(qilin::host::Display* display, billy::Menu* menu, qili
                 g_vbl.delta * 100.0);
         g_vbl.slack_sum = 0, g_vbl.slack_count = 0, g_vbl.late = 0;
     }
-    if (audio && sound_pushes) {
-        rt::log("  sound: %.1f ms queued on average (aiming for %.0f), %.1f at most, played at %.4fx; ran dry %u times, dropped %.0f ms in %u times",
-                sound_sum / double(sound_pushes), audio->target_ms(), sound.max_ms, sound.ratio, sound.empty, sound.dropped_ms, sound.dropped);
+    // (Said whenever the device ran dry, pushes or not: a game stalled for the whole 5 s too.)
+    if (audio && (sound_pushes || sound.empty || sound.dropped)) {
+        const double queued = sound_pushes ? sound_sum / double(sound_pushes) : 0.0;
+        rt::log("  sound: %.1f ms queued on average (aiming for %.0f), %.1f at most, then the device's %.1f ms: about %.0f ms behind the game; "
+                "played at %.4fx; ran dry %u times, dropped %.0f ms in %u times%s",
+                queued, audio->target_ms(), sound.max_ms, audio->device_period_ms(), queued + audio->device_period_ms(), sound.ratio,
+                sound.empty, sound.dropped_ms, sound.dropped, sound.empty ? " (ran dry: a gap heard each time; a larger [sound] latency avoids them)" : "");
         sound = {}, sound_sum = 0, sound_pushes = 0;
     }
 }
@@ -587,9 +591,11 @@ int main(int argc, char** argv) {
         // (With no window nothing reads SDL's events, so SDL mustn't turn Ctrl+C or a kill into one.)
         if (headless) SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
         qilin::host::AudioOut::Options ao;
-        ao.device = settings.sound_device, ao.output = settings.sound_output;
+        ao.device = settings.sound_device, ao.output = settings.sound_output, ao.latency_ms = settings.sound_latency_ms;
         audio = std::make_unique<qilin::host::AudioOut>(ao);
-        rt::log("sound: %s, %s", audio->device_name().c_str(), audio->surround() ? "5.1 decoded from Dolby Surround" : "stereo");
+        rt::log("sound: %s, %s; %.0f ms queued ahead of a %.1f ms device period%s", audio->device_name().c_str(),
+                audio->surround() ? "5.1 decoded from Dolby Surround" : "stereo", audio->target_ms(), audio->device_period_ms(),
+                audio->latency_raised() ? " (the latency asked for is less than this device can be kept fed with: raised)" : "");
         billy::set_audio_sink([](const int16_t* lr, size_t frames, unsigned rate, void* out) {
             static_cast<qilin::host::AudioOut*>(out)->push(lr, frames, rate);
         }, audio.get());

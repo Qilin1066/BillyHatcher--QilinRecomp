@@ -174,6 +174,11 @@ if(NOT MSVC)
 endif()
 
 if(BUILD_TESTING)
+    # The sound output on SDL's dummy driver (never heard): its queue, the latency setting, running dry.
+    add_executable(qilin_audio_test host/tests/audio_callback_test.cpp)
+    target_link_libraries(qilin_audio_test PRIVATE qilin_host SDL3::SDL3-static qilin_warnings)
+    add_test(NAME qilin_audio_test COMMAND qilin_audio_test)
+    set_tests_properties(qilin_audio_test PROPERTIES TIMEOUT 120 ENVIRONMENT SDL_AUDIO_DRIVER=dummy)
     add_executable(billyhatcher_render_test billyhatcher/tests/render_test.cpp ${billy_src}/recorder.cpp ${billy_src}/latency.cpp
                    ${billy_src}/texture.cpp ${billy_src}/renderer.cpp ${billy_src}/priority.cpp ${billy_src}/gpu.cpp
                    ${billy_src}/interp.cpp ${billy_src}/mtxtag.cpp ${billy_src}/hud.cpp)
