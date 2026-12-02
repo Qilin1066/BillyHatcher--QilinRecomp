@@ -1375,10 +1375,44 @@ struct Renderer::Impl {
         return v;
     }
 
+    // A buffer of at least `size` bytes (half again, to grow less often). What the GPU reads while it
+    // draws (vertices, indices, states, constants) goes in memory both on the GPU and mapped, where
+    // there is such (a discrete GPU's window onto its own memory; an integrated GPU's memory is all
+    // of it): read across the bus instead, a stage's frame took 0.43 ms of a GTX 1080 Ti's time at
+    // 1x rather than 0.26, for 0.12 ms more of this thread's writing. Staging stays in the host's.
     void ensure(Buffer& b, VkDeviceSize size, VkBufferUsageFlags usage) {
         if (b.size >= size) return;
         b.destroy(gpu);
-        b = Buffer::host_visible(gpu, std::max<VkDeviceSize>(size + size / 2, 65536), usage);
+        size = std::max<VkDeviceSize>(size + size / 2, 65536);
+        if (!(usage & VK_BUFFER_USAGE_TRANSFER_SRC_BIT) && on_gpu_mapped(b, size, usage)) return;
+        b = Buffer::host_visible(gpu, size, usage);
+    }
+    bool on_gpu_mapped(Buffer& b, VkDeviceSize size, VkBufferUsageFlags usage) {
+        constexpr VkMemoryPropertyFlags kWant = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                                VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        bci.size = size;
+        bci.usage = usage;
+        check(vkCreateBuffer(gpu.device, &bci, nullptr, &b.buffer), "vkCreateBuffer");
+        VkMemoryRequirements req;
+        vkGetBufferMemoryRequirements(gpu.device, b.buffer, &req);
+        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        mai.allocationSize = req.size;
+        mai.memoryTypeIndex = ~0u;
+        for (uint32_t i = 0; i < gpu.memory.memoryTypeCount && mai.memoryTypeIndex == ~0u; ++i)
+            if ((req.memoryTypeBits & (1u << i)) && (gpu.memory.memoryTypes[i].propertyFlags & kWant) == kWant) mai.memoryTypeIndex = i;
+        // (None, or that heap full, a small window shared with others: the host's memory, said once.)
+        if (mai.memoryTypeIndex == ~0u || vkAllocateMemory(gpu.device, &mai, nullptr, &b.memory) != VK_SUCCESS) {
+            vkDestroyBuffer(gpu.device, b.buffer, nullptr);
+            b = {};
+            static bool said = false;
+            if (!said) said = true, rt::log("render: the GPU reads this frame's vertices and states from the host's memory (none of its own is mapped, or it is full)");
+            return false;
+        }
+        b.size = size;
+        check(vkBindBufferMemory(gpu.device, b.buffer, b.memory, 0), "vkBindBufferMemory");
+        check(vkMapMemory(gpu.device, b.memory, 0, VK_WHOLE_SIZE, 0, &b.mapped), "vkMapMemory");
+        return true;
     }
 
     // ---- a frame
