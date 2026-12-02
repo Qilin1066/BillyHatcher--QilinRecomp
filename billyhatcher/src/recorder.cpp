@@ -211,7 +211,10 @@ Format format_of(const Registers& r, unsigned vat) {
         f.tc_fmt[i] = fm[i];
         f.tc_scale[i] = 1.0f / float(1u << fr[i]);
     }
-    // The indexed arrays the format reads, with the bytes an element takes.
+    return f;
+}
+// The indexed arrays the format reads, with the bytes an element takes (from the CP's array registers).
+void resolve_arrays(const Registers& r, Format& f) {
     const auto indexed = [](unsigned how) { return how >= 2; };
     if (indexed((f.vcd_lo >> 9) & 3)) f.arrays[0] = resolve_array(r, 0, component_size(f.pos_fmt) * f.pos_n);
     if (indexed((f.vcd_lo >> 11) & 3))
@@ -220,7 +223,6 @@ Format format_of(const Registers& r, unsigned vat) {
         if (indexed((f.vcd_lo >> (13 + 2 * c)) & 3)) f.arrays[2 + c] = resolve_array(r, 2 + c, color_size(f.col_fmt[c]));
     for (unsigned t = 0; t < 8; ++t)
         if (indexed((f.vcd_hi >> (2 * t)) & 3)) f.arrays[4 + t] = resolve_array(r, 4 + t, component_size(f.tc_fmt[t]) * f.tc_n[t]);
-    return f;
 }
 
 // Read one vertex; returns the bytes it took.
@@ -1406,14 +1408,24 @@ static struct {
 } g_join;
 // The vertex format last used and its plan, kept while the CP registers
 // they're made from stay as they are (cp_changed): a model's display list is
-// hundreds of short strips in one format.
+// hundreds of short strips in one format. Its arrays are resolved again when
+// only the arrays' registers change (cp_arrays_changed: each model's meshes).
 static struct {
-    bool valid = false;
+    bool valid = false, arrays = false;  // arrays: resolved for the arrays' registers as they are
     unsigned vat = 0;
     Format fmt;
     Plan plan;
 } g_kept;
 void cp_changed() { g_kept.valid = false; }
+void cp_arrays_changed() { g_kept.arrays = false; }
+// Every format and plan made, by the registers they're made from (the vertex descriptor, the
+// attribute table's three words, the default matrix indices): a frame moves between a few dozen.
+struct Layout {
+    uint32_t key[7];
+    Format fmt;  // (its arrays unresolved)
+    Plan plan;
+};
+static std::vector<Layout> g_layouts;
 static bool g_capture_next = false;
 void mark_captured_frame() { g_capture_next = true; }
 static uint32_t g_primitive_serial = 0;
@@ -1435,10 +1447,20 @@ static void record_primitive_timed(const Registers& r, uint8_t opcode, const uin
     if (count == 0) return;
     Frame& f = *g_frame;
     if (const unsigned vat = opcode & 7; !g_kept.valid || g_kept.vat != vat) {
-        g_kept.fmt = format_of(r, vat);
-        g_kept.plan = plan_of(r, g_kept.fmt);
-        g_kept.vat = vat, g_kept.valid = true;
+        const uint32_t key[7] = {r.cp[0x50], r.cp[0x60], r.cp[0x70 + vat], r.cp[0x80 + vat], r.cp[0x90 + vat], r.cp[0x30], r.cp[0x40]};
+        const auto it = std::find_if(g_layouts.begin(), g_layouts.end(), [&](const Layout& l) { return std::memcmp(l.key, key, sizeof key) == 0; });
+        if (it != g_layouts.end()) {
+            g_kept.fmt = it->fmt, g_kept.plan = it->plan;
+        } else {
+            static size_t next = 0;  // (64 kept at most, the oldest made again first: a search is a few compares)
+            Layout& l = g_layouts.size() < 64 ? g_layouts.emplace_back() : g_layouts[next++ % 64];
+            std::memcpy(l.key, key, sizeof key);
+            l.fmt = g_kept.fmt = format_of(r, vat);
+            l.plan = g_kept.plan = plan_of(r, g_kept.fmt);
+        }
+        g_kept.vat = vat, g_kept.valid = true, g_kept.arrays = false;
     }
+    if (!g_kept.arrays) resolve_arrays(r, g_kept.fmt), g_kept.arrays = true;
     const Format& fmt = g_kept.fmt;
     uint32_t has = 0;
     const Plan& plan = g_kept.plan;
