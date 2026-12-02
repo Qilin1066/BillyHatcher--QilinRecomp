@@ -16,6 +16,10 @@ void load_tlut(uint32_t source, uint32_t tmem_address, uint32_t bytes);
 // out. -1 if the map has no address.
 int32_t texture_for(const uint32_t* bp, unsigned map, Frame& frame, uint32_t& width, uint32_t& height);
 
+// Counts the times texture_for's answers may have changed under the same registers (a cache
+// invalidation, a palette load, an EFB copy, a new frame): while it stays, they are the same.
+uint64_t textures_epoch();
+
 // An EFB copy to a texture at `address` in copy format `format` (Copy::format): the id it
 // becomes. Later reads of a texture of that size and depth (bits a texel) at that address
 // get the copy, until the game writes that memory.
