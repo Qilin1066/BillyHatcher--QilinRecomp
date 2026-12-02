@@ -491,7 +491,8 @@ struct Display::Impl {
         if (picture.scaling == Scaling::stretch) return {{0, 0}, size};
         if (picture.scaling == Scaling::integer && lines) {
             const uint32_t bh = lines, bw = uint32_t(std::lround(lines * aspect));
-            const uint32_t k = std::min(size.width / bw, size.height / bh);
+            // (bw is 0 for a shape under half a pixel across: fitted as below)
+            const uint32_t k = bw ? std::min(size.width / bw, size.height / bh) : 0;
             if (k >= 1) return {{int32_t((size.width - bw * k) / 2), int32_t((size.height - bh * k) / 2)}, {bw * k, bh * k}};
         }
         float w = W, h = W / aspect;  // fit, and whole multiples where even 1x doesn't fit

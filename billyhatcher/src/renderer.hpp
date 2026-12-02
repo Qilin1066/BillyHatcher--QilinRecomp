@@ -56,6 +56,10 @@ public:
     // The latest external frame buffer copied to `address` (in
     // TRANSFER_SRC_OPTIMAL layout, sampled usage), or null if there's none.
     const qilin::host::Image* xfb(uint32_t address) const;
+    // The picture last given to Display::present_image (xfb()'s or render_between()'s), which the
+    // display draws again under the settings menu and for a capture (present_again, capture): it
+    // isn't reused or destroyed until another takes its place. Null: the display shows its own.
+    void set_shown(const qilin::host::Image* image);
     // The CPU has written the frame buffer at ddress since the last copy to it, and no copy
     // has come for a tenth of a second (a crash screen or debug print): show the
     // frame buffer in guest memory (video.hpp's take_frame), not xfb()'s picture.
