@@ -7,6 +7,49 @@
 #define BP_SPECIALIZED
 #include "state.glsl"
 
+// The specialised modules read the draw's constants from a uniform buffer bound at the draw's
+// own offset (gx.hpp's DrawConstants: keep the two in step), each read at a constant offset;
+// the ubershader reads them from the draw's state.
+#ifdef STAGES
+layout(std140, set = 0, binding = 1) uniform DrawConstants {
+    ivec4 texdims[8];
+    ivec4 tev_regs[4];
+    ivec4 konst[4];
+    ivec4 indmtx[6];
+    ivec4 misc[2];
+    vec4 fog;
+    vec4 fog_range[3];
+    uvec4 bp[4];  // 0x80-0x83, 0xA0-0xA3, 0x41-0x43 and 0xE8, then 0xF1, 0xF3, 0xF4
+} dc;
+ivec4 c_texdims(uint i) { return dc.texdims[i]; }
+ivec4 c_tev_regs(uint i) { return dc.tev_regs[i]; }
+ivec4 c_konst(uint i) { return dc.konst[i]; }
+ivec4 c_indmtx(uint i) { return dc.indmtx[i]; }
+ivec4 c_misc(uint i) { return dc.misc[i]; }
+vec4 c_fog() { return dc.fog; }
+vec4 c_fog_range(uint i) { return dc.fog_range[i]; }
+// The registers a shape doesn't fix (all the TEV reads besides).
+uint bp_draw(uint i) {
+    if (i >= 0x80u && i < 0x84u) return dc.bp[0][i - 0x80u];
+    if (i >= 0xA0u && i < 0xA4u) return dc.bp[1][i - 0xA0u];
+    if (i >= 0x41u && i < 0x44u) return dc.bp[2][i - 0x41u];
+    if (i == 0xE8u) return dc.bp[2].w;
+    if (i == 0xF1u) return dc.bp[3].x;
+    if (i == 0xF3u) return dc.bp[3].y;
+    if (i == 0xF4u) return dc.bp[3].z;
+    return bp_dyn(i);
+}
+#else
+ivec4 c_texdims(uint i) { return st_texdims(i); }
+ivec4 c_tev_regs(uint i) { return st_tev_regs(i); }
+ivec4 c_konst(uint i) { return st_konst(i); }
+ivec4 c_indmtx(uint i) { return st_indmtx(i); }
+ivec4 c_misc(uint i) { return st_misc(i); }
+vec4 c_fog() { return st_fog(0u); }
+vec4 c_fog_range(uint i) { return st_fog_range(i); }
+uint bp_draw(uint i) { return bp_dyn(i); }
+#endif
+
 // Specialisation (gx.hpp shape_of, in the same order): with SPECIALIZED set,
 // the shape registers are constants of the pipeline, so the driver folds
 // the per-pixel decisions away; unset, this is the ubershader, reading them
@@ -166,9 +209,9 @@ uint bp(uint i) {
         if (i == 0x00u || (i >= 0x10u && i < 0x20u) || (i >= 0x25u && i < 0x30u) || (i >= 0xC0u && i < 0xE0u) || i == 0xF5u ||
             (i >= 0xF6u && i < 0xFEu))
             return bp_constant(i);
-        if (i == 0xF3u) return (bp_dyn(i) & 0xFF00FFFFu) | (KF3 << 16);
+        if (i == 0xF3u) return (bp_draw(i) & 0xFF00FFFFu) | (KF3 << 16);
     }
-    return bp_dyn(i);
+    return bp_draw(i);
 }
 
 layout(location = 0) in vec4 colors_0;
@@ -185,7 +228,7 @@ int iround(float x) { return int(round(x)); }
 ivec4 iround(vec4 x) { return ivec4(round(x)); }
 
 ivec4 sample_tex(uint map, ivec2 uv) {
-    vec2 size = vec2(st_texdims(map).xy * 128);
+    vec2 size = vec2(c_texdims(map).xy * 128);
     vec2 coords = vec2(uv) / size;
     uint mode0 = bp((map < 4u ? 0x80u : 0xA0u) + (map & 3u));
     float lod_bias = float(int(bits(mode0, 9u, 8u) << 24) >> 24) / 32.0;
@@ -195,7 +238,7 @@ ivec4 sample_tex(uint map, ivec2 uv) {
 ivec2 tex_coord(uint i) {
     vec3 t = tex[i];
     vec2 c = t.z == 0.0 ? t.xy : t.xy / t.z;
-    return ivec2(c * vec2(st_texdims(i).zw * 128));
+    return ivec2(c * vec2(c_texdims(i).zw * 128));
 }
 
 ivec4 swizzle(uint s, ivec4 c) {
@@ -258,13 +301,13 @@ const int kFractions[8] = int[8](255, 223, 191, 159, 128, 96, 64, 32);  // 1, 7/
 ivec4 konst_color(uint sel) {
     if (sel < 8u) return ivec4(kFractions[sel]);
     if (sel < 12u) return ivec4(0);
-    if (sel < 16u) return st_konst(sel - 12u);
-    return ivec4(st_konst((sel - 16u) & 3u)[(sel - 16u) >> 2]);  // K0-3 _R, _G, _B, _A
+    if (sel < 16u) return c_konst(sel - 12u);
+    return ivec4(c_konst((sel - 16u) & 3u)[(sel - 16u) >> 2]);  // K0-3 _R, _G, _B, _A
 }
 int konst_alpha(uint sel) {
     if (sel < 8u) return kFractions[sel];
     if (sel < 16u) return 0;
-    return st_konst((sel - 16u) & 3u)[(sel - 16u) >> 2];
+    return c_konst((sel - 16u) & 3u)[(sel - 16u) >> 2];
 }
 
 ivec4 Reg[4];
@@ -357,9 +400,9 @@ void tev_stage(uint stage, uint genmode, inout ivec3 tevcoord) {
             }
             if (matrix_index != 0u) {
                 uint m = 2u * (matrix_index - 1u);
-                int shift = st_indmtx(m).w;
+                int shift = c_indmtx(m).w;
                 if (matrix_id == 0u) {
-                    ivec3 r0 = st_indmtx(m).xyz, r1 = st_indmtx(m + 1u).xyz;
+                    ivec3 r0 = c_indmtx(m).xyz, r1 = c_indmtx(m + 1u).xyz;
                     indtevtrans = ivec2(r0.x * indcoord.x + r0.y * indcoord.y + r0.z * indcoord.z,
                                         r1.x * indcoord.x + r1.y * indcoord.y + r1.z * indcoord.z) >> 3;
                 } else if (matrix_id == 1u) {
@@ -436,7 +479,7 @@ void tev_stage(uint stage, uint genmode, inout ivec3 tevcoord) {
 void main() {
     uint genmode = bp(0x00u);
     uint num_stages = bits(genmode, 10u, 4u);
-    for (int i = 0; i < 4; i++) Reg[i] = st_tev_regs(i);
+    for (int i = 0; i < 4; i++) Reg[i] = c_tev_regs(i);
     TexColor = ivec4(0);
     RawTexColor = ivec4(0);
     AlphaBump = 0;
@@ -547,23 +590,23 @@ void main() {
     if (fog_function != 0u) {
         float ze;
         if (bits(f3, 20u, 1u) == 0u)
-            ze = (st_fog(0).x * 16777216.0) / float(st_misc(0).x - (zCoord >> st_misc(0).y));
+            ze = (c_fog().x * 16777216.0) / float(c_misc(0).x - (zCoord >> c_misc(0).y));
         else
-            ze = st_fog(0).x * float(zCoord) / 16777216.0;
+            ze = c_fog().x * float(zCoord) / 16777216.0;
         if (bits(bp(0xE8u), 10u, 1u) != 0u) {
-            float offset = (2.0 * ((gl_FragCoord.x / pc.scale_x) / st_fog(0).w)) - 1.0 - st_fog(0).z;
+            float offset = (2.0 * ((gl_FragCoord.x / pc.scale_x) / c_fog().w)) - 1.0 - c_fog().z;
             float floatindex = clamp(9.0 - abs(offset) * 9.0, 0.0, 9.0);
             uint lo = uint(floatindex), hi = lo + 1u;
-            float k = mix(st_fog_range(lo >> 2u)[lo & 3u], st_fog_range(hi >> 2u)[hi & 3u], fract(floatindex));
+            float k = mix(c_fog_range(lo >> 2u)[lo & 3u], c_fog_range(hi >> 2u)[hi & 3u], fract(floatindex));
             ze *= sqrt(offset * offset + k * k) / k;
         }
-        float fog = clamp(ze - st_fog(0).y, 0.0, 1.0);
+        float fog = clamp(ze - c_fog().y, 0.0, 1.0);
         if (fog_function == 4u) fog = 1.0 - exp2(-8.0 * fog);
         else if (fog_function == 5u) fog = 1.0 - exp2(-8.0 * fog * fog);
         else if (fog_function == 6u) fog = exp2(-8.0 * (1.0 - fog));
         else if (fog_function == 7u) { fog = 1.0 - fog; fog = exp2(-8.0 * fog * fog); }
         int ifog = iround(fog * 256.0);
-        TevResult.rgb = (TevResult.rgb * (256 - ifog) + st_misc(1).rgb * ifog) >> 8;
+        TevResult.rgb = (TevResult.rgb * (256 - ifog) + c_misc(1).rgb * ifog) >> 8;
     }
 
     if (rgba6) ocol0.rgb = vec3(TevResult.rgb >> 2) / 63.0;
