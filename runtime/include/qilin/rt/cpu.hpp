@@ -554,8 +554,9 @@ QILIN_INLINE double madd_single(double a, double c, double b, bool subtract) {
 QILIN_INLINE double neg_unless_nan(double d) { return is_nan(d) ? d : -d; }
 
 // fctiw / fctiwz: the integer in the low word, 0xFFF80000 above it (and the
-// next bit up set for a negative value that converts to zero).
-inline double to_int(double b, bool truncate) {
+// next bit up set for a negative value that converts to zero). The whole rule here;
+// to_int, below, takes fctiwz of a value in range inline.
+QILIN_COLD_OUTLINE double to_int_any(double b, bool truncate) {
     uint32_t v;
     const double r = truncate ? std::trunc(b) : std::nearbyint(b);
     if (is_nan(b)) v = 0x80000000u;
@@ -565,6 +566,16 @@ inline double to_int(double b, bool truncate) {
     uint64_t out = 0xFFF8000000000000ull | v;
     if (v == 0 && std::signbit(b)) out |= 0x100000000ull;
     return from_bits(out);
+}
+// fctiwz (truncate, the compiler's float-to-int: a thousand places in a game) of a value that
+// truncates into range is the host's truncating conversion, one instruction, where std::trunc
+// is a library call; anything else (fctiw, NaNs, out of range) the whole rule.
+QILIN_INLINE double to_int(double b, bool truncate) {
+    if (truncate && b > -2147483649.0 && b < 2147483648.0) [[likely]] {
+        const uint32_t v = static_cast<uint32_t>(static_cast<int32_t>(b));
+        return from_bits(0xFFF8000000000000ull | v | (v == 0 && std::signbit(b) ? 0x100000000ull : 0));
+    }
+    return to_int_any(b, truncate);
 }
 
 QILIN_INLINE uint32_t compare(double a, double b) {

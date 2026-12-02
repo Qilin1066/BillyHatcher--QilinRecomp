@@ -183,8 +183,8 @@ bool step_float(State& s, const ppc::Insn& in) {
     case Op::frsp: both(D, fp::single(b)); return true;
     case Op::fres: both(D, fp::estimate_reciprocal(b)); return true;
     case Op::frsqrte: ps0(D, fp::estimate_rsqrt(b)); return true;
-    case Op::fctiw: ps0(D, fp::to_int(b, false)); return true;
-    case Op::fctiwz: ps0(D, fp::to_int(b, true)); return true;
+    case Op::fctiw: ps0(D, fp::to_int_any(b, false)); return true;
+    case Op::fctiwz: ps0(D, fp::to_int_any(b, true)); return true;
     case Op::fmr: s.ps0[D] = s.ps0[B]; return true;
     case Op::fneg: s.ps0[D] = s.ps0[B] ^ 0x8000000000000000ull; return true;
     case Op::fabs: s.ps0[D] = s.ps0[B] & 0x7FFFFFFFFFFFFFFFull; return true;
