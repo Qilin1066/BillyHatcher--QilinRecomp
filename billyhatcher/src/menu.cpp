@@ -804,6 +804,13 @@ void Menu::display_page() {
                 s_.frame_rate_hz = unsigned(hz);
             ImGui::TextDisabled("(Ctrl+click to type a number; with vsync, no more than the display's refresh)");
         }
+        if (s_.frame_rate != FrameRate::original && s_.frame_rate != FrameRate::sixty) {
+            int delay = int(std::min(s_.interpolation_delay, 100u));
+            if (ImGui::SliderInt("Interpolation delay", &delay, 0, 100, "%d%% of a frame", ImGuiSliderFlags_AlwaysClamp))
+                s_.interpolation_delay = unsigned(delay);
+            ImGui::TextDisabled("(100%%: all between the game's two newest frames, the smoothest. Less: sooner, carried on past the\n"
+                                "newest as things were moving, with a little overshoot where they stop or turn)");
+        }
         ImGui::EndDisabled();
         // The game computes 59.94 frames a second whatever is chosen; more are pictures drawn between them.
         ImGui::TextDisabled("%s", !can ? kNeedsFrameRate

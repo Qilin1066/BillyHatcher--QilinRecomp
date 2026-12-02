@@ -70,13 +70,22 @@ void set_frame_rate(FrameRate rate, double present_hz);
 bool between_frames();
 // custom: pictures at a rate of the player's own, paced by the main loop's clock.
 bool custom();
+// How far the pictures trail the newest frame, in frames (0 to 1; the settings'
+// interpolation_delay over 100). 1: all between the two newest frames, the
+// newest itself shown a tick after it came. Less: each picture that much
+// sooner, the newest shown `delay` of a tick after it came, and those after it
+// carried on past it (phases above 1) until the next frame comes.
+void set_delay(double delay);
 // unlimited: present without waiting for the retrace.
 bool unlimited();
 // The phase of the picture to present at `now_ns` (the time it will reach the
 // screen, as near as the caller knows: the retrace clock), the newest frame
 // having come at `arrived_ns`: above 0, the frame before, up to 1, the newest
-// frame itself, reached one tick after it came. Where the display's rate (or
-// custom's) is a whole multiple n of the game's, phases are the n even steps k/n.
+// frame itself, reached one tick after it came; with a delay below 1 (set_delay),
+// 1 - delay further on, up to 2 - delay (past the newest, as things were moving).
+// Where the display's rate (or custom's) is a whole multiple n of the game's,
+// phases are the n even steps k/n. Exactly 1 (the newest frame's own picture)
+// once the next frame is half a tick late (a load, a stall).
 double phase(uint64_t arrived_ns, uint64_t now_ns);
 
 // ---- blending (renderer.cpp)
@@ -92,9 +101,10 @@ public:
     // arrives). False: nothing of this frame can be blended (the picture
     // between is the newer frame's).
     bool pair(const gx::Frame& prev, const gx::Frame& cur);
-    // `cur`'s states for a picture at `phase` (0 to 1) into `out` (room for
+    // `cur`'s states for a picture at `phase` (0 to 2) into `out` (room for
     // cur.states.size()): position and normal matrices, lights and
-    // projections moved towards the frame before; at 1, cur's own, bit for bit.
+    // projections moved towards the frame before (below 1) or on past cur as
+    // they were moving (above 1); at 1, cur's own, bit for bit.
     // Whole states: the plain form, which the tests hold place() to.
     void states(const gx::Frame& cur, float phase, gx::State* out);
     // The same as blocks, as the frame keeps its states (gx::States): placed(i)
