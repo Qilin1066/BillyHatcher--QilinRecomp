@@ -25,7 +25,8 @@ public:
     // render_held: render(), and the frame is kept (with the one before it; the one before
     // that goes back to the recorder). Its own picture is xfb()'s as ever.
     void render_held(std::unique_ptr<gx::Frame> frame);
-    // The held frame's picture at `phase`, above 0 (the frame before it) and up to 1 (itself),
+    // The held frame's picture at `phase`, above 0 (the frame before it) and up to 1 (itself;
+    // above it, up to 2, carried on past it as things were moving: interp::set_delay),
     // submitted to the GPU on return; in TRANSFER_SRC_OPTIMAL layout like xfb()'s, and good
     // until the third call after this one. Null when this frame can't be blended (the first
     // frame, a frame that doesn't start from a cleared EFB, a change of scene): show xfb()'s.
@@ -72,6 +73,9 @@ public:
     // Anisotropic filtering for the game's textures: 1 (the console's), 2, 4,
     // 8 or 16, up to what the GPU allows. Waits for the GPU.
     void set_anisotropy(unsigned level);
+    // Added to the LOD bias of each texture with mipmaps (the game's own, 1/32 steps), -2 to 2:
+    // below 0 sharper in the distance. 0, the game's alone. Waits for the GPU when it changes.
+    void set_lod_bias(float bias);
     // True colour: an EFB with alpha (six bits a channel on the console, dithered) keeps all
     // eight bits, with no dither. Off, the console's own colour depth. From the next frame.
     void set_true_color(bool on);

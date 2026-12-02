@@ -31,12 +31,13 @@ float shown_aspect();
 // renderer's columns follow it.
 float widening();
 
-// Frames a second above the game's own: `rate`, with the display's refresh
-// in Hz for FrameRate::display (0: unknown). The game itself always runs at
-// its own 59.94; display and unlimited show pictures between its frames
-// (interp.hpp, which this forwards to; main.cpp's loop presents them).
+// Frames a second above the game's own: `rate`, with the rate presents are
+// made at in Hz (the display's refresh for FrameRate::display, 0: unknown;
+// custom's own number). The game itself always runs at its own 59.94; display,
+// custom and unlimited show pictures between its frames (interp.hpp, which
+// this forwards to; main.cpp's loop presents them).
 inline bool frame_rate_supported() { return interp::supported(); }
-inline void set_frame_rate(FrameRate rate, double display_hz) { interp::set_frame_rate(rate, display_hz); }
+inline void set_frame_rate(FrameRate rate, double present_hz) { interp::set_frame_rate(rate, present_hz); }
 
 // The perspective setter's wrapper (8020CD80), for rt::provide; the plan wraps it.
 std::span<const qilin::rt::Provided> replacements();

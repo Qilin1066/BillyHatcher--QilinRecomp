@@ -793,11 +793,24 @@ void Menu::display_page() {
     }
     ImGui::Checkbox("Vsync (off: the lowest latency, may tear)", &s_.vsync);
     {
-        static constexpr const char* kRates[] = {"60 (original)", "60", "The display's refresh rate", "Unlimited"};
+        static constexpr const char* kRates[] = {"60 (original)", "60", "The display's refresh rate", "Unlimited", "A number of my own"};
         const bool can = enhance::frame_rate_supported();
         int rate = int(s_.frame_rate);
         ImGui::BeginDisabled(!can);
-        if (ImGui::Combo("Frame rate", &rate, kRates, 4)) s_.frame_rate = FrameRate(rate);
+        if (ImGui::Combo("Frame rate", &rate, kRates, 5)) s_.frame_rate = FrameRate(rate);
+        if (s_.frame_rate == FrameRate::custom) {
+            int hz = int(std::clamp(s_.frame_rate_hz, kFrameRateLeast, kFrameRateMost));
+            if (ImGui::SliderInt("Pictures a second", &hz, int(kFrameRateLeast), int(kFrameRateMost), "%d", ImGuiSliderFlags_AlwaysClamp | ImGuiSliderFlags_Logarithmic))
+                s_.frame_rate_hz = unsigned(hz);
+            ImGui::TextDisabled("(Ctrl+click to type a number; with vsync, no more than the display's refresh)");
+        }
+        if (s_.frame_rate != FrameRate::original && s_.frame_rate != FrameRate::sixty) {
+            int delay = int(std::min(s_.interpolation_delay, 100u));
+            if (ImGui::SliderInt("Interpolation delay", &delay, 0, 100, "%d%% of a frame", ImGuiSliderFlags_AlwaysClamp))
+                s_.interpolation_delay = unsigned(delay);
+            ImGui::TextDisabled("(100%%: all between the game's two newest frames, the smoothest. Less: sooner, carried on past the\n"
+                                "newest as things were moving, with a little overshoot where they stop or turn)");
+        }
         ImGui::EndDisabled();
         // The game computes 59.94 frames a second whatever is chosen; more are pictures drawn between them.
         ImGui::TextDisabled("%s", !can ? kNeedsFrameRate
@@ -805,6 +818,8 @@ void Menu::display_page() {
                                       ? "(pictures drawn between the game's 60 frames, one for each refresh of a faster display; one frame, 17 ms, later)"
                                   : s_.frame_rate == FrameRate::unlimited
                                       ? "(pictures between the game's 60 frames as fast as they draw, without vsync; one frame, 17 ms, later)"
+                                  : s_.frame_rate == FrameRate::custom
+                                      ? "(that many pictures a second drawn between the game's 60 frames; one frame, 17 ms, later)"
                                       : "(each of the game's frames as it comes; for this game original and 60 are the same)");
     }
     ImGui::BeginDisabled(!display_.gpu().present_wait);
@@ -851,6 +866,10 @@ void Menu::display_page() {
     }
     ImGui::EndDisabled();
     if (limit <= 1.0f) ImGui::TextDisabled("Anisotropic filtering: this GPU doesn't have it.");
+    float lod = float(s_.lod_bias) / 4.0f;
+    if (ImGui::SliderFloat("Texture LOD bias", &lod, -2.0f, 2.0f, s_.lod_bias == 0 ? "0 (the game's)" : "%+.2f", ImGuiSliderFlags_AlwaysClamp))
+        s_.lod_bias = int(std::lround(lod * 4.0f));
+    ImGui::TextDisabled("Below 0: sharper textures in the distance (they may shimmer); above, blurrier.");
     ImGui::Checkbox("True colour", &s_.true_color);
     ImGui::TextDisabled(s_.true_color ? "24-bit colour: smooth gradients." : "The console's 18-bit colour and its dither pattern, where the game draws that way.");
 
@@ -897,8 +916,11 @@ void Menu::game_page() {
     ImGui::Checkbox("Progressive scan (480p; off: interlaced)", &s_.progressive);
     ImGui::TextDisabled("The game saves its own choice here when it asks at start-up.");
     ImGui::Checkbox("Component cable plugged in", &s_.component_cable);
-    ImGui::TextDisabled(s_.component_cable ? "While it is saved on, the game asks at start-up whether to use progressive scan; hold B at start-up to be asked anyway."
+    ImGui::TextDisabled(s_.component_cable ? "While it is saved on, the game starts in progressive scan without asking; hold B at start-up to be asked."
                                            : "Without one the game never offers progressive scan and stays interlaced.");
+    ImGui::BeginDisabled(!s_.component_cable);
+    ImGui::Checkbox("Ask about progressive scan at every start (as the console)", &s_.ask_progressive);
+    ImGui::EndDisabled();
 
     ImGui::SeparatorText("Save recovery");
     ImGui::TextWrapped("The five latest previous copies of each save are kept. Restore restarts the game; the current save is backed up first.");
