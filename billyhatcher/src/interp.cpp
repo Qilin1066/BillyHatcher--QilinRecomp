@@ -645,6 +645,11 @@ constexpr uint32_t kMatrixBlocks = blocks_over(offsetof(gx::State, posmtx), 60 *
 constexpr uint32_t kSceneBlocks = blocks_over(offsetof(gx::State, lights), sizeof(gx::State::lights)) |
                                   blocks_over(offsetof(gx::State, projection), sizeof(gx::State::projection));
 static_assert((kMatrixBlocks & kSceneBlocks) == 0 && ((kSceneBlocks >> (kFlatAt / kBlock)) & 1) != 0);
+static_assert((kMatrixBlocks | kSceneBlocks) == kBlendedBlocks, "interp.hpp's kBlendedBlocks (and state.glsl's BLENDED)");
+// state.glsl reads the post-transform matrices and everything from the XF registers on without a
+// picture's table: none of them may be blended.
+static_assert((kBlendedBlocks & (blocks_over(offsetof(gx::State, postmtx), sizeof(gx::State::postmtx)) |
+                                 blocks_over(offsetof(gx::State, xf), sizeof(gx::State) - offsetof(gx::State, xf)))) == 0);
 // The renderer keeps the frame's draw constants for its pictures (renderer.cpp): none is blended.
 static_assert(((kMatrixBlocks | kSceneBlocks) & gx::kConstantBlocks) == 0);
 }  // namespace
