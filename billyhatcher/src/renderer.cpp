@@ -149,6 +149,9 @@ struct Slot {
     std::vector<VkCommandBuffer> parts;         // a frame's command buffers after `cmd`, where it was split
     unsigned parts_used = 0;
     int z_buffer = -1;     // the depth for the CPU this frame keeps (Impl::z_buffers), or -1
+    // A held frame's: bytes kept in `states` after its own blocks for each of the two pictures
+    // between's blocks (Impl::draw_picture), the first then the second.
+    size_t between_room = 0;
     uint64_t z_frame = 0;  // ... and its frame (Impl::frames)
     VkDescriptorPool descriptors = VK_NULL_HANDLE;
     std::vector<Spare> garbage;  // images this frame stopped using: spare once its fence has passed
@@ -293,6 +296,7 @@ struct Renderer::Impl {
     gx::Copy between_clear{};    // the clearing copy the frame before ended with
     Slot between[2];
     unsigned between_slot = 0, between_next = 0;
+    size_t between_room = 0;  // the room a held frame keeps for a picture's blocks (Slot::between_room), grown as pictures need
     Image efb_between, efb_depth_between, between_xfb[3];
     bool between_timed[2] = {};
     uint64_t between_gpu_ns = 0, between_gpu_timed = 0;
@@ -1925,7 +1929,8 @@ struct Renderer::Impl {
         ensure(s.indices, std::max<size_t>(1, f.indices.size()) * 4, VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
         // The states as the frame keeps them: each block once (each draw pushes where its state's are: state.glsl).
         const size_t state_bytes = f.states.gpu_bytes();
-        ensure(s.states, std::max<size_t>(16, state_bytes), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        s.between_room = keep_replay ? between_room : 0;
+        ensure(s.states, std::max<size_t>(16, state_bytes + 2 * s.between_room), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
         static_assert(sizeof(Push) <= 128, "push constants: Vulkan promises 128 bytes");
         // (An empty vector's data() may be null, which memcpy mustn't be given even for no bytes.)
         const auto put = [](void* to, const void* from, size_t bytes) { if (bytes) std::memcpy(to, from, bytes); };
@@ -2333,9 +2338,23 @@ struct Renderer::Impl {
             between_timed[between_slot] = false;
         }
         check(vkResetDescriptorPool(gpu.device, s.descriptors, 0), "vkResetDescriptorPool");
-        // The blended states whole, one after another (gx::States::place_whole).
-        ensure(s.states, std::max<size_t>(1, f.states.size()) * sizeof(gx::State), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-        blender.states(f, phase, static_cast<gx::State*>(s.states.mapped));
+        // The blended states as blocks: the frame's own, where its drawing left them, and those
+        // blending changes after them, in the room the frame's buffer keeps for this slot; where
+        // there isn't room, the frame's blocks are copied into this slot's buffer and those after.
+        blender.place(f, phase);
+        const Slot& drawn = slots[slot];
+        const size_t own_bytes = f.states.gpu_bytes(), made_bytes = blender.made().size() * gx::States::kBlock;
+        const Buffer* states_buffer = &drawn.states;
+        size_t made_at = own_bytes + between_slot * drawn.between_room;
+        if (made_bytes > drawn.between_room) {
+            ensure(s.states, std::max<size_t>(16, own_bytes + made_bytes), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+            f.states.put(s.states.mapped);
+            states_buffer = &s.states, made_at = own_bytes;
+            constexpr size_t kRoomStep = 64 * 1024;  // (a multiple of the block)
+            between_room = std::max(between_room, (made_bytes + made_bytes / 4 + kRoomStep - 1) / kRoomStep * kRoomStep);
+        }
+        if (made_bytes) std::memcpy(static_cast<uint8_t*>(states_buffer->mapped) + made_at, blender.made().data(), made_bytes);
+        const uint32_t own_blocks = uint32_t(f.states.blocks()), made_block = uint32_t(made_at / gx::States::kBlock);
         if (!efb_between.image) {
             efb_between = Image::create(gpu, efb.width, efb.height, kColor, kEfbUsage);
             efb_depth_between = make_depth(efb.width, efb.height, efb_depth_between_rt);
@@ -2355,7 +2374,7 @@ struct Renderer::Impl {
             vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, timestamps, q);
         }
         VkDescriptorSet states_set = allocate(s, states_layout);
-        VkDescriptorBufferInfo bufi{s.states.buffer, 0, VK_WHOLE_SIZE};
+        VkDescriptorBufferInfo bufi{states_buffer->buffer, 0, VK_WHOLE_SIZE};
         VkWriteDescriptorSet wr{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
         wr.dstSet = states_set;
         wr.descriptorCount = 1;
@@ -2363,7 +2382,6 @@ struct Renderer::Impl {
         wr.pBufferInfo = &bufi;
         vkUpdateDescriptorSets(gpu.device, 1, &wr, 0, nullptr);
         // The frame's vertices and indices are where its own drawing left them.
-        const Slot& drawn = slots[slot];
         std::swap(efb, efb_between), std::swap(efb_depth, efb_depth_between), std::swap(efb_depth_rt, efb_depth_between_rt);  // (copies and clears go by these)
         barrier(cmd);
         stencil_ref = 0;
@@ -2423,7 +2441,9 @@ struct Renderer::Impl {
             if (d.pipeline.topology == 1 && gpu.wide_lines) vkCmdSetLineWidth(cmd, std::clamp(float(d.line_width) / 6.0f * sc, 1.0f, gpu.max_line_width));
             else if (d.pipeline.topology == 2) point = std::clamp(float(d.point_size) / 6.0f * sc, 1.0f, gpu.max_point_size);
             Push push{{}, d.has, db.flags, sc, point, float(xscale)};
-            gx::States::place_whole(d.state, push.blocks);
+            const uint32_t* blocks = blender.placed(d.state);
+            for (size_t b = 0; b < gx::States::kBlocks; ++b)
+                push.blocks[b] = (blocks[b] < own_blocks ? blocks[b] : blocks[b] - own_blocks + made_block) * uint32_t(gx::States::kBlockVectors);
             vkCmdPushConstants(cmd, gx_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof push, &push);
             if (db.second_pass) begin_mark(cmd);
             else if (!stencil_valid) set_stencil(cmd, Stencil::kOff, 0);

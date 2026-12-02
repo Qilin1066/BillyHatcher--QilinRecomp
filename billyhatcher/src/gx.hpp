@@ -348,10 +348,12 @@ public:
         const uint32_t* at = index_.data() + i * kBlocks;
         for (size_t b = 0; b < kBlocks; ++b) out[b] = uint32_t(at[b] * kBlockVectors);
     }
-    // The same for state i of whole states one after another (pictures between frames: blended whole).
-    static void place_whole(size_t i, uint32_t out[kBlocks]) {
-        for (size_t b = 0; b < kBlocks; ++b) out[b] = uint32_t(i * (sizeof(State) / 16) + b * kBlockVectors);
+    // Every state's blocks, kBlocks a state (as numbers of blocks, not vectors), and a block's bytes
+    // (pictures between frames: interp.cpp makes anew only the blocks it changes).
+    void place_blocks(uint32_t* out) const {
+        if (!index_.empty()) std::memcpy(out, index_.data(), index_.size() * sizeof(uint32_t));
     }
+    const uint8_t* block_bytes(uint32_t block) const { return blocks_[block].bytes; }
     void clear() { blocks_.clear(), index_.clear(); }
     void resolve(size_t i, State& out) const {
         auto* to = reinterpret_cast<uint8_t*>(&out);
