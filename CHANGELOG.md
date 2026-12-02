@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- **Reload texture pack** on the menu's Display page (beside Load texture packs, as Toy Commander QilinRecomp's): `textures/load` read again while the game runs; files added, edited (their time or size changed) or removed are drawn as they now are once the menu closes, and the textures whose files didn't change are not made again. `billyhatcher_pack_test` checks all three.
+
 ## [0.2.1] - 2026-12-02
 
 - **Fixed**: game code compiled for the player's own x86-64 processor with AVX (the launcher's -march=native on Windows and Linux) lost writes or crashed: a Clang bug (a vzeroupper after preserve_all) hit the rare floating-point helpers, which now use the usual calling convention there.
