@@ -1414,6 +1414,31 @@ void between_blocks(Stream& st) {
     for (auto& f : frames) gx::recycle_frame(std::move(f));
 }
 
+// A camera's step is weighed against its step in the pair just before only: after frames that
+// weren't paired, a step that would be a cut with none known before is one, whatever an older
+// pair's step was (a camera stepping 1 a tick, then 5 four frames on: 5 is beyond the 1.56 of
+// the far distance, and under six times the old step).
+void between_skipped(Stream& st) {
+    std::vector<std::unique_ptr<gx::Frame>> frames;
+    for (float eye : {0.0f, 1.0f, 10.0f, 15.0f}) {
+        stream_begin(st);
+        perspective(st);
+        object(st, camera_at(eye), model_at(eye, 0.0f), 0x80100000u);
+        st.end_frame();
+        st.send();
+        while (auto f = gx::next_frame(0)) frames.push_back(std::move(f));
+    }
+    if (frames.size() != 4) return check(false, "between after a frame not paired: four frames recorded (" + std::to_string(frames.size()) + ")");
+    billy::interp::Blender b;
+    const bool first = b.pair(*frames[0], *frames[1]);
+    const uint32_t first_cuts = b.counts().cuts;
+    b.pair(*frames[2], *frames[3]);
+    check(first && first_cuts == 0 && b.counts().cuts == 1,
+          "a camera's step after frames not paired is weighed as the first one: cuts " + std::to_string(first_cuts) + ", " +
+              std::to_string(b.counts().cuts) + " (0, 1)");
+    for (auto& f : frames) gx::recycle_frame(std::move(f));
+}
+
 // A picture shown wider than drawn for (16:9 and 21:9 on the game's 4:3) gets more columns
 // than lines: enough whole ones for the stretch (Renderer::request_widening). The console's
 // pixel positions must hold in them: a copy's rectangle, the Z the CPU reads, the dither's
@@ -2654,6 +2679,7 @@ int main(int argc, char** argv) {
         between_copies_and_screen(t, st);
         between_textures(t, st);
         between_blocks(st);
+        between_skipped(st);
         between_real_copy(t, st);
         widened(t, st);
         marks_follow(t, st);
