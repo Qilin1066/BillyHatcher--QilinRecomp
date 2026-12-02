@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-02
+
 - **Fixed**: game code compiled for the player's own x86-64 processor with AVX (the launcher's -march=native on Windows and Linux) lost writes or crashed: a Clang bug (a vzeroupper after preserve_all) hit the rare floating-point helpers, which now use the usual calling convention there.
 - **Multisample anti-aliasing**: `msaa = off, 2, 4 or 8` in `[display]` and "Anti-aliasing (MSAA)" on the Display page, at most what the GPU has, changed while the game runs; off by default, 4x in the `desktop` preset. Polygons' edges are smoothed; what the game reads back of the picture (its copies, its depth) is the samples resolved, so effects built on copies keep working. Off draws exactly as before.
 - **Check controls and performance.bat** (Windows, the download and the source; as APB QilinRecomp's): the built game with the remembered disc, every button change and the controller ports and rumble logged, a checklist, and afterwards a folder under `Hardware checks` with the log, the settings, the F9 captures taken during the run, the PC's details and a summary of the five-second reports (`check-controls.ps1`, in `kit\` in the download). Nothing from the game's data and nothing uploaded.
