@@ -171,7 +171,8 @@ void cp_written() {
 // the loads themselves: a race frame changes array 12's base 600 times, between shapes of one format.
 void cp_register_written(uint32_t reg) {
     if (reg >= 0x50 && reg < 0xA0) g_vertex_size_known = 0;
-    if (reg == 0x30 || reg == 0x40 || (reg >= 0x50 && reg < 0xA0) || (reg & 0xEF) - 0xA0 < 12) gx::cp_changed();
+    if (reg == 0x30 || reg == 0x40 || (reg >= 0x50 && reg < 0xA0)) gx::cp_changed();
+    else if ((reg & 0xEF) - 0xA0 < 12) gx::cp_arrays_changed();
 }
 static_assert((0xACu & 0xEF) - 0xA0 >= 12 && (0xBBu & 0xEF) - 0xA0 < 12 && (0xBCu & 0xEF) - 0xA0 >= 12 && (0xA0u & 0xEF) - 0xA0 == 0);
 
