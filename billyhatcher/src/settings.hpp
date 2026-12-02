@@ -64,9 +64,11 @@ struct Player {
 
 // Frames a second: the game's own 59.94 (original and sixty are the same
 // for this game: each frame is shown as it comes), the display's refresh
-// rate, or as many as the computer draws. Above the game's own they are
-// pictures drawn between its frames (interp.hpp; not yet for Billy Hatcher).
-enum class FrameRate : uint8_t { original, sixty, display, unlimited };
+// rate, as many as the computer draws, or a number of its own (custom:
+// Settings::frame_rate_hz). Above the game's own they are pictures drawn
+// between its frames (interp.hpp).
+enum class FrameRate : uint8_t { original, sixty, display, unlimited, custom };
+inline constexpr unsigned kFrameRateLeast = 31, kFrameRateMost = 1000;  // custom's range
 // The HUD where the picture is wider than 4:3: at the screen's edges, in the
 // middle 4:3, or stretched with the picture.
 enum class Hud : uint8_t { edges, middle, stretched };
@@ -91,9 +93,15 @@ struct Settings {
     unsigned mask = 30;               // CRT: the phosphor stripes, 0-100
     unsigned scale = 0;               // render_resolution: 1-8x the console's 640x480; 0: auto (follows the window's size, main.cpp)
     unsigned anisotropy = 1;          // texture filtering: 1 (the console's), 2, 4, 8 or 16
+    int lod_bias = 0;                 // texture_lod_bias in quarters (-8 to 8: -2 to +2), added to each mipmapped texture's own
     bool true_color = true;           // 24-bit colour; false: the console's 18 bits, dithered (the "original" preset)
     bool vsync = true;                // at the display's refresh (no tearing); off: the lowest latency
     FrameRate frame_rate = FrameRate::display;
+    unsigned frame_rate_hz = 120;     // custom: pictures a second, kFrameRateLeast-kFrameRateMost (the file's frame_rate = 144)
+    // Pictures between frames: how far they trail the game's newest frame, percent of a frame (0-100).
+    // 100, all between the two newest (the smoothest; a frame later); less, sooner, carried on past the
+    // newest as things were moving (interp.hpp's phase).
+    unsigned interpolation_delay = 100;
     bool low_latency = true;          // with vsync: at most one frame waiting for the display
     std::string gpu;                  // the graphics device's name (empty: the best one)
     bool performance_overlay = false; // frame rate, 1% and 0.1% lows and frame times in a corner (F3 switches it)
@@ -118,8 +126,9 @@ struct Settings {
     // component_cable is the console's hardware, not SRAM (VIGetDTVStatus).
     unsigned language = 0;            // OS_LANG_*: 0 English, the only one offered
     unsigned sound = 1;               // OSGetSoundMode: 0 mono, 1 stereo
-    bool progressive = true;          // OSGetProgressiveMode: 480p rather than 480i (the game saves its own choice here; with it set, it asks)
+    bool progressive = true;          // OSGetProgressiveMode: 480p rather than 480i (the game saves its own choice here)
     bool component_cable = true;      // VIGetDTVStatus: the game offers progressive scan only with one
+    bool ask_progressive = false;     // the game's question at start-up with progressive on; false: 480p without it (B held asks)
     bool eu_rgb60 = false;            // OSGetEuRgb60Mode: PAL consoles only; never set for this disc, and not in the file
 };
 

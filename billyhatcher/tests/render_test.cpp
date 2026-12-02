@@ -351,6 +351,8 @@ void presented_phases() {
     check(is(shown(FrameRate::display, 240.0, 1.0), {least, 0.25, 0.5, 0.75}) && is(shown(FrameRate::display, 240.0, 2.0), {least, 0.25, 0.5, 0.75}),
           "240 Hz: the same steps wherever in the first half-step the frame came (jitter doesn't show)");
     check(is(shown(FrameRate::display, 360.0, 1.0), {least, 1.0 / 6, 2.0 / 6, 3.0 / 6, 4.0 / 6, 5.0 / 6}), "360 Hz: sixths");
+    check(is(shown(FrameRate::custom, 240.0, 1.0), {least, 0.25, 0.5, 0.75}) && is(shown(FrameRate::custom, 180.0, 2.0), {least, 1.0 / 3, 2.0 / 3}),
+          "a rate of the player's own that is a multiple of the game's: the same even steps");
     {
         // 144 and 165 Hz aren't multiples: each picture is where the tick has got to when it is seen.
         const auto p144 = shown(FrameRate::display, 144.0, 5.0);
@@ -368,6 +370,15 @@ void presented_phases() {
     check(interp::phase(came, came - 1'000'000) == least, "a picture timed before the frame came is the frame before");
     interp::set_frame_rate(FrameRate::display, 0.0);
     check(std::fabs(interp::phase(came, came + uint64_t(tick / 4)) - 0.25) < 1e-3, "a display whose rate isn't known: the share of the tick");
+    {
+        // interpolation_delay below 100%: the same steps, that much further on, past the newest frame.
+        interp::set_delay(0.25);
+        check(is(shown(FrameRate::display, 240.0, 1.0), {0.75, 1.0, 1.25, 1.5}), "a quarter of a frame's delay at 240 Hz: from 3/4 on to 1 1/2");
+        check(interp::phase(came, came + uint64_t(tick) + 3'000'000) == 1.75 && interp::phase(came, came + 10 * uint64_t(tick)) == 1.0,
+              "a quarter's delay: carried on no further than 1 3/4, and the frame itself once the next is late");
+        interp::set_delay(1.0);
+        check(is(shown(FrameRate::display, 240.0, 1.0), {least, 0.25, 0.5, 0.75}), "a whole frame's delay: as before");
+    }
     interp::set_frame_rate(FrameRate::original, 120.0);
     check(!interp::between_frames(), "original: no pictures between");
     interp::set_frame_rate(FrameRate::sixty, 240.0);
@@ -1392,7 +1403,7 @@ void between_blocks(Stream& st) {
               std::to_string(c.loads) + ", alone " + std::to_string(c.alone) + ", views " + std::to_string(c.views) + ", cuts " + std::to_string(c.cuts) + ")");
     const size_t n = cur.states.size(), own = cur.states.blocks();
     std::vector<gx::State> whole(n);
-    for (float phase : {0.0f, 0.3f, 0.5f, 0.999f, 1.0f}) {
+    for (float phase : {0.0f, 0.3f, 0.5f, 0.999f, 1.0f, 1.5f}) {
         b.states(cur, phase, whole.data());
         b.place(cur, phase);
         size_t differ = 0;
@@ -1408,7 +1419,7 @@ void between_blocks(Stream& st) {
         }
         std::set<std::vector<uint8_t>> distinct;
         for (const auto& m : b.made()) distinct.insert(std::vector<uint8_t>(m.bytes, m.bytes + gx::States::kBlock));
-        check(differ == 0 && distinct.size() == made && (phase < 1.0f) == (made > 0),
+        check(differ == 0 && distinct.size() == made && (phase != 1.0f) == (made > 0),
               "between as blocks at " + std::to_string(phase).substr(0, 5) + ": " + std::to_string(n) + " states, " + std::to_string(differ) +
                   " blocks differ from the whole states, " + std::to_string(made) + " made anew (" + std::to_string(distinct.size()) + " different)");
     }
@@ -2529,6 +2540,7 @@ int render_dff(const char* path, const char* out, unsigned loops) {
     if (const char* e = std::getenv("BILLY_SCALE")) scale = static_cast<unsigned>(std::clamp(std::atoi(e), 1, 8));
     billy::Renderer renderer(display.gpu(), scale, 1);
     renderer.set_true_color(std::getenv("BILLY_TRUE_COLOR") != nullptr);
+    if (const char* e = std::getenv("BILLY_LOD_BIAS")) renderer.set_lod_bias(float(std::atof(e)));  // (the setting's, to compare)
     uint32_t shown_w = 0, shown_h = 0;
     billy::replay_dff(path, loops, [&](gx::Frame& f) {
         f.captured = true;

@@ -1,6 +1,10 @@
 #include "settings.hpp"
 
+#include <algorithm>
 #include <cctype>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <initializer_list>
 #include <set>
@@ -116,6 +120,12 @@ const char* scaling_name(host::Scaling s) {
         case host::Scaling::fit: break;
     }
     return "fit";
+}
+// A LOD bias in quarters as the file writes it: "0", "-0.5", "1.25".
+std::string lod_text(int quarters) {
+    char text[16];
+    std::snprintf(text, sizeof text, "%g", quarters / 4.0);
+    return text;
 }
 // In their enumerations' order.
 constexpr const char* kFrameRates[] = {"original", "60", "display", "unlimited"};
@@ -389,13 +399,31 @@ bool parse_settings(const std::string& text, Settings& out, std::string& error) 
             } else if (name == "anisotropy") {
                 if (!number(s.anisotropy, 1, 16)) return false;
                 if (s.anisotropy & (s.anisotropy - 1)) return fail("anisotropy is 1, 2, 4, 8 or 16");
+            } else if (name == "texture_lod_bias") {
+                // A decimal in quarters, -2 to +2: "-0.5", "1", "0.25".
+                char* end = nullptr;
+                const double q = std::strtod(v.c_str(), &end) * 4.0;
+                if (v.empty() || end != v.c_str() + v.size() || !(q >= -8.0 && q <= 8.0) || q != std::floor(q))
+                    return fail("texture_lod_bias is -2 to 2, in quarters (-0.5, 0, 0.25, 1)");
+                s.lod_bias = int(q);
             } else if (name == "true_color") {
                 if (!boolean(s.true_color)) return false;
             } else if (name == "vsync") {
                 if (!boolean(s.vsync)) return false;
             } else if (name == "frame_rate") {
-                if (!choice(kFrameRates, pick)) return false;
-                s.frame_rate = FrameRate(pick);
+                // A word, "60", or any other number of pictures a second in custom's range.
+                const bool digits = !v.empty() && v.size() <= 4 && std::all_of(v.begin(), v.end(), [](char ch) { return ch >= '0' && ch <= '9'; });
+                const unsigned hz = digits ? unsigned(std::stoul(v)) : 0;
+                const auto word = std::find(std::begin(kFrameRates), std::end(kFrameRates), v);
+                if (digits && hz != 60 && hz >= kFrameRateLeast && hz <= kFrameRateMost)
+                    s.frame_rate = FrameRate::custom, s.frame_rate_hz = hz;
+                else if (word != std::end(kFrameRates))
+                    s.frame_rate = FrameRate(word - std::begin(kFrameRates));
+                else
+                    return fail("frame_rate is original, 60, display, unlimited or a number of pictures a second from " +
+                                std::to_string(kFrameRateLeast) + " to " + std::to_string(kFrameRateMost));
+            } else if (name == "interpolation_delay") {
+                if (!number(s.interpolation_delay, 0, 100)) return false;
             } else if (name == "low_latency") {
                 if (!boolean(s.low_latency)) return false;
             } else if (name == "gpu") {
@@ -409,7 +437,7 @@ bool parse_settings(const std::string& text, Settings& out, std::string& error) 
             } else {
                 return fail("[display] has no '" + name +
                             "' (preset fullscreen monitor aspect hud scaling smooth smaa fsr sharpness look scanlines mask "
-                            "render_resolution anisotropy true_color vsync low_latency frame_rate gpu performance_overlay "
+                            "render_resolution anisotropy texture_lod_bias true_color vsync low_latency frame_rate interpolation_delay gpu performance_overlay "
                             "match_refresh variable_refresh)");
             }
             continue;
@@ -442,8 +470,10 @@ bool parse_settings(const std::string& text, Settings& out, std::string& error) 
                 if (!boolean(s.progressive)) return false;
             } else if (name == "component_cable") {
                 if (!boolean(s.component_cable)) return false;
+            } else if (name == "ask_progressive") {
+                if (!boolean(s.ask_progressive)) return false;
             } else {
-                return fail("[console] has no '" + name + "' (language sound progressive component_cable)");
+                return fail("[console] has no '" + name + "' (language sound progressive component_cable ask_progressive)");
             }
             continue;
         }
@@ -497,7 +527,7 @@ bool parse_settings(const std::string& text, Settings& out, std::string& error) 
 }
 
 // (Billy Hatcher asks about progressive scan with a component cable and either SRAM's flag set or B
-// held: 8000F59C.)
+// held: 8000F59C, which vi.cpp wraps for ask_progressive.)
 std::string settings_text(const Settings& s) {
     const auto b = [](bool v) { return v ? "true" : "false"; };
     // A value as the file holds it: in quotes where it has a # (else a comment), opens with a
@@ -548,6 +578,9 @@ std::string settings_text(const Settings& s) {
         "render_resolution = " + (s.scale ? std::to_string(s.scale) : std::string("auto")) + "\n"
         "# Texture filtering at an angle: 1 (the console's), 2, 4, 8 or 16.\n"
         "anisotropy = " + std::to_string(s.anisotropy) + "\n"
+        "# Texture LOD bias, added to each mipmapped texture's own: -2 to 2 in quarters (0, the game's; below 0,\n"
+        "# sharper in the distance and maybe shimmering; above, blurrier).\n"
+        "texture_lod_bias = " + lod_text(s.lod_bias) + "\n"
         "# Colour depth: true, 24-bit colour (smooth gradients); false, the console's 18 bits with its dither\n"
         "# pattern where the game draws that way.\n"
         "true_color = " + b(s.true_color) + "\n"
@@ -556,10 +589,15 @@ std::string settings_text(const Settings& s) {
         "vsync = " + b(s.vsync) + "\n"
         "low_latency = " + b(s.low_latency) + "\n"
         "# Frames a second: original or 60 (the same here: each of the game's frames is shown as it comes),\n"
-        "# display (pictures drawn between the game's frames, one for each refresh of a faster display) or\n"
-        "# unlimited (as fast as they draw, without vsync). The last two show the game one frame (17 ms)\n"
-        "# later. Not yet: they need the game's matrices tagged, and until then it is the game's own rate.\n"
-        "frame_rate = " + kFrameRates[unsigned(s.frame_rate)] + "\n"
+        "# display (pictures drawn between the game's frames, one for each refresh of a faster display),\n"
+        "# unlimited (as fast as they draw, without vsync) or a number from 31 to 1000 (that many pictures\n"
+        "# between them a second: 120, 144, 240; vsync, if on, still waits for the display). The game itself\n"
+        "# always runs at 59.94; all but the first two show it one frame (17 ms) later.\n"
+        "frame_rate = " + (s.frame_rate == FrameRate::custom ? std::to_string(s.frame_rate_hz) : std::string(kFrameRates[unsigned(s.frame_rate)])) + "\n"
+        "# With pictures between frames: how far behind the game's newest frame they are, 0 to 100 percent of a\n"
+        "# frame. 100, all between its two newest (the smoothest; a frame, 17 ms, later); less, sooner, and\n"
+        "# carried on past the newest as things were moving (a little overshoot where they stop or turn).\n"
+        "interpolation_delay = " + std::to_string(s.interpolation_delay) + "\n"
         "# The graphics device, by name (empty: the best one).\n"
         "gpu = " + q(s.gpu) + "\n"
         "# Frame rate, 1% and 0.1% lows and recent frame times in a corner (F3 switches it).\n"
@@ -634,13 +672,16 @@ std::string settings_text(const Settings& s) {
          "language = english\n"
          "# sound: mono or stereo.\n"
          "sound = " + std::string(s.sound == 0 ? "mono" : "stereo") + "\n"
-         "# progressive: true, the game asks at start-up whether to use progressive scan (480p); false,\n"
-         "# interlaced, as on a television, unless B is held at start-up (then it asks). The game saves the\n"
-         "# player's answer here, as the console keeps it in its SRAM.\n"
+         "# progressive: true, progressive scan (480p), set at start-up without the game's question (unless\n"
+         "# ask_progressive, below); false, interlaced, as on a television. Holding B at start-up brings the\n"
+         "# question either way. The game saves the player's answer here, as the console keeps it in its SRAM.\n"
          "progressive = " + b(s.progressive) + "\n"
          "# component_cable: whether the console has a component cable (its hardware, not a saved setting). The\n"
          "# game asks about progressive scan only with one; without one it stays interlaced.\n"
-         "component_cable = " + b(s.component_cable) + "\n";
+         "component_cable = " + b(s.component_cable) + "\n"
+         "# ask_progressive: true, the game asks about progressive scan at every start while progressive is on,\n"
+         "# as on the console; false, it doesn't ask and starts in 480p.\n"
+         "ask_progressive = " + b(s.ask_progressive) + "\n";
     return t;
 }
 
