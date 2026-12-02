@@ -18,10 +18,11 @@ uint64_t ticks_from_us(uint64_t us);
 // BILLY_DEVICES_LOG=1: the devices log what the game asks of them (card calls
 // and their results, controller resets and rumble, ARAM transfers in sum).
 bool devices_log();
-// Development: BILLY_WATCH=<address>[><offset>...][:1|2|4],... (hexadecimal; each
-// > follows the pointer read so far and adds the offset) logs each of these guest
-// values when it changes, looked at once a frame (at PADRead), with the game
-// time in seconds: to follow the game's state in runs without a picture.
+// Development: BILLY_WATCH=<address>[><offset>...][:1|2|4|f],... (hexadecimal; each
+// > follows the pointer read so far and adds the offset; f: a float, logged as one)
+// logs each of these guest values when it changes, looked at once a frame (at
+// PADRead; BILLY_WATCH_EVERY=n: every nth frame), with the game time in seconds:
+// to follow the game's state in runs without a picture.
 void watch_guest_values();
 
 }  // namespace billy

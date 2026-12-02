@@ -66,6 +66,12 @@ void on_wpar_write(void (*reset)());
 uint64_t time_base();
 // A time-base value as the steady clock's (ns since its epoch): what the guest's timers mean on the host.
 uint64_t steady_ns_at(uint64_t time_base_value);
+// Tests only (BILLY_SPEED, runs without a window or sound): the guest's clock
+// runs `speed` times the host's, and every wait for a guest deadline is that
+// much shorter, so a scripted run reaches a stage sooner. The game sees the
+// same frames; only the host does their work faster than real time. Set
+// before the clock is first read (the boot).
+void set_clock_speed(double speed);
 // Whether a component cable is plugged in: the console's hardware, apart from
 // SRAM's progressive flag (the settings' [console] component_cable). VIGetDTVStatus.
 inline std::atomic<bool> g_component_cable{true};

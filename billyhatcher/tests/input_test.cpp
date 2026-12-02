@@ -198,6 +198,12 @@ int main() {
         check(!billy::parse_input_script("Stick:200:0@1", script, e) && !billy::parse_input_script("Stick:1@1", script, e) &&
                   !billy::parse_input_script("LT:256@1", script, e) && !billy::parse_input_script("Stick:1:2:3@1", script, e),
               "sticks and triggers out of range or misshapen are refused");
+        check(billy::parse_input_script("B@10+0.5*3/2", script, e) && script.size() == 3 && at(10.2).buttons == billy::kGcB &&
+                  at(11).buttons == 0 && at(12.4).buttons == billy::kGcB && at(14.1).buttons == billy::kGcB && at(16.1).buttons == 0,
+              "a repeat is that many presses, a gap apart");
+        check(!billy::parse_input_script("B@1*0/2", script, e) && !billy::parse_input_script("B@1*3", script, e) &&
+                  !billy::parse_input_script("B@1*3/0", script, e) && !billy::parse_input_script("B@1*3/x", script, e),
+              "a repeat needs a count and a gap");
         check(billy::parse_input_script("Reset@5+1,A@5", script, e) && !billy::script_reset(script, 4.9) && billy::script_reset(script, 5.5) &&
                   !billy::script_reset(script, 6.0) && at(5.1).buttons == billy::kGcA && at(5.5).buttons == 0,
               "a script holds the reset button for its duration, apart from the controller");
