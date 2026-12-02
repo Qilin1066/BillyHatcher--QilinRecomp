@@ -605,7 +605,13 @@ GuestClock g_clock;
     rt::log("the host's clock moved %.1f s with nothing of the game running (the PC asleep, or the program stopped): "
             "the game's clock goes on from where it was", double(gap_ns) / 1e9);
 }, true);
-int64_t host_ns() { return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - g_boot).count(); }
+double g_speed = 1.0;  // set_clock_speed (tests): the guest's clock against the host's
+int64_t host_ns() {
+    const int64_t ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - g_boot).count();
+    return g_speed == 1.0 ? ns : int64_t(double(ns) * g_speed);
+}
+// A wait of `ns` of the guest's time, in the host's.
+uint64_t host_wait(uint64_t ns) { return g_speed == 1.0 ? ns : uint64_t(double(ns) / g_speed); }
 std::atomic<bool> g_pause_asked{false};  // for either reason below
 bool g_menu_pause = false, g_background_pause = false;  // under g_pause_lock
 // Never destroyed: a guest thread parked on them at exit (the window closed
@@ -619,8 +625,14 @@ uint64_t time_base() {
     return g_epoch + static_cast<uint64_t>(g_clock.read(host_ns)) * 81u / 2000u;  // 40.5 MHz
 }
 
+void set_clock_speed(double speed) {
+    g_speed = std::clamp(speed, 1.0, 16.0);  // (never slower: the clock must not go back)
+    rt::log("the game's clock runs at %.2f times the host's (BILLY_SPEED: tests only)", g_speed);
+}
+
 uint64_t steady_ns_at(uint64_t t) {
-    const int64_t since_boot = g_clock.host_at(static_cast<int64_t>((t - g_epoch) * 2000u / 81u));
+    int64_t since_boot = g_clock.host_at(static_cast<int64_t>((t - g_epoch) * 2000u / 81u));
+    if (g_speed != 1.0) since_boot = int64_t(double(since_boot) / g_speed);
     return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(g_boot.time_since_epoch()).count() + since_boot);
 }
 
@@ -770,7 +782,7 @@ std::atomic<uint64_t> g_idle_ns{0};
 }
 void idle_sleep(uint64_t ns, bool on_time) {
     const auto t0 = std::chrono::steady_clock::now();
-    idle_sleep_for(ns, on_time);
+    idle_sleep_for(host_wait(ns), on_time);
     g_idle_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()),
                         std::memory_order_relaxed);
 }
@@ -920,7 +932,7 @@ namespace {
 void clock_wait(uint64_t until) {
     const uint64_t now = time_base();
     if (until <= now) return;
-    const int64_t ns = static_cast<int64_t>(std::min<uint64_t>(until - now, kTimerHz) * 2000 / 81);
+    const int64_t ns = static_cast<int64_t>(host_wait(std::min<uint64_t>(until - now, kTimerHz) * 2000 / 81));
 #if defined(_WIN32)
     // A high-resolution waitable timer (as idle_sleep_for's): within half a
     // millisecond of the deadline, where a sleep ends on the 1 ms tick.

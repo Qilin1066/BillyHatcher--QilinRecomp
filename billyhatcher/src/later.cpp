@@ -1,5 +1,7 @@
 #include "later.hpp"
 
+#include <algorithm>
+#include <bit>
 #include <cstdlib>
 #include <map>
 #include <string>
@@ -52,7 +54,7 @@ void watch_guest_values() {
         std::string text;
         std::vector<uint32_t> path;  // an address, then offsets from the pointer found there
         uint32_t size, last;
-        bool seen;
+        bool seen, real;
     };
     static std::vector<Watch> watches = [] {
         std::vector<Watch> out;
@@ -61,7 +63,7 @@ void watch_guest_values() {
             const size_t comma = text.find(',');
             const std::string item = text.substr(0, comma);
             text = comma == std::string::npos ? "" : text.substr(comma + 1);
-            Watch w{item, {}, 4, 0, false};
+            Watch w{item, {}, 4, 0, false, false};
             const char* at = item.c_str();
             for (;;) {
                 char* rest = nullptr;
@@ -69,7 +71,8 @@ void watch_guest_values() {
                 if (rest == at) rt::fatal(nullptr, "BILLY_WATCH: \"%s\" isn't address[>offset...][:size], in hexadecimal", item.c_str());
                 at = rest + 1;
                 if (*rest == '>') continue;
-                if (*rest == ':') w.size = static_cast<uint32_t>(std::strtoul(at, nullptr, 10));
+                if (*rest == ':' && *at == 'f') w.real = true;
+                else if (*rest == ':') w.size = static_cast<uint32_t>(std::strtoul(at, nullptr, 10));
                 break;
             }
             if (w.size != 1 && w.size != 2 && w.size != 4) rt::fatal(nullptr, "BILLY_WATCH: \"%s\": a size is 1, 2 or 4", item.c_str());
@@ -77,6 +80,11 @@ void watch_guest_values() {
         }
         return out;
     }();
+    static const uint32_t every = [] {
+        const char* e = std::getenv("BILLY_WATCH_EVERY");
+        return e ? std::max(1u, static_cast<uint32_t>(std::strtoul(e, nullptr, 10))) : 1u;
+    }();
+    if (watches.empty() || frame_count() % every != 0) return;
     const auto in_memory = [](uint32_t a) { return a >= 0x80000000u && a < 0x81800000u - 4; };
     for (Watch& w : watches) {
         uint32_t a = w.path[0], v = 0xDEAD0000u;  // (a path through a null or wild pointer reads as this)
@@ -87,7 +95,8 @@ void watch_guest_values() {
         }
         if (ok) v = w.size == 1 ? *rt::guest_ptr(a) : w.size == 2 ? rt::peek16(a) : rt::peek32(a);
         if (w.seen && v == w.last) continue;
-        rt::log("watch %.2f: [%s] = %08X", frame_count() / 60.0, w.text.c_str(), v);
+        if (w.real) rt::log("watch %.2f: [%s] = %.3f", frame_count() / 60.0, w.text.c_str(), double(std::bit_cast<float>(v)));
+        else rt::log("watch %.2f: [%s] = %08X", frame_count() / 60.0, w.text.c_str(), v);
         w.last = v, w.seen = true;
     }
 }
