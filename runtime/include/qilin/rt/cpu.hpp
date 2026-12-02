@@ -781,6 +781,16 @@ QILIN_INLINE bool ordinary_rest(float r) {
 // number above the smallest normal single (at it, the value before rounding
 // may have been below it: a zero in NI mode).
 QILIN_INLINE bool ordinary(float r) { return ordinary_normal(r) || ordinary_rest(r); }
+// A single-precision result from the double helpers (single mode's instructions on a double in
+// the Cpu: the int-to-float idiom's fsubs on two lfd'd doubles above all) as its float:
+// to_f(single(v)), bit for bit. Where the host's rounding of v is a normal single above the
+// smallest, that is the answer (single() rounds the same way, and to_f() of a normal single's
+// double is that single); anything else (zero, NI mode's zeros, infinities, NaNs) the long way.
+QILIN_INLINE float single_to_f(double v) {
+    const float f = static_cast<float>(v);
+    if (ordinary_normal(f)) [[likely]] return f;
+    return to_f(single(v));
+}
 QILIN_RARE float add_s_rare(float a, float b) { return to_f(single(add(to_d(a), to_d(b)))); }
 QILIN_RARE float sub_s_rare(float a, float b) { return to_f(single(sub(to_d(a), to_d(b)))); }
 QILIN_RARE float mul_s_rare(float a, float c) { return to_f(single(mul(to_d(a), round25(to_d(c))))); }
