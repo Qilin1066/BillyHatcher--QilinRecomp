@@ -220,6 +220,53 @@ static void start_watchdog() {
 static std::atomic<uint64_t> g_pictures_shown{0};
 
 // The F3 readout's details (each second) and the timing log (each 5 s).
+// The paced presents (pictures between frames without vsync): how long before the present the wait
+// for a frame gives up, its timeout being coarse (a condition variable's wait on Windows ends on
+// the 1 ms timer tick, up to 2 ms late; elsewhere within about 0.1 ms), and the wait for the rest.
+#if defined(_WIN32)
+constexpr uint64_t kPresentSlackNs = 2'000'000;
+#else
+constexpr uint64_t kPresentSlackNs = 250'000;
+#endif
+// Until `target_ns` (steady_clock's nanoseconds), as closely as the OS allows, looking for a frame
+// every quarter of a millisecond: one that comes is handed back at once (null: the time came), so
+// that its arrival is timed as before. On Windows the slices are a high-resolution waitable timer's
+// (Windows 10 1803 on; within about 0.1 ms, where a plain sleep ends on the 1 ms tick), elsewhere
+// OS sleeps; the last 0.3 ms is yielded. A present on time to a fraction of a millisecond is a
+// picture whose phase is what is seen, not one up to 2 ms off.
+static std::unique_ptr<billy::gx::Frame> present_wait_until(uint64_t target_ns) {
+    const auto now_ns = [] {
+        return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+    };
+    constexpr uint64_t kSliceNs = 250'000, kYieldNs = 300'000;
+#if defined(_WIN32)
+    struct Timer {
+        HANDLE h = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
+        ~Timer() {
+            if (h) CloseHandle(h);
+        }
+    };
+    static Timer timer;  // (the main thread's alone)
+#endif
+    for (uint64_t now = now_ns(); now < target_ns; now = now_ns()) {
+        if (auto f = billy::gx::next_frame_us(0)) return f;
+        if (now + kYieldNs >= target_ns) {
+            std::this_thread::yield();
+            continue;
+        }
+        const uint64_t slice = std::min(kSliceNs, target_ns - kYieldNs - now);
+#if defined(_WIN32)
+        LARGE_INTEGER due;
+        due.QuadPart = -static_cast<LONGLONG>(std::max<uint64_t>(1, slice / 100));
+        if (!timer.h || !SetWaitableTimer(timer.h, &due, 0, nullptr, nullptr, FALSE) || WaitForSingleObject(timer.h, INFINITE) != WAIT_OBJECT_0)
+            std::this_thread::yield();
+#else
+        std::this_thread::sleep_for(std::chrono::nanoseconds(slice));
+#endif
+    }
+    return nullptr;
+}
+
 static void report_timing(qilin::host::Display* display, billy::Menu* menu, qilin::host::AudioOut* audio, billy::Renderer* renderer = nullptr) {
     namespace rt = qilin::rt;
     using clock = std::chrono::steady_clock;
@@ -897,9 +944,10 @@ int main(int argc, char** argv) {
                     sample_late();
                     now = clock_ns();
                 }
-                if (now < next_present_ns && (waiting_frame = billy::gx::next_frame_us((next_present_ns - now) / 1000))) continue;
-                now = clock_ns();
-                if (now < next_present_ns) std::this_thread::sleep_for(std::chrono::nanoseconds(next_present_ns - now));
+                if (now + kPresentSlackNs < next_present_ns &&
+                    (waiting_frame = billy::gx::next_frame_us((next_present_ns - kPresentSlackNs - now) / 1000)))
+                    continue;
+                if ((waiting_frame = present_wait_until(next_present_ns))) continue;
                 seen = next_present_ns;
                 next_present_ns += period;
             }
