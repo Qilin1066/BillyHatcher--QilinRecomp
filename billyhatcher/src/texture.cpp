@@ -226,22 +226,20 @@ struct CopyEntry {
 };
 std::map<uint32_t, CopyEntry> g_copies;
 
-// The last answer for each texture map: draws mostly reuse their textures,
-// and the answer can only change with the map's registers, or when what
-// texture_for reads may have changed: a cache invalidation (BP 0x66), a
-// palette load, an EFB copy, a new frame. Any of those clears it.
+// The answers given since what texture_for reads may last have changed (a cache invalidation, BP
+// 0x66; a palette load; an EFB copy; a new frame: each a new epoch), by the map's registers, which
+// are all the answer depends on besides: a frame's draws use a few dozen textures, each many times,
+// and moving between them (a stage's frame: 300 lookups, a quarter of them new) shouldn't cost a
+// lookup in the cache. A table of 256, by a hash of the registers; an entry of an older epoch is empty.
 struct Memo {
     uint32_t regs[5];  // mode0, mode1, image0, image3, tlut
     int32_t id;
     uint32_t w, h;
-    bool valid;
+    uint64_t epoch;
 };
-Memo g_memo[8];
-uint64_t g_epoch = 0;  // textures_epoch
-void forget_memo() {
-    for (Memo& m : g_memo) m.valid = false;
-    ++g_epoch;
-}
+Memo g_memo[256];
+uint64_t g_epoch = 1;  // textures_epoch (the table's zeroed entries are of epoch 0)
+void forget_memo() { ++g_epoch; }
 int32_t g_next_id = 1;
 uint64_t g_frame = 0;
 
@@ -282,14 +280,16 @@ int32_t texture_for(const uint32_t* bp, unsigned map, Frame& frame, uint32_t& w,
     const uint32_t image0 = bp[(set ? 0xA8 : 0x88) + i], image3 = bp[(set ? 0xB4 : 0x94) + i];
     const uint32_t tlut = bp[(set ? 0xB8 : 0x98) + i];
     const uint32_t regs[5] = {mode0, mode1, image0, image3, tlut};
-    Memo& memo = g_memo[map & 7];
-    if (memo.valid && std::memcmp(memo.regs, regs, sizeof regs) == 0) {
+    uint64_t k = 0;
+    for (uint32_t v : regs) k = (k ^ v) * 0x9E3779B97F4A7C15ull;
+    Memo& memo = g_memo[k >> 56];
+    if (memo.epoch == g_epoch && std::memcmp(memo.regs, regs, sizeof regs) == 0) {
         w = memo.w, h = memo.h;
         return memo.id;
     }
     const int32_t id = texture_lookup(bp, map, frame, w, h, mode0, mode1, image0, image3, tlut);
     std::memcpy(memo.regs, regs, sizeof regs);
-    memo.id = id, memo.w = w, memo.h = h, memo.valid = true;
+    memo.id = id, memo.w = w, memo.h = h, memo.epoch = g_epoch;
     return id;
 }
 
