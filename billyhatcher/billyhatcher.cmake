@@ -121,6 +121,8 @@ function(billy_game_target target)
         target_link_options(${target} PRIVATE /STACK:16777216)
         # Bounded: a lifted file's compiler takes up to about 1 GB.
         target_compile_options(${target} PRIVATE /MP6 /utf-8)
+    elseif(WIN32)
+        target_link_options(${target} PRIVATE -Wl,--stack,16777216)  # (MinGW: the same 16 MB main stack)
     endif()
 endfunction()
 
