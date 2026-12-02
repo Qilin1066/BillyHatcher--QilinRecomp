@@ -89,9 +89,21 @@ struct GroundVertex {
     float uv[1][2];
 };
 static_assert(sizeof(GroundVertex) == 24);
-// PipelineKey::small_vertices: which of the four a draw's vertices are.
-constexpr uint8_t kLayoutFull = 0, kLayoutSmall = 1, kLayoutTiny = 2, kLayoutGround = 3;
-constexpr uint8_t kLayouts = 4;
+// The models' layouts (a stage's characters and objects, a third of a stage-1 frame's vertices): a
+// position and a normal, with colour 0 and texture coordinate 0 where they have them, and nothing
+// else that differs between vertices: 36 bytes, every attribute exact. As for GroundVertex, the
+// matrix indices are the draw's (Draw::constants), colour 1 is colour 0 and texture coordinate 1
+// is zero.
+struct LitVertex {
+    float pos[3];
+    float normal[3];
+    uint8_t color0[4];
+    float uv[1][2];
+};
+static_assert(sizeof(LitVertex) == 36);
+// PipelineKey::small_vertices: which of the five a draw's vertices are.
+constexpr uint8_t kLayoutFull = 0, kLayoutSmall = 1, kLayoutTiny = 2, kLayoutGround = 3, kLayoutLit = 4;
+constexpr uint8_t kLayouts = 5;
 
 // Which attributes the vertex format had (the shaders' lighting and texgen
 // rules depend on it).
@@ -150,7 +162,7 @@ struct PipelineKey {
     //    before texturing) and its alpha test can fail: a pixel the test drops has
     //    written its depth all the same, as on the console.
     uint8_t depth_out = 0;
-    uint8_t small_vertices = 0;  // the draw's vertices: kLayoutFull (Frame::vertices), kLayoutSmall (Frame::small), kLayoutTiny (Frame::tiny), kLayoutGround (Frame::ground)
+    uint8_t small_vertices = 0;  // the draw's vertices: kLayoutFull (Frame::vertices), kLayoutSmall (Frame::small), kLayoutTiny (Frame::tiny), kLayoutGround (Frame::ground), kLayoutLit (Frame::lit)
     // GX's clipping off (XF 0x1005 bit 0, GXSetClipMode: JPA's particles): nothing is cut at the near
     // and far planes, the depth is clamped instead, where the GPU can (renderer.cpp).
     uint8_t no_clip = 0;
@@ -251,7 +263,8 @@ struct Draw {
     uint32_t primitive = 0;  // the decoder's serial number of the primitive it came from (BILLY_DFF's .prims)
     uint32_t tag = 0;        // who loaded the position matrix it draws with (Load::tag; of a joined draw, its first primitive's)
     uint8_t context = 0;     // ... and under what (Load::context)
-    // kLayoutGround: what each of its vertices has besides a GroundVertex (as TinyVertex's members).
+    // kLayoutGround: what each of its vertices has besides a GroundVertex (as TinyVertex's members);
+    // kLayoutLit: the same but the normal (zero here: each vertex has its own).
     struct Constants {
         float normal[3];
         uint32_t matrices[3];
@@ -262,6 +275,7 @@ struct Draw {
 template <class V>
 const uint32_t* vertex_matrices(const Draw&, const V& v) { return v.matrices; }
 inline const uint32_t* vertex_matrices(const Draw& d, const GroundVertex&) { return d.constants.matrices; }
+inline const uint32_t* vertex_matrices(const Draw& d, const LitVertex&) { return d.constants.matrices; }
 // Who loaded a draw's position matrix: the address GXLoadPosMtxImm was called
 // from with bit 1 set (mtxtag.cpp), an
 // indexed load's source address with bit 0 set, or 0 when not known (no tagged
@@ -348,10 +362,12 @@ public:
         const uint32_t* at = index_.data() + i * kBlocks;
         for (size_t b = 0; b < kBlocks; ++b) out[b] = uint32_t(at[b] * kBlockVectors);
     }
-    // The same for state i of whole states one after another (pictures between frames: blended whole).
-    static void place_whole(size_t i, uint32_t out[kBlocks]) {
-        for (size_t b = 0; b < kBlocks; ++b) out[b] = uint32_t(i * (sizeof(State) / 16) + b * kBlockVectors);
+    // Every state's blocks, kBlocks a state (as numbers of blocks, not vectors), and a block's bytes
+    // (pictures between frames: interp.cpp makes anew only the blocks it changes).
+    void place_blocks(uint32_t* out) const {
+        if (!index_.empty()) std::memcpy(out, index_.data(), index_.size() * sizeof(uint32_t));
     }
+    const uint8_t* block_bytes(uint32_t block) const { return blocks_[block].bytes; }
     void clear() { blocks_.clear(), index_.clear(); }
     void resolve(size_t i, State& out) const {
         auto* to = reinterpret_cast<uint8_t*>(&out);
@@ -417,6 +433,7 @@ struct Frame {
     std::vector<SmallVertex, Unfilled<SmallVertex>> small;  // draws with PipelineKey::small_vertices kLayoutSmall index these
     std::vector<TinyVertex, Unfilled<TinyVertex>> tiny;     // ... kLayoutTiny
     std::vector<GroundVertex, Unfilled<GroundVertex>> ground;  // ... kLayoutGround
+    std::vector<LitVertex, Unfilled<LitVertex>> lit;           // ... kLayoutLit
     std::vector<uint32_t, Unfilled<uint32_t>> indices;
     States states;
     std::vector<StateInfo> state_info;  // one for each state
@@ -439,7 +456,7 @@ struct Frame {
     // Empty again, keeping the vectors' capacity (recycle_frame). A new
     // member must be reset here too.
     void clear() {
-        vertices.clear(), small.clear(), tiny.clear(), ground.clear(), indices.clear(), states.clear(), draws.clear(), copies.clear(), packets.clear();
+        vertices.clear(), small.clear(), tiny.clear(), ground.clear(), lit.clear(), indices.clear(), states.clear(), draws.clear(), copies.clear(), packets.clear();
         state_info.clear(), loads.clear(), views.clear();
         textures.clear(), released.clear();
         alpha_target = true;

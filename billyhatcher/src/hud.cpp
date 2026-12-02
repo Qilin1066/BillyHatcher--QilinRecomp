@@ -236,6 +236,7 @@ void squeeze(gx::Frame& f, float w, Place p) {
         if (!flat(s, d) || d.index_count == 0) continue;  // perspective: the cameras' business
         float lo[2] = {1e30f, 1e30f}, hi[2] = {-1e30f, -1e30f};
         if (d.pipeline.small_vertices == gx::kLayoutGround) extent(f, d, s, f.ground.data(), lo, hi);
+        else if (d.pipeline.small_vertices == gx::kLayoutLit) extent(f, d, s, f.lit.data(), lo, hi);
         else if (d.pipeline.small_vertices == gx::kLayoutTiny) extent(f, d, s, f.tiny.data(), lo, hi);
         else if (d.pipeline.small_vertices) extent(f, d, s, f.small.data(), lo, hi);
         else extent(f, d, s, f.vertices.data(), lo, hi);
