@@ -70,7 +70,7 @@ ivec4 lighting(uint index, uint attnfunc, uint diffusefunc, vec3 pos, vec3 norma
 // so the second pass fails in bands and triangles.
 invariant gl_Position;
 
-void main() {
+void vertex_main() {
     vec4 rawpos = vec4(a_pos, 1.0);
     uint posidx = mtx_index(0u);
     vec4 P0 = st_posmtx(posidx), P1 = st_posmtx(posidx + 1u), P2 = st_posmtx(posidx + 2u);
@@ -186,4 +186,21 @@ void main() {
     tex = o_tex;
     gl_Position = vec4(o_pos.x, -o_pos.y, o_pos.z, o_pos.w);
     gl_PointSize = pc.point_size;  // used only when drawing points
+}
+
+// Two copies, each with g_table a constant once the driver inlines them: a frame drawn for itself
+// (pc.table 0, no pictures between) reads its blocks straight from the push constants, as fast as
+// before there were tables; a held frame's drawing and its pictures (renderer.cpp's segments) see
+// whether this is a picture.
+void main() {
+    if (pc.table == 0u) {
+        g_table = false;
+        vertex_main();
+    } else if (st[pc.table].x == 0u) {
+        g_table = false;
+        vertex_main();
+    } else {
+        g_table = true;
+        vertex_main();
+    }
 }
