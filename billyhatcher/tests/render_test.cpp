@@ -233,7 +233,8 @@ struct Target {
         const host::Image* x = renderer.render_between(phase);
         return x ? read(x) : std::vector<uint8_t>{};
     }
-    std::vector<uint8_t> read(const host::Image* x) {
+    std::vector<uint8_t> read(const host::Image* x) { return read_image(gpu, x); }
+    static std::vector<uint8_t> read_image(host::Gpu& gpu, const host::Image* x) {
         vkDeviceWaitIdle(gpu.device);
         if (!x) rt::fatal(nullptr, "render_test: no XFB image");
         const VkImage image = x->image;
@@ -2629,6 +2630,38 @@ int bench_between_dff(const char* path, unsigned times) {
     std::_Exit(0);  // (as render_dff)
 }
 
+// billy_render_test --between-picture-dff <file.dff> <out.ppm> [phase] [scale]: a picture between
+// frames of the captured frame, as a PPM: the frame replayed and held three times, each under a
+// camera a little to the right of the one before (so the picture's matrices are blended, its
+// blocks made anew), then the picture at `phase` (0.5) between the last two, then the same again.
+int between_picture_dff(const char* path, const char* out, float phase, unsigned scale) {
+    host::Display::Options o;
+    o.title = "billy_render_test";
+    o.headless = true;
+    o.width = 640, o.height = 528;
+    host::Display display(o);
+    billy::Renderer renderer(display.gpu(), scale, 1);
+    float step = 0.0f;
+    billy::replay_dff(path, 3, [&](gx::Frame& f) {
+        f.views.assign(1, gx::View{{1, 0, 0, step, 0, 1, 0, 0, 0, 0, 1, 0}, {}, false});
+        step += 0.25f;
+        for (size_t i = 0; i < f.loads.size(); ++i) f.loads[i].tag = 1, f.loads[i].id = uint32_t(i), f.loads[i].view = 0;
+        renderer.render_held(std::make_unique<gx::Frame>(std::move(f)));
+    });
+    const host::Image* x = nullptr;
+    for (int i = 0; i < 3; ++i) x = renderer.render_between(phase);  // (both slots' and the first again)
+    if (!x) return std::puts("no picture between"), 1;
+    renderer.finish_copies();
+    const auto px = Target::read_image(display.gpu(), x);
+    FILE* fp = std::fopen(out, "wb");
+    if (!fp) return 1;
+    std::fprintf(fp, "P6\n%u %u\n255\n", x->width, x->height);
+    for (size_t k = 0; k + 3 < px.size(); k += 4) std::fwrite(&px[k], 1, 3, fp);
+    std::fclose(fp);
+    std::fflush(nullptr);
+    std::_Exit(0);  // (as render_dff)
+}
+
 const rt::FunctionEntry kNoFunctions[] = {{0x80004000u, [](rt::Cpu&) {}}};
 
 }  // namespace
@@ -2679,6 +2712,9 @@ int main(int argc, char** argv) {
 #endif
         return bench_between_dff(argv[2], argc >= 4 ? unsigned(std::max(1, std::atoi(argv[3]))) : 200);
     }
+    if (argc >= 4 && std::strcmp(argv[1], "--between-picture-dff") == 0)
+        return between_picture_dff(argv[2], argv[3], argc >= 5 ? float(std::atof(argv[4])) : 0.5f,
+                                   argc >= 6 ? unsigned(std::clamp(std::atoi(argv[5]), 1, 8)) : 1u);
     if (argc >= 4 && std::strcmp(argv[1], "--render-dff") == 0)
         return render_dff(argv[2], argv[3], argc >= 5 ? unsigned(std::max(1, std::atoi(argv[4]))) : 1);
     host::Gpu gpu = host::Gpu::create({}, false);
