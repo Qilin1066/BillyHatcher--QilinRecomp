@@ -15,7 +15,7 @@
 // stack pointer, and r29-r31), or r27, which only update forms move; their index from
 // r28. r25 holds a loop count and r26 a valid GQR value for mtspr.
 //
-//   qilin_seqtest_gen <out.cpp> [cases]
+//   qilin_seqtest_gen <out.cpp> [cases] [seed]
 #include <cstdio>
 #include <cstdlib>
 #include <format>
@@ -238,10 +238,11 @@ LiftInput input_for(uint32_t start, const std::vector<uint32_t>& words, uint32_t
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::println(stderr, "usage: qilin_seqtest_gen <out.cpp> [cases]");
+        std::println(stderr, "usage: qilin_seqtest_gen <out.cpp> [cases] [seed]");
         return 2;
     }
     const unsigned count = argc > 2 ? static_cast<unsigned>(std::atoi(argv[2])) : 1500;
+    if (argc > 3) g_rng.seed(static_cast<unsigned>(std::strtoul(argv[3], nullptr, 10)));
     for (const ppc::Spec& s : ppc::specs()) {
         if (s.op == Op::invalid || (s.flags & ppc::kBranch) || s.op == Op::lmw) continue;
         Insn bare;

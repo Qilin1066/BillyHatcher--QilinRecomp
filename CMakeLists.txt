@@ -230,7 +230,7 @@ if(BUILD_TESTING)
     add_executable(qilin_seqtest recomp/tests/difftest/seqrun.cpp recomp/tests/difftest/ref.cpp "${seq_cases}")
     target_include_directories(qilin_seqtest PRIVATE recomp/tests/difftest)
     target_link_libraries(qilin_seqtest PRIVATE qilin_core qilin_rt qilin_warnings)
-    set_source_files_properties("${seq_cases}" PROPERTIES COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/w,-w>")
+    set_source_files_properties("${seq_cases}" PROPERTIES COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/w;/bigobj,-w>")
     add_test(NAME qilin_seqtest COMMAND qilin_seqtest)
 
     # The source tree's scripts (Play and Update Billy Hatcher.bat run build-billy.ps1;
