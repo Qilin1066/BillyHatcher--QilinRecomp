@@ -259,15 +259,19 @@ void Core::dma() {
     unsigned i = 0;
     if constexpr (std::endian::native == std::endian::little) {
         constexpr uint64_t kLow = 0x00FF00FF00FF00FFull;
-        for (; i + 4 <= words; i += 4) {
-            uint64_t v;
-            if (control & 1) {
+        const auto swap = [](uint64_t v) { return ((v & kLow) << 8) | ((v >> 8) & kLow); };
+        if (control & 1) {
+            for (; i + 4 <= words; i += 4) {
+                uint64_t v;
                 std::memcpy(&v, d + i, 8);
-                v = ((v & kLow) << 8) | ((v >> 8) & kLow);
+                v = swap(v);
                 std::memcpy(p + 2 * i, &v, 8);
-            } else {
+            }
+        } else {
+            for (; i + 4 <= words; i += 4) {
+                uint64_t v;
                 std::memcpy(&v, p + 2 * i, 8);
-                v = ((v & kLow) << 8) | ((v >> 8) & kLow);
+                v = swap(v);
                 std::memcpy(d + i, &v, 8);
             }
         }
@@ -282,77 +286,11 @@ void Core::dma() {
     }
 }
 
-uint16_t Core::accelerator_unit(uint32_t address, uint16_t size) {
-    progress = true;
-    ++aram_reads;
-    const auto byte = [&](uint32_t at) { return aram[at & (kAramSize - 1)]; };
-    switch (size) {
-        case 0: {
-            const auto value = byte(address / 2);
-            return (address & 1u) ? value & 15u : value >> 4;
-        }
-        case 1: return byte(address);
-        case 2: return static_cast<uint16_t>((byte(address * 2) << 8) | byte(address * 2 + 1));
-        default: die("the accelerator reads with reserved sample size (FORMAT %04X)", ifx[0xD1]);
-    }
-}
-
 uint16_t Core::accelerator_read() {
     const auto value = accelerator_unit(acc_current, ifx[0xD1] & 3u);
     if (++acc_current >= acc_end)
         die("the accelerator's raw port reached its end address %08X (at %04X): not handled", acc_end, pc);
     return value;
-}
-
-uint16_t Core::accelerator_sample() {
-    if (acc_samples_stopped) return 0;
-    progress = true;
-    const auto format = ifx[0xD1];
-    const auto decode = (format >> 2) & 3u;
-    const auto encoded = (decode & 1u) ? ifx[0xDF] : accelerator_unit(acc_current, format & 3u);
-    const auto signed_reg = [&](unsigned reg) { return std::bit_cast<int16_t>(ifx[reg]); };
-    const auto predictor_scale = ifx[0xDA];
-    const auto coef = 0xA0u + 2u * ((predictor_scale >> 4) & 7u);
-    const int64_t history_1 = int64_t(signed_reg(coef)) * signed_reg(0xDB);
-    const int64_t history_2 = int64_t(signed_reg(coef + 1)) * signed_reg(0xDC);
-    uint32_t end_bias = 1;
-    uint16_t sample;
-    if (decode == 0) {
-        const int nibble = encoded & 15u;
-        const int delta = (nibble < 8 ? nibble : nibble - 16) * (1 << (predictor_scale & 15u));
-        const auto prediction = (history_1 + history_2 + 1024) >> 11;
-        sample = static_cast<uint16_t>(std::clamp<int64_t>(prediction + delta, -32768, 32767));
-
-        ++acc_current;
-        // A frame is one header byte followed by fourteen four-bit samples.
-        // The two end positions inside a header wrap without raising ACSOV.
-        if ((acc_end & 15u) == 0 && acc_current == acc_end) {
-            acc_current = acc_start + 1;
-        } else if ((acc_end & 15u) == 1 && acc_current == acc_end - 1) {
-            acc_current = acc_start;
-        } else if ((acc_current & 15u) == 0) {
-            ifx[0xDA] = accelerator_unit(acc_current / 2, 1) & 0x7Fu;
-            acc_current += 2;
-            end_bias += 2;
-        }
-    } else {
-        constexpr unsigned gain_shift[]{11, 0, 16};
-        const auto gain_mode = (format >> 4) & 3u;
-        if (gain_mode >= std::size(gain_shift))
-            die("the accelerator reads PCM with reserved gain scale (FORMAT %04X)", format);
-        const auto shift = gain_shift[gain_mode];
-        const int64_t scaled = int64_t(signed_reg(0xDE)) * std::bit_cast<int16_t>(encoded);
-        sample = static_cast<uint16_t>((scaled >> shift) + (history_1 >> shift) + (history_2 >> shift));
-        if (decode != 1u) ++acc_current;
-    }
-    ifx[0xDC] = ifx[0xDB];
-    ifx[0xDB] = sample;
-    if (acc_current == acc_end + end_bias) {
-        acc_current = acc_start;
-        acc_samples_stopped = acc_sample_exception = true;
-    }
-    acc_current &= 0xBFFFFFFFu;
-    return sample;
 }
 
 void Core::accelerator_write(uint16_t v) {
