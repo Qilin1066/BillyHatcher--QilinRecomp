@@ -751,7 +751,8 @@ constexpr Fused fused() {
     if constexpr (kUvs <= kTinyUvs) k.tiny = &decode_fused<TinyVertex, A...>;
     return k;
 }
-// Billy Hatcher's layouts, as counted in a stage's frame and the title's (the log names the others, once each).
+// Billy Hatcher's layouts, as counted in a stage's frame and the title's and logged in a run to stage 1
+// (the log names any other, once).
 constexpr Fused kFused[] = {
     fused<P(kI16, kF32, 3), C(0, kI16, kRGBA8), U(0, kI16, kS16, 2)>(),  // the stage's ground: two thirds of its vertices
     fused<P(kI8, kF32, 3), N(kI8, kF32), C(0, kI8, kRGBA8), U(0, kI8, kS16, 2)>(),  // the title's scenery
@@ -765,9 +766,17 @@ constexpr Fused kFused[] = {
     fused<P(kI8, kF32, 3), N(kI8, kF32), U(0, kI8, kS16, 2)>(),
     fused<P(kI8, kF32, 3), N(kI8, kF32)>(),
     fused<P(kI8, kF32, 3), C(0, kI8, kRGBA8), U(0, kI8, kS16, 2)>(),
+    fused<P(kI8, kF32, 3), N(kI8, kF32), C(0, kI8, kRGBA8), U(0, kI16, kS16, 2)>(),  // (the stage's, as it starts)
+    fused<P(kI8, kF32, 3), N(kI8, kF32), C(0, kI8, kRGBA8)>(),
+    fused<PM, P(kDirect, kF32, 3), N(kDirect, kF32)>(),
+    fused<PM, P(kDirect, kF32, 3)>(),
     fused<P(kI16, kF32, 3), U(0, kI16, kS16, 2)>(),
+    fused<P(kI16, kF32, 3), N(kI16, kF32), U(0, kI16, kS16, 2)>(),
     fused<P(kDirect, kF32, 3), U(0, kI8, kF32, 2)>(),  // 2D: sprites and text
     fused<P(kDirect, kF32, 3), U(0, kDirect, kF32, 2)>(),
+    fused<P(kDirect, kF32, 3), C(0, kDirect, kRGBA8), U(0, kDirect, kS16, 2)>(),
+    fused<P(kDirect, kF32, 3), C(0, kDirect, kRGBA8), U(0, kDirect, kF32, 2)>(),
+    fused<P(kDirect, kF32, 3), C(0, kDirect, kRGBA8)>(),
     fused<P(kDirect, kF32, 3), C(0, kDirect, kRGBA8), U(0, kI8, kF32, 2)>(),
     fused<PM, P(kDirect, kF32, 3), C(0, kDirect, kRGBA8), U(0, kI8, kF32, 2)>(),
     fused<P(kDirect, kF32, 3), C(0, kDirect, kRGBA8), C(1, kDirect, kRGBA8), U(0, kDirect, kF32, 2)>(),
