@@ -417,6 +417,16 @@ struct Renderer::Impl {
     VkPipeline copy_pipeline = VK_NULL_HANDLE;
     std::map<SamplerKey, VkSampler> samplers;
     VkSampler unused_sampler = VK_NULL_HANDLE;  // for texture slots a draw doesn't use (one of samplers)
+    // The draws' texture descriptor sets, kept from frame to frame (a stage's frame made 140 anew,
+    // a tenth of its main-thread time): a set names image views and samplers, so it holds until one
+    // of them is destroyed (forget_texture_sets: a spare image destroyed, the samplers made again).
+    struct TextureSet {
+        VkDescriptorSet set;
+        VkDescriptorPool pool;
+    };
+    std::unordered_map<TextureSetKey, TextureSet, TextureSetHash> texture_sets;
+    std::vector<VkDescriptorPool> texture_pools;  // (each kTextureSetsAPool sets, freeable one by one)
+    static constexpr uint32_t kTextureSetsAPool = 1024, kTextureSetsKept = 4096;
     VkSampler efb_sampler = VK_NULL_HANDLE, efb_depth_sampler = VK_NULL_HANDLE;  // linear for colour, nearest for depth
 
     std::unordered_map<int32_t, Spare> textures;  // by id, with the usage they were made for
@@ -489,11 +499,13 @@ struct Renderer::Impl {
         s.garbage.clear();
         std::erase_if(spares, [this](Spare& sp) {
             if (frames - sp.since <= kSpareFrames) return false;
+            forget_texture_sets(sp.image.view);
             sp.image.destroy(gpu);
             return true;
         });
         while (spares.size() > cap) {  // the oldest first
             auto oldest = std::min_element(spares.begin(), spares.end(), [](const Spare& a, const Spare& b) { return a.since < b.since; });
+            forget_texture_sets(oldest->image.view);
             oldest->image.destroy(gpu);
             *oldest = spares.back();
             spares.pop_back();
@@ -507,6 +519,7 @@ struct Renderer::Impl {
         const float a = std::clamp(float(level), 1.0f, gpu.max_anisotropy);
         if (a == anisotropy) return;
         vkDeviceWaitIdle(gpu.device);  // the samplers may be in use
+        forget_texture_sets();
         for (auto& [k, v] : samplers) vkDestroySampler(gpu.device, v, nullptr);
         samplers.clear();
         anisotropy = a;
@@ -1520,6 +1533,52 @@ struct Renderer::Impl {
         return set;
     }
 
+    // The texture set for these eight views and samplers, made the first time they're asked for.
+    VkDescriptorSet texture_set(const TextureSetKey& key, const VkDescriptorImageInfo infos[8]) {
+        TextureSet& t = texture_sets[key];
+        if (t.set) return t.set;
+        VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        ai.descriptorSetCount = 1;
+        ai.pSetLayouts = &textures_layout;
+        for (size_t i = 0; !t.set; ++i) {
+            if (i == texture_pools.size()) {
+                const VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8 * kTextureSetsAPool};
+                VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+                dpi.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
+                dpi.maxSets = kTextureSetsAPool;
+                dpi.poolSizeCount = 1;
+                dpi.pPoolSizes = &size;
+                VkDescriptorPool pool;
+                check(vkCreateDescriptorPool(gpu.device, &dpi, nullptr, &pool), "vkCreateDescriptorPool");
+                texture_pools.push_back(pool);
+            }
+            ai.descriptorPool = texture_pools[i];
+            const VkResult r = vkAllocateDescriptorSets(gpu.device, &ai, &t.set);
+            if (r == VK_SUCCESS) t.pool = texture_pools[i];
+            else if (r != VK_ERROR_OUT_OF_POOL_MEMORY && r != VK_ERROR_FRAGMENTED_POOL) check(r, "vkAllocateDescriptorSets");
+            else if (i + 1 == texture_pools.size() && texture_pools.size() * kTextureSetsAPool > 2 * kTextureSetsKept)
+                rt::fatal(nullptr, "render: %zu texture descriptor sets kept, and no room in their pools for one more", texture_sets.size());
+        }
+        VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        w.dstSet = t.set;
+        w.descriptorCount = 8;
+        w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        w.pImageInfo = infos;
+        vkUpdateDescriptorSets(gpu.device, 1, &w, 0, nullptr);
+        return t.set;
+    }
+    // The sets naming `view`, which is about to be destroyed (and so no longer in use by the GPU, nor
+    // are they); with none given, all of them (the GPU idle).
+    void forget_texture_sets(VkImageView view = VK_NULL_HANDLE) {
+        const uint64_t v = reinterpret_cast<uint64_t>(view);
+        std::erase_if(texture_sets, [&](const auto& e) {
+            bool names = !view;
+            for (size_t m = 0; m < 8 && !names; ++m) names = e.first.v[2 * m] == v;
+            if (names) check(vkFreeDescriptorSets(gpu.device, e.second.pool, 1, &e.second.set), "vkFreeDescriptorSets");
+            return names;
+        });
+    }
+
     VkDescriptorSet allocate(Slot& s, VkDescriptorSetLayout layout) {
         VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
         ai.descriptorPool = s.descriptors;
@@ -2004,6 +2063,10 @@ struct Renderer::Impl {
             timed[slot] = false;
         }
         recycle(s);
+        if (texture_sets.size() > kTextureSetsKept) {  // (seldom: a set lasts as long as its images)
+            vkDeviceWaitIdle(gpu.device);  // (the other slot's frame and pictures between may use them)
+            forget_texture_sets();
+        }
         check(vkResetDescriptorPool(gpu.device, s.descriptors, 0), "vkResetDescriptorPool");
         const uint64_t upload0 = gx::now_ns();
         // One buffer: the full vertices, the compact ones of each kind, then zeros for the
@@ -2078,7 +2141,6 @@ struct Renderer::Impl {
         gx::PipelineKey blend_key{};  // the blend state last set (dynamic blend)
         bool blend_set = false;
         unused_sampler = sampler(gx::Sampler{});  // (samplers are remade when the anisotropy changes)
-        std::unordered_map<TextureSetKey, VkDescriptorSet, TextureSetHash> texture_sets;
         VkDescriptorSet bound_textures = VK_NULL_HANDLE;
         // What the last draw set, so a draw that changes nothing records
         // nothing (most draws share their neighbours' textures and state).
@@ -2207,16 +2269,7 @@ struct Renderer::Impl {
                     key.v[2 * m] = reinterpret_cast<uint64_t>(view);
                     key.v[2 * m + 1] = reinterpret_cast<uint64_t>(smp);
                 }
-                VkDescriptorSet& ts = texture_sets[key];
-                if (!ts) {
-                    ts = allocate(s, textures_layout);
-                    VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-                    w.dstSet = ts;
-                    w.descriptorCount = 8;
-                    w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-                    w.pImageInfo = infos;
-                    vkUpdateDescriptorSets(gpu.device, 1, &w, 0, nullptr);
-                }
+                const VkDescriptorSet ts = texture_set(key, infos);
                 if (ts != bound_textures) {
                     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, gx_layout, 1, 1, &ts, 0, nullptr);
                     bound_textures = ts;
@@ -2582,6 +2635,7 @@ struct Renderer::Impl {
             vkDestroyFence(gpu.device, s.fence, nullptr);
             vkDestroyCommandPool(gpu.device, s.pool, nullptr);
         }
+        for (VkDescriptorPool p : texture_pools) vkDestroyDescriptorPool(gpu.device, p, nullptr);
         for (auto& [k, t] : textures) t.image.destroy(gpu);
         if (efb_depth_sampler) vkDestroySampler(gpu.device, efb_depth_sampler, nullptr);
         for (Spare& sp : spares) sp.image.destroy(gpu);
