@@ -86,8 +86,11 @@ void GXLoadPosMtxImm(Cpu& c) {
 void look_at(Cpu& c) {
     rt::wrapped(kLookAt)(c);
     const uint32_t m = rt::peek32(kCurrent);
-    if (m < 0x80000000u || m > 0x81800000u - 48)  // (the 3x4 matrix inside main memory, cached)
-        rt::fatal(&c, "the camera's look-at left the matrix stack's current level at %08X ([%08X]): not in main memory", m, kCurrent);
+    // The 3x4 matrix inside main memory (cached) or the locked cache, where the game keeps its matrix stack at boot.
+    const bool in_main = m >= 0x80000000u && m <= 0x81800000u - 48;
+    const bool in_locked_cache = m >= 0xE0000000u && m <= 0xE0004000u - 48;
+    if (!in_main && !in_locked_cache)
+        rt::fatal(&c, "the camera's look-at left the matrix stack's current level at %08X ([%08X]): not in main memory or the locked cache", m, kCurrent);
     for (unsigned i = 0; i < 12; ++i) g_view[i] = std::bit_cast<float>(rt::peek32(m + 4 * i));
 }
 
