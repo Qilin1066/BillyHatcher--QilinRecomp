@@ -21,7 +21,7 @@ bool same(const billy::Settings& a, const billy::Settings& b) {
     if (a.preset != b.preset || a.fullscreen != b.fullscreen || a.monitor != b.monitor || a.aspect_w != b.aspect_w ||
         a.aspect_h != b.aspect_h || a.hud != b.hud || a.scaling != b.scaling || a.smooth != b.smooth || a.smaa != b.smaa ||
         a.fsr != b.fsr || a.sharpness != b.sharpness || a.look != b.look || a.scanlines != b.scanlines || a.mask != b.mask ||
-        a.scale != b.scale || a.anisotropy != b.anisotropy || a.lod_bias != b.lod_bias || a.true_color != b.true_color || a.vsync != b.vsync ||
+        a.scale != b.scale || a.anisotropy != b.anisotropy || a.msaa != b.msaa || a.lod_bias != b.lod_bias || a.true_color != b.true_color || a.vsync != b.vsync ||
         a.frame_rate != b.frame_rate || a.frame_rate_hz != b.frame_rate_hz || a.interpolation_delay != b.interpolation_delay || a.low_latency != b.low_latency || a.gpu != b.gpu ||
         a.performance_overlay != b.performance_overlay || a.match_refresh != b.match_refresh ||
         a.variable_refresh != b.variable_refresh || a.volume != b.volume || a.mute_unfocused != b.mute_unfocused ||
@@ -175,6 +175,13 @@ int main() {
               "an unknown preset");
         check(error_has("[display]\nanisotropy = 3\n", "1, 2, 4, 8 or 16") && error_has("[display]\nanisotropy = 32\n", "from 1 to 16"),
               "anisotropy is a power of two up to 16");
+        check(s.msaa == 4 && billy::Settings{}.msaa == 1, "multisampling: off by default, 4x in the desktop preset");
+        check(billy::parse_settings("[display]\nmsaa = off\n", s, e) && s.msaa == 1 && billy::parse_settings("[display]\nmsaa = 2\n", s, e) &&
+                  s.msaa == 2 && billy::settings_text(s).find("\nmsaa = 2\n") != std::string::npos &&
+                  billy::settings_text(billy::Settings{}).find("\nmsaa = off\n") != std::string::npos,
+              "msaa: off, 2, 4 or 8, written back as read");
+        check(error_has("[display]\nmsaa = 3\n", "msaa is off, 2, 4 or 8") && error_has("[display]\nmsaa = 16\n", "msaa is off, 2, 4 or 8"),
+              "msaa that isn't off or a power of two up to 8");
         billy::Settings o, l, t;
         std::string eo;
         check(billy::parse_settings("[display]\npreset = original\n", o, eo) && !o.true_color && o.scale == 1 &&
@@ -386,7 +393,7 @@ int main() {
         billy::Settings s = d;
         s.preset = "desktop", s.fullscreen = true, s.monitor = "\"Odd\" #1 monitor ", s.aspect_w = 64, s.aspect_h = 27, s.hud = billy::Hud::stretched;
         s.scaling = host::Scaling::integer, s.smooth = false, s.smaa = true, s.fsr = true, s.sharpness = 35, s.look = host::Look::crt;
-        s.scanlines = 80, s.mask = 0, s.scale = 5, s.anisotropy = 8, s.true_color = false, s.vsync = false;
+        s.scanlines = 80, s.mask = 0, s.scale = 5, s.anisotropy = 8, s.msaa = 8, s.true_color = false, s.vsync = false;
         s.frame_rate = billy::FrameRate::unlimited, s.low_latency = false, s.gpu = "AMD Radeon RX 6600", s.performance_overlay = true;
         s.match_refresh = false, s.variable_refresh = true;
         s.texture_dump = true, s.texture_load = false;

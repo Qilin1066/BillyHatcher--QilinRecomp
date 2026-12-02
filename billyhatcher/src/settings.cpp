@@ -222,13 +222,13 @@ bool apply_preset(Settings& s, const std::string& name) {
         // The picture's shape stays the player's (a wider one is more pixels to fill). The
         // renderer's cheaper path needs no choosing: pipelines specialised to each draw replace
         // the ubershader once built and are kept across runs, so the ubershader runs only until then.
-        s.scale = 1, s.anisotropy = 1, s.vsync = true, s.smaa = false, s.fsr = false;
+        s.scale = 1, s.anisotropy = 1, s.msaa = 1, s.vsync = true, s.smaa = false, s.fsr = false;
         s.true_color = name == "low-end";  // original: the console's 18-bit colour and its dither; low-end: 24 bits (no cost)
         s.frame_rate = FrameRate::original;
         if (name == "original") s.aspect_w = 4, s.aspect_h = 3;  // and the console's shape: no enhancement at all
         else s.look = host::Look::plain;
-    } else if (name == "desktop") {  // a desktop GPU: the window's resolution, 16x anisotropic
-        s.scale = 0, s.anisotropy = 16, s.vsync = true;
+    } else if (name == "desktop") {  // a desktop GPU: the window's resolution, 16x anisotropic, 4x MSAA
+        s.scale = 0, s.anisotropy = 16, s.msaa = 4, s.vsync = true;
         s.true_color = true;
     } else {
         return false;
@@ -399,6 +399,9 @@ bool parse_settings(const std::string& text, Settings& out, std::string& error) 
             } else if (name == "anisotropy") {
                 if (!number(s.anisotropy, 1, 16)) return false;
                 if (s.anisotropy & (s.anisotropy - 1)) return fail("anisotropy is 1, 2, 4, 8 or 16");
+            } else if (name == "msaa") {
+                if (v == "off") s.msaa = 1;
+                else if (!number(s.msaa, 1, 8) || (s.msaa & (s.msaa - 1))) return fail("msaa is off, 2, 4 or 8");
             } else if (name == "texture_lod_bias") {
                 // A decimal in quarters, -2 to +2: "-0.5", "1", "0.25".
                 char* end = nullptr;
@@ -441,7 +444,7 @@ bool parse_settings(const std::string& text, Settings& out, std::string& error) 
             } else {
                 return fail("[display] has no '" + name +
                             "' (preset fullscreen monitor aspect hud scaling smooth smaa fsr sharpness look scanlines mask "
-                            "render_resolution anisotropy texture_lod_bias true_color vsync low_latency frame_rate interpolation_delay gpu performance_overlay "
+                            "render_resolution anisotropy msaa texture_lod_bias true_color vsync low_latency frame_rate interpolation_delay gpu performance_overlay "
                             "match_refresh variable_refresh texture_dump texture_load)");
             }
             continue;
@@ -576,6 +579,9 @@ std::string settings_text(const Settings& s) {
         "render_resolution = " + (s.scale ? std::to_string(s.scale) : std::string("auto")) + "\n"
         "# Texture filtering at an angle: 1 (the console's), 2, 4, 8 or 16.\n"
         "anisotropy = " + std::to_string(s.anisotropy) + "\n"
+        "# Multisample anti-aliasing: off (the console's), 2, 4 or 8 samples a pixel, at most what the GPU has.\n"
+        "# It smooths polygons' edges, for GPU time and memory (more at a high render_resolution).\n"
+        "msaa = " + (s.msaa > 1 ? std::to_string(s.msaa) : std::string("off")) + "\n"
         "# Texture LOD bias, added to each mipmapped texture's own: -2 to 2 in quarters (0, the game's; below 0,\n"
         "# sharper in the distance and maybe shimmering; above, blurrier).\n"
         "texture_lod_bias = " + lod_text(s.lod_bias) + "\n"
