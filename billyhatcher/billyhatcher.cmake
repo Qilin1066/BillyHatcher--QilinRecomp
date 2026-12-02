@@ -247,6 +247,8 @@ if(BUILD_TESTING)
     target_compile_definitions(billyhatcher_ar_test PRIVATE BILLY_DEVICES_STANDALONE)
     target_link_libraries(billyhatcher_ar_test PRIVATE qilin_rt qilin_warnings)
     add_test(NAME billyhatcher_ar_test COMMAND billyhatcher_ar_test)
+    add_test(NAME billyhatcher_ar_free_test COMMAND billyhatcher_ar_test --free-too-many)
+    set_tests_properties(billyhatcher_ar_free_test PROPERTIES PASS_REGULAR_EXPRESSION "ARFree with no block allocated" FAIL_REGULAR_EXPRESSION "FAIL")
 
     add_executable(billyhatcher_save_history_test billyhatcher/tests/save_history_test.cpp ${billy_src}/save_history.cpp)
     target_include_directories(billyhatcher_save_history_test PRIVATE ${billy_src})

@@ -18,7 +18,7 @@ uint8_t* aram_base();  // ar.cpp's own block in this build
 bool card_present(uint32_t slot) { return slot < 2 && card[slot]; }
 }
 
-int main() {
+int main(int argc, char** argv) {
     rt::init({{}, {}});
     auto cpu = rt::new_cpu();
     constexpr uint32_t lengths = 0x80100000, from = 0x80200000, to = 0x80300000, id = 0x80100100, cb = 0x80200040;
@@ -35,6 +35,15 @@ int main() {
     };
     const auto exi = [&](uint32_t channel, uint32_t device) { return call_in(billy::exi_replacements(), "EXIGetID", channel, device, id, 0); };
     const auto us = [](uint64_t n) { return n * billy::kTimerHz / 1000000; };
+
+    if (argc > 1 && std::strcmp(argv[1], "--free-too-many") == 0) {  // (billyhatcher_ar_free_test: stops, naming it)
+        ar("ARInit", lengths, 3);
+        ar("ARAlloc", 0x1000);
+        ar("ARFree", 0);
+        ar("ARFree", 0);  // one more than was allocated
+        std::fprintf(stderr, "FAIL: a second ARFree went on\n");
+        return 1;
+    }
 
     check(ar("ARInit", lengths, 3) == 0x4000 && ar("ARInit", lengths, 3) == 0x4000, "ARInit gives the first free address, each time");
     check(ar("ARAlloc", 0x1000) == 0x4000 && ar("ARAlloc", 0x2000) == 0x5000 && rt::peek32(lengths) == 0x1000 &&

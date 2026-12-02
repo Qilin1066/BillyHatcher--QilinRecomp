@@ -42,7 +42,8 @@ constexpr uint32_t kMainSize = 24u << 20;
 
 uint32_t g_callback = 0;
 bool g_initialised = false, g_in_flight = false;
-uint32_t g_stack_pointer = kUserBase, g_free_blocks = 0, g_block_lengths = 0;
+// g_block_lengths: where ARAlloc notes the next block's length, from g_lengths_start (ARInit's array).
+uint32_t g_stack_pointer = kUserBase, g_free_blocks = 0, g_block_lengths = 0, g_lengths_start = 0;
 
 // (lengths[], count) -> the first address the game may use. `lengths` is the
 // caller's array, where ARAlloc notes each block's size.
@@ -50,7 +51,7 @@ void ARInit(Cpu& c) {
     if (!g_initialised) {
         g_initialised = true;
         g_callback = 0;
-        g_block_lengths = c.r[3];
+        g_block_lengths = g_lengths_start = c.r[3];
         g_free_blocks = c.r[4];
     }
     c.r[3] = kUserBase;
@@ -68,7 +69,7 @@ void ARAlloc(Cpu& c) {  // (length) -> the block's address in ARAM
 }
 // (length*) -> the stack's new top: the last block ARAlloc gave is given back (Billy Hatcher, 801E3B5C).
 void ARFree(Cpu& c) {
-    if (!g_initialised || g_block_lengths < 4) rt::fatal(&c, "ARFree with no block allocated");
+    if (!g_initialised || g_block_lengths == g_lengths_start) rt::fatal(&c, "ARFree with no block allocated");
     g_block_lengths -= 4;
     const uint32_t length = rt::peek32(g_block_lengths);
     if (c.r[3]) rt::poke32(c.r[3], length);
