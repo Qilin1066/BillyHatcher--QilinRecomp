@@ -34,6 +34,7 @@
 #include <mutex>
 #include <set>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -162,6 +163,25 @@ struct Slot {
     VkDescriptorPool descriptors = VK_NULL_HANDLE;
     std::vector<Spare> garbage;  // images this frame stopped using: spare once its fence has passed
 };
+
+// Two objects' bytes the same, compared eight at a time inline (MSVC calls memcmp for these sizes:
+// the drawing loop compares a few for every draw).
+template <class T>
+bool same_bytes(const T& a, const T& b) {
+    static_assert(sizeof(T) >= 8 && std::is_trivially_copyable_v<T>);
+    const auto* x = reinterpret_cast<const unsigned char*>(&a);
+    const auto* y = reinterpret_cast<const unsigned char*>(&b);
+    const auto word = [](const unsigned char* p) {
+        uint64_t w;
+        std::memcpy(&w, p, 8);
+        return w;
+    };
+    uint64_t d = 0;
+    size_t i = 0;
+    for (; i + 8 <= sizeof(T); i += 8) d |= word(x + i) ^ word(y + i);
+    if (i < sizeof(T)) d |= word(x + sizeof(T) - 8) ^ word(y + sizeof(T) - 8);  // (the last eight, overlapping)
+    return d == 0;
+}
 
 struct SamplerKey {
     gx::Sampler s;
@@ -417,6 +437,16 @@ struct Renderer::Impl {
     VkPipeline copy_pipeline = VK_NULL_HANDLE;
     std::map<SamplerKey, VkSampler> samplers;
     VkSampler unused_sampler = VK_NULL_HANDLE;  // for texture slots a draw doesn't use (one of samplers)
+    // The draws' texture descriptor sets, kept from frame to frame (a stage's frame made 140 anew,
+    // a tenth of its main-thread time): a set names image views and samplers, so it holds until one
+    // of them is destroyed (forget_texture_sets: a spare image destroyed, the samplers made again).
+    struct TextureSet {
+        VkDescriptorSet set;
+        VkDescriptorPool pool;
+    };
+    std::unordered_map<TextureSetKey, TextureSet, TextureSetHash> texture_sets;
+    std::vector<VkDescriptorPool> texture_pools;  // (each kTextureSetsAPool sets, freeable one by one)
+    static constexpr uint32_t kTextureSetsAPool = 1024, kTextureSetsKept = 4096;
     VkSampler efb_sampler = VK_NULL_HANDLE, efb_depth_sampler = VK_NULL_HANDLE;  // linear for colour, nearest for depth
 
     std::unordered_map<int32_t, Spare> textures;  // by id, with the usage they were made for
@@ -492,12 +522,14 @@ struct Renderer::Impl {
         s.garbage.clear();
         std::erase_if(spares, [this](Spare& sp) {
             if (frames - sp.since <= kSpareFrames || sp.image.image == shown) return false;
+            forget_texture_sets(sp.image.view);
             sp.image.destroy(gpu);
             return true;
         });
         while (spares.size() > cap) {  // the oldest first
             const auto age = [this](const Spare& sp) { return sp.image.image == shown ? UINT64_MAX : sp.since; };  // (the shown one stays)
             auto oldest = std::min_element(spares.begin(), spares.end(), [&](const Spare& a, const Spare& b) { return age(a) < age(b); });
+            forget_texture_sets(oldest->image.view);
             oldest->image.destroy(gpu);
             *oldest = spares.back();
             spares.pop_back();
@@ -511,6 +543,7 @@ struct Renderer::Impl {
         const float a = std::clamp(float(level), 1.0f, gpu.max_anisotropy);
         if (a == anisotropy) return;
         vkDeviceWaitIdle(gpu.device);  // the samplers may be in use
+        forget_texture_sets();
         for (auto& [k, v] : samplers) vkDestroySampler(gpu.device, v, nullptr);
         samplers.clear();
         anisotropy = a;
@@ -1074,7 +1107,7 @@ struct Renderer::Impl {
     // flags: the draw's pc.flags (DrawBlend::flags).
     VkPipeline gx_pipeline(const gx::PipelineKey& raw, uint32_t shape, uint32_t flags) {
         LastPipeline& lp = last_pipeline;
-        if (lp.version == pipelines_version && lp.shape == shape && lp.flags == flags && std::memcmp(&lp.raw, &raw, sizeof raw) == 0 &&
+        if (lp.version == pipelines_version && lp.shape == shape && lp.flags == flags && same_bytes(lp.raw, raw) &&
             specialize_on == lp_specialize_on) {
             ++draws_total;
             if (lp.specialized) ++draws_specialized;
@@ -1530,6 +1563,52 @@ struct Renderer::Impl {
         }
         vkUpdateDescriptorSets(gpu.device, 2, wr, 0, nullptr);
         return set;
+    }
+
+    // The texture set for these eight views and samplers, made the first time they're asked for.
+    VkDescriptorSet texture_set(const TextureSetKey& key, const VkDescriptorImageInfo infos[8]) {
+        TextureSet& t = texture_sets[key];
+        if (t.set) return t.set;
+        VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        ai.descriptorSetCount = 1;
+        ai.pSetLayouts = &textures_layout;
+        for (size_t i = 0; !t.set; ++i) {
+            if (i == texture_pools.size()) {
+                const VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8 * kTextureSetsAPool};
+                VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+                dpi.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
+                dpi.maxSets = kTextureSetsAPool;
+                dpi.poolSizeCount = 1;
+                dpi.pPoolSizes = &size;
+                VkDescriptorPool pool;
+                check(vkCreateDescriptorPool(gpu.device, &dpi, nullptr, &pool), "vkCreateDescriptorPool");
+                texture_pools.push_back(pool);
+            }
+            ai.descriptorPool = texture_pools[i];
+            const VkResult r = vkAllocateDescriptorSets(gpu.device, &ai, &t.set);
+            if (r == VK_SUCCESS) t.pool = texture_pools[i];
+            else if (r != VK_ERROR_OUT_OF_POOL_MEMORY && r != VK_ERROR_FRAGMENTED_POOL) check(r, "vkAllocateDescriptorSets");
+            else if (i + 1 == texture_pools.size() && texture_pools.size() * kTextureSetsAPool > 2 * kTextureSetsKept)
+                rt::fatal(nullptr, "render: %zu texture descriptor sets kept, and no room in their pools for one more", texture_sets.size());
+        }
+        VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        w.dstSet = t.set;
+        w.descriptorCount = 8;
+        w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        w.pImageInfo = infos;
+        vkUpdateDescriptorSets(gpu.device, 1, &w, 0, nullptr);
+        return t.set;
+    }
+    // The sets naming `view`, which is about to be destroyed (and so no longer in use by the GPU, nor
+    // are they); with none given, all of them (the GPU idle).
+    void forget_texture_sets(VkImageView view = VK_NULL_HANDLE) {
+        const uint64_t v = reinterpret_cast<uint64_t>(view);
+        std::erase_if(texture_sets, [&](const auto& e) {
+            bool names = !view;
+            for (size_t m = 0; m < 8 && !names; ++m) names = e.first.v[2 * m] == v;
+            if (names) check(vkFreeDescriptorSets(gpu.device, e.second.pool, 1, &e.second.set), "vkFreeDescriptorSets");
+            return names;
+        });
     }
 
     VkDescriptorSet allocate(Slot& s, VkDescriptorSetLayout layout) {
@@ -2016,6 +2095,10 @@ struct Renderer::Impl {
             timed[slot] = false;
         }
         recycle(s);
+        if (texture_sets.size() > kTextureSetsKept) {  // (seldom: a set lasts as long as its images)
+            vkDeviceWaitIdle(gpu.device);  // (the other slot's frame and pictures between may use them)
+            forget_texture_sets();
+        }
         check(vkResetDescriptorPool(gpu.device, s.descriptors, 0), "vkResetDescriptorPool");
         const uint64_t upload0 = gx::now_ns();
         // One buffer: the full vertices, the compact ones of each kind, then zeros for the
@@ -2090,7 +2173,6 @@ struct Renderer::Impl {
         gx::PipelineKey blend_key{};  // the blend state last set (dynamic blend)
         bool blend_set = false;
         unused_sampler = sampler(gx::Sampler{});  // (samplers are remade when the anisotropy changes)
-        std::unordered_map<TextureSetKey, VkDescriptorSet, TextureSetHash> texture_sets;
         VkDescriptorSet bound_textures = VK_NULL_HANDLE;
         // What the last draw set, so a draw that changes nothing records
         // nothing (most draws share their neighbours' textures and state).
@@ -2186,7 +2268,7 @@ struct Renderer::Impl {
                 vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
                 bound = p;
             }
-            if (gpu.dynamic_blend && (!blend_set || std::memcmp(&db.key, &blend_key, sizeof blend_key) != 0)) {
+            if (gpu.dynamic_blend && (!blend_set || !same_bytes(db.key, blend_key))) {
                 set_dynamic_blend(cmd, db.key);  // kept across GX pipelines; copies and clears reset it below
                 blend_key = db.key, blend_set = true;
             }
@@ -2204,8 +2286,7 @@ struct Renderer::Impl {
             // The draw's textures, as a descriptor set (shared by draws with the
             // same ones). Unused slots get the white texture and one sampler, so
             // they don't split sets.
-            if (!same_valid || std::memcmp(d.textures, last_textures, sizeof last_textures) != 0 ||
-                std::memcmp(d.samplers, last_samplers, sizeof last_samplers) != 0) {
+            if (!same_valid || !same_bytes(d.textures, last_textures) || !same_bytes(d.samplers, last_samplers)) {
                 TextureSetKey key;
                 VkDescriptorImageInfo infos[8];
                 for (int m = 0; m < 8; ++m) {
@@ -2219,16 +2300,7 @@ struct Renderer::Impl {
                     key.v[2 * m] = reinterpret_cast<uint64_t>(view);
                     key.v[2 * m + 1] = reinterpret_cast<uint64_t>(smp);
                 }
-                VkDescriptorSet& ts = texture_sets[key];
-                if (!ts) {
-                    ts = allocate(s, textures_layout);
-                    VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-                    w.dstSet = ts;
-                    w.descriptorCount = 8;
-                    w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-                    w.pImageInfo = infos;
-                    vkUpdateDescriptorSets(gpu.device, 1, &w, 0, nullptr);
-                }
+                const VkDescriptorSet ts = texture_set(key, infos);
                 if (ts != bound_textures) {
                     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, gx_layout, 1, 1, &ts, 0, nullptr);
                     bound_textures = ts;
@@ -2244,8 +2316,8 @@ struct Renderer::Impl {
             VkRect2D r{{d.scissor[0] * int(xscale), d.scissor[1] * int(scale)}, {uint32_t(d.scissor[2]) * xscale, uint32_t(d.scissor[3]) * scale}};
             clamp_rect(r);
             if (r.extent.width == 0 || r.extent.height == 0) continue;
-            if (!same_valid || std::memcmp(&vp, &last_viewport, sizeof vp) != 0) vkCmdSetViewport(cmd, 0, 1, &vp), last_viewport = vp;
-            if (!same_valid || std::memcmp(&r, &last_scissor, sizeof r) != 0) vkCmdSetScissor(cmd, 0, 1, &r), last_scissor = r;
+            if (!same_valid || !same_bytes(vp, last_viewport)) vkCmdSetViewport(cmd, 0, 1, &vp), last_viewport = vp;
+            if (!same_valid || !same_bytes(r, last_scissor)) vkCmdSetScissor(cmd, 0, 1, &r), last_scissor = r;
             if (!same_valid || d.cull != last_cull) vkCmdSetCullMode(cmd, VkCullModeFlags(d.cull)), last_cull = d.cull;
             if (!same_valid || d.depth_test != last_depth_test) vkCmdSetDepthTestEnable(cmd, d.depth_test), last_depth_test = d.depth_test;
             if (!same_valid || d.depth_write != last_depth_write) vkCmdSetDepthWriteEnable(cmd, d.depth_write), last_depth_write = d.depth_write;
@@ -2517,7 +2589,7 @@ struct Renderer::Impl {
             if (r.extent.width == 0 || r.extent.height == 0) continue;
             const DrawBlend db = draw_blend(f, d);
             if (rp.pipeline != bound) vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, rp.pipeline), bound = rp.pipeline;
-            if (gpu.dynamic_blend && (fresh || std::memcmp(&db.key, &blend_key, sizeof blend_key) != 0))
+            if (gpu.dynamic_blend && (fresh || !same_bytes(db.key, blend_key)))
                 set_dynamic_blend(cmd, db.key), blend_key = db.key;
             if (fresh || d.pipeline.small_vertices != bound_small) {
                 const VkBuffer buffers[2] = {drawn.vertices.buffer, drawn.vertices.buffer};
@@ -2536,8 +2608,8 @@ struct Renderer::Impl {
             const float sx = float(xscale);
             const VkViewport vp{d.viewport[0] * sx, d.viewport[1] * sc, d.viewport[2] * sx, d.viewport[3] * sc,
                                 std::clamp(d.viewport[4], 0.0f, 1.0f), std::clamp(d.viewport[5], 0.0f, 1.0f)};
-            if (fresh || std::memcmp(&vp, &last_viewport, sizeof vp) != 0) vkCmdSetViewport(cmd, 0, 1, &vp), last_viewport = vp;
-            if (fresh || std::memcmp(&r, &last_scissor, sizeof r) != 0) vkCmdSetScissor(cmd, 0, 1, &r), last_scissor = r;
+            if (fresh || !same_bytes(vp, last_viewport)) vkCmdSetViewport(cmd, 0, 1, &vp), last_viewport = vp;
+            if (fresh || !same_bytes(r, last_scissor)) vkCmdSetScissor(cmd, 0, 1, &r), last_scissor = r;
             if (fresh || d.cull != last_cull) vkCmdSetCullMode(cmd, VkCullModeFlags(d.cull)), last_cull = d.cull;
             if (fresh || d.depth_test != last_depth_test) vkCmdSetDepthTestEnable(cmd, d.depth_test), last_depth_test = d.depth_test;
             if (fresh || d.depth_write != last_depth_write) vkCmdSetDepthWriteEnable(cmd, d.depth_write), last_depth_write = d.depth_write;
@@ -2595,6 +2667,7 @@ struct Renderer::Impl {
             vkDestroyFence(gpu.device, s.fence, nullptr);
             vkDestroyCommandPool(gpu.device, s.pool, nullptr);
         }
+        for (VkDescriptorPool p : texture_pools) vkDestroyDescriptorPool(gpu.device, p, nullptr);
         for (auto& [k, t] : textures) t.image.destroy(gpu);
         if (efb_depth_sampler) vkDestroySampler(gpu.device, efb_depth_sampler, nullptr);
         for (Spare& sp : spares) sp.image.destroy(gpu);

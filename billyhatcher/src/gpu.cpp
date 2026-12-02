@@ -759,8 +759,11 @@ void decode(Cpu& c, const uint8_t* data, size_t size, size_t& used, bool in_disp
                         vertex, g_cpmem[0x50], g_cpmem[0x60], g_cpmem[0x70 + (op & 7)], g_cpmem[0x80 + (op & 7)],
                         g_cpmem[0x90 + (op & 7)]);
             if (left < 3 + bytes) return stop();
-            g_last_primitive = {op, count, vertex, g_cpmem[0x50], g_cpmem[0x60],
-                                {g_cpmem[0x70 + (op & 7)], g_cpmem[0x80 + (op & 7)], g_cpmem[0x90 + (op & 7)]}};
+            {  // (member by member, as CpWrite: a whole one made on the stack and copied in stalled on its byte store)
+                LastPrimitive& l = g_last_primitive;
+                l.op = op, l.count = count, l.size = vertex, l.vcd_lo = g_cpmem[0x50], l.vcd_hi = g_cpmem[0x60];
+                l.vat[0] = g_cpmem[0x70 + (op & 7)], l.vat[1] = g_cpmem[0x80 + (op & 7)], l.vat[2] = g_cpmem[0x90 + (op & 7)];
+            }
             ++g_primitive_serial;
             if (g_dff_recording) [[unlikely]] {
                 char line[96];
