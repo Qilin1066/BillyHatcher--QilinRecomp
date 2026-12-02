@@ -346,6 +346,7 @@ struct Texture {
     int32_t id;
     uint32_t width, height, levels;
     std::vector<uint8_t> rgba;  // RGBA8
+    int8_t lod_shift = 0;  // a texture pack's replacement: its levels above the original's (texture.hpp), which the LOD range moves by
 };
 
 // kConvert: the EFB's pixel format changed between RGB8 and RGBA6 (BP 0x43), and the
