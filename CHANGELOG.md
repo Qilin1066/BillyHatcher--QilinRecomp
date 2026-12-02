@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- **Multisample anti-aliasing**: `msaa = off, 2, 4 or 8` in `[display]` and "Anti-aliasing (MSAA)" on the Display page, at most what the GPU has, changed while the game runs; off by default, 4x in the `desktop` preset. Polygons' edges are smoothed; what the game reads back of the picture (its copies, its depth) is the samples resolved, so effects built on copies keep working. Off draws exactly as before.
 - A texture LOD bias (`texture_lod_bias`, -2 to 2 in quarters, and a slider on the Display page) added to each mipmapped texture's own, as Wind Waker HD QilinRecomp's: below 0 sharper in the distance. 0, the default, leaves the pictures as they were.
 - An interpolation delay (`interpolation_delay`, 0-100 percent of a frame, and a slider beside the frame rate): how far the pictures between frames trail the game's newest; 100, the default, is as before (all between its two newest), less shows each frame sooner and carries the pictures after it on as things were moving, as Wind Waker HD QilinRecomp's.
 - A frame rate of the player's own: `frame_rate` also takes a number of pictures a second from 31 to 1000 (pictures between the game's frames at that rate, paced by the clock below the display's refresh), and the menu's Frame rate has "A number of my own" with a slider.

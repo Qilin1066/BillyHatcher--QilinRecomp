@@ -107,6 +107,7 @@ Some of the settings (each in `billy.ini` with its comment, and in the menu):
 
 - `[display] frame_rate`: original, 60, display, unlimited, or a number of pictures a second from 31 to 1000 (pictures between the game's frames at that rate; the game itself always runs at 59.94).
 - `[display] interpolation_delay`: how far those pictures trail the game's newest frame, 0 to 100 percent of a frame (100, the default: all between its two newest; less: sooner, carried on past it).
+- `[display] msaa`: off (the default), 2, 4 or 8 samples a pixel, at most what the GPU has: polygons' edges smoothed, for GPU time (4x at 4x resolution: about a third more on a GTX 1080 Ti).
 - `[display] texture_lod_bias`: -2 to 2 in quarters, added to each mipmapped texture's own LOD bias (below 0, sharper in the distance; 0, the default, the game's).
 - Progressive scan (480p) is always on: the game never asks about it, and it isn't a setting.
 
