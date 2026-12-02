@@ -141,6 +141,7 @@ public:
     void set_overlay(std::function<void(VkCommandBuffer)> overlay);
 
 private:
+    void fullscreen_on(bool on, uint32_t display);  // (set_fullscreen and move_to: the mode chosen on that display)
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
