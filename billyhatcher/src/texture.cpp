@@ -70,8 +70,9 @@ Layout layout(unsigned format) {
 }  // namespace
 
 uint32_t texture_bytes(unsigned format, uint32_t w, uint32_t h) {
-    const Layout l = layout(format);
-    return ((w + l.bw - 1) / l.bw) * ((h + l.bh - 1) / l.bh) * l.block;
+    const Layout l = layout(format);  // (tiles of 4 or 8: shifts, not divisions, for every mip level of every lookup)
+    const unsigned sx = l.bw == 8 ? 3 : 2, sy = l.bh == 8 ? 3 : 2;
+    return ((w + l.bw - 1) >> sx) * ((h + l.bh - 1) >> sy) * l.block;
 }
 
 void decode_texture(unsigned format, const uint8_t* src, uint32_t w, uint32_t h, const uint8_t* tlut, unsigned tf,
