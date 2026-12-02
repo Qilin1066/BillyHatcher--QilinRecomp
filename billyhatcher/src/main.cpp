@@ -456,7 +456,7 @@ int main(int argc, char** argv) {
     // SRAM's language, sound mode and progressive flag; the component cable is the console's hardware (VIGetDTVStatus).
     billy::set_console(settings.language, settings.sound != 0, settings.progressive);
     billy::g_component_cable.store(settings.component_cable, std::memory_order_relaxed);
-    // The picture's shape (enhance.hpp: Mario Kart's widening, not yet Billy Hatcher's); 4:3 by default.
+    // The picture's shape (enhance.hpp: the cameras' aspect widened); 4:3 by default.
     float aspect = 4.0f / 3.0f;
     std::unique_ptr<qilin::host::Display> display;
     std::unique_ptr<billy::Renderer> renderer;

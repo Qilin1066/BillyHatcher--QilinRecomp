@@ -1521,7 +1521,7 @@ static void record_primitive_timed(const Registers& r, uint8_t opcode, const uin
         std::fill(std::begin(g_use_lo), std::end(g_use_lo), ~0u), std::fill(std::begin(g_use_hi), std::end(g_use_hi), 0u);
     // A compact layout when nothing needs the rest: no tangents or binormals in the format, and
     // none sent before (emboss texgen reads the last ones), and no texture coordinates past the
-    // second (TinyVertex: a race's every draw) or the fourth (SmallVertex: the menus' models).
+    // second (TinyVertex) or the fourth (SmallVertex: the menus' models).
     // Decoding can't change the answer: the last tangents only change in a format that has them.
     const auto beyond = [](unsigned uvs) { return kHasTangent | kHasBinormal | (((1u << (8 - uvs)) - 1) * (kHasUv0 << uvs)); };
     constexpr uint32_t kBig = kHasTangent | kHasBinormal | (((1u << (8 - kSmallUvs)) - 1) * (kHasUv0 << kSmallUvs));
@@ -1631,7 +1631,7 @@ static void record_primitive_timed(const Registers& r, uint8_t opcode, const uin
     };
     // A primitive drawn with exactly the state of the draw before it joins that
     // draw: no register the state reads was written in between (g_dirty), no
-    // copy came between, and its vertices are of the same kind. This game's
+    // copy came between, and its vertices are of the same kind. Mario Kart's
     // models are strips of five vertices on average, 5,000 primitives a course,
     // and a draw each cost more to record and to draw than their triangles.
     // The joined draw is an indexed triangle list, in the primitives' order.
@@ -1911,7 +1911,8 @@ static void end_frame(Frame& f) {
     g_view = kNoView;
 }
 
-// The early frame end (docs/enhancements.md, "Latency"): the game's pass draws, ends its
+// The early frame end (docs/enhancements.md, "Latency"; Billy Hatcher has no use for it:
+// recorder.hpp): Mario Kart's pass draws, ends its
 // drawing in JFWDisplay::endRender (a draw done, BP 0x45), calculates, waits for the
 // retrace and only then copies the picture to the frame buffer, in the next pass's
 // beginRender. The frame is ended at that draw done instead, with the copy the next pass

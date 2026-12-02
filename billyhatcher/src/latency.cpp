@@ -129,7 +129,6 @@ void sample(GcPad& pad, double game_seconds) {
     }
     apply(pad, g_held.load(std::memory_order_relaxed));
 }
-void probe_apply(GcPad& pad) { apply(pad, g_held.load(std::memory_order_relaxed)); }
 
 void pad_read(const GcPad& pad) {
     if (!g_following.load(std::memory_order_relaxed)) return;

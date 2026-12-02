@@ -168,7 +168,7 @@ void cp_written() {
 // One CP register changed: only what reads it is made again. The vertex sizes read the descriptors and
 // the attribute tables (0x50-0x9F); the recorder's format and plan those, the matrix indices (0x30, 0x40)
 // and vertex arrays 0-11 (0xA0-0xAB, 0xB0-0xBB). Arrays 12-15 hold the indexed loads' matrices, read by
-// the loads themselves: a race frame changes array 12's base 600 times, between shapes of one format.
+// the loads themselves: a Mario Kart race frame changed array 12's base 600 times, between shapes of one format.
 void cp_register_written(uint32_t reg) {
     if (reg >= 0x50 && reg < 0xA0) g_vertex_size_known = 0;
     if (reg == 0x30 || reg == 0x40 || (reg >= 0x50 && reg < 0xA0)) gx::cp_changed();
@@ -343,7 +343,7 @@ uint32_t be32(const uint8_t* p) {  // (a load and a byte swap, which MSVC doesn'
 // Decode whole commands from data[used..size); stop at one that isn't complete.
 // ---- BILLY_DFF=<file>@<seconds>: the first whole frame after that much
 // game time (or @<address>=<hex>+<seconds>: that long after the word at the address first
-// holds the value, say a scene's start: 803CBDA0=8+6.5 is a race's countdown), as a Dolphin FIFO log (.dff, version 6), for Dolphin's FIFO
+// holds the value, say a scene's start), as a Dolphin FIFO log (.dff, version 6), for Dolphin's FIFO
 // player to render as the hardware would: a reference to compare our
 // renderer's picture with. It holds the registers at the frame's start, the
 // frame's commands from one XFB copy to the next, the console's RAM (MEM1)
@@ -840,8 +840,8 @@ static_assert(next_write_pointer(0x00100FE0u, 0x00100000u, 0x00100FE0u) == (0x00
 
 // CP control bit 4 links the command processor to the CPU's FIFO: then the
 // GPU reads what the pipe writes. Unlinked (a CPU FIFO that isn't the GP's:
-// this game's SDK has no GXBeginDisplayList, J3D builds its lists in memory
-// itself, but GXSetCPUFifo allows it), the bursts go to memory only.
+// this game's SDK has no GXBeginDisplayList, and the game makes no lists of
+// its own through the pipe, but GXSetCPUFifo allows it), the bursts go to memory only.
 bool linked() { return (g_cp[kCpControl] & 0x10) != 0; }
 
 void send_burst(Cpu& c) {

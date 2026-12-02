@@ -1,6 +1,5 @@
 // The audio RAM library's replacements (dolphin/ar): the 16 MB of ARAM behind
-// the DSP, which the game uses as a second store for files (JKRAram, lifted)
-// and for its sound data.
+// the DSP, which the game uses as a second store for its data (sound above all).
 //
 // ARQ, the queue of transfers above this, is plain code and stays lifted. It
 // starts one transfer at a time with ARStartDMA and is told of each one's end

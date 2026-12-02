@@ -199,7 +199,7 @@ void OSInit(Cpu& c) {  // once: the game calls it again
             rt::peek32(b::kArenaLo), rt::peek32(b::kArenaHi));
     // ClearArena: after a cold boot, the arena is zeroed.
     std::memset(rt::guest_ptr(rt::peek32(b::kArenaLo)), 0, rt::peek32(b::kArenaHi) - rt::peek32(b::kArenaLo));
-    set_interrupts_enabled(true);  // as OSInit does before DVDInit (800E5EF4)
+    set_interrupts_enabled(true);  // as OSInit does before DVDInit (801D24BC)
     rt::call(c, b::kDVDInit);
     // DVDInquiryAsync's callback stores the drive's device code (the inquiry's
     // word at +2) in low memory, with the top bit: a retail drive answers 0.

@@ -236,10 +236,10 @@ void VIGetRetraceCount(Cpu& c) { c.r[3] = g_retraces; }
 // The field after the one being shown: they alternate with the retraces. With
 // progressive scan too: the hardware's line counter still runs through two
 // "fields" (each then a whole picture; the progressive timing's 1050 half
-// lines are one of them, VIGetNextField 801E0E64 with the table at 80345AA0),
-// and the movie player counts on it, taking a frame of its 59.94-a-second
-// movie only when the next field is the one it expects, which it flips after
-// each (THPPlayer's PlayControl, 801B4400).
+// lines are one of them, VIGetNextField 801E0E64 with the current timing's
+// table), and the game counts on the two alternating: 801BEB60 acts only
+// when the next field is the second, and the frame end (80214D18) and
+// 80015434 ask too.
 void VIGetNextField(Cpu& c) { c.r[3] = (g_retraces & 1) ^ 1; }
 // The line the beam is on within its field: the time since the last retrace
 // over the period, in the mode's lines (262 a field interlaced, 525 a picture
