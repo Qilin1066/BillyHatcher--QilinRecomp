@@ -872,6 +872,7 @@ int main(int argc, char** argv) {
                 if (billy::latency::hashing_frames() && display && !display->sdl_window())  // BILLY_PICTURE_HASHES: each frame's own picture
                     for (const auto& c : f->copies)
                         if (const qilin::host::Image* x = c.to_xfb && &c == &f->copies.back() ? renderer->xfb(c.dest) : nullptr) {
+                            renderer->set_shown(x);
                             display->present_image(x->image, x->view, x->width, x->height, billy::enhance::shown_aspect(), x->height / renderer_scale);
                             billy::latency::hash_picture(display->read_back(), billy::frame_count() / 60.0,
                                                         f->foretold ? "foretold" : f->confirming ? "real" : "frame");
@@ -879,6 +880,7 @@ int main(int argc, char** argv) {
                 if (f->captured && display) {  // BILLY_DFF: our picture of the captured frame, beside it
                     for (const auto& c : f->copies)
                         if (const qilin::host::Image* x = c.to_xfb ? renderer->xfb(c.dest) : nullptr) {
+                            renderer->set_shown(x);
                             display->present_image(x->image, x->view, x->width, x->height, billy::enhance::shown_aspect(), x->height / renderer_scale);
                             const std::vector<uint8_t> px = display->read_back();
                             std::string name = std::getenv("BILLY_DFF");
@@ -986,6 +988,7 @@ int main(int argc, char** argv) {
                 shown_phase = phase;
             }
             if (!x) continue;  // (no picture of it yet)
+            renderer->set_shown(x);  // (kept for the menu and a capture: renderer.hpp)
             display->present_image(x->image, x->view, x->width, x->height, billy::enhance::shown_aspect(),
                                    vi_h ? vi_h : x->height / renderer->scale());
             billy::latency::presented(taken);  // (blended or whole, the newest frame is in it)
@@ -1009,6 +1012,7 @@ int main(int argc, char** argv) {
             const bool cpu_wrote = xfb && renderer->cpu_wrote_xfb(xfb);
             if (xfb && newest_xfb && !newest_foretold && billy::gx::early_frame_end() && !cpu_wrote) xfb = newest_xfb;
             if (const qilin::host::Image* x = xfb && !cpu_wrote ? renderer->xfb(xfb) : nullptr) {
+                renderer->set_shown(x);
                 display->present_image(x->image, x->view, x->width, x->height, billy::enhance::shown_aspect(), h);
                 if (const auto it = xfb_frame.find(xfb & 0x1FFFFFFFu); it != xfb_frame.end()) billy::latency::presented(it->second);
                 if ((billy::latency::checking() || billy::latency::hashing()) && !display->sdl_window()) {
@@ -1022,6 +1026,7 @@ int main(int argc, char** argv) {
             } else {
                 uint64_t s2 = sequence - 1;
                 if (billy::take_frame(&s2, 0, rgba, w, h)) {
+                    renderer->set_shown(nullptr);
                     display->present(w, h, rgba.data(), billy::enhance::shown_aspect(), h);
                     g_pictures_shown.fetch_add(1, std::memory_order_relaxed);
                     if (menu) menu->frame_shown();
@@ -1060,6 +1065,7 @@ int main(int argc, char** argv) {
                         x = renderer->xfb(at);
                     }
                     if (!x) break;
+                    renderer->set_shown(x);
                     display->present_image(x->image, x->view, x->width, x->height, billy::enhance::shown_aspect(),
                                            vi_h ? vi_h : x->height / renderer->scale());
                     std::snprintf(name, sizeof name, "%s/frame%05llu_%uof%u%s.ppm", dump, static_cast<unsigned long long>(shown / every), k,
