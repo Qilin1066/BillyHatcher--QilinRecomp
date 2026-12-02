@@ -320,8 +320,8 @@ bool vulkan_13_device() {
 // ---- the scenarios
 
 // Multisampling (Renderer::set_msaa): 4x mixes the pixels along a diagonal edge, which 1x never
-// does; a quad on pixel edges is the same either way. A change carries the EFB's picture over,
-// both ways (from the samples, into the samples).
+// does, and along an alpha test's edge; a quad on pixel edges is the same either way. A change
+// carries the EFB's picture over, both ways (from the samples, into the samples).
 void multisampling(Target& t, Gx& g) {
     const unsigned before = t.renderer.msaa();
     t.renderer.set_msaa(4);
@@ -349,6 +349,29 @@ void multisampling(Target& t, Gx& g) {
         check(at(more, 500, 200)[0] > 40 && at(more, 500, 200)[0] < 215, "multisampling: a pixel on the edge is between the colours (" + rgb(at(more, 500, 200)) + ")");
     }
     check(same, "multisampling: a quad on pixel edges is the same as without");
+    // A cut-out's edge (the alpha test, gx.frag's COVERAGE): a band whose alpha rises 10.75 a line down
+    // and 40 across its 500 columns (from 0 at its top left), drawn where it passes "greater than 128":
+    // a shallow slope. Without multisampling the edge is hard; with it, the pixels it crosses between
+    // their samples are mixed (the test made for each sample), and nothing else is.
+    const auto cut = [&](unsigned n, int& mixed) {
+        t.renderer.set_msaa(n);
+        g.BP(0xF3, 128u | (4u << 16) | (7u << 19));
+        draw(g, 0x80, {{100, 200, -0.5f, 255, 255, 255, 0}, {600, 200, -0.5f, 255, 255, 255, 40}, {600, 220, -0.5f, 255, 255, 255, 255},
+                       {100, 220, -0.5f, 255, 255, 255, 215}});
+        g.BP(0xF3, (7u << 16) | (7u << 19));
+        const auto px = t.finish(g);
+        mixed = 0;
+        for (int y = 190; y < 230; ++y)
+            for (int x = 90; x < 610; ++x) mixed += at(px, x, y)[0] > 0 && at(px, x, y)[0] < 255;
+        return px;
+    };
+    int cut1 = 0, cut4 = 0;
+    const auto hard = cut(1, cut1), soft = cut(4, cut4);
+    check(cut1 == 0 && near(at(hard, 300, 203), 0, 0, 0) && near(at(hard, 300, 217), 255, 255, 255),
+          "multisampling off: the alpha test's edge is hard (" + std::to_string(cut1) + " pixels mixed)");
+    if (four > 1)
+        check(cut4 >= 200 && cut4 <= 1000 && near(at(soft, 300, 203), 0, 0, 0) && near(at(soft, 300, 217), 255, 255, 255),
+              "multisampling: the alpha test's edge is smoothed, one pixel deep (" + std::to_string(cut4) + " pixels mixed)");
     // Carried over: a frame left in the EFB (not cleared), the samples changed, half of it drawn over.
     const auto carried = [&](unsigned to, const char* how) {
         quad(g, 0, 0, 640, 528, -0.5f, 200, 40, 90);
@@ -2047,8 +2070,8 @@ int watch_test() {
 // give the same name, another palette or format another; names read back. PNG files round trip.
 // Then through the texture cache: textures dumped once each, as decoded; a replacement in a folder
 // of the load folder drawn in its texture's place once read (the original until then), with its
-// mip levels and LOD shift; a place whose texture changes every frame no longer dumped; packs off,
-// the original again.
+// mip levels and LOD shift; the folder read again (files added, edited, removed: only those textures
+// made again); a place whose texture changes every frame no longer dumped; packs off, the original again.
 int pack_test() {
     namespace fs = std::filesystem;
     // Names.
@@ -2184,6 +2207,43 @@ int pack_test() {
     map_c4(0x40000);
     t = texture(gx::texture_for(bp, 0, frame, w, h));
     check(t && t->width == 8 && gx::texture_pack_stats().files == 1, "packs: a texture with no replacement is itself");
+
+    // The folder read again (the menu's Reload): a file added is drawn, a file edited is read again,
+    // a file removed gives the original back, and a texture whose file is unchanged isn't made again.
+    const gx::PackId id_a_pack = gx::pack_id(8, 8, 8, 1, rt::guest_ptr(0x80000000u | kC4), 32, rt::guest_ptr(0x80000000u | kPalA), 32, 2);
+    const fs::path c4_file = root / "load" / gx::pack_name(id_a_pack, 8, 8, 8);
+    std::vector<uint8_t> green(8 * 8 * 4), blue(64 * 64 * 4);
+    for (size_t i = 0; i < green.size(); i += 4) green[i] = 10, green[i + 1] = 200, green[i + 2] = 30, green[i + 3] = 255;
+    for (size_t i = 0; i < blue.size(); i += 4) blue[i] = 5, blue[i + 1] = 40, blue[i + 2] = 240, blue[i + 3] = 255;
+    check(host::save_png(c4_file, 8, 8, green.data(), error), "packs: a second replacement written");
+    gx::set_texture_packs(root / "load", {});
+    end_frame();  // (read again: the C4 texture released, the I8 one kept)
+    map_i8();
+    check(gx::texture_for(bp, 0, frame, w, h) == replaced && gx::texture_pack_stats().files == 2,
+          "packs: read again, a texture whose file didn't change kept as it was");
+    map_c4(0x40000);
+    gx::texture_for(bp, 0, frame, w, h);
+    end_frame();
+    map_c4(0x40000);
+    const int32_t green_id = gx::texture_for(bp, 0, frame, w, h);
+    t = texture(green_id);
+    check(t && t->width == 8 && t->rgba.size() >= 4 && t->rgba[1] == 200, "packs: read again, a file added drawn");
+    const fs::path i8_load = root / "load" / "folder" / gx::pack_name(id_i8_pack, 1, 16, 16);
+    check(host::save_png(i8_load, 64, 64, blue.data(), error), "packs: a replacement edited");
+    fs::remove(c4_file, ec);
+    gx::set_texture_packs(root / "load", {});
+    end_frame();
+    map_c4(0x40000);
+    const int32_t c4_back = gx::texture_for(bp, 0, frame, w, h);
+    t = texture(c4_back);
+    check(c4_back != green_id && t && t->width == 8 && t->rgba.size() >= 4 && t->rgba[1] != 200 && gx::texture_pack_stats().files == 1,
+          "packs: read again, a file removed gives the original back");
+    map_i8();
+    gx::texture_for(bp, 0, frame, w, h);  // (the edited file asked for)
+    end_frame();
+    map_i8();
+    t = texture(gx::texture_for(bp, 0, frame, w, h));
+    check(t && t->width == 64 && t->levels == 7 && t->lod_shift == 2 && t->rgba[2] == 240, "packs: read again, a file edited drawn as it now is");
 
     // A place whose texture changes every frame: dumped a few times, then not while it does.
     gx::set_texture_packs({}, root / "dump2");

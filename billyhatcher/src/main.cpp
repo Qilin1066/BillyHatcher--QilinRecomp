@@ -534,10 +534,10 @@ int main(int argc, char** argv) {
     std::unique_ptr<billy::Renderer> renderer;
     std::unique_ptr<billy::Menu> menu;
     // Texture packs (texture.hpp): textures/load and textures/dump in the data folder, as the settings
-    // say; told again only when they change (telling reads the load folder again).
-    auto apply_texture_packs = [&, told = -1]() mutable {
+    // say; told again only when they change or `again` (the menu's Reload): telling reads the load folder again.
+    auto apply_texture_packs = [&, told = -1](bool again = false) mutable {
         const int now = (settings.texture_load ? 1 : 0) | (settings.texture_dump ? 2 : 0);
-        if (!renderer || now == told) return;
+        if (!renderer || (now == told && !again)) return;
         told = now;
         billy::gx::set_texture_packs(settings.texture_load ? data / "textures" / "load" : std::filesystem::path{},
                                      settings.texture_dump ? data / "textures" / "dump" : std::filesystem::path{});
@@ -750,6 +750,7 @@ int main(int argc, char** argv) {
                 std::_Exit(0);
             }
             if (menu->take_controls_changed()) look_up_controls();
+            if (menu->take_reload_textures()) apply_texture_packs(true);  // (read now; drawn from once the menu closes)
             if (menu->is_open()) {  // the game is parked: the last picture, with the menu over it
                 wait_control_release = true;
                 billy::g_reset_button.store(false, std::memory_order_relaxed);
