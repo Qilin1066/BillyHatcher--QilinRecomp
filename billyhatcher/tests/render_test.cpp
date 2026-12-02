@@ -1999,6 +1999,48 @@ int render_dff(const char* path, const char* out, unsigned loops) {
     std::_Exit(0);  // (as main.cpp: the renderer's threads aren't waited for)
 }
 
+// billy_render_test --bench-render-dff <file.dff> [times]: the main thread's cost of drawing the captured
+// frame (Renderer::render, its waits for the GPU left out), and of that the writing of vertices, indices and
+// states to the GPU's buffers, with the bytes written; and the GPU's own time (timestamps). The frame is
+// recorded again for every loop (the recording isn't timed: --bench-dff times that).
+int bench_render_dff(const char* path, unsigned times) {
+    host::Display::Options o;
+    o.title = "billy_render_test";
+    o.headless = true;
+    o.width = 640, o.height = 528;
+    host::Display display(o);
+    unsigned scale = 1;
+    if (const char* e = std::getenv("BILLY_SCALE")) scale = static_cast<unsigned>(std::clamp(std::atoi(e), 1, 8));
+    billy::Renderer renderer(display.gpu(), scale, 1);
+    auto& st = gx::recorder_stats();
+    std::vector<double> cpu, upload;
+    uint64_t bytes = 0, state_bytes = 0, gpu_ns = 0, gpu_timed = 0, frames = 0;
+    unsigned loop = 0;
+    billy::replay_dff(path, times + 5, [&](gx::Frame& f) {
+        const uint64_t w0 = st.gpu_wait_ns.load(), u0 = st.upload_ns.load(), b0 = st.upload_bytes.load(), s0 = st.upload_state_bytes.load();
+        const uint64_t g0 = st.gpu_ns.load(), n0 = st.gpu_timed.load();
+        const uint64_t t0 = gx::now_ns();
+        renderer.render(f);
+        const uint64_t t1 = gx::now_ns();
+        if (loop++ < 5) return;  // (warming up: pipelines made, buffers grown)
+        cpu.push_back(double(t1 - t0 - (st.gpu_wait_ns.load() - w0)) / 1e6);
+        upload.push_back(double(st.upload_ns.load() - u0) / 1e6);
+        bytes += st.upload_bytes.load() - b0, state_bytes += st.upload_state_bytes.load() - s0;
+        gpu_ns += st.gpu_ns.load() - g0, gpu_timed += st.gpu_timed.load() - n0;
+        ++frames;
+    });
+    if (!frames) rt::fatal(nullptr, "--bench-render-dff: %s made no frames", path);
+    std::sort(cpu.begin(), cpu.end()), std::sort(upload.begin(), upload.end());
+    std::printf("rendering %s, %llu frames: median %.3f ms, fastest %.3f (main thread, waits left out); writing to the GPU "
+                "median %.3f ms, %llu KB a frame (states %llu KB); GPU %.3f ms a frame\n",
+                path, static_cast<unsigned long long>(frames), cpu[cpu.size() / 2], cpu.front(), upload[upload.size() / 2],
+                static_cast<unsigned long long>(bytes / frames / 1024), static_cast<unsigned long long>(state_bytes / frames / 1024),
+                gpu_timed ? double(gpu_ns) / 1e6 / double(gpu_timed) : 0.0);
+    std::fflush(nullptr);
+    if (std::getenv("BILLY_PROFILE")) std::exit(0);  // (the sampler reports at exit)
+    std::_Exit(0);  // (as render_dff)
+}
+
 const rt::FunctionEntry kNoFunctions[] = {{0x80004000u, [](rt::Cpu&) {}}};
 
 }  // namespace
@@ -2026,6 +2068,16 @@ int main(int argc, char** argv) {
         const int code = billy::bench_handover(argv[2], argc >= 4 ? unsigned(std::atoi(argv[3])) : 200);
         std::fflush(nullptr);
         std::_Exit(code);  // (the GPU thread is detached and waiting)
+    }
+    if (argc >= 3 && std::strcmp(argv[1], "--bench-render-dff") == 0) {
+#if defined(_WIN32) && defined(_M_X64)
+        if (const char* e = std::getenv("BILLY_PROFILE"); e && *e && *e != '0') {  // (as --bench-dff's)
+            static Sampler sampler;
+            sampler.start();
+            std::atexit([] { sampler.report(); });
+        }
+#endif
+        return bench_render_dff(argv[2], argc >= 4 ? unsigned(std::max(1, std::atoi(argv[3]))) : 200);
     }
     if (argc >= 4 && std::strcmp(argv[1], "--render-dff") == 0)
         return render_dff(argv[2], argv[3], argc >= 5 ? unsigned(std::max(1, std::atoi(argv[4]))) : 1);
