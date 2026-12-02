@@ -125,6 +125,16 @@ void report() {
         if (now.gpu_timed != d_last.gpu_timed)
             rt::log("  the GPU's own time per frame: %.2f ms",
                     ms(now.gpu_ns, d_last.gpu_ns, double(now.gpu_timed - d_last.gpu_timed)));
+        static gx::PackStats p_last{};
+        if (const gx::PackStats p = gx::texture_pack_stats(); p.hashed != p_last.hashed || p.dumped != p_last.dumped) {
+            const auto n = [](uint64_t later, uint64_t earlier) { return static_cast<unsigned long long>(later - earlier); };
+            rt::log("  texture packs: %llu replacements; %.1f textures hashed a frame, %.3f ms a frame; %llu drawn replaced, %llu dumped "
+                    "(%llu there already, %llu skipped as changing, %llu dropped)",
+                    static_cast<unsigned long long>(p.files), double(p.hashed - p_last.hashed) / frames, ms(p.hash_ns, p_last.hash_ns, frames),
+                    n(p.replaced, p_last.replaced), n(p.dumped, p_last.dumped), n(p.kept, p_last.kept), n(p.skipped, p_last.skipped),
+                    n(p.dropped, p_last.dropped));
+            p_last = p;
+        }
     }
     d_last = now;
 }
