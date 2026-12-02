@@ -26,9 +26,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
+
+#include "qilin/host/wasapi.hpp"
 
 struct SDL_AudioStream;
 
@@ -151,6 +154,9 @@ public:
         std::string device;  // by its name; empty, or one that isn't there: the system's default
         SoundOutput output = SoundOutput::stereo;
         unsigned latency_ms = kDefaultLatencyMs;
+        // Windows: the device in WASAPI's exclusive mode (wasapi.hpp), shared through SDL where it's
+        // refused (said in the log); elsewhere, and with an SDL driver other than WASAPI, ignored.
+        bool exclusive = false;
     };
     // The playback devices' names, for the settings.
     static std::vector<std::string> playback_devices();
@@ -186,6 +192,13 @@ public:
     // What was opened, for the log: the device's name, and whether it's given 5.1.
     const std::string& device_name() const { return device_name_; }
     bool surround() const { return channels_ == 6; }
+    bool exclusive() const {
+#if defined(_WIN32)
+        return exclusive_ != nullptr;
+#else
+        return false;
+#endif
+    }
 
     // Since the last call (any thread): how much was queued on average and at
     // most, the playback speed, how often the queue ran dry, and how often and
@@ -200,12 +213,17 @@ private:
     void feed(SDL_AudioStream* stream, int bytes);
     bool open(bool fallback);
     void set_target();
+    void close();
 
     Options options_;
     // Taken before the stream's lock by push and set_volume, and by
     // keep_playing while it replaces the stream (null: no device for now).
     std::mutex device_lock_;
     SDL_AudioStream* stream_ = nullptr;
+#if defined(_WIN32)
+    std::unique_ptr<wasapi::Exclusive> exclusive_;  // the device exclusively, which owns stream_ (null: SDL's device stream)
+    std::string exclusive_refused_;                 // why it was last refused (said once)
+#endif
     std::atomic<uint64_t> feeds_{0};  // the device's callbacks so far
     uint64_t feeds_seen_ = 0, checked_ns_ = 0, retry_ns_ = 0;  // keep_playing's own
     unsigned silent_ = 0;

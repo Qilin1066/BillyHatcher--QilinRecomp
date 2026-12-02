@@ -44,6 +44,52 @@ int main() {
         }
         std::puts("the queue's limits: 40 ms as before; less down to twice the device's period and 10 ms");
     }
+    // Exclusive mode's choice of format (wasapi.hpp): 48 kHz first, then the device's own rate, then
+    // the rest; float, 24 in 32, 32, then 16-bit; none when the device takes none.
+    {
+        using qilin::host::wasapi::SampleFormat;
+        using qilin::host::wasapi::choose_format;
+        std::vector<SampleFormat> asked;
+        const auto all = [&](const SampleFormat& f) { return asked.push_back(f), false; };
+        const bool none = !choose_format(44100, all);
+        // 48000 then 44100 (the device's own), then 96000, 88200, 192000: 44100 not asked twice.
+        bool order = none && asked.size() == 20 && asked[0] == SampleFormat{48000, 32, 32, true} && asked[1] == SampleFormat{48000, 32, 24, false} &&
+                     asked[3] == SampleFormat{48000, 16, 16, false} && asked[4].rate == 44100 && asked[8].rate == 96000 && asked[16].rate == 192000;
+        asked.clear();
+        (void)choose_format(48000, all);  // the device's own is 48 kHz: asked once
+        order = order && asked.size() == 20 && asked[4].rate == 44100;
+        const auto only_16_at_44 = [](const SampleFormat& f) { return f.rate == 44100 && f.bits == 16; };
+        const auto pro = [](const SampleFormat& f) { return f.rate == 96000 && f.valid == 24; };
+        const auto got = choose_format(96000, only_16_at_44), got_pro = choose_format(96000, pro);
+        if (!order || !got || !(*got == SampleFormat{44100, 16, 16, false}) || !got_pro || !(*got_pro == SampleFormat{96000, 32, 24, false})) {
+            std::printf("FAIL exclusive mode's format choice\n");
+            return 1;
+        }
+        using qilin::host::wasapi::refusal;
+        if (std::string(refusal(0x8889000Au)).find("another program") == std::string::npos ||
+            std::string(refusal(0x8889000Eu)).find("settings") == std::string::npos || std::string(refusal(0x12345678u)).empty()) {
+            std::printf("FAIL exclusive mode's reasons\n");
+            return 1;
+        }
+        std::puts("exclusive mode's format choice and reasons: passed");
+    }
+    // Exclusive asked for on another driver than WASAPI (here the dummy): shared through SDL, playing.
+    {
+        AudioOut::Options options;
+        options.exclusive = true;
+        AudioOut out(options);
+        std::atomic<bool> stop{false};
+        std::thread producer([&] { play(out, stop); });
+        SDL_Delay(300);
+        const auto s = out.take_stats();
+        stop.store(true);
+        producer.join();
+        if (out.exclusive() || s.callbacks == 0) {
+            std::printf("FAIL exclusive mode on the dummy driver: exclusive=%d callbacks=%u\n", int(out.exclusive()), s.callbacks);
+            return 1;
+        }
+        std::printf("exclusive asked for on the dummy driver: shared, on %s\n", out.device_name().c_str());
+    }
     for (int cycle = 0; cycle < 3; ++cycle) {
         AudioOut out;
         std::vector<int16_t> samples(8192 * 2, 1000);
