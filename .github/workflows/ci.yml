@@ -5,6 +5,14 @@ on:
 permissions:
   contents: read
 jobs:
+  # The committed SPIR-V (billyhatcher/src/shaders.inc, host/src/*shaders.inc) made from the GLSL as it is:
+  # tools/build_shaders.py --check compares the sources' hashes and compiles every shader.
+  shaders:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq glslang-tools
+      - run: python3 tools/build_shaders.py --check
   # Everything that builds without game data (billyhatcher_runtime_check, the tools and every
   # test), then every test. Warnings are errors where the tree is known to be clean of them
   # (GCC 14 not yet checked: QILIN_WERROR off there).

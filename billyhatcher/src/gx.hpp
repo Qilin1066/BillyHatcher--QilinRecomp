@@ -117,6 +117,13 @@ struct State {
     float fog[2][4];         // a, b magnitude, b shift; range: center, ... (see shader)
     float fog_range[3][4];
 };
+// Where state.glsl finds each member, in 16-byte vectors (its st_ functions).
+static_assert(sizeof(State) == 312 * 16 && offsetof(State, nrmmtx) == 64 * 16 && offsetof(State, postmtx) == 96 * 16 &&
+              offsetof(State, lights) == 160 * 16 && offsetof(State, projection) == 200 * 16 && offsetof(State, pixel_center) == 204 * 16 &&
+              offsetof(State, materials) == 205 * 16 && offsetof(State, xf) == 209 * 16 && offsetof(State, bp) == 217 * 16 &&
+              offsetof(State, texdims) == 281 * 16 && offsetof(State, tev_regs) == 289 * 16 && offsetof(State, konst) == 293 * 16 &&
+              offsetof(State, indmtx) == 297 * 16 && offsetof(State, misc) == 303 * 16 && offsetof(State, fog) == 307 * 16 &&
+              offsetof(State, fog_range) == 309 * 16);
 
 // What a pipeline is made from: everything Vulkan 1.3 can't change dynamically.
 struct PipelineKey {
@@ -298,15 +305,31 @@ struct Unfilled : std::allocator<T> {
 };
 
 // A frame's states, kept as blocks of 256 bytes: a state shares each block whose bytes are the same as
-// the state before's (a draw mostly changes a matrix or a colour of the 5 KB; a four-view race frame has
-// 843 states). Read a state whole with resolve (or operator[], a copy), or all of them in order into the
-// renderer's buffer with resolve_all: the State layout the shaders read is unchanged.
+// the state before's (a draw mostly changes a matrix or a colour of the 5 KB; a stage-1 frame has 1,165
+// states in 572 KB of blocks where whole they would take 5.8 MB). The renderer hands the GPU the blocks
+// (put) and each draw where its state's blocks are (place: push constants), which state.glsl reads
+// through; read a state whole with resolve (or operator[], a copy), or a part of it with read.
 class States {
 public:
     static constexpr size_t kBlock = 256, kBlocks = (sizeof(State) + kBlock - 1) / kBlock;
+    static constexpr size_t kBlockVectors = kBlock / 16;  // (16-byte vectors, as state.glsl counts)
     size_t size() const { return index_.size() / kBlocks; }
     bool empty() const { return index_.empty(); }
     size_t blocks() const { return blocks_.size(); }  // made this frame (each kBlock bytes)
+    // For the GPU (state.glsl): the blocks, one after another (gpu_bytes of them), and where state i's
+    // are in them, in 16-byte vectors from the start.
+    size_t gpu_bytes() const { return blocks_.size() * kBlock; }
+    void put(void* out) const {
+        if (!blocks_.empty()) std::memcpy(out, blocks_.data(), blocks_.size() * kBlock);
+    }
+    void place(size_t i, uint32_t out[kBlocks]) const {
+        const uint32_t* at = index_.data() + i * kBlocks;
+        for (size_t b = 0; b < kBlocks; ++b) out[b] = uint32_t(at[b] * kBlockVectors);
+    }
+    // The same for state i of whole states one after another (pictures between frames: blended whole).
+    static void place_whole(size_t i, uint32_t out[kBlocks]) {
+        for (size_t b = 0; b < kBlocks; ++b) out[b] = uint32_t(i * (sizeof(State) / 16) + b * kBlockVectors);
+    }
     void clear() { blocks_.clear(), index_.clear(); }
     void resolve(size_t i, State& out) const {
         auto* to = reinterpret_cast<uint8_t*>(&out);

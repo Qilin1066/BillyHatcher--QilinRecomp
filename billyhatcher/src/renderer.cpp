@@ -54,7 +54,8 @@ constexpr uint32_t kEfbWidth = 640, kEfbHeight = 528;
 constexpr VkFormat kColor = VK_FORMAT_R8G8B8A8_UNORM;
 
 struct Push {
-    uint32_t state, has, flags;
+    uint32_t blocks[gx::States::kBlocks];  // where the draw's state's blocks are in the states' buffer (state.glsl)
+    uint32_t has, flags;
     float scale;
     float point_size;
     float scale_x;
@@ -1290,7 +1291,13 @@ struct Renderer::Impl {
         set_stencil(cmd, Stencil::kMark, ++stencil_ref);
         return stencil_ref;
     }
-    void constant_alpha_pass(VkCommandBuffer cmd, const gx::State* states, const gx::Draw& d, const VkRect2D& scissor) {
+    // A BP register as a draw's state has it (read from the frame's blocks: the GPU's copy is slow to read back).
+    static uint32_t state_bp(const gx::Frame& f, uint32_t state, unsigned reg) {
+        uint32_t v;
+        f.states.read(state, offsetof(gx::State, bp) + reg * 4, 4, &v);
+        return v;
+    }
+    void constant_alpha_pass(VkCommandBuffer cmd, const gx::Frame& f, const gx::Draw& d, const VkRect2D& scissor) {
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, clear_pipeline(8u, false));  // (alpha alone, no blending)
         set_stencil(cmd, Stencil::kMarked, stencil_ref);
         vkCmdSetCullMode(cmd, VK_CULL_MODE_NONE);
@@ -1301,9 +1308,8 @@ struct Renderer::Impl {
         const VkViewport vp{0, 0, float(efb.width), float(efb.height), 0, 1};
         vkCmdSetViewport(cmd, 0, 1, &vp);
         vkCmdSetScissor(cmd, 0, 1, &scissor);
-        const auto& bp = states[d.state].bp;
-        const uint32_t a = bp[0x42 / 4][0x42 % 4] & 0xFF;
-        const bool rgba6 = (bp[0x43 / 4][0x43 % 4] & 7) == 1 && !true_color;
+        const uint32_t a = state_bp(f, d.state, 0x42) & 0xFF;
+        const bool rgba6 = (state_bp(f, d.state, 0x43) & 7) == 1 && !true_color;
         FullscreenPush q{};
         q.color[3] = rgba6 ? float(a >> 2) / 63.0f : float(a) / 255.0f;
         vkCmdPushConstants(cmd, clear_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof q, &q);
@@ -1317,13 +1323,12 @@ struct Renderer::Impl {
         uint32_t flags;
         bool second_pass;
     };
-    // (states: the frame's, as in the GPU's buffer.)
-    DrawBlend draw_blend(const gx::State* states, const gx::Draw& d) const {
+    DrawBlend draw_blend(const gx::Frame& f, const gx::Draw& d) const {
         DrawBlend b{d.pipeline, 0u, false};
         const auto reads_src_alpha = [](uint8_t factor) { return factor == VK_BLEND_FACTOR_SRC_ALPHA || factor == VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA; };
         if (d.pipeline.blend && (reads_src_alpha(d.pipeline.src) || reads_src_alpha(d.pipeline.dst))) {
             b.flags |= 1u;
-            const bool constant = ((states[d.state].bp[0x42 / 4][0x42 % 4] >> 8) & 1) && (d.pipeline.write_mask & 8);
+            const bool constant = ((state_bp(f, d.state, 0x42) >> 8) & 1) && (d.pipeline.write_mask & 8);
             if (constant && dual) {
                 const auto second = [](uint8_t& factor) {
                     if (factor == VK_BLEND_FACTOR_SRC_ALPHA) factor = VK_BLEND_FACTOR_SRC1_ALPHA;
@@ -1870,6 +1875,7 @@ struct Renderer::Impl {
         }
         recycle(s);
         check(vkResetDescriptorPool(gpu.device, s.descriptors, 0), "vkResetDescriptorPool");
+        const uint64_t upload0 = gx::now_ns();
         // One buffer: the full vertices, the compact ones of each kind, then zeros for the
         // attributes the compact layout lacks.
         const size_t full_bytes = f.vertices.size() * sizeof(gx::Vertex), small_bytes = f.small.size() * sizeof(gx::SmallVertex),
@@ -1879,7 +1885,10 @@ struct Renderer::Impl {
         zeros_at = tiny_at + tiny_bytes;
         ensure(s.vertices, zeros_at + 64, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
         ensure(s.indices, std::max<size_t>(1, f.indices.size()) * 4, VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
-        ensure(s.states, std::max<size_t>(1, f.states.size()) * sizeof(gx::State), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        // The states as the frame keeps them: each block once (each draw pushes where its state's are: state.glsl).
+        const size_t state_bytes = f.states.gpu_bytes();
+        ensure(s.states, std::max<size_t>(16, state_bytes), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        static_assert(sizeof(Push) <= 128, "push constants: Vulkan promises 128 bytes");
         // (An empty vector's data() may be null, which memcpy mustn't be given even for no bytes.)
         const auto put = [](void* to, const void* from, size_t bytes) { if (bytes) std::memcpy(to, from, bytes); };
         put(s.vertices.mapped, f.vertices.data(), full_bytes);
@@ -1887,7 +1896,13 @@ struct Renderer::Impl {
         put(static_cast<uint8_t*>(s.vertices.mapped) + tiny_at, f.tiny.data(), tiny_bytes);
         std::memset(static_cast<uint8_t*>(s.vertices.mapped) + zeros_at, 0, 64);
         put(s.indices.mapped, f.indices.data(), f.indices.size() * 4);
-        f.states.resolve_all(static_cast<gx::State*>(s.states.mapped));  // (in order, from the frame's shared blocks)
+        f.states.put(s.states.mapped);
+        {
+            auto& st = gx::recorder_stats();
+            st.upload_ns.fetch_add(gx::now_ns() - upload0, std::memory_order_relaxed);
+            st.upload_bytes.fetch_add(zeros_at + 64 + f.indices.size() * 4 + state_bytes, std::memory_order_relaxed);
+            st.upload_state_bytes.fetch_add(state_bytes, std::memory_order_relaxed);
+        }
 
         check(vkResetFences(gpu.device, 1, &s.fence), "vkResetFences");
         check(vkResetCommandBuffer(s.cmd, 0), "vkResetCommandBuffer");
@@ -2007,7 +2022,7 @@ struct Renderer::Impl {
             }
             const gx::Draw& d = f.draws[pk.index];
             if (d.viewport[2] <= 0.0f || d.viewport[3] <= 0.0f || d.scissor[2] <= 0 || d.scissor[3] <= 0) continue;
-            const DrawBlend db = draw_blend(static_cast<const gx::State*>(s.states.mapped), d);
+            const DrawBlend db = draw_blend(f, d);
             VkPipeline p = gx_pipeline(db.key, d.shape);
             if (p != bound) {
                 vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
@@ -2101,7 +2116,8 @@ struct Renderer::Impl {
                 static bool said = false;
                 approximated(said, "draws with clipping off are cut at the near and far planes: this GPU has no depth clamp");
             }
-            const Push push{d.state, d.has, db.flags, sc, point, float(xscale)};
+            Push push{{}, d.has, db.flags, sc, point, float(xscale)};
+            f.states.place(d.state, push.blocks);
             vkCmdPushConstants(cmd, gx_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof push, &push);
             if (db.second_pass) begin_mark(cmd);
             else if (!stencil_valid) set_stencil(cmd, Stencil::kOff, 0);
@@ -2121,7 +2137,7 @@ struct Renderer::Impl {
             }
             same_valid = true;
             if (db.second_pass) {  // (its own pipeline and state: everything is set again for the next draw)
-                constant_alpha_pass(cmd, static_cast<const gx::State*>(s.states.mapped), d, r);
+                constant_alpha_pass(cmd, f, d, r);
                 bound = VK_NULL_HANDLE, bound_textures = VK_NULL_HANDLE;
                 blend_set = same_valid = topology_valid = false;
                 need_bind = true;
@@ -2269,6 +2285,7 @@ struct Renderer::Impl {
             between_timed[between_slot] = false;
         }
         check(vkResetDescriptorPool(gpu.device, s.descriptors, 0), "vkResetDescriptorPool");
+        // The blended states whole, one after another (gx::States::place_whole).
         ensure(s.states, std::max<size_t>(1, f.states.size()) * sizeof(gx::State), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
         blender.states(f, phase, static_cast<gx::State*>(s.states.mapped));
         if (!efb_between.image) {
@@ -2328,7 +2345,7 @@ struct Renderer::Impl {
             VkRect2D r{{d.scissor[0] * int(xscale), d.scissor[1] * int(scale)}, {uint32_t(d.scissor[2]) * xscale, uint32_t(d.scissor[3]) * scale}};
             clamp_rect(r);
             if (r.extent.width == 0 || r.extent.height == 0) continue;
-            const DrawBlend db = draw_blend(static_cast<const gx::State*>(s.states.mapped), d);
+            const DrawBlend db = draw_blend(f, d);
             if (rp.pipeline != bound) vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, rp.pipeline), bound = rp.pipeline;
             if (gpu.dynamic_blend && (fresh || std::memcmp(&db.key, &blend_key, sizeof blend_key) != 0))
                 set_dynamic_blend(cmd, db.key), blend_key = db.key;
@@ -2357,7 +2374,8 @@ struct Renderer::Impl {
             float point = 1.0f;
             if (d.pipeline.topology == 1 && gpu.wide_lines) vkCmdSetLineWidth(cmd, std::clamp(float(d.line_width) / 6.0f * sc, 1.0f, gpu.max_line_width));
             else if (d.pipeline.topology == 2) point = std::clamp(float(d.point_size) / 6.0f * sc, 1.0f, gpu.max_point_size);
-            const Push push{d.state, d.has, db.flags, sc, point, float(xscale)};
+            Push push{{}, d.has, db.flags, sc, point, float(xscale)};
+            gx::States::place_whole(d.state, push.blocks);
             vkCmdPushConstants(cmd, gx_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof push, &push);
             if (db.second_pass) begin_mark(cmd);
             else if (!stencil_valid) set_stencil(cmd, Stencil::kOff, 0);
@@ -2367,7 +2385,7 @@ struct Renderer::Impl {
             if (d.direct) vkCmdDraw(cmd, d.index_count, 1, d.first_index, 0);
             else vkCmdDrawIndexed(cmd, d.index_count, 1, d.first_index, 0, 0);
             fresh = false;
-            if (db.second_pass) constant_alpha_pass(cmd, static_cast<const gx::State*>(s.states.mapped), d, r), bound = VK_NULL_HANDLE, bound_textures = VK_NULL_HANDLE, fresh = true;
+            if (db.second_pass) constant_alpha_pass(cmd, f, d, r), bound = VK_NULL_HANDLE, bound_textures = VK_NULL_HANDLE, fresh = true;
         }
         vkCmdEndRendering(cmd);
         std::swap(efb, efb_between), std::swap(efb_depth, efb_depth_between), std::swap(efb_depth_rt, efb_depth_between_rt);
