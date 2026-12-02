@@ -330,7 +330,8 @@ QILIN_OUTLINE void store_words_slow(Cpu& c, uint32_t a, unsigned first) {
 // Through the stack pointer (r1 plus a displacement, as the lifter emits them): plain memory,
 // without the test for the slow range. The stack is in MEM1 (or the locked cache); were r1
 // ever in the slow range, the access would fault on the unbacked mirror, as loudly as the hooks
-// would stop there, and the crash report names it.
+// would stop there, and the crash report names it. The lifter uses them for the small data
+// bases (r2, r13) as well, on the same terms.
 QILIN_INLINE uint32_t read8_stack(Mem m, uint32_t a) { return m.base[a]; }
 QILIN_INLINE uint32_t read16_stack(Mem m, uint32_t a) { return read16_plain(m, a); }
 QILIN_INLINE uint32_t read32_stack(Mem m, uint32_t a) { return get32(m, a); }
@@ -554,8 +555,9 @@ QILIN_INLINE double madd_single(double a, double c, double b, bool subtract) {
 QILIN_INLINE double neg_unless_nan(double d) { return is_nan(d) ? d : -d; }
 
 // fctiw / fctiwz: the integer in the low word, 0xFFF80000 above it (and the
-// next bit up set for a negative value that converts to zero).
-inline double to_int(double b, bool truncate) {
+// next bit up set for a negative value that converts to zero). The whole rule here;
+// to_int, below, takes fctiwz of a value in range inline.
+QILIN_COLD_OUTLINE double to_int_any(double b, bool truncate) {
     uint32_t v;
     const double r = truncate ? std::trunc(b) : std::nearbyint(b);
     if (is_nan(b)) v = 0x80000000u;
@@ -565,6 +567,16 @@ inline double to_int(double b, bool truncate) {
     uint64_t out = 0xFFF8000000000000ull | v;
     if (v == 0 && std::signbit(b)) out |= 0x100000000ull;
     return from_bits(out);
+}
+// fctiwz (truncate, the compiler's float-to-int: a thousand places in a game) of a value that
+// truncates into range is the host's truncating conversion, one instruction, where std::trunc
+// is a library call; anything else (fctiw, NaNs, out of range) the whole rule.
+QILIN_INLINE double to_int(double b, bool truncate) {
+    if (truncate && b > -2147483649.0 && b < 2147483648.0) [[likely]] {
+        const uint32_t v = static_cast<uint32_t>(static_cast<int32_t>(b));
+        return from_bits(0xFFF8000000000000ull | v | (v == 0 && std::signbit(b) ? 0x100000000ull : 0));
+    }
+    return to_int_any(b, truncate);
 }
 
 QILIN_INLINE uint32_t compare(double a, double b) {
@@ -781,6 +793,16 @@ QILIN_INLINE bool ordinary_rest(float r) {
 // number above the smallest normal single (at it, the value before rounding
 // may have been below it: a zero in NI mode).
 QILIN_INLINE bool ordinary(float r) { return ordinary_normal(r) || ordinary_rest(r); }
+// A single-precision result from the double helpers (single mode's instructions on a double in
+// the Cpu: the int-to-float idiom's fsubs on two lfd'd doubles above all) as its float:
+// to_f(single(v)), bit for bit. Where the host's rounding of v is a normal single above the
+// smallest, that is the answer (single() rounds the same way, and to_f() of a normal single's
+// double is that single); anything else (zero, NI mode's zeros, infinities, NaNs) the long way.
+QILIN_INLINE float single_to_f(double v) {
+    const float f = static_cast<float>(v);
+    if (ordinary_normal(f)) [[likely]] return f;
+    return to_f(single(v));
+}
 QILIN_RARE float add_s_rare(float a, float b) { return to_f(single(add(to_d(a), to_d(b)))); }
 QILIN_RARE float sub_s_rare(float a, float b) { return to_f(single(sub(to_d(a), to_d(b)))); }
 QILIN_RARE float mul_s_rare(float a, float c) { return to_f(single(mul(to_d(a), round25(to_d(c))))); }

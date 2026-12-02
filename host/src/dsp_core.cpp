@@ -21,6 +21,13 @@
 #include <cstdlib>
 #include <cstring>
 #include <iterator>
+#if defined(__SSE2__) || defined(_M_X64) || defined(__x86_64__)
+#include <emmintrin.h>
+#define QILIN_DSP_SWAP_SSE2 1
+#elif defined(__ARM_NEON) || defined(_M_ARM64)
+#include <arm_neon.h>
+#define QILIN_DSP_SWAP_NEON 1
+#endif
 
 namespace qilin::dsp {
 
@@ -252,11 +259,23 @@ void Core::dma() {
     uint8_t* p = memory(user, address, words * 2);
     dma_bytes += words * 2;
     if (dma_hook) dma_hook(user, control, at, words, p);
-    // Main memory is big-endian. Four words at a time, each turned round within a 64-bit
-    // integer (a vector loop's worth without one): AX moves every voice's parameter block both
-    // ways every frame.
+    // Main memory is big-endian, so every word is turned round: AX moves every voice's parameter
+    // block both ways every frame. Eight words at a time where the host has 16-byte vectors
+    // (x86-64 always does, and ARM64's NEON), then four within a 64-bit integer, then one.
     uint16_t* d = dram + at;
     unsigned i = 0;
+#if defined(QILIN_DSP_SWAP_SSE2)
+    const auto* src = control & 1 ? reinterpret_cast<const uint8_t*>(d) : p;
+    auto* dst = control & 1 ? p : reinterpret_cast<uint8_t*>(d);
+    for (; i + 8 <= words; i += 8) {
+        const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + 2 * i));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 2 * i), _mm_or_si128(_mm_slli_epi16(v, 8), _mm_srli_epi16(v, 8)));
+    }
+#elif defined(QILIN_DSP_SWAP_NEON)
+    const auto* src = control & 1 ? reinterpret_cast<const uint8_t*>(d) : p;
+    auto* dst = control & 1 ? p : reinterpret_cast<uint8_t*>(d);
+    for (; i + 8 <= words; i += 8) vst1q_u8(dst + 2 * i, vrev16q_u8(vld1q_u8(src + 2 * i)));
+#endif
     if constexpr (std::endian::native == std::endian::little) {
         constexpr uint64_t kLow = 0x00FF00FF00FF00FFull;
         const auto swap = [](uint64_t v) { return ((v & kLow) << 8) | ((v >> 8) & kLow); };
