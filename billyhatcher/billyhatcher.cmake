@@ -261,6 +261,11 @@ if(BUILD_TESTING)
     add_test(NAME billyhatcher_guest_clock_test COMMAND billyhatcher_guest_clock_test)
     set_tests_properties(billyhatcher_guest_clock_test PROPERTIES TIMEOUT 30)
 
+    # One copy of the game to a data folder (paths.hpp's lock).
+    add_executable(billyhatcher_folder_lock_test billyhatcher/tests/folder_lock_test.cpp)
+    target_link_libraries(billyhatcher_folder_lock_test PRIVATE qilin_host qilin_warnings)
+    add_test(NAME billyhatcher_folder_lock_test COMMAND billyhatcher_folder_lock_test)
+
     if(WIN32)  # the manifest at work: paths in any script through the narrow APIs
         add_executable(billyhatcher_utf8_paths_test billyhatcher/tests/utf8_paths_test.cpp)
         target_link_libraries(billyhatcher_utf8_paths_test PRIVATE qilin_warnings)
