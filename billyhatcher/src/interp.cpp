@@ -765,19 +765,20 @@ constexpr double kTickNs = 1e9 * 1.001 / 60.0;  // the game's tick: NTSC's 59.94
 // Offered wherever the tagged loader is in (mtxtag.cpp: the camera's view, 93-99% of a stage
 // frame's loads paired at 120 Hz, the title and the stage's opening scenes looked at).
 bool supported() { return mtxtag::installed(); }
-void set_frame_rate(FrameRate rate, double display_hz) {
+void set_frame_rate(FrameRate rate, double present_hz) {
     g_rate.store(uint8_t(rate), std::memory_order_relaxed);
-    g_display_hz.store(display_hz, std::memory_order_relaxed);
+    g_display_hz.store(present_hz, std::memory_order_relaxed);
 }
 bool between_frames() {
     const FrameRate r = FrameRate(g_rate.load(std::memory_order_relaxed));
-    return supported() && (r == FrameRate::display || r == FrameRate::unlimited);
+    return supported() && (r == FrameRate::display || r == FrameRate::unlimited || r == FrameRate::custom);
 }
 bool unlimited() { return supported() && FrameRate(g_rate.load(std::memory_order_relaxed)) == FrameRate::unlimited; }
+bool custom() { return supported() && FrameRate(g_rate.load(std::memory_order_relaxed)) == FrameRate::custom; }
 double phase(uint64_t arrived_ns, uint64_t now_ns) {
     double p = now_ns > arrived_ns ? double(now_ns - arrived_ns) / kTickNs : 0.0;
-    if (FrameRate(g_rate.load(std::memory_order_relaxed)) == FrameRate::display) {
-        // A display at n times the game's rate (within half a percent): n even steps.
+    if (const FrameRate r = FrameRate(g_rate.load(std::memory_order_relaxed)); r == FrameRate::display || r == FrameRate::custom) {
+        // Presents at n times the game's rate (within half a percent): n even steps.
         const double per_tick = g_display_hz.load(std::memory_order_relaxed) * kTickNs / 1e9, n = std::round(per_tick);
         if (n >= 1 && std::fabs(per_tick - n) < 0.005 * n) p = std::ceil(p * n - 0.5) / n;
     }

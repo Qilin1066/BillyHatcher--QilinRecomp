@@ -57,22 +57,26 @@ namespace billy::interp {
 
 // Pictures between frames can be offered: the tagged matrix loader is in the build.
 bool supported();
-// The frame-rate setting, with the display's refresh in Hz (0: not known).
-// original and sixty: every frame is shown as it comes, nothing is held back
-// and nothing blended. display and unlimited: the newest frame is held for
-// one logic tick while pictures blended from the one before towards it are
-// shown, one a refresh (display) or as fast as they draw (unlimited).
-void set_frame_rate(FrameRate rate, double display_hz);
-// display or unlimited is chosen (and supported): the main loop asks the
-// renderer for pictures between frames (Renderer::render_between).
+// The frame-rate setting, with the rate pictures are presented at in Hz: the
+// display's refresh (0: not known), or custom's own number. original and
+// sixty: every frame is shown as it comes, nothing is held back and nothing
+// blended. display, custom and unlimited: the newest frame is held for one
+// logic tick while pictures blended from the one before towards it are
+// shown, one a refresh (display), `present_hz` a second (custom) or as fast
+// as they draw (unlimited).
+void set_frame_rate(FrameRate rate, double present_hz);
+// display, custom or unlimited is chosen (and supported): the main loop asks
+// the renderer for pictures between frames (Renderer::render_between).
 bool between_frames();
+// custom: pictures at a rate of the player's own, paced by the main loop's clock.
+bool custom();
 // unlimited: present without waiting for the retrace.
 bool unlimited();
 // The phase of the picture to present at `now_ns` (the time it will reach the
 // screen, as near as the caller knows: the retrace clock), the newest frame
 // having come at `arrived_ns`: above 0, the frame before, up to 1, the newest
-// frame itself, reached one tick after it came. Where the display's rate is a
-// whole multiple n of the game's, phases are the n even steps k/n.
+// frame itself, reached one tick after it came. Where the display's rate (or
+// custom's) is a whole multiple n of the game's, phases are the n even steps k/n.
 double phase(uint64_t arrived_ns, uint64_t now_ns);
 
 // ---- blending (renderer.cpp)

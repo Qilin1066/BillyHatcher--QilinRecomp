@@ -840,14 +840,17 @@ int main(int argc, char** argv) {
         // The frame rate (enhance.hpp): the game's own, or pictures between its frames at the
         // display's rate (or as fast as they draw, without vsync). The display's refresh as last
         // looked at (below), or the stand-in.
-        const double present_hz = present_hz_override > 0 ? present_hz_override : billy::g_display_hz.load(std::memory_order_relaxed);
+        // A frame rate of the player's own (custom) is the rate presents are made at instead.
+        const double display_hz = present_hz_override > 0 ? present_hz_override : billy::g_display_hz.load(std::memory_order_relaxed);
+        const bool custom_rate = settings.frame_rate == billy::FrameRate::custom;
+        const double present_hz = custom_rate ? double(settings.frame_rate_hz) : display_hz;
         if (billy::enhance::frame_rate_supported()) billy::enhance::set_frame_rate(settings.frame_rate, present_hz);
         // (At the display's rate on a display no faster than the game there is nothing to put
         // between: the frames as they come, with no tick of latency added.)
-        const bool between = billy::interp::between_frames() && (billy::interp::unlimited() || present_hz > 60.5);
+        const bool between = billy::interp::between_frames() && (billy::interp::unlimited() || billy::interp::custom() || present_hz > 60.5);
         if (between != was_between) {
             rt::log(between ? "frame rate: pictures between the game's frames (%s)" : "frame rate: the game's own%s",
-                    !between ? "" : billy::interp::unlimited() ? "unlimited, no vsync" : "the display's refresh rate");
+                    !between ? "" : billy::interp::unlimited() ? "unlimited, no vsync" : billy::interp::custom() ? "a number of the player's own" : "the display's refresh rate");
             was_between = between;
         }
         if (billy::interp::unlimited() && display->picture().vsync) {  // unlimited presents without waiting for the retrace
@@ -966,14 +969,17 @@ int main(int argc, char** argv) {
         if (newest && vi_xfb && !cpu_xfb) {
             const bool vsynced = display->sdl_window() && display->picture().vsync;
             uint64_t now = clock_ns(), seen = now;
+            // A rate of the player's own below the display's is paced by the clock below, vsync or not.
+            const bool clocked = billy::interp::custom() && (display_hz <= 0 || present_hz < display_hz - 0.5);
             if (billy::interp::unlimited()) {
                 // as fast as they draw
-            } else if (vsynced) {
+            } else if (vsynced && !clocked) {
                 // The present itself waits for the display; the picture is seen at the next vblank.
                 uint64_t vblank = 0, period = 0;
                 if (billy::display_vblank(vblank, period)) seen = qilin::host::next_vblank(now, vblank, period);
             } else {
-                // No vsync, or no window: a clock at the display's rate (59.94 if that isn't known).
+                // No vsync, or no window, or a rate of the player's own: a clock at the display's rate
+                // (59.94 if that isn't known) or the player's.
                 const uint64_t period = static_cast<uint64_t>(1e9 / (present_hz > 0 ? present_hz : 59.94));
                 if (next_present_ns == 0 || now > next_present_ns + 4 * period) next_present_ns = now;  // the start, or after a stall
                 // Until the present: a frame that comes meanwhile is drawn at once (the pass again,
@@ -989,6 +995,8 @@ int main(int argc, char** argv) {
                 if ((waiting_frame = present_wait_until(next_present_ns))) continue;
                 seen = next_present_ns;
                 next_present_ns += period;
+                uint64_t vblank = 0, refresh = 0;  // (with vsync, a clocked present is seen at the vblank after it)
+                if (vsynced && billy::display_vblank(vblank, refresh)) seen = qilin::host::next_vblank(seen, vblank, refresh);
             }
             const double phase = billy::interp::phase(arrived_ns, seen);
             const qilin::host::Image* x = phase < 1.0 ? renderer->render_between(float(phase)) : nullptr;

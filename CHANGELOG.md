@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- A frame rate of the player's own: `frame_rate` also takes a number of pictures a second from 31 to 1000 (pictures between the game's frames at that rate, paced by the clock below the display's refresh), and the menu's Frame rate has "A number of my own" with a slider.
 - Progressive scan without the game's question: with the saved console setting on (and a component cable), 480p is set at start-up as the question's yes would and the question is skipped; holding B at start-up still brings it, and `[console] ask_progressive = true` (or the Game page) asks every time as the console does (`vi.cpp`, wrapping the game's test at 8000F59C).
 - One copy of the game to a data folder: a second one started on the same folder says the game is already running and closes, rather than both overwriting the saves, settings and log (`billy.lock` in the folder; the game's reset waits for it). Test runs side by side each take their own folder with `BILLY_SAVE_DIR`.
 - Pictures between frames cost less: the blended states are handed to the GPU as blocks, only those blending changes made anew (a stage-1 picture wrote 5.8 MB of whole states), and the dynamic state is set only where it changes; without vsync they are presented on time to a fraction of a millisecond (a high-resolution timer on Windows, not the 1 ms tick).

@@ -22,7 +22,7 @@ bool same(const billy::Settings& a, const billy::Settings& b) {
         a.aspect_h != b.aspect_h || a.hud != b.hud || a.scaling != b.scaling || a.smooth != b.smooth || a.smaa != b.smaa ||
         a.fsr != b.fsr || a.sharpness != b.sharpness || a.look != b.look || a.scanlines != b.scanlines || a.mask != b.mask ||
         a.scale != b.scale || a.anisotropy != b.anisotropy || a.true_color != b.true_color || a.vsync != b.vsync ||
-        a.frame_rate != b.frame_rate || a.low_latency != b.low_latency || a.gpu != b.gpu ||
+        a.frame_rate != b.frame_rate || a.frame_rate_hz != b.frame_rate_hz || a.low_latency != b.low_latency || a.gpu != b.gpu ||
         a.performance_overlay != b.performance_overlay || a.match_refresh != b.match_refresh ||
         a.variable_refresh != b.variable_refresh || a.volume != b.volume || a.mute_unfocused != b.mute_unfocused ||
         a.sound_output != b.sound_output || a.sound_device != b.sound_device || a.stick_deadzone != b.stick_deadzone ||
@@ -231,7 +231,7 @@ int main() {
                   billy::parse_settings("[display]\nframe_rate = unlimited\nlow_latency = false\n", s, e) &&
                   s.frame_rate == billy::FrameRate::unlimited && !s.low_latency,
               "the frame rates, and low latency");
-        check(error_has("[display]\nframe_rate = 120\n", "frame_rate is original, 60, display or unlimited"), "a frame rate that isn't offered");
+        check(error_has("[display]\nframe_rate = fast\n", "frame_rate is original, 60, display, unlimited or a number"), "a frame rate that isn't offered");
         check(error_has("[display]\nlow_latency = 1\n", "low_latency is true or false"), "low latency is a switch");
         check(error_has("[display]\nsmaa = on\n", "smaa is true or false") && error_has("[display]\nfsr = yes\n", "fsr is true or false"),
               "SMAA and FSR are switches");
@@ -326,6 +326,23 @@ int main() {
                   billy::parse_settings(billy::settings_text(s), back, e) && back.ask_progressive,
               "ask_progressive reads and reads back as written");
     }
+    {
+        // frame_rate: the words, "60", or a number of pictures a second from 31 to 1000.
+        billy::Settings s, back;
+        std::string e;
+        check(billy::parse_settings("[display]\nframe_rate = 60\n", s, e) && s.frame_rate == billy::FrameRate::sixty, "frame_rate 60 is the game's own");
+        check(billy::parse_settings("[display]\nframe_rate = 144\n", s, e) && s.frame_rate == billy::FrameRate::custom &&
+                  s.frame_rate_hz == 144 && billy::parse_settings(billy::settings_text(s), back, e) && same(s, back) &&
+                  billy::settings_text(s).find("\nframe_rate = 144\n") != std::string::npos,
+              "a number of pictures a second reads, and reads back as written");
+        check(billy::parse_settings("[display]\nframe_rate = 31\n", s, e) && s.frame_rate_hz == 31 &&
+                  billy::parse_settings("[display]\nframe_rate = 1000\n", s, e) && s.frame_rate_hz == 1000,
+              "custom frame rates from 31 to 1000");
+        check(billy::parse_settings("[display]\nframe_rate = unlimited\n", s, e) && s.frame_rate == billy::FrameRate::unlimited,
+              "frame_rate's words still read");
+    }
+    for (const char* bad : {"30", "1001", "0", "12a", "-50"})
+        check(error_has(std::string("[display]\nframe_rate = ") + bad + "\n", "from 31 to 1000"), "a frame rate out of range or not a number");
     check(error_has("[console]\nask_progressive = 1\n", "ask_progressive is true or false"), "the question is a switch");
     {
         // The reset button: a list of inputs, as a player's control.

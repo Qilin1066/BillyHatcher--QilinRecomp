@@ -793,11 +793,17 @@ void Menu::display_page() {
     }
     ImGui::Checkbox("Vsync (off: the lowest latency, may tear)", &s_.vsync);
     {
-        static constexpr const char* kRates[] = {"60 (original)", "60", "The display's refresh rate", "Unlimited"};
+        static constexpr const char* kRates[] = {"60 (original)", "60", "The display's refresh rate", "Unlimited", "A number of my own"};
         const bool can = enhance::frame_rate_supported();
         int rate = int(s_.frame_rate);
         ImGui::BeginDisabled(!can);
-        if (ImGui::Combo("Frame rate", &rate, kRates, 4)) s_.frame_rate = FrameRate(rate);
+        if (ImGui::Combo("Frame rate", &rate, kRates, 5)) s_.frame_rate = FrameRate(rate);
+        if (s_.frame_rate == FrameRate::custom) {
+            int hz = int(std::clamp(s_.frame_rate_hz, kFrameRateLeast, kFrameRateMost));
+            if (ImGui::SliderInt("Pictures a second", &hz, int(kFrameRateLeast), int(kFrameRateMost), "%d", ImGuiSliderFlags_AlwaysClamp | ImGuiSliderFlags_Logarithmic))
+                s_.frame_rate_hz = unsigned(hz);
+            ImGui::TextDisabled("(Ctrl+click to type a number; with vsync, no more than the display's refresh)");
+        }
         ImGui::EndDisabled();
         // The game computes 59.94 frames a second whatever is chosen; more are pictures drawn between them.
         ImGui::TextDisabled("%s", !can ? kNeedsFrameRate
@@ -805,6 +811,8 @@ void Menu::display_page() {
                                       ? "(pictures drawn between the game's 60 frames, one for each refresh of a faster display; one frame, 17 ms, later)"
                                   : s_.frame_rate == FrameRate::unlimited
                                       ? "(pictures between the game's 60 frames as fast as they draw, without vsync; one frame, 17 ms, later)"
+                                  : s_.frame_rate == FrameRate::custom
+                                      ? "(that many pictures a second drawn between the game's 60 frames; one frame, 17 ms, later)"
                                       : "(each of the game's frames as it comes; for this game original and 60 are the same)");
     }
     ImGui::BeginDisabled(!display_.gpu().present_wait);

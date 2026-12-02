@@ -351,6 +351,8 @@ void presented_phases() {
     check(is(shown(FrameRate::display, 240.0, 1.0), {least, 0.25, 0.5, 0.75}) && is(shown(FrameRate::display, 240.0, 2.0), {least, 0.25, 0.5, 0.75}),
           "240 Hz: the same steps wherever in the first half-step the frame came (jitter doesn't show)");
     check(is(shown(FrameRate::display, 360.0, 1.0), {least, 1.0 / 6, 2.0 / 6, 3.0 / 6, 4.0 / 6, 5.0 / 6}), "360 Hz: sixths");
+    check(is(shown(FrameRate::custom, 240.0, 1.0), {least, 0.25, 0.5, 0.75}) && is(shown(FrameRate::custom, 180.0, 2.0), {least, 1.0 / 3, 2.0 / 3}),
+          "a rate of the player's own that is a multiple of the game's: the same even steps");
     {
         // 144 and 165 Hz aren't multiples: each picture is where the tick has got to when it is seen.
         const auto p144 = shown(FrameRate::display, 144.0, 5.0);
