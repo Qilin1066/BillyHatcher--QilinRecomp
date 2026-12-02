@@ -330,7 +330,8 @@ QILIN_OUTLINE void store_words_slow(Cpu& c, uint32_t a, unsigned first) {
 // Through the stack pointer (r1 plus a displacement, as the lifter emits them): plain memory,
 // without the test for the slow range. The stack is in MEM1 (or the locked cache); were r1
 // ever in the slow range, the access would fault on the unbacked mirror, as loudly as the hooks
-// would stop there, and the crash report names it.
+// would stop there, and the crash report names it. The lifter uses them for the small data
+// bases (r2, r13) as well, on the same terms.
 QILIN_INLINE uint32_t read8_stack(Mem m, uint32_t a) { return m.base[a]; }
 QILIN_INLINE uint32_t read16_stack(Mem m, uint32_t a) { return read16_plain(m, a); }
 QILIN_INLINE uint32_t read32_stack(Mem m, uint32_t a) { return get32(m, a); }

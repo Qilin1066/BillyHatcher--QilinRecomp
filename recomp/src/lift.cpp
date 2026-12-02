@@ -110,10 +110,14 @@ namespace {
 // Accesses through the stack pointer, r1 plus a displacement, as the stack's (cpu.hpp, read32_stack
 // and the rest): plain memory without the test for the slow range. In an instruction's text, a
 // "read32(m, r1 + 8u)" (or "r1 - 16u", or "r1" alone) becomes "read32_stack(m, r1 + 8u)".
+// The same for the EABI's small data bases, r2 and r13 (set once at start-up to the middle of
+// the small data areas, in MEM1): the game's constants and globals, a tenth of its accesses.
+// Were either ever in the slow range, the access would fault on the unbacked mirror, as loudly.
 std::string stack_accesses(std::string s) {
     static constexpr std::string_view kNames[] = {"read8", "read16", "read32", "read64", "write8", "write16", "write32", "write64"};
-    for (size_t at = s.find("(m, r1"); at != std::string::npos; at = s.find("(m, r1", at + 1)) {
-        const size_t after = at + 6;
+    for (const std::string_view base : {std::string_view("(m, r1"), std::string_view("(m, r2"), std::string_view("(m, r13")})
+    for (size_t at = s.find(base); at != std::string::npos; at = s.find(base, at + 1)) {
+        const size_t after = at + base.size();
         if (after >= s.size()) break;
         bool plain = s[after] == ')' || s[after] == ',';
         if (!plain && (s.compare(after, 3, " + ") == 0 || s.compare(after, 3, " - ") == 0)) {

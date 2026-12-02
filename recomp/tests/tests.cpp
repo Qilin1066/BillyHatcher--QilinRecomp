@@ -973,6 +973,11 @@ void test_fp_single_mode() {
     CHECK(stack.ok && stack.code.contains("r3 = read32_stack(m, r1 + 8u);") && stack.code.contains("write32_stack(m, r1 + 12u, r3);"));
     CHECK(stack.code.contains("r5 = read32_stack(m, r1 - 16u);") && stack.code.contains("r4 = read32(m, r3") &&
           stack.code.contains("r6 = read32(m, r1 + r4);"));
+    // lwz r3,-100(r13); stw r3,4(r13); lwz r4,8(r2); lwz r5,8(r20); blr: the small data bases' too,
+    // and not a register whose name starts the same.
+    const Lifted sda = fn({0x806DFF9Cu, 0x906D0004u, 0x80820008u, 0x80B40008u, 0x4E800020u});
+    CHECK(sda.ok && sda.code.contains("r3 = read32_stack(m, r13 - 100u);") && sda.code.contains("write32_stack(m, r13 + 4u, r3);"));
+    CHECK(sda.code.contains("r4 = read32_stack(m, r2 + 8u);") && sda.code.contains("r5 = read32(m, r20 + 8u);"));
     // stwu r1,-288(r1); stfd f31,272(r1); psq_st f31,280(r1),0,0; stmw r29,20(r1); lfd f31,272(r1); blr:
     // a prologue's saves, the address named first, go the stack's way too.
     const Lifted saves = fn({0x9421FEE0u, 0xDBE10110u, 0xF3E10118u, 0xBFA10014u, 0xCBE10110u, 0x4E800020u});
