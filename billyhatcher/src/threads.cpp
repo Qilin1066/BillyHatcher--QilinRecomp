@@ -16,6 +16,7 @@
 // 0x800000DC. Who waits on
 // what is kept here, by the guest address of the queue waited on.
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <condition_variable>
@@ -98,6 +99,7 @@ Thread* g_current = nullptr;
 std::deque<Thread*> g_ready[32];
 std::map<uint32_t, std::deque<Thread*>> g_waiters;
 int g_scheduler_off = 0;     // OSDisableScheduler's count: no switch while it's above 0
+std::atomic<uint64_t> g_switches{0};  // switch_to's hand-overs (thread_switches)
 
 // The OS's list of active threads (__OSActiveThreadQueue), through each
 // thread's link at +0x2FC: appended on creation, left on exit once detached.
@@ -183,6 +185,7 @@ void switch_to(Thread* next, bool leaving = false) {
     next = keep_next.get();
     Thread* me = g_current;
     account(me);
+    g_switches.fetch_add(1, std::memory_order_relaxed);
     me->enabled = interrupts_enabled();
     unready(next);
     next->state = kRunning;
@@ -586,6 +589,8 @@ void log_threads() {
                 double(t->ran_ns) / 1e6, t->cpu->lr, stack.c_str());
     }
 }
+
+uint64_t thread_switches() { return g_switches.load(std::memory_order_relaxed); }
 
 void wake_all(Cpu& c, uint32_t queue) {
     if (wake_waiters(queue)) reschedule(c);

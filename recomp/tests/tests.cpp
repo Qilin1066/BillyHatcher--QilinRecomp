@@ -801,6 +801,41 @@ void test_fp() {
     CHECK(b(fp::single(d(0xB800000000000000ull))) == 0x8000000000000000ull);  // -2^-127: a subnormal single
     CHECK(fp::single(d(0x3810000000000000ull)) == d(0x3810000000000000ull));   // 2^-126: the smallest normal single
     CHECK(fp::compare(1.0, d(fp::kDefaultNan)) == 1 && fp::compare(1.0, 2.0) == 8 && fp::compare(-0.0, 0.0) == 2);
+    // single_to_f: to_f(single(v)) bit for bit, on edges and on doubles of every exponent and
+    // around the single range's ends (where the host's rounding reaches the smallest normal or
+    // infinity), random mantissas.
+    unsigned bad = 0;
+    auto check_single_to_f = [&](double v) { bad += fp::fbits(fp::single_to_f(v)) != fp::fbits(fp::to_f(fp::single(v))); };
+    for (const uint64_t x : {0x0ull, fp::kSign, 0x3810000000000000ull, 0x380FFFFFFFFFFFFFull, 0x380FFFFFF0000000ull, 0x380FFFFFE0000000ull,
+                             0x47EFFFFFE0000000ull, 0x47EFFFFFF0000000ull, 0x47EFFFFFEFFFFFFFull, 0x7FF0000000000000ull, 0xFFF0000000000000ull,
+                             0x7FF0000000000001ull, 0x7FF8000000000000ull, 0xFFF4000000000000ull, 0x0000000000000001ull, 0x36A0000000000000ull})
+        check_single_to_f(d(x)), check_single_to_f(d(x ^ fp::kSign));
+    uint64_t state = 0xD1B54A32D192ED03ull;
+    for (unsigned n = 0; n < 2000000; ++n) {
+        state ^= state >> 12, state ^= state << 25, state ^= state >> 27;
+        const uint64_t r = state * 0x2545F4914F6CDD1Dull;
+        uint64_t e;
+        switch (n % 4) {
+        case 0: e = (r >> 52) & 0x7FF; break;                          // any exponent
+        case 1: e = 0x380 - 2 + (r >> 60) % 5; break;                  // around the smallest normal single
+        case 2: e = 0x47F - 2 + (r >> 60) % 5; break;                  // around the largest
+        default: e = 0x3F0 + (r >> 59) % 32; break;                    // ordinary
+        }
+        check_single_to_f(d((r & (fp::kSign | fp::kFrac)) | e << 52));
+    }
+    CHECK(bad == 0);
+    // to_int's inline fctiwz against the whole rule, around the ends of the range and zero.
+    bad = 0;
+    for (const double v : {2147483647.999, 2147483648.0, -2147483648.0, -2147483648.999, -2147483649.0, -0.0, -0.75, 0.75,
+                           std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity(), d(fp::kDefaultNan)})
+        bad += fp::bits(fp::to_int(v, true)) != fp::bits(fp::to_int_any(v, true));
+    for (unsigned n = 0; n < 1000000; ++n) {
+        state ^= state >> 12, state ^= state << 25, state ^= state >> 27;
+        const uint64_t r = state * 0x2545F4914F6CDD1Dull;
+        const double v = d((r & (fp::kSign | fp::kFrac)) | uint64_t{n % 2 ? 0x3F0 + (r >> 59) % 48 : (r >> 52) & 0x7FF} << 52);
+        bad += fp::bits(fp::to_int(v, true)) != fp::bits(fp::to_int_any(v, true));
+    }
+    CHECK(bad == 0);
 }
 
 // Single mode (cpu.hpp): each float operation against the double helpers it
@@ -938,6 +973,11 @@ void test_fp_single_mode() {
     CHECK(stack.ok && stack.code.contains("r3 = read32_stack(m, r1 + 8u);") && stack.code.contains("write32_stack(m, r1 + 12u, r3);"));
     CHECK(stack.code.contains("r5 = read32_stack(m, r1 - 16u);") && stack.code.contains("r4 = read32(m, r3") &&
           stack.code.contains("r6 = read32(m, r1 + r4);"));
+    // lwz r3,-100(r13); stw r3,4(r13); lwz r4,8(r2); lwz r5,8(r20); blr: the small data bases' too,
+    // and not a register whose name starts the same.
+    const Lifted sda = fn({0x806DFF9Cu, 0x906D0004u, 0x80820008u, 0x80B40008u, 0x4E800020u});
+    CHECK(sda.ok && sda.code.contains("r3 = read32_stack(m, r13 - 100u);") && sda.code.contains("write32_stack(m, r13 + 4u, r3);"));
+    CHECK(sda.code.contains("r4 = read32_stack(m, r2 + 8u);") && sda.code.contains("r5 = read32(m, r20 + 8u);"));
     // stwu r1,-288(r1); stfd f31,272(r1); psq_st f31,280(r1),0,0; stmw r29,20(r1); lfd f31,272(r1); blr:
     // a prologue's saves, the address named first, go the stack's way too.
     const Lifted saves = fn({0x9421FEE0u, 0xDBE10110u, 0xF3E10118u, 0xBFA10014u, 0xCBE10110u, 0x4E800020u});
@@ -1000,12 +1040,12 @@ void test_fp_single_mode() {
     // helpers, the rest is floats, and the way out doesn't write f0 back over it.
     const Lifted rsqrt = fn({0xC0230000u, 0xFC000834u, 0xEC400032u, 0xD0430004u, 0x4E800020u});
     CHECK(rsqrt.ok && rsqrt.code.contains("float f1") && rsqrt.code.contains("c.ps0[0] = fp::estimate_rsqrt(fp::to_d(f1));"));
-    CHECK(rsqrt.code.contains("const float t = fp::to_f(fp::single(fp::mul(c.ps0[0], fp::round25(c.ps0[0])))); f2 = t; p2 = t;"));
+    CHECK(rsqrt.code.contains("const float t = fp::single_to_f(fp::mul(c.ps0[0], fp::round25(c.ps0[0]))); f2 = t; p2 = t;"));
     CHECK(!rsqrt.code.contains("c.ps0[0] = fp::to_d(f0)") && !rsqrt.code.contains("_d(c)"));
     // lfs f1,0(r3); lfd f0,8(r3); fmuls f1,f1,f0; stfs f1,0(r3); blr: a double constant, read from the Cpu.
     const Lifted constant = fn({0xC0230000u, 0xC8030008u, 0xEC210032u, 0xD0230000u, 0x4E800020u});
     CHECK(constant.ok && constant.code.contains("c.ps0[0] = fp::from_bits(read64(m, ea));"));
-    CHECK(constant.code.contains("fp::to_f(fp::single(fp::mul(fp::to_d(f1), fp::round25(c.ps0[0]))))"));
+    CHECK(constant.code.contains("fp::single_to_f(fp::mul(fp::to_d(f1), fp::round25(c.ps0[0])))"));
     // cmpwi r3,0; beq +8; lfd f1,0(r4); fadds f2,f1,f1; blr: f1 a double on one path and the
     // caller's (a float) on the other: no single mode.
     CHECK(!fn({0x2C030000u, 0x41820008u, 0xC8240000u, 0xEC41082Au, 0x4E800020u}).code.contains("float"));
