@@ -339,11 +339,31 @@ struct Renderer::Impl {
     struct SpecKey {
         gx::PipelineKey k;
         uint32_t shape;
+        uint32_t flags;  // out_flags: the draw's pc.flags as its specialised shader reads them
         bool operator<(const SpecKey& o) const {
             const int c = std::memcmp(&k, &o.k, sizeof k);
-            return c != 0 ? c < 0 : shape < o.shape;
+            return c != 0 ? c < 0 : shape != o.shape ? shape < o.shape : flags < o.flags;
         }
     };
+    // The bits of a draw's pc.flags (DrawBlend::flags) that its shape's output reads, made the
+    // specialised shader's constant KFLAGS (gx.frag): the logic op's help; true colour only with
+    // an EFB of six bits a channel; and with GX's constant alpha, whether it is written (bit 0
+    // clear) or the TEV's (bit 0 set), so draws that differ only where nothing reads them share.
+    static uint32_t out_flags(uint32_t flags, uint32_t out) {
+        uint32_t f = flags & 0x30u;
+        if (out & gx::kOutRgba6) f |= flags & 0x100u;
+        if ((out & gx::kOutDstAlpha) && (flags & 1u) && !(flags & 0x200u)) f |= 1u;
+        return f;
+    }
+    std::vector<uint32_t> shape_out;  // each shape's out_shape word, by id (main thread)
+    uint32_t out_of(uint32_t shape) {
+        if (shape >= shape_out.size()) {
+            const size_t from = shape_out.size();
+            shape_out.resize(shape + 1);
+            for (size_t i = from; i <= shape; ++i) shape_out[i] = gx::shape_words(uint32_t(i))[gx::kShapeWords - 1];
+        }
+        return shape_out[shape];
+    }
     std::map<SpecKey, VkPipeline> specialized;  // ready (main thread)
     std::set<SpecKey> requested;                 // asked of the worker (main thread)
     std::mutex spec_lock;
@@ -887,22 +907,24 @@ struct Renderer::Impl {
     }
 
     // A GX pipeline: the ubershader's, or specialised to `shape` (thread-safe).
-    VkPipeline build_gx(const gx::PipelineKey& k, const gx::ShapeWords* shape) {
+    VkPipeline build_gx(const gx::PipelineKey& k, const gx::ShapeWords* shape, uint32_t flags = 0) {
         int logic;
         VkPipelineColorBlendAttachmentState b = blend_for(k, logic);
         if (gpu.dynamic_blend && gpu.dynamic_logic) logic = 0;  // logic op enable and op are dynamic: any value
         static constexpr VkPrimitiveTopology kTopology[3] = {VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_PRIMITIVE_TOPOLOGY_LINE_LIST,
                                                               VK_PRIMITIVE_TOPOLOGY_POINT_LIST};
-        // Specialisation: constants 1-70 are the shape's words (constant 0, the
-        // switch, is fixed on in the specialised modules; an entry for it is ignored).
-        uint32_t values[1 + gx::kShapeWords];
-        VkSpecializationMapEntry entries[1 + gx::kShapeWords];
+        // Specialisation: constants 1-71 are the shape's words, 72 the draw's out_flags (constant
+        // 0, the switch, is fixed on in the specialised modules; an entry for it is ignored).
+        constexpr uint32_t kCount = 2 + gx::kShapeWords;
+        uint32_t values[kCount];
+        VkSpecializationMapEntry entries[kCount];
         VkSpecializationInfo info{};
         if (shape) {
             values[0] = 1;
             for (uint32_t i = 0; i < gx::kShapeWords; ++i) values[1 + i] = (*shape)[i];
-            for (uint32_t i = 0; i <= gx::kShapeWords; ++i) entries[i] = {i, uint32_t(i * sizeof(uint32_t)), sizeof(uint32_t)};
-            info = {1 + gx::kShapeWords, entries, sizeof values, values};
+            values[kCount - 1] = flags;
+            for (uint32_t i = 0; i < kCount; ++i) entries[i] = {i, uint32_t(i * sizeof(uint32_t)), sizeof(uint32_t)};
+            info = {kCount, entries, sizeof values, values};
         }
         const bool early = k.depth_out == 2;
         const VkShaderModule fs = shape ? (early ? gx_frag_stages_early : gx_frag_stages)[((*shape)[0] >> 10) & 15]
@@ -913,10 +935,10 @@ struct Renderer::Impl {
     }
 
     // pipelines.keys records: a kind byte (0 the ubershader's, 1 specialised),
-    // the key, and for 1 the shape's words.
-    static constexpr char kKeysMagic[8] = {'P', 'O', 'P', 'K', 'E', 'Y', 'S', '1'};
+    // the key, and for 1 the shape's words and the out_flags.
+    static constexpr char kKeysMagic[8] = {'P', 'O', 'P', 'K', 'E', 'Y', 'S', '2'};
     static constexpr size_t kKeysHeader = sizeof kKeysMagic + 8;
-    void remember(bool uber, const gx::PipelineKey& k, uint32_t shape) {
+    void remember(bool uber, const gx::PipelineKey& k, uint32_t shape, uint32_t flags = 0) {
         if (keys_path.empty()) return;
         keys_new.push_back(uber ? 0 : 1);
         const auto* kb = reinterpret_cast<const uint8_t*>(&k);
@@ -925,6 +947,8 @@ struct Renderer::Impl {
             const gx::ShapeWords w = gx::shape_words(shape);
             const auto* wb = reinterpret_cast<const uint8_t*>(w.data());
             keys_new.insert(keys_new.end(), wb, wb + sizeof w);
+            const auto* fb = reinterpret_cast<const uint8_t*>(&flags);
+            keys_new.insert(keys_new.end(), fb, fb + sizeof flags);
         }
     }
     // Queue every remembered pipeline (records after the header).
@@ -938,14 +962,16 @@ struct Renderer::Impl {
             const auto src1 = [](uint8_t factor) { return factor >= VK_BLEND_FACTOR_SRC1_COLOR && factor <= VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA; };
             if (!dual && (src1(k.src) || src1(k.dst))) k.src = k.dst = VK_BLEND_FACTOR_ONE;  // (remembered on a GPU with dual-source blending: not buildable here)
             if (kind == 0) {
-                if (uber_requested.insert({k}).second) uber.push_back({true, {k, 0}});
+                if (uber_requested.insert({k}).second) uber.push_back({true, {k, 0, 0}});
                 p += one, n -= one;
-            } else if (kind == 1 && n >= one + sizeof(gx::ShapeWords)) {
+            } else if (kind == 1 && n >= one + sizeof(gx::ShapeWords) + 4) {
                 gx::ShapeWords w;
+                uint32_t flags;
                 std::memcpy(w.data(), p + one, sizeof w);
-                const SpecKey key{k, gx::intern_shape(w)};
+                std::memcpy(&flags, p + one + sizeof w, 4);
+                const SpecKey key{k, gx::intern_shape(w), flags};
                 if (k.depth_out != 1 && requested.insert(key).second) spec.push_back({false, key});
-                p += one + sizeof w, n -= one + sizeof w;
+                p += one + sizeof w + 4, n -= one + sizeof w + 4;
             } else {
                 return;  // damaged: keep what was read
             }
@@ -994,7 +1020,7 @@ struct Renderer::Impl {
                             gx::PipelineKey k{};
                             k.topology = topology, k.depth_out = depth_out, k.small_vertices = small, k.no_clip = no_clip;
                             k = base_key(k);
-                            if (uber_requested.insert({k}).second) uber.push_back({true, {k, 0}});
+                            if (uber_requested.insert({k}).second) uber.push_back({true, {k, 0, 0}});
                         }
         }
         rt::log("pipelines: %llu of the ubershader's and %llu specialised remembered, compiling as the game starts",
@@ -1026,33 +1052,36 @@ struct Renderer::Impl {
     struct LastPipeline {
         gx::PipelineKey raw{};
         uint32_t shape = ~0u;
+        uint32_t flags = 0;
         uint64_t version = ~0ull;
         VkPipeline p = VK_NULL_HANDLE;
         bool specialized = false;
     } last_pipeline;
     uint64_t pipelines_version = 0;  // bumped whenever a pipeline is added to either map
 
-    VkPipeline gx_pipeline(const gx::PipelineKey& raw, uint32_t shape) {
+    // flags: the draw's pc.flags (DrawBlend::flags).
+    VkPipeline gx_pipeline(const gx::PipelineKey& raw, uint32_t shape, uint32_t flags) {
         LastPipeline& lp = last_pipeline;
-        if (lp.version == pipelines_version && lp.shape == shape && std::memcmp(&lp.raw, &raw, sizeof raw) == 0 &&
+        if (lp.version == pipelines_version && lp.shape == shape && lp.flags == flags && std::memcmp(&lp.raw, &raw, sizeof raw) == 0 &&
             specialize_on == lp_specialize_on) {
             ++draws_total;
             if (lp.specialized) ++draws_specialized;
             return lp.p;
         }
         const uint64_t specialized_before = draws_specialized;
-        VkPipeline p = gx_pipeline_lookup(raw, shape);
-        lp = {raw, shape, pipelines_version, p, draws_specialized != specialized_before};
+        VkPipeline p = gx_pipeline_lookup(raw, shape, flags);
+        lp = {raw, shape, flags, pipelines_version, p, draws_specialized != specialized_before};
         lp_specialize_on = specialize_on;
         return p;
     }
     bool lp_specialize_on = true;
 
-    VkPipeline gx_pipeline_lookup(const gx::PipelineKey& raw, uint32_t shape) {
+    VkPipeline gx_pipeline_lookup(const gx::PipelineKey& raw, uint32_t shape, uint32_t draw_flags) {
         ++draws_total;
         const gx::PipelineKey k = base_key(raw);
         if (specialize != Specialize::kOff && specialize_on && k.depth_out != 1) {  // depth-writing draws (rare) keep the ubershader
-            const SpecKey key{k, shape};
+            const uint32_t flags = out_flags(draw_flags, out_of(shape));
+            const SpecKey key{k, shape, flags};
             if (auto it = specialized.find(key); it != specialized.end()) {
                 ++draws_specialized;
                 return it->second;
@@ -1060,12 +1089,12 @@ struct Renderer::Impl {
             if (specialize == Specialize::kSync) {
                 const gx::ShapeWords w = gx::shape_words(shape);
                 ++draws_specialized;
-                if (requested.insert(key).second) remember(false, raw, shape);
+                if (requested.insert(key).second) remember(false, raw, shape, flags);
                 ++pipelines_version;
-                return specialized[key] = build_gx(k, &w);
+                return specialized[key] = build_gx(k, &w, flags);
             }
             if (requested.insert(key).second) {
-                remember(false, raw, shape);
+                remember(false, raw, shape, flags);
                 std::lock_guard lock(spec_lock);
                 spec_urgent.push_back(key);  // new and on screen now: ahead of the queue
                 promoted.insert(key);
@@ -1120,7 +1149,7 @@ struct Renderer::Impl {
                 p = build_gx(job.key.k, nullptr);
             } else {
                 const gx::ShapeWords w = gx::shape_words(job.key.shape);
-                p = build_gx(job.key.k, &w);
+                p = build_gx(job.key.k, &w, job.key.flags);
             }
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             std::lock_guard lock(spec_lock);
@@ -1164,12 +1193,15 @@ struct Renderer::Impl {
             save_wanted = true;
             save_wake.notify_all();
         }
-        if (frames % 600 == 0 && draws_total)
-            rt::log("pipelines: %llu specialised (%.0f ms each to compile), %llu compiling; %.0f%% of draws specialised (last 600 frames); "
-                    "%llu compiled on the drawing thread (%.0f ms in all)",
-                    static_cast<unsigned long long>(specialized.size()), spec_count ? spec_ms / double(spec_count) : 0.0,
+        if (frames % 600 == 0 && draws_total) {
+            std::set<uint32_t> shapes;  // (the pipelines a shape has: its outputs' flags and blend keys)
+            for (const auto& [k, p] : specialized) shapes.insert(k.shape);
+            rt::log("pipelines: %llu specialised for %zu shapes (%.0f ms each to compile), %llu compiling; %.0f%% of draws specialised "
+                    "(last 600 frames); %llu compiled on the drawing thread (%.0f ms in all)",
+                    static_cast<unsigned long long>(specialized.size()), shapes.size(), spec_count ? spec_ms / double(spec_count) : 0.0,
                     static_cast<unsigned long long>(requested.size() - specialized.size()),
                     100.0 * double(draws_specialized) / double(draws_total), static_cast<unsigned long long>(stalls), stall_ms);
+        }
         if (frames % 600 == 0) draws_specialized = draws_total = 0;
     }
 
@@ -2137,7 +2169,7 @@ struct Renderer::Impl {
             const gx::Draw& d = f.draws[pk.index];
             if (d.viewport[2] <= 0.0f || d.viewport[3] <= 0.0f || d.scissor[2] <= 0 || d.scissor[3] <= 0) continue;
             const DrawBlend db = draw_blend(f, d);
-            VkPipeline p = gx_pipeline(db.key, d.shape);
+            VkPipeline p = gx_pipeline(db.key, d.shape, db.flags);
             if (p != bound) {
                 vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
                 bound = p;

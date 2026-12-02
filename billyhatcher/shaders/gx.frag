@@ -130,6 +130,27 @@ layout(constant_id = 67) const uint KFB = 0u;
 layout(constant_id = 68) const uint KFC = 0u;
 layout(constant_id = 69) const uint KFD = 0u;
 layout(constant_id = 70) const uint KF3 = 0u;  // BP 0xF3 bits 16-23
+#ifdef STAGES
+// What follows the TEV, fixed too: gx.hpp's out_shape (fog, EFB format, dither, constant alpha),
+// and the draw's pc.flags as they matter to it (renderer.cpp's out_flags).
+layout(constant_id = 71) const uint KOUT = 0u;
+layout(constant_id = 72) const uint KFLAGS = 0u;
+uint fog_function() { return bits(KOUT, 1u, 3u); }
+bool fog_orthographic() { return (KOUT & 1u) != 0u; }
+bool fog_ranged() { return (KOUT & 0x10u) != 0u; }
+bool efb_rgba6() { return (KOUT & 0x20u) != 0u; }
+bool efb_dither() { return (KOUT & 0x40u) != 0u; }
+bool dst_alpha_on() { return (KOUT & 0x80u) != 0u; }
+uint draw_flags() { return KFLAGS; }
+#else
+uint fog_function() { return bits(bp_dyn(0xF1u), 21u, 3u); }
+bool fog_orthographic() { return bits(bp_dyn(0xF1u), 20u, 1u) != 0u; }
+bool fog_ranged() { return bits(bp_dyn(0xE8u), 10u, 1u) != 0u; }
+bool efb_rgba6() { return bits(bp_dyn(0x43u), 0u, 3u) == 1u; }
+bool efb_dither() { return bits(bp_dyn(0x41u), 2u, 1u) != 0u; }
+bool dst_alpha_on() { return (bp_dyn(0x42u) & 0x100u) != 0u; }
+uint draw_flags() { return pc.flags; }
+#endif
 uint bp_constant(uint i) {
     switch (i) {
     case 0x00u: return K00;
@@ -578,22 +599,21 @@ void main() {
     // The EFB with alpha has six bits a channel, dithered if the game asks. In
     // true colour (pc.flags bit 8, the "true colour" setting) all eight bits
     // are kept and nothing is dithered.
-    bool rgba6 = bits(bp(0x43u), 0u, 3u) == 1u && (pc.flags & 0x100u) == 0u;
-    if (rgba6 && bits(bp(0x41u), 2u, 1u) != 0u) {  // dither, 2x2 Bayer
+    bool rgba6 = efb_rgba6() && (draw_flags() & 0x100u) == 0u;
+    if (rgba6 && efb_dither()) {  // dither, 2x2 Bayer
         ivec2 d = ivec2(gl_FragCoord.xy / vec2(pc.scale_x, pc.scale)) & 1;
         TevResult.rgb = (TevResult.rgb - (TevResult.rgb >> 6)) + (d.x ^ d.y) * 2 + d.y;
     }
 
     // Fog.
-    uint f3 = bp(0xF1u);
-    uint fog_function = bits(f3, 21u, 3u);
-    if (fog_function != 0u) {
+    uint fogfn = fog_function();
+    if (fogfn != 0u) {
         float ze;
-        if (bits(f3, 20u, 1u) == 0u)
+        if (!fog_orthographic())
             ze = (c_fog().x * 16777216.0) / float(c_misc(0).x - (zCoord >> c_misc(0).y));
         else
             ze = c_fog().x * float(zCoord) / 16777216.0;
-        if (bits(bp(0xE8u), 10u, 1u) != 0u) {
+        if (fog_ranged()) {
             float offset = (2.0 * ((gl_FragCoord.x / pc.scale_x) / c_fog().w)) - 1.0 - c_fog().z;
             float floatindex = clamp(9.0 - abs(offset) * 9.0, 0.0, 9.0);
             uint lo = uint(floatindex), hi = lo + 1u;
@@ -601,26 +621,28 @@ void main() {
             ze *= sqrt(offset * offset + k * k) / k;
         }
         float fog = clamp(ze - c_fog().y, 0.0, 1.0);
-        if (fog_function == 4u) fog = 1.0 - exp2(-8.0 * fog);
-        else if (fog_function == 5u) fog = 1.0 - exp2(-8.0 * fog * fog);
-        else if (fog_function == 6u) fog = exp2(-8.0 * (1.0 - fog));
-        else if (fog_function == 7u) { fog = 1.0 - fog; fog = exp2(-8.0 * fog * fog); }
+        if (fogfn == 4u) fog = 1.0 - exp2(-8.0 * fog);
+        else if (fogfn == 5u) fog = 1.0 - exp2(-8.0 * fog * fog);
+        else if (fogfn == 6u) fog = exp2(-8.0 * (1.0 - fog));
+        else if (fogfn == 7u) { fog = 1.0 - fog; fog = exp2(-8.0 * fog * fog); }
         int ifog = iround(fog * 256.0);
         TevResult.rgb = (TevResult.rgb * (256 - ifog) + c_misc(1).rgb * ifog) >> 8;
     }
 
     if (rgba6) ocol0.rgb = vec3(TevResult.rgb >> 2) / 63.0;
     else ocol0.rgb = vec3(TevResult.rgb) / 255.0;
-    uint dstalpha = bp(0x42u);
     float tev_alpha = rgba6 ? float(TevResult.a >> 2) / 63.0 : float(TevResult.a) / 255.0;
-    if ((dstalpha & 0x100u) != 0u && ((pc.flags & 1u) == 0u || (pc.flags & 0x200u) != 0u))
-        ocol0.a = rgba6 ? float(bits(dstalpha, 0u, 8u) >> 2) / 63.0 : float(bits(dstalpha, 0u, 8u)) / 255.0;
-    else ocol0.a = tev_alpha;
+    if (dst_alpha_on() && ((draw_flags() & 1u) == 0u || (draw_flags() & 0x200u) != 0u)) {
+        uint dstalpha = bits(bp(0x42u), 0u, 8u);
+        ocol0.a = rgba6 ? float(dstalpha >> 2) / 63.0 : float(dstalpha) / 255.0;
+    } else {
+        ocol0.a = tev_alpha;
+    }
     ocol1 = vec4(tev_alpha);
 
     // A logic op on a GPU without them, as blending: some need the output
     // forced or inverted (Dolphin's ApproximateLogicOpWithBlending).
-    uint logic_help = bits(pc.flags, 4u, 2u);
+    uint logic_help = bits(draw_flags(), 4u, 2u);
     if (logic_help == 1u) ocol0 = vec4(0.0);
     else if (logic_help == 2u) ocol0 = vec4(1.0);
     else if (logic_help == 3u) ocol0 = vec4(1.0) - ocol0;
