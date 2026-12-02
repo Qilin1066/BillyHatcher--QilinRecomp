@@ -130,6 +130,7 @@ struct Spare {
     Image image;
     VkImageUsageFlags usage = 0;
     uint64_t since = 0;  // the frame it became spare
+    int8_t lod_shift = 0;  // a texture pack's replacement: its draws' LOD range moves by this (gx::Texture::lod_shift)
 };
 constexpr VkImageUsageFlags kUploaded = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 constexpr VkImageUsageFlags kCopied = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;  // read back by BILLY_PROBE
@@ -1731,7 +1732,7 @@ struct Renderer::Impl {
             at += t.rgba.size();
             auto old = textures.find(t.id);
             if (old != textures.end()) s.garbage.push_back(old->second);
-            textures[t.id] = {im, kUploaded, 0};
+            textures[t.id] = {im, kUploaded, 0, t.lod_shift};
         }
     }
 
@@ -2530,8 +2531,12 @@ struct Renderer::Impl {
                     VkImageView view = white.view;
                     VkSampler smp = unused_sampler;
                     if (d.textures[m] >= 0) {
-                        if (auto it = textures.find(d.textures[m]); it != textures.end()) view = it->second.image.view;
-                        smp = sampler(d.samplers[m]);
+                        int shift = 0;
+                        if (auto it = textures.find(d.textures[m]); it != textures.end()) view = it->second.image.view, shift = it->second.lod_shift;
+                        gx::Sampler sm = d.samplers[m];
+                        if (shift && sm.mip) [[unlikely]]  // (a replacement larger or smaller by 2^shift: the same distances, the same detail)
+                            sm.min_lod = uint8_t(std::clamp(sm.min_lod + 16 * shift, 0, 255)), sm.max_lod = uint8_t(std::clamp(sm.max_lod + 16 * shift, 0, 255));
+                        smp = sampler(sm);
                     }
                     infos[m] = {smp, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
                     key.v[2 * m] = reinterpret_cast<uint64_t>(view);

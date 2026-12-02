@@ -56,7 +56,7 @@ foreach(pin IN LISTS post_pins)
 endforeach()
 
 add_library(qilin_host STATIC host/src/vulkan.cpp host/src/display.cpp host/src/post.cpp host/src/fsr_constants.cpp
-            host/src/capture.cpp host/src/audio.cpp host/src/paths.cpp)
+            host/src/capture.cpp host/src/audio.cpp host/src/paths.cpp host/src/image.cpp)
 target_include_directories(qilin_host PUBLIC host/include PRIVATE ${QILIN_POST_SOURCES})
 target_link_libraries(qilin_host PUBLIC qilin_volk PRIVATE SDL3::SDL3-static qilin_warnings)
 if(QILIN_IOS)  # iPadOS and iOS: the app's side (host/include/qilin/host/ios.hpp), MoltenVK linked in
@@ -183,6 +183,8 @@ if(BUILD_TESTING)
     set_tests_properties(billyhatcher_render_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1500)
     add_test(NAME billyhatcher_mtxtag_test COMMAND billyhatcher_render_test --mtxtag-check)  # (the tagging loader writes the original's bytes)
     add_test(NAME billyhatcher_watch_test COMMAND billyhatcher_render_test --watch-test)  # (the texture cache's page watch; no GPU)
+    add_test(NAME billyhatcher_pack_test COMMAND billyhatcher_render_test --pack-test)  # (texture packs: names, PNG files, dumps, replacements; no GPU)
+    set_tests_properties(billyhatcher_pack_test PROPERTIES TIMEOUT 60)
     set_tests_properties(billyhatcher_watch_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
     set_tests_properties(billyhatcher_mtxtag_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
     # The command decoder and the vertex decoders, each layout checked (no GPU); then the compiled
@@ -274,8 +276,8 @@ if(BUILD_TESTING)
     endif()
     # The widened picture without the game: the setter's wrapper, which frames are wide, the HUD's placing.
     add_executable(billyhatcher_enhance_test billyhatcher/tests/enhance_test.cpp ${billy_src}/enhance.cpp ${billy_src}/hud.cpp
-                   ${billy_src}/recorder.cpp ${billy_src}/latency.cpp ${billy_src}/texture.cpp)
+                   ${billy_src}/recorder.cpp ${billy_src}/latency.cpp ${billy_src}/texture.cpp ${billy_src}/priority.cpp)
     target_include_directories(billyhatcher_enhance_test PRIVATE ${billy_src} host/include)
-    target_link_libraries(billyhatcher_enhance_test PRIVATE qilin_rt qilin_warnings)
+    target_link_libraries(billyhatcher_enhance_test PRIVATE qilin_rt qilin_host qilin_warnings)  # (texture.cpp's packs: PNG files)
     add_test(NAME billyhatcher_enhance_test COMMAND billyhatcher_enhance_test)
 endif()

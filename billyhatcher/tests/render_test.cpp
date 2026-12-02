@@ -11,11 +11,13 @@
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <memory>
 #include <set>
 #include <string>
@@ -43,6 +45,7 @@
 #include "texture.hpp"
 #include "video.hpp"
 #include "qilin/host/display.hpp"
+#include "qilin/host/image.hpp"
 #include "qilin/host/vulkan.hpp"
 #include "qilin/rt/system.hpp"
 
@@ -1988,6 +1991,191 @@ int watch_test() {
     return g_failures ? 1 : 0;
 }
 
+// billy_render_test --pack-test: texture packs (texture.hpp), without a GPU. Names: the same bytes
+// give the same name, another palette or format another; names read back. PNG files round trip.
+// Then through the texture cache: textures dumped once each, as decoded; a replacement in a folder
+// of the load folder drawn in its texture's place once read (the original until then), with its
+// mip levels and LOD shift; a place whose texture changes every frame no longer dumped; packs off,
+// the original again.
+int pack_test() {
+    namespace fs = std::filesystem;
+    // Names.
+    std::vector<uint8_t> bytes(512), palette_a(32), palette_b(32);
+    for (size_t i = 0; i < bytes.size(); ++i) bytes[i] = uint8_t(i * 7 + 3);
+    for (size_t i = 0; i < palette_a.size(); ++i) palette_a[i] = uint8_t(i), palette_b[i] = uint8_t(i);
+    palette_b[5] ^= 0x10;
+    const gx::PackId a = gx::pack_id(8, 32, 32, 1, bytes.data(), bytes.size(), palette_a.data(), 32, 2);
+    const gx::PackId a2 = gx::pack_id(8, 32, 32, 1, std::vector<uint8_t>(bytes).data(), bytes.size(), std::vector<uint8_t>(palette_a).data(), 32, 2);
+    const gx::PackId b = gx::pack_id(8, 32, 32, 1, bytes.data(), bytes.size(), palette_b.data(), 32, 2);
+    const gx::PackId b_format = gx::pack_id(8, 32, 32, 1, bytes.data(), bytes.size(), palette_a.data(), 32, 1);
+    check(a == a2 && gx::pack_name(a, 8, 32, 32) == gx::pack_name(a2, 8, 32, 32), "packs: the same bytes and palette, the same name");
+    check(a.texture == b.texture && a.palette != b.palette && gx::pack_name(a, 8, 32, 32) != gx::pack_name(b, 8, 32, 32),
+          "packs: another palette, another name (" + gx::pack_name(a, 8, 32, 32) + ", " + gx::pack_name(b, 8, 32, 32) + ")");
+    check(a.palette != b_format.palette, "packs: the palette's format counts");
+    const gx::PackId i8 = gx::pack_id(1, 32, 16, 1, bytes.data(), bytes.size(), nullptr, 0, 0);
+    check(i8.texture != a.texture && i8.palette == 0 && gx::pack_id(1, 16, 32, 1, bytes.data(), bytes.size(), nullptr, 0, 0).texture != i8.texture &&
+              gx::pack_id(1, 32, 16, 2, bytes.data(), bytes.size(), nullptr, 0, 0).texture != i8.texture,
+          "packs: the format, the shape and the level count count");
+    bytes[300] ^= 1;
+    check(gx::pack_id(1, 32, 16, 1, bytes.data(), bytes.size(), nullptr, 0, 0).texture != i8.texture, "packs: one bit of the data counts");
+    bytes[300] ^= 1;
+    // Fixed values: the names are a file format (texture.hpp: pack_id never changes).
+    const std::string fixed = gx::pack_name(i8, 1, 32, 16);
+    std::printf("     (the fixed name: %s)\n", fixed.c_str());
+    check(fixed == "d78e48d37721e809_I8_32x16.png", "packs: the hash is the one it always was (" + fixed + ")");
+    gx::PackId parsed;
+    const std::string name_a = gx::pack_name(a, 8, 32, 32);
+    std::string upper = name_a;
+    for (char& c : upper) c = char(std::toupper(static_cast<unsigned char>(c)));
+    check(gx::parse_pack_name(name_a, parsed) && parsed == a && gx::parse_pack_name(upper, parsed) && parsed == a &&
+              gx::parse_pack_name(fixed, parsed) && parsed == i8,
+          "packs: names read back (any case)");
+    check(!gx::parse_pack_name("c4b1ffd06c9b3d39_I8_32x16.jpg", parsed) && !gx::parse_pack_name("c4b1ffd06c9b3d3_I8_32x16.png", parsed) &&
+              !gx::parse_pack_name("c4b1ffd06c9b3d39_I9_32x16.png", parsed) && !gx::parse_pack_name("c4b1ffd06c9b3d39_I8_32y16.png", parsed) &&
+              !gx::parse_pack_name("c4b1ffd06c9b3d39_C8_32x16.png", parsed) && !gx::parse_pack_name("c4b1ffd06c9b3d39_I8_32x16_0000000000000000.png", parsed) &&
+              !gx::parse_pack_name("c4b1ffd06c9b3d39_I8_32x16x.png", parsed) && !gx::parse_pack_name("notes.txt", parsed),
+          "packs: other names aren't a texture's");
+
+    // PNG files.
+    const fs::path root = fs::current_path() / "pack_test";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root / "load" / "folder", ec);
+    std::vector<uint8_t> px(3 * 2 * 4);
+    for (size_t i = 0; i < px.size(); ++i) px[i] = uint8_t(i * 37 + 1);
+    std::string error;
+    uint32_t w = 0, h = 0;
+    std::vector<uint8_t> back;
+    check(host::save_png(root / "round.png", 3, 2, px.data(), error) && host::load_png(root / "round.png", w, h, back, error) && w == 3 && h == 2 &&
+              back == px,
+          "packs: a PNG file reads back as written, alpha too " + error);
+
+    // Through the texture cache: an I8 texture with five levels, and a C4 one under two palettes.
+    constexpr uint32_t kI8 = 0x00300000, kC4 = 0x00310000, kPalA = 0x00320000, kPalB = 0x00320100;
+    uint32_t i8_bytes = 0;
+    for (uint32_t l = 0, s = 16; l < 5; ++l, s = std::max(1u, s / 2)) i8_bytes += gx::texture_bytes(1, s, s);
+    for (uint32_t i = 0; i < i8_bytes; ++i) rt::guest_ptr(0x80000000u | kI8)[i] = uint8_t(i * 13);
+    for (uint32_t i = 0; i < 32; ++i) rt::guest_ptr(0x80000000u | kC4)[i] = uint8_t(i * 29 + 5);
+    for (uint32_t i = 0; i < 32; ++i) rt::guest_ptr(0x80000000u | kPalA)[i] = uint8_t(i * 11), rt::guest_ptr(0x80000000u | kPalB)[i] = uint8_t(255 - i * 11);
+    gx::load_tlut(kPalA, 0x40000, 32);
+    gx::load_tlut(kPalB, 0x40200, 32);
+    uint32_t bp[256] = {};
+    const auto map_i8 = [&] {
+        bp[0x80] = 1 << 5, bp[0x84] = (4 * 16) << 8;  // mipmapped, LOD up to 4: five levels
+        bp[0x88] = 15 | 15 << 10 | 1u << 20, bp[0x94] = kI8 >> 5;
+    };
+    const auto map_c4 = [&](uint32_t tmem) {
+        bp[0x80] = 0, bp[0x84] = 0;
+        bp[0x88] = 7 | 7 << 10 | 8u << 20, bp[0x94] = kC4 >> 5, bp[0x98] = (tmem >> 9) | 2u << 10;  // RGB5A3 palette
+    };
+    gx::Frame frame;
+    const auto texture = [&](int32_t id) -> const gx::Texture* {
+        for (const gx::Texture& t : frame.textures)
+            if (t.id == id) return &t;
+        return nullptr;
+    };
+    const auto end_frame = [&] {
+        gx::wait_texture_packs();
+        frame.clear();
+        gx::textures_end_frame(frame);
+    };
+    gx::set_texture_packs({}, root / "dump");
+    end_frame();
+    map_i8();
+    const int32_t id_i8 = gx::texture_for(bp, 0, frame, w, h);
+    const gx::Texture* t = texture(id_i8);
+    const std::vector<uint8_t> original = t ? std::vector<uint8_t>(t->rgba.begin(), t->rgba.begin() + 16 * 16 * 4) : std::vector<uint8_t>{};
+    check(t && t->levels == 5 && t->lod_shift == 0, "packs: the I8 texture decoded, five levels");
+    map_c4(0x40000);
+    const int32_t id_a = gx::texture_for(bp, 0, frame, w, h);
+    map_c4(0x40200);
+    const int32_t id_b = gx::texture_for(bp, 0, frame, w, h);
+    check(id_a != id_b, "packs: the C4 texture under two palettes is two textures");
+    end_frame();
+    map_i8();
+    gx::texture_for(bp, 0, frame, w, h);  // (not decoded again: not dumped again)
+    end_frame();
+    std::vector<fs::path> dumped;
+    for (const auto& e : fs::directory_iterator(root / "dump", ec)) dumped.push_back(e.path());
+    std::sort(dumped.begin(), dumped.end());
+    const gx::PackStats after_dump = gx::texture_pack_stats();
+    check(dumped.size() == 3 && after_dump.dumped == 3, "packs: three textures, three files dumped (" + std::to_string(dumped.size()) + ")");
+    const gx::PackId id_i8_pack = gx::pack_id(1, 16, 16, 5, rt::guest_ptr(0x80000000u | kI8), i8_bytes, nullptr, 0, 0);
+    const fs::path i8_file = root / "dump" / gx::pack_name(id_i8_pack, 1, 16, 16);
+    check(host::load_png(i8_file, w, h, back, error) && w == 16 && h == 16 && back == original,
+          "packs: the I8 texture's file is its first level as decoded (" + i8_file.filename().string() + ")");
+    unsigned palette_files = 0;
+    for (const fs::path& p : dumped) palette_files += p.filename().string().find("_C4_8x8_") != std::string::npos;
+    check(palette_files == 2, "packs: the C4 texture's two files, a palette hash each");
+
+    // A replacement, 32x32 (twice the size: a level more, the LOD range one up), in a folder of the load folder.
+    std::vector<uint8_t> yellow(32 * 32 * 4);
+    for (size_t i = 0; i < yellow.size(); i += 4) yellow[i] = 250, yellow[i + 1] = 210, yellow[i + 2] = 20, yellow[i + 3] = 255;
+    check(host::save_png(root / "load" / "folder" / gx::pack_name(id_i8_pack, 1, 16, 16), 32, 32, yellow.data(), error), "packs: a replacement written");
+    gx::set_texture_packs(root / "load", {});
+    end_frame();  // (the folder read: every texture released, to be made again)
+    map_i8();
+    const int32_t first = gx::texture_for(bp, 0, frame, w, h);
+    t = texture(first);
+    check(t && t->width == 16 && t->rgba.size() >= original.size() && std::equal(original.begin(), original.end(), t->rgba.begin()),
+          "packs: the original drawn while its replacement is read");
+    end_frame();  // (the replacement arrived: the texture released)
+    map_i8();
+    const int32_t replaced = gx::texture_for(bp, 0, frame, w, h);
+    t = texture(replaced);
+    size_t levels_bytes = 0;
+    for (uint32_t s = 32; s >= 1; s /= 2) levels_bytes += size_t(s) * s * 4;
+    check(replaced != first && t && t->width == 32 && t->height == 32 && t->levels == 6 && t->lod_shift == 1 && t->rgba.size() == levels_bytes &&
+              t->rgba[0] == 250 && t->rgba[levels_bytes - 4] == 250 && t->rgba[levels_bytes - 2] == 20,
+          "packs: the replacement drawn in its place, six levels, the LOD range one up");
+    check(w == 16 && h == 16, "packs: the texture's size as the game has it is the original's");
+    map_c4(0x40000);
+    t = texture(gx::texture_for(bp, 0, frame, w, h));
+    check(t && t->width == 8 && gx::texture_pack_stats().files == 1, "packs: a texture with no replacement is itself");
+
+    // A place whose texture changes every frame: dumped a few times, then not while it does.
+    gx::set_texture_packs({}, root / "dump2");
+    end_frame();
+    const uint64_t skipped = gx::texture_pack_stats().skipped;
+    for (unsigned n = 0; n < 8; ++n) {
+        rt::guest_ptr(0x80000000u | kC4)[0] = uint8_t(100 + n);
+        gx::textures_invalidated();
+        map_c4(0x40000);
+        gx::texture_for(bp, 0, frame, w, h);
+        end_frame();
+    }
+    size_t dump2 = 0;
+    for (const auto& e : fs::directory_iterator(root / "dump2", ec)) dump2 += e.is_regular_file();
+    check(dump2 == 3 && gx::texture_pack_stats().skipped - skipped == 5,
+          "packs: a texture changing every frame dumped three times, then skipped (" + std::to_string(dump2) + " files)");
+
+    // A replacement that isn't a PNG: said in the log, and the game's own texture drawn, not a stop.
+    fs::create_directories(root / "load_bad", ec);
+    {
+        std::FILE* bad = std::fopen((root / "load_bad" / gx::pack_name(id_i8_pack, 1, 16, 16)).string().c_str(), "wb");
+        if (bad) std::fputs("not a PNG", bad), std::fclose(bad);
+    }
+    gx::set_texture_packs(root / "load_bad", {});
+    end_frame();
+    map_i8();
+    gx::texture_for(bp, 0, frame, w, h);
+    end_frame();  // (its file tried and failed)
+    map_i8();
+    t = texture(gx::texture_for(bp, 0, frame, w, h));
+    check(t && t->width == 16 && t->levels == 5 && std::equal(original.begin(), original.end(), t->rgba.begin()),
+          "packs: a file that can't be read leaves the original");
+
+    // Packs off: the original again.
+    gx::set_texture_packs({}, {});
+    end_frame();
+    map_i8();
+    t = texture(gx::texture_for(bp, 0, frame, w, h));
+    check(t && t->width == 16 && t->levels == 5 && std::equal(original.begin(), original.end(), t->rgba.begin()), "packs: off, the original again");
+    fs::remove_all(root, ec);
+    std::puts(g_failures ? "FAILED" : "all passed");
+    return g_failures ? 1 : 0;
+}
+
 // billy_render_test --decode-test: vertices through the command decoder (gpu.cpp) and the
 // recorder's decoders, without a GPU. Each layout below (Billy Hatcher's own, which have decoders
 // compiled for them, and others the general decoder takes: every component and colour format,
@@ -2683,6 +2871,7 @@ int main(int argc, char** argv) {
     rt::init({kNoFunctions, {}});  // guest memory, for textures
     // (These need no GPU either.)
     if (argc >= 2 && std::strcmp(argv[1], "--decode-test") == 0) return decode_test();
+    if (argc >= 2 && std::strcmp(argv[1], "--pack-test") == 0) return pack_test();
     if (argc >= 2 && std::strcmp(argv[1], "--mtxtag") == 0) return mtxtag_bytes();
     if (argc >= 2 && std::strcmp(argv[1], "--mtxtag-check") == 0) return mtxtag_check();
     if (argc >= 2 && std::strcmp(argv[1], "--pipe") == 0) return pipe_bytes(argc >= 3 && std::strcmp(argv[2], "bench") == 0);
