@@ -53,7 +53,8 @@ namespace {
 constexpr uint32_t kEfbWidth = 640, kEfbHeight = 528;
 constexpr VkFormat kColor = VK_FORMAT_R8G8B8A8_UNORM;
 
-// What a ground draw's vertices have besides their gx::GroundVertex (gx::Draw::Constants), and zeros
+// What a ground draw's vertices have besides their gx::GroundVertex (gx::Draw::Constants; a lit draw's
+// the same, but for the normal, which its gx::LitVertex has), and zeros
 // for the attributes none of them has: binding 1, one an instance.
 struct GroundConstants {
     float normal[3];
@@ -375,14 +376,16 @@ struct Renderer::Impl {
     std::filesystem::path cache_path;
     size_t cache_saved_at = 0;  // pipelines (both kinds) when the cache was last written
     uint64_t draws_specialized = 0, draws_total = 0;
-    // This frame's compact vertices of each kind, zeros, and the ground draws' constants, in the vertex buffer.
-    VkDeviceSize small_at = 0, tiny_at = 0, ground_at = 0, zeros_at = 0, constants_at = 0;
+    // This frame's compact vertices of each kind, zeros, and the ground and lit draws' constants, in the vertex buffer.
+    VkDeviceSize small_at = 0, tiny_at = 0, ground_at = 0, lit_at = 0, zeros_at = 0, constants_at = 0;
     VkDeviceSize vertices_at(uint8_t layout) const {
-        return layout == gx::kLayoutGround ? ground_at : layout == gx::kLayoutTiny ? tiny_at : layout == gx::kLayoutSmall ? small_at : 0;
+        return layout == gx::kLayoutGround ? ground_at : layout == gx::kLayoutLit ? lit_at : layout == gx::kLayoutTiny ? tiny_at
+             : layout == gx::kLayoutSmall ? small_at : 0;
     }
-    // What binding 1 reads: zeros, or for ground draws their constants (by instance: the draw's firstInstance, ground_instance).
-    VkDeviceSize second_at(uint8_t layout) const { return layout == gx::kLayoutGround ? constants_at : zeros_at; }
-    std::vector<uint32_t> ground_instance;  // this frame's draws': their constants' place (ground draws; 0 for the rest)
+    static bool has_constants(uint8_t layout) { return layout == gx::kLayoutGround || layout == gx::kLayoutLit; }
+    // What binding 1 reads: zeros, or for ground and lit draws their constants (by instance: the draw's firstInstance, ground_instance).
+    VkDeviceSize second_at(uint8_t layout) const { return has_constants(layout) ? constants_at : zeros_at; }
+    std::vector<uint32_t> ground_instance;  // this frame's draws': their constants' place (ground and lit draws; 0 for the rest)
     double spec_ms = 0;      // time the worker spent compiling (under spec_lock)
     uint64_t spec_count = 0;
     std::map<unsigned, VkPipeline> clear_pipelines;  // colour mask | depth write << 4
@@ -720,6 +723,21 @@ struct Renderer::Impl {
                 {4, 0, VK_FORMAT_R8G8B8A8_UNORM, offsetof(gx::GroundVertex, color0)},
                 {5, 0, VK_FORMAT_R8G8B8A8_UNORM, offsetof(gx::GroundVertex, color0)},
                 {6, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(gx::GroundVertex, uv)},
+            };
+            for (uint32_t i = 1; i < 8; ++i) attrs.push_back({6 + i, 1, VK_FORMAT_R32G32_SFLOAT, offsetof(GroundConstants, zeros)});
+            attrs.push_back({14, 1, VK_FORMAT_R32G32B32_UINT, offsetof(GroundConstants, matrices)});
+        }
+        if (vertex_layout == gx::kLayoutLit) {  // gx::LitVertex: the same but for the normal, which it has
+            binds[0].stride = sizeof(gx::LitVertex);
+            binds[1] = {1, sizeof(GroundConstants), VK_VERTEX_INPUT_RATE_INSTANCE};
+            attrs = {
+                {0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(gx::LitVertex, pos)},
+                {1, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(gx::LitVertex, normal)},
+                {2, 1, VK_FORMAT_R32G32B32_SFLOAT, offsetof(GroundConstants, zeros)},
+                {3, 1, VK_FORMAT_R32G32B32_SFLOAT, offsetof(GroundConstants, zeros)},
+                {4, 0, VK_FORMAT_R8G8B8A8_UNORM, offsetof(gx::LitVertex, color0)},
+                {5, 0, VK_FORMAT_R8G8B8A8_UNORM, offsetof(gx::LitVertex, color0)},
+                {6, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(gx::LitVertex, uv)},
             };
             for (uint32_t i = 1; i < 8; ++i) attrs.push_back({6 + i, 1, VK_FORMAT_R32G32_SFLOAT, offsetof(GroundConstants, zeros)});
             attrs.push_back({14, 1, VK_FORMAT_R32G32B32_UINT, offsetof(GroundConstants, matrices)});
@@ -1914,16 +1932,18 @@ struct Renderer::Impl {
         // One buffer: the full vertices, the compact ones of each kind, then zeros for the
         // attributes the compact layout lacks.
         const size_t full_bytes = f.vertices.size() * sizeof(gx::Vertex), small_bytes = f.small.size() * sizeof(gx::SmallVertex),
-                     tiny_bytes = f.tiny.size() * sizeof(gx::TinyVertex), ground_bytes = f.ground.size() * sizeof(gx::GroundVertex);
+                     tiny_bytes = f.tiny.size() * sizeof(gx::TinyVertex), ground_bytes = f.ground.size() * sizeof(gx::GroundVertex),
+                     lit_bytes = f.lit.size() * sizeof(gx::LitVertex);
         small_at = full_bytes;
         tiny_at = full_bytes + small_bytes;
         ground_at = tiny_at + tiny_bytes;
-        zeros_at = ground_at + ground_bytes;
+        lit_at = ground_at + ground_bytes;
+        zeros_at = lit_at + lit_bytes;
         constants_at = zeros_at + 64;
         ground_instance.assign(f.draws.size(), 0);
         uint32_t grounds = 0;
         for (size_t i = 0; i < f.draws.size(); ++i)
-            if (f.draws[i].pipeline.small_vertices == gx::kLayoutGround) ground_instance[i] = grounds++;
+            if (has_constants(f.draws[i].pipeline.small_vertices)) ground_instance[i] = grounds++;
         const size_t vertex_bytes = constants_at + size_t(grounds) * sizeof(GroundConstants);
         ensure(s.vertices, vertex_bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
         ensure(s.indices, std::max<size_t>(1, f.indices.size()) * 4, VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
@@ -1938,11 +1958,12 @@ struct Renderer::Impl {
         put(static_cast<uint8_t*>(s.vertices.mapped) + small_at, f.small.data(), small_bytes);
         put(static_cast<uint8_t*>(s.vertices.mapped) + tiny_at, f.tiny.data(), tiny_bytes);
         put(static_cast<uint8_t*>(s.vertices.mapped) + ground_at, f.ground.data(), ground_bytes);
+        put(static_cast<uint8_t*>(s.vertices.mapped) + lit_at, f.lit.data(), lit_bytes);
         std::memset(static_cast<uint8_t*>(s.vertices.mapped) + zeros_at, 0, 64);
         if (grounds) {
             auto* c = reinterpret_cast<GroundConstants*>(static_cast<uint8_t*>(s.vertices.mapped) + constants_at);
             for (const gx::Draw& d : f.draws)
-                if (d.pipeline.small_vertices == gx::kLayoutGround) {
+                if (has_constants(d.pipeline.small_vertices)) {
                     GroundConstants g{};
                     std::memcpy(g.normal, d.constants.normal, 12), std::memcpy(g.matrices, d.constants.matrices, 12);
                     std::memcpy(c++, &g, sizeof g);
