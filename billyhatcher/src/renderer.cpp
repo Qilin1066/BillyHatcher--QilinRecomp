@@ -34,6 +34,7 @@
 #include <mutex>
 #include <set>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -162,6 +163,25 @@ struct Slot {
     VkDescriptorPool descriptors = VK_NULL_HANDLE;
     std::vector<Spare> garbage;  // images this frame stopped using: spare once its fence has passed
 };
+
+// Two objects' bytes the same, compared eight at a time inline (MSVC calls memcmp for these sizes:
+// the drawing loop compares a few for every draw).
+template <class T>
+bool same_bytes(const T& a, const T& b) {
+    static_assert(sizeof(T) >= 8 && std::is_trivially_copyable_v<T>);
+    const auto* x = reinterpret_cast<const unsigned char*>(&a);
+    const auto* y = reinterpret_cast<const unsigned char*>(&b);
+    const auto word = [](const unsigned char* p) {
+        uint64_t w;
+        std::memcpy(&w, p, 8);
+        return w;
+    };
+    uint64_t d = 0;
+    size_t i = 0;
+    for (; i + 8 <= sizeof(T); i += 8) d |= word(x + i) ^ word(y + i);
+    if (i < sizeof(T)) d |= word(x + sizeof(T) - 8) ^ word(y + sizeof(T) - 8);  // (the last eight, overlapping)
+    return d == 0;
+}
 
 struct SamplerKey {
     gx::Sampler s;
@@ -1075,7 +1095,7 @@ struct Renderer::Impl {
     // flags: the draw's pc.flags (DrawBlend::flags).
     VkPipeline gx_pipeline(const gx::PipelineKey& raw, uint32_t shape, uint32_t flags) {
         LastPipeline& lp = last_pipeline;
-        if (lp.version == pipelines_version && lp.shape == shape && lp.flags == flags && std::memcmp(&lp.raw, &raw, sizeof raw) == 0 &&
+        if (lp.version == pipelines_version && lp.shape == shape && lp.flags == flags && same_bytes(lp.raw, raw) &&
             specialize_on == lp_specialize_on) {
             ++draws_total;
             if (lp.specialized) ++draws_specialized;
@@ -2236,7 +2256,7 @@ struct Renderer::Impl {
                 vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
                 bound = p;
             }
-            if (gpu.dynamic_blend && (!blend_set || std::memcmp(&db.key, &blend_key, sizeof blend_key) != 0)) {
+            if (gpu.dynamic_blend && (!blend_set || !same_bytes(db.key, blend_key))) {
                 set_dynamic_blend(cmd, db.key);  // kept across GX pipelines; copies and clears reset it below
                 blend_key = db.key, blend_set = true;
             }
@@ -2254,8 +2274,7 @@ struct Renderer::Impl {
             // The draw's textures, as a descriptor set (shared by draws with the
             // same ones). Unused slots get the white texture and one sampler, so
             // they don't split sets.
-            if (!same_valid || std::memcmp(d.textures, last_textures, sizeof last_textures) != 0 ||
-                std::memcmp(d.samplers, last_samplers, sizeof last_samplers) != 0) {
+            if (!same_valid || !same_bytes(d.textures, last_textures) || !same_bytes(d.samplers, last_samplers)) {
                 TextureSetKey key;
                 VkDescriptorImageInfo infos[8];
                 for (int m = 0; m < 8; ++m) {
@@ -2285,8 +2304,8 @@ struct Renderer::Impl {
             VkRect2D r{{d.scissor[0] * int(xscale), d.scissor[1] * int(scale)}, {uint32_t(d.scissor[2]) * xscale, uint32_t(d.scissor[3]) * scale}};
             clamp_rect(r);
             if (r.extent.width == 0 || r.extent.height == 0) continue;
-            if (!same_valid || std::memcmp(&vp, &last_viewport, sizeof vp) != 0) vkCmdSetViewport(cmd, 0, 1, &vp), last_viewport = vp;
-            if (!same_valid || std::memcmp(&r, &last_scissor, sizeof r) != 0) vkCmdSetScissor(cmd, 0, 1, &r), last_scissor = r;
+            if (!same_valid || !same_bytes(vp, last_viewport)) vkCmdSetViewport(cmd, 0, 1, &vp), last_viewport = vp;
+            if (!same_valid || !same_bytes(r, last_scissor)) vkCmdSetScissor(cmd, 0, 1, &r), last_scissor = r;
             if (!same_valid || d.cull != last_cull) vkCmdSetCullMode(cmd, VkCullModeFlags(d.cull)), last_cull = d.cull;
             if (!same_valid || d.depth_test != last_depth_test) vkCmdSetDepthTestEnable(cmd, d.depth_test), last_depth_test = d.depth_test;
             if (!same_valid || d.depth_write != last_depth_write) vkCmdSetDepthWriteEnable(cmd, d.depth_write), last_depth_write = d.depth_write;
@@ -2557,7 +2576,7 @@ struct Renderer::Impl {
             if (r.extent.width == 0 || r.extent.height == 0) continue;
             const DrawBlend db = draw_blend(f, d);
             if (rp.pipeline != bound) vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, rp.pipeline), bound = rp.pipeline;
-            if (gpu.dynamic_blend && (fresh || std::memcmp(&db.key, &blend_key, sizeof blend_key) != 0))
+            if (gpu.dynamic_blend && (fresh || !same_bytes(db.key, blend_key)))
                 set_dynamic_blend(cmd, db.key), blend_key = db.key;
             if (fresh || d.pipeline.small_vertices != bound_small) {
                 const VkBuffer buffers[2] = {drawn.vertices.buffer, drawn.vertices.buffer};
@@ -2576,8 +2595,8 @@ struct Renderer::Impl {
             const float sx = float(xscale);
             const VkViewport vp{d.viewport[0] * sx, d.viewport[1] * sc, d.viewport[2] * sx, d.viewport[3] * sc,
                                 std::clamp(d.viewport[4], 0.0f, 1.0f), std::clamp(d.viewport[5], 0.0f, 1.0f)};
-            if (fresh || std::memcmp(&vp, &last_viewport, sizeof vp) != 0) vkCmdSetViewport(cmd, 0, 1, &vp), last_viewport = vp;
-            if (fresh || std::memcmp(&r, &last_scissor, sizeof r) != 0) vkCmdSetScissor(cmd, 0, 1, &r), last_scissor = r;
+            if (fresh || !same_bytes(vp, last_viewport)) vkCmdSetViewport(cmd, 0, 1, &vp), last_viewport = vp;
+            if (fresh || !same_bytes(r, last_scissor)) vkCmdSetScissor(cmd, 0, 1, &r), last_scissor = r;
             if (fresh || d.cull != last_cull) vkCmdSetCullMode(cmd, VkCullModeFlags(d.cull)), last_cull = d.cull;
             if (fresh || d.depth_test != last_depth_test) vkCmdSetDepthTestEnable(cmd, d.depth_test), last_depth_test = d.depth_test;
             if (fresh || d.depth_write != last_depth_write) vkCmdSetDepthWriteEnable(cmd, d.depth_write), last_depth_write = d.depth_write;
