@@ -69,6 +69,8 @@ bool reset_held(const std::vector<BoundInput>& bound, const qilin::host::PadStat
 //   Mark:addr=v   Mark:addr!=v               (hexadecimal) the first frame from its time on when the
 //                                            game's word at addr is (or isn't) v; the items after it
 //                                            count their times from then, and wait until it comes
+//   Poke:addr=v                              (hexadecimal) writes the word v at addr once, at its time
+//                                            (development: to put the game where a test wants it)
 // "Start@12,A@14.5,Stick:-100:0@20+3,R@20+3,B@30*5/1.5,Mark:80279800!=0@100,A@2".
 struct ScriptStep {
     double at = 0, duration = 0.2;
@@ -79,6 +81,7 @@ struct ScriptStep {
     float to[2] = {}, near = 0;  // Goto: the place (x, z) and how near is there
     uint8_t trigger = 0;
     bool mark = false, mark_unequal = false;  // Mark: the word at mark_address against mark_value
+    bool poke = false;                        // Poke: mark_value written at mark_address
     uint32_t mark_address = 0, mark_value = 0;
     int after = -1;                           // the Mark this step's time counts from (its index), or none
     double came = -1;                         // a Mark's: when it came (update_script_marks), or not yet
@@ -91,9 +94,10 @@ struct ScriptWorld {
     float heading[2] = {};  // the camera's on the ground, x and z, normalised
     float at[2] = {};       // where the player is, x and z
 };
-// The Marks due at `now` that hold, by `peek` (a guest word): their times are taken. True
-// when one came (the caller logs it).
-bool update_script_marks(std::vector<ScriptStep>& script, double now, uint32_t (*peek)(uint32_t));
+// The Marks due at `now` that hold, by `peek` (a guest word): their times are taken. The
+// Pokes due are written, once, by `poke`. True when a Mark came or a Poke was written (the
+// caller logs it).
+bool update_script_marks(std::vector<ScriptStep>& script, double now, uint32_t (*peek)(uint32_t), void (*poke)(uint32_t, uint32_t) = nullptr);
 // The steps due at `now`, onto `pad`. Walk and Goto do nothing without `world`'s camera
 // (Goto without its player too).
 void apply_input_script(const std::vector<ScriptStep>& script, double now, GcPad& pad, const ScriptWorld* world = nullptr);

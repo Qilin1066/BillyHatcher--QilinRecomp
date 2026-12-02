@@ -256,6 +256,23 @@ int main() {
             check(!billy::script_reset(script, 9.5) && billy::script_reset(script, 10.5) && !billy::script_reset(script, 11.0),
                   "a mark after a mark is due from the one before (here at once)");
         }
+        check(billy::parse_input_script("Poke:80001004=2A@3,Poke:80001000!=1@1", script, e) == false, "a poke is never unequal");
+        check(billy::parse_input_script("Mark:80001000=5@1,Poke:80001004=2A@3", script, e) && script.size() == 2, "pokes read");
+        {
+            static uint32_t words[2];
+            words[0] = 0, words[1] = 0;
+            const auto peek = [](uint32_t a) { return words[(a - 0x80001000u) / 4]; };
+            const auto poke = [](uint32_t a, uint32_t v) { words[(a - 0x80001000u) / 4] = v; };
+            billy::update_script_marks(script, 2, peek, poke);
+            words[0] = 5;
+            billy::update_script_marks(script, 4, peek, poke);
+            check(words[1] == 0, "a poke waits for its time after its mark");
+            billy::update_script_marks(script, 7, peek, poke);
+            check(words[1] == 0x2A, "and writes then");
+            words[1] = 0;
+            billy::update_script_marks(script, 8, peek, poke);
+            check(words[1] == 0, "once");
+        }
         check(!billy::parse_input_script("Mark:80001000@1", script, e) && !billy::parse_input_script("Mark:xyz=1@1", script, e) &&
                   !billy::parse_input_script("Mark:80001000=1*2/1@1", script, e) && !billy::parse_input_script("Mark:=1@1", script, e),
               "marks misshapen are refused");

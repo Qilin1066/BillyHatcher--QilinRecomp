@@ -178,19 +178,20 @@ bool parse_input_script(const std::string& text, std::vector<ScriptStep>& out, s
         };
         const size_t colon = what.find(':');
         const std::string head = what.substr(0, colon);
-        if (head == "Mark") {
+        if (head == "Mark" || head == "Poke") {
             const std::string rest_text = what.substr(colon == std::string::npos ? what.size() : colon + 1);
             const size_t eq = rest_text.find('=');
-            const bool unequal = eq != std::string::npos && eq > 0 && rest_text[eq - 1] == '!';
+            const bool unequal = head == "Mark" && eq != std::string::npos && eq > 0 && rest_text[eq - 1] == '!';
             char* stop = nullptr;
             const std::string address = eq == std::string::npos ? "" : rest_text.substr(0, unequal ? eq - 1 : eq);
             const std::string value = eq == std::string::npos ? "" : rest_text.substr(eq + 1);
-            if (address.empty() || value.empty()) return fail("a mark is Mark:address=value or Mark:address!=value, in hexadecimal");
+            if (address.empty() || value.empty()) return fail("a mark is Mark:address=value or Mark:address!=value, a poke Poke:address=value, in hexadecimal");
             step.mark_address = uint32_t(std::strtoul(address.c_str(), &stop, 16));
-            if (*stop) return fail("a mark is Mark:address=value or Mark:address!=value, in hexadecimal");
+            if (*stop) return fail("a mark is Mark:address=value or Mark:address!=value, a poke Poke:address=value, in hexadecimal");
             step.mark_value = uint32_t(std::strtoul(value.c_str(), &stop, 16));
-            if (*stop) return fail("a mark is Mark:address=value or Mark:address!=value, in hexadecimal");
-            step.mark = true, step.mark_unequal = unequal;
+            if (*stop) return fail("a mark is Mark:address=value or Mark:address!=value, a poke Poke:address=value, in hexadecimal");
+            (head == "Mark" ? step.mark : step.poke) = true;
+            step.mark_unequal = unequal;
             step.duration = 0;
         } else if (head == "Walk") {
             long deg = 0, n = 100;
@@ -215,7 +216,7 @@ bool parse_input_script(const std::string& text, std::vector<ScriptStep>& out, s
         } else if (colon == std::string::npos) {
             for (const auto& n : kNames)
                 if (what == n.name) step.buttons = n.bit;
-            if (!step.buttons) return fail("isn't a button (A B X Y Z L R Start Up Down Left Right), Stick:x:y, C:x:y, LT:n, RT:n, Walk:deg, Goto:x:z, Mark:address=value or Reset");
+            if (!step.buttons) return fail("isn't a button (A B X Y Z L R Start Up Down Left Right), Stick:x:y, C:x:y, LT:n, RT:n, Walk:deg, Goto:x:z, Mark:address=value, Poke:address=value or Reset");
         } else if (head == "Stick" || head == "C") {
             long x = 0, y = 0;
             size_t next = 0;
@@ -231,7 +232,7 @@ bool parse_input_script(const std::string& text, std::vector<ScriptStep>& out, s
             (head == "LT" ? step.lt : step.rt) = true;
             step.trigger = uint8_t(n);
         } else {
-            return fail("isn't a button (A B X Y Z L R Start Up Down Left Right), Stick:x:y, C:x:y, LT:n, RT:n, Walk:deg, Goto:x:z, Mark:address=value or Reset");
+            return fail("isn't a button (A B X Y Z L R Start Up Down Left Right), Stick:x:y, C:x:y, LT:n, RT:n, Walk:deg, Goto:x:z, Mark:address=value, Poke:address=value or Reset");
         }
         step.after = mark;  // (a Mark's own time counts from the Mark before it)
         if (step.mark) {
@@ -255,12 +256,13 @@ bool step_start(const std::vector<ScriptStep>& script, const ScriptStep& s, doub
 }
 }  // namespace
 
-bool update_script_marks(std::vector<ScriptStep>& script, double now, uint32_t (*peek)(uint32_t)) {
+bool update_script_marks(std::vector<ScriptStep>& script, double now, uint32_t (*peek)(uint32_t), void (*poke)(uint32_t, uint32_t)) {
     bool any = false;
     for (ScriptStep& s : script) {
         double start;
-        if (!s.mark || s.came >= 0 || !step_start(script, s, start) || now < start) continue;
-        if ((peek(s.mark_address) != s.mark_value) == s.mark_unequal) s.came = now, any = true;
+        if (!(s.mark || (s.poke && poke)) || s.came >= 0 || !step_start(script, s, start) || now < start) continue;
+        if (s.poke) poke(s.mark_address, s.mark_value), s.came = now, any = true;
+        else if ((peek(s.mark_address) != s.mark_value) == s.mark_unequal) s.came = now, any = true;
     }
     return any;
 }
