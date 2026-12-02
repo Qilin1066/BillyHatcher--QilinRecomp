@@ -2882,12 +2882,13 @@ int bench_between_dff(const char* path, unsigned times) {
     std::_Exit(0);  // (as render_dff)
 }
 
-// billy_render_test --place-dff <file.dff> [times]: Blender::place alone (the main thread's share of a
+// billy_render_test --place-dff <file.dff> [times] [scroll]: Blender::place alone (the main thread's share of a
 // picture between frames) on the captured frame, as --between-picture-dff holds it (three frames, the
 // camera a little to the right each time, so every matrix is blended): first place() is checked
 // against the whole states (Blender::states) byte for byte at several phases, then timed at phases
-// a quarter apart. No GPU.
-int place_dff(const char* path, unsigned times) {
+// a quarter apart. No GPU. `scroll`: every texture matrix of the older frame's states a hundredth
+// to the left, as on the title, where some 850 states a frame blend texture matrices.
+int place_dff(const char* path, unsigned times, bool scroll) {
     std::vector<std::unique_ptr<gx::Frame>> frames;
     float step = 0.0f;
     billy::replay_dff(path, 3, [&](gx::Frame& f) {
@@ -2897,7 +2898,17 @@ int place_dff(const char* path, unsigned times) {
         frames.push_back(std::make_unique<gx::Frame>(std::move(f)));
     });
     if (frames.size() < 2) return std::puts("--place-dff: fewer than two frames"), 1;
-    const gx::Frame& prev = *frames[frames.size() - 2], &cur = *frames.back();
+    gx::Frame& prev = *frames[frames.size() - 2];
+    const gx::Frame& cur = *frames.back();
+    if (scroll) {
+        gx::States moved;
+        for (size_t i = 0; i < prev.states.size(); ++i) {
+            gx::State s = prev.states[i];
+            for (unsigned r = 30; r < 60; ++r) s.posmtx[r][3] -= 0.01f;
+            moved.push(s);
+        }
+        prev.states = std::move(moved);
+    }
     billy::interp::Blender b;
     if (!b.pair(prev, cur)) return std::puts("--place-dff: the frames don't pair"), 1;
     const size_t n = cur.states.size(), own = cur.states.blocks();
@@ -2918,8 +2929,8 @@ int place_dff(const char* path, unsigned times) {
         }
     }
     const auto& c = b.counts();
-    std::printf("place, %s: %zu states, %u loads (%u paired), %zu blocks made over 6 phases, %zu differ from the whole states\n", path, n,
-                c.loads, c.paired, made, differ);
+    std::printf("place, %s: %zu states, %u loads (%u paired), %u texture matrices, %zu blocks made over 6 phases, %zu differ from the whole states\n",
+                path, n, c.loads, c.paired, c.textures, made, differ);
     std::vector<double> ms;
     for (unsigned i = 0; i < times + 20; ++i) {
         const float phase = 0.25f * float(1 + i % 3);
@@ -2997,7 +3008,7 @@ int main(int argc, char** argv) {
             std::atexit([] { sampler.report(); });
         }
 #endif
-        const int code = place_dff(argv[2], argc >= 4 ? unsigned(std::max(1, std::atoi(argv[3]))) : 2000);
+        const int code = place_dff(argv[2], argc >= 4 ? unsigned(std::max(1, std::atoi(argv[3]))) : 2000, argc >= 5 && std::strcmp(argv[4], "scroll") == 0);
         if (std::getenv("BILLY_PROFILE")) std::exit(code);
         std::_Exit(code);
     }
