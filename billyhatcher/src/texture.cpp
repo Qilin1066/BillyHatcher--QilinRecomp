@@ -563,7 +563,14 @@ constexpr bool has_palette(unsigned format) { return format >= 8 && format <= 10
 struct PackIdHash {
     size_t operator()(const PackId& id) const { return size_t(id.texture ^ std::rotl(id.palette, 21)); }
 };
-using PackFiles = std::unordered_map<PackId, std::filesystem::path, PackIdHash>;
+// A file in the load folder, with what tells an edit of it (reading the folder again: packs_end_frame).
+struct PackFile {
+    std::filesystem::path path;
+    std::filesystem::file_time_type time{};
+    uintmax_t size = 0;
+    bool operator==(const PackFile&) const = default;
+};
+using PackFiles = std::unordered_map<PackId, PackFile, PackIdHash>;
 
 // A replacement made ready: every level, the largest first.
 struct Replacement {
@@ -610,6 +617,7 @@ public:
     struct Config {
         uint64_t generation = 0;
         std::shared_ptr<const PackFiles> files;  // null: loading off
+        std::filesystem::path load;              // the folder they were read from
         std::filesystem::path dump;              // empty: dumping off
     };
     struct Loaded {
@@ -733,9 +741,10 @@ private:
                 ++others;
                 continue;
             }
-            const auto [at, added] = files->emplace(id, it->path());
+            const auto [at, added] = files->emplace(id, PackFile{it->path(), it->last_write_time(ec), it->file_size(ec)});
+            ec.clear();  // (a file gone since it was listed: its stamp is left empty, and reading it fails later, said then)
             if (!added)
-                rt::log("texture packs: two files for one texture: %s and %s (the first is used; remove one)", utf8(at->second).c_str(),
+                rt::log("texture packs: two files for one texture: %s and %s (the first is used; remove one)", utf8(at->second.path).c_str(),
                         utf8(it->path()).c_str());
         }
         if (ec) rt::log("texture packs: cannot read all of the folder %s: %s", utf8(load).c_str(), ec.message().c_str());
@@ -743,7 +752,7 @@ private:
             rt::log("texture packs: %zu replacements in %s%s", files->size(), utf8(load).c_str(),
                     others ? (", " + std::to_string(others) + " other files there ignored (not named as a texture's)").c_str() : "");
         g_pack_files.store(files->size(), std::memory_order_relaxed);
-        c.files = std::move(files);
+        c.files = std::move(files), c.load = load;
         return c;
     }
 
@@ -805,7 +814,7 @@ std::mutex& g_worker_lock = *new std::mutex;  // (never destroyed, as the worker
 struct Packs {
     uint64_t generation = 0;
     std::shared_ptr<const PackFiles> files;
-    std::filesystem::path dump;
+    std::filesystem::path load, dump;
     bool active = false;  // files to replace, or dumping: textures are hashed for their identity
     std::unordered_set<PackId, PackIdHash> dumped, requested;
     // The replacements read, up to kReady bytes (the oldest let go first, read again if wanted again).
@@ -869,7 +878,7 @@ bool pack_texture(Texture& t, PackId& id, unsigned format, uint32_t address, con
         return false;
     }
     if (g_packs.requested.insert(id).second)
-        g_worker.load(std::memory_order_acquire)->request(g_packs.generation, id, file->second, t.width, t.height, t.levels);
+        g_worker.load(std::memory_order_acquire)->request(g_packs.generation, id, file->second.path, t.width, t.height, t.levels);
     return true;
 }
 
@@ -964,16 +973,60 @@ PackStats texture_pack_stats() {
 }
 
 namespace {
+void packs_take_loaded(PackWorker* w, Frame& frame);
+
+// The same folders read again (the menu's Reload): only the textures whose file is new, edited or
+// gone are made again, and those whose replacement was still being read (asked again under the new
+// generation); the replacements read and the textures drawn from them stay.
+void packs_reread(const PackFiles& now, Frame& frame) {
+    std::unordered_set<PackId, PackIdHash> changed;
+    size_t gone = 0;
+    for (const auto& [id, file] : now)
+        if (const auto o = g_packs.files->find(id); o == g_packs.files->end() || !(o->second == file)) changed.insert(id);
+    for (const auto& [id, file] : *g_packs.files)
+        if (!now.contains(id)) changed.insert(id), ++gone;
+    rt::log("texture packs: the folder read again: %zu replacements new or edited, %zu gone", changed.size() - gone, gone);
+    for (const PackId& id : g_packs.requested)
+        if (!g_packs.ready.contains(id)) changed.insert(id);
+    for (const PackId& id : changed) {
+        g_packs.requested.erase(id);
+        if (const auto r = g_packs.ready.find(id); r != g_packs.ready.end()) {
+            g_packs.ready_bytes -= r->second.rgba.size();
+            g_packs.ready.erase(r);
+        }
+    }
+    std::erase_if(g_packs.order, [](const PackId& id) { return !g_packs.ready.contains(id); });
+    for (auto it = g_cache.begin(); it != g_cache.end();)
+        if (changed.contains(it->second.pack)) {
+            frame.released.push_back(it->second.id);
+            it = g_cache.erase(it);
+        } else {
+            ++it;
+        }
+}
+
 // At a frame's end (the game's thread): a new configuration taken (every texture decoded again, to be
-// dumped or replaced as it now says), and replacements that have arrived put in the cache's way.
+// dumped or replaced as it now says; the same folders again, only what changed: packs_reread), and
+// replacements that have arrived put in the cache's way.
 void packs_end_frame(Frame& frame) {
     PackWorker* w = g_worker.load(std::memory_order_acquire);
     if (!w) return;
     PackWorker::Config c;
     if (w->take_config(g_packs.generation, c)) {
         const bool was = g_packs.active;
+        if (was && g_packs.files && c.files && c.load == g_packs.load && c.dump == g_packs.dump) {
+            packs_reread(*c.files, frame);
+            g_packs.generation = c.generation, g_packs.files = std::move(c.files);
+            g_packs.active = !g_packs.files->empty() || !g_packs.dump.empty();
+            if (!g_packs.active) {  // (nothing left to replace: textures are no longer hashed)
+                for (const auto& [key, e] : g_cache) frame.released.push_back(e.id);
+                g_cache.clear();
+            }
+            packs_take_loaded(w, frame);
+            return;
+        }
         g_packs.generation = c.generation;
-        g_packs.files = std::move(c.files), g_packs.dump = std::move(c.dump);
+        g_packs.files = std::move(c.files), g_packs.load = std::move(c.load), g_packs.dump = std::move(c.dump);
         g_packs.active = (g_packs.files && !g_packs.files->empty()) || !g_packs.dump.empty();
         g_packs.dumped.clear(), g_packs.requested.clear(), g_packs.ready.clear(), g_packs.order.clear(), g_packs.places.clear();
         g_packs.ready_bytes = 0;
@@ -982,6 +1035,11 @@ void packs_end_frame(Frame& frame) {
             g_cache.clear();
         }
     }
+    packs_take_loaded(w, frame);
+}
+
+// Replacements that have arrived put in the cache's way (packs_end_frame).
+void packs_take_loaded(PackWorker* w, Frame& frame) {
     if (g_packs.requested.empty() && !w->anything_loaded()) return;
     std::vector<PackWorker::Loaded> got;
     w->take_loaded(got);

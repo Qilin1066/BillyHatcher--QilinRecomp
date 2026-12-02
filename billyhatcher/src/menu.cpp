@@ -149,6 +149,12 @@ bool Menu::take_controls_changed() {
     return was;
 }
 
+bool Menu::take_reload_textures() {
+    const bool was = reload_textures_;
+    reload_textures_ = false;
+    return was;
+}
+
 void Menu::save() {
     s_.fullscreen = display_.fullscreen();
     if (!save_settings(folder_, s_)) qilin::rt::log("the settings can't be saved to %s", settings_file(folder_).string().c_str());
@@ -900,10 +906,15 @@ void Menu::display_page() {
 
     ImGui::SeparatorText("Texture packs");
     ImGui::Checkbox("Load texture packs", &s_.texture_load);
+    ImGui::SameLine();
+    ImGui::BeginDisabled(!s_.texture_load);
+    if (ImGui::Button("Reload texture pack")) reload_textures_ = true;
+    ImGui::EndDisabled();
     ImGui::TextDisabled("PNG files in textures/load in the data folder (or folders in it), drawn in place of the textures they are named after.");
     ImGui::Checkbox("Dump textures", &s_.texture_dump);
     ImGui::TextDisabled("Each texture the game draws saved once to textures/dump, named <hash>_<format>_<width>x<height>.png.");
-    ImGui::TextDisabled("Both take effect when the menu closes (loading switched on reads the folder again).");
+    ImGui::TextDisabled("Both take effect when the menu closes (loading switched on reads the folder again; Reload reads it again for");
+    ImGui::TextDisabled("files added, edited or removed while the game runs).");
 }
 
 void Menu::game_page() {
