@@ -21,6 +21,7 @@
 #include "texture.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -137,6 +138,10 @@ struct Slot {
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;
     Buffer vertices, indices, states, staging;
+    // Each run of states' DrawConstants (gx.hpp), and which of them each state's are (kept for a
+    // held frame's pictures between: blending changes none of them).
+    Buffer constants;
+    std::vector<uint32_t> constants_of;
     // Copies the CPU reads (gx::Copy::to_memory): four bytes a pixel in
     // `readback`, the work up to them submitted at once (submit_cpu_copies), and written to
     // guest memory when the GPU has passed them (texture.hpp).
@@ -567,10 +572,11 @@ struct Renderer::Impl {
             fi.flags = VK_FENCE_CREATE_SIGNALED_BIT;
             check(vkCreateFence(gpu.device, &fi, nullptr, &s.fence), "vkCreateFence");
             const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4},
-                                                  {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8 * 4096 + 256}};
+                                                  {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8 * 4096 + 256},
+                                                  {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 4}};
             VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
             dpi.maxSets = 4096 + 260;
-            dpi.poolSizeCount = 2;
+            dpi.poolSizeCount = 3;
             dpi.pPoolSizes = sizes;
             check(vkCreateDescriptorPool(gpu.device, &dpi, nullptr, &s.descriptors), "vkCreateDescriptorPool");
         }
@@ -594,11 +600,15 @@ struct Renderer::Impl {
         clear_frag = module(gpu.device, kClearFrag, sizeof kClearFrag);
         copy_frag = module(gpu.device, kCopyFrag, sizeof kCopyFrag);
         // Layouts.
-        VkDescriptorSetLayoutBinding b0{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+        // The states, and the draw's constants (gx::DrawConstants) at an offset each draw gives.
+        const VkDescriptorSetLayoutBinding b0[2] = {
+            {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
         VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-        li.bindingCount = 1;
-        li.pBindings = &b0;
+        li.bindingCount = 2;
+        li.pBindings = b0;
         check(vkCreateDescriptorSetLayout(gpu.device, &li, nullptr, &states_layout), "vkCreateDescriptorSetLayout");
+        li.bindingCount = 1;
         VkDescriptorSetLayoutBinding b1{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
         li.pBindings = &b1;
         check(vkCreateDescriptorSetLayout(gpu.device, &li, nullptr, &textures_layout), "vkCreateDescriptorSetLayout");
@@ -1443,6 +1453,41 @@ struct Renderer::Impl {
         }
     }
 
+    // Each state's DrawConstants (gx.hpp) into s.constants: one for each run of states whose blocks
+    // they come from are the same (a stage-1 frame's 1,165 states have a few hundred).
+    void make_constants(const gx::Frame& f, Slot& s) {
+        const size_t n = f.states.size();
+        s.constants_of.resize(n);
+        ensure(s.constants, std::max<size_t>(1, n) * sizeof(gx::DrawConstants), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+        auto* out = static_cast<gx::DrawConstants*>(s.constants.mapped);
+        uint32_t made = 0, last[gx::States::kBlocks] = {};
+        for (size_t i = 0; i < n; ++i) {
+            uint32_t at[gx::States::kBlocks];
+            f.states.place(i, at);
+            bool same = i > 0;
+            for (uint32_t m = gx::kConstantBlocks; m && same; m &= m - 1) same = at[std::countr_zero(m)] == last[std::countr_zero(m)];
+            if (!same) gx::draw_constants(f.states, i, out[made++]);
+            s.constants_of[i] = made - 1;
+            std::memcpy(last, at, sizeof last);
+        }
+        gx::recorder_stats().upload_bytes.fetch_add(made * sizeof(gx::DrawConstants), std::memory_order_relaxed);
+    }
+    // Set 0 of the GX pipelines: the states, and the draws' constants (bound at each draw's offset).
+    VkDescriptorSet states_set_for(Slot& s, const Buffer& states, const Buffer& constants) {
+        const VkDescriptorSet set = allocate(s, states_layout);
+        const VkDescriptorBufferInfo infos[2] = {{states.buffer, 0, VK_WHOLE_SIZE}, {constants.buffer, 0, sizeof(gx::DrawConstants)}};
+        VkWriteDescriptorSet wr[2] = {{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
+        for (uint32_t i = 0; i < 2; ++i) {
+            wr[i].dstSet = set;
+            wr[i].dstBinding = i;
+            wr[i].descriptorCount = 1;
+            wr[i].descriptorType = i == 0 ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+            wr[i].pBufferInfo = &infos[i];
+        }
+        vkUpdateDescriptorSets(gpu.device, 2, wr, 0, nullptr);
+        return set;
+    }
+
     VkDescriptorSet allocate(Slot& s, VkDescriptorSetLayout layout) {
         VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
         ai.descriptorPool = s.descriptors;
@@ -1971,6 +2016,7 @@ struct Renderer::Impl {
         }
         put(s.indices.mapped, f.indices.data(), f.indices.size() * 4);
         f.states.put(s.states.mapped);
+        make_constants(f, s);
         {
             auto& st = gx::recorder_stats();
             st.upload_ns.fetch_add(gx::now_ns() - upload0, std::memory_order_relaxed);
@@ -1991,14 +2037,8 @@ struct Renderer::Impl {
         upload(cmd, s, f.textures);
         barrier(cmd);
 
-        VkDescriptorSet states_set = allocate(s, states_layout);
-        VkDescriptorBufferInfo bufi{s.states.buffer, 0, VK_WHOLE_SIZE};
-        VkWriteDescriptorSet wr{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-        wr.dstSet = states_set;
-        wr.descriptorCount = 1;
-        wr.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        wr.pBufferInfo = &bufi;
-        vkUpdateDescriptorSets(gpu.device, 1, &wr, 0, nullptr);
+        const VkDescriptorSet states_set = states_set_for(s, s.states, s.constants);
+        uint32_t bound_constants = 0;  // the offset set 0 was last bound with (with need_bind: none yet)
 
         stencil_ref = 0;
         begin_efb(cmd);
@@ -2112,10 +2152,10 @@ struct Renderer::Impl {
                 vkCmdBindVertexBuffers(cmd, 0, 2, buffers, offsets);
                 bound_small = d.pipeline.small_vertices;
             }
-            if (need_bind) {
-                vkCmdBindIndexBuffer(cmd, s.indices.buffer, 0, VK_INDEX_TYPE_UINT32);
-                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, gx_layout, 0, 1, &states_set, 0, nullptr);
-                need_bind = false;
+            if (const uint32_t at = s.constants_of[d.state] * uint32_t(sizeof(gx::DrawConstants)); need_bind || at != bound_constants) {
+                if (need_bind) vkCmdBindIndexBuffer(cmd, s.indices.buffer, 0, VK_INDEX_TYPE_UINT32);
+                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, gx_layout, 0, 1, &states_set, 1, &at);
+                bound_constants = at, need_bind = false;
             }
             // The draw's textures, as a descriptor set (shared by draws with the
             // same ones). Unused slots get the white texture and one sampler, so
@@ -2394,14 +2434,8 @@ struct Renderer::Impl {
             vkCmdResetQueryPool(cmd, timestamps, q, 2);
             vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, timestamps, q);
         }
-        VkDescriptorSet states_set = allocate(s, states_layout);
-        VkDescriptorBufferInfo bufi{states_buffer->buffer, 0, VK_WHOLE_SIZE};
-        VkWriteDescriptorSet wr{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-        wr.dstSet = states_set;
-        wr.descriptorCount = 1;
-        wr.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        wr.pBufferInfo = &bufi;
-        vkUpdateDescriptorSets(gpu.device, 1, &wr, 0, nullptr);
+        const VkDescriptorSet states_set = states_set_for(s, *states_buffer, drawn.constants);  // (the frame's constants: blending changes none)
+        uint32_t bound_constants = 0;
         // The frame's vertices and indices are where its own drawing left them.
         std::swap(efb, efb_between), std::swap(efb_depth, efb_depth_between), std::swap(efb_depth_rt, efb_depth_between_rt);  // (copies and clears go by these)
         barrier(cmd);
@@ -2446,9 +2480,10 @@ struct Renderer::Impl {
                 vkCmdBindVertexBuffers(cmd, 0, 2, buffers, offsets);
                 bound_small = d.pipeline.small_vertices;
             }
-            if (fresh) {
-                vkCmdBindIndexBuffer(cmd, drawn.indices.buffer, 0, VK_INDEX_TYPE_UINT32);
-                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, gx_layout, 0, 1, &states_set, 0, nullptr);
+            if (fresh) vkCmdBindIndexBuffer(cmd, drawn.indices.buffer, 0, VK_INDEX_TYPE_UINT32);
+            if (const uint32_t at = drawn.constants_of[d.state] * uint32_t(sizeof(gx::DrawConstants)); fresh || at != bound_constants) {
+                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, gx_layout, 0, 1, &states_set, 1, &at);
+                bound_constants = at;
             }
             if (rp.textures != bound_textures)
                 vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, gx_layout, 1, 1, &rp.textures, 0, nullptr), bound_textures = rp.textures;
@@ -2508,6 +2543,7 @@ struct Renderer::Impl {
             s.vertices.destroy(gpu);
             s.indices.destroy(gpu);
             s.states.destroy(gpu);
+            s.constants.destroy(gpu);
             s.staging.destroy(gpu);
             s.readback.destroy(gpu);
             vkDestroyDescriptorPool(gpu.device, s.descriptors, nullptr);

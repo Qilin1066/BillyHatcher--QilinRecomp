@@ -480,6 +480,11 @@ int main(int argc, char** argv) {
                 }
         });
         if (!shown_w) rt::fatal(nullptr, "--render-dff: %s has no copy to the screen", render_dff);
+        // The GPU's own time a frame, of those whose times have come back (a benchmark: [loops]).
+        if (const uint64_t timed = billy::gx::recorder_stats().gpu_timed.load(std::memory_order_relaxed))
+            rt::log("--render-dff: the GPU's own time %.3f ms a frame (%llu frames timed)",
+                    double(billy::gx::recorder_stats().gpu_ns.load(std::memory_order_relaxed)) / 1e6 / double(timed),
+                    static_cast<unsigned long long>(timed));
         if (shown_w > kReadW || shown_h > kReadH)
             rt::fatal(nullptr, "--render-dff: a %ux%u picture doesn't fit the %ux%u read back", shown_w, shown_h, kReadW, kReadH);
         const std::vector<uint8_t> px = display.read_back();
