@@ -404,6 +404,7 @@ public:
         if (!index_.empty()) std::memcpy(out, index_.data(), index_.size() * sizeof(uint32_t));
     }
     const uint8_t* block_bytes(uint32_t block) const { return blocks_[block].bytes; }
+    const uint32_t* blocks_of(size_t i) const { return index_.data() + i * kBlocks; }  // state i's, kBlocks of them
     void clear() { blocks_.clear(), index_.clear(); }
     void resolve(size_t i, State& out) const {
         auto* to = reinterpret_cast<uint8_t*>(&out);

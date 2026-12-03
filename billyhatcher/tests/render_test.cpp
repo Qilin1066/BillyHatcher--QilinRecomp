@@ -2987,9 +2987,10 @@ int bench_between_dff(const char* path, unsigned times) {
 // camera a little to the right each time, so every matrix is blended): first place() is checked
 // against the whole states (Blender::states) byte for byte at several phases, then timed at phases
 // a quarter apart, and with pair() before each (a frame's whole cost, at 120 Hz). No GPU. `scroll`:
-// the older frame's texture matrices moved to the left, by one of 61 steps by state, as on the
-// title, where some 1000 states a frame blend texture matrices.
-int place_dff(const char* path, unsigned times, bool scroll) {
+// the older frame's texture matrices moved to the left, by one of 61 steps by state (the most there
+// is to blend: every material's own); `together`: all by the same step, as a matrix the game loads
+// once a frame leaves them (the states go on sharing their blocks).
+int place_dff(const char* path, unsigned times, bool scroll, bool together = false) {
     std::vector<std::unique_ptr<gx::Frame>> frames;
     float step = 0.0f;
     billy::replay_dff(path, 3, [&](gx::Frame& f) {
@@ -3001,11 +3002,11 @@ int place_dff(const char* path, unsigned times, bool scroll) {
     if (frames.size() < 2) return std::puts("--place-dff: fewer than two frames"), 1;
     gx::Frame& prev = *frames[frames.size() - 2];
     const gx::Frame& cur = *frames.back();
-    if (scroll) {
+    if (scroll || together) {
         gx::States moved;
         for (size_t i = 0; i < prev.states.size(); ++i) {
             gx::State s = prev.states[i];
-            for (unsigned r = 30; r < 60; ++r) s.posmtx[r][3] -= 0.001f * float(1 + i % 61);
+            for (unsigned r = 30; r < 60; ++r) s.posmtx[r][3] -= 0.001f * float(together ? 7 : 1 + i % 61);
             moved.push(s);
         }
         prev.states = std::move(moved);
@@ -3119,7 +3120,8 @@ int main(int argc, char** argv) {
             std::atexit([] { sampler.report(); });
         }
 #endif
-        const int code = place_dff(argv[2], argc >= 4 ? unsigned(std::max(1, std::atoi(argv[3]))) : 2000, argc >= 5 && std::strcmp(argv[4], "scroll") == 0);
+        const int code = place_dff(argv[2], argc >= 4 ? unsigned(std::max(1, std::atoi(argv[3]))) : 2000, argc >= 5 && std::strcmp(argv[4], "scroll") == 0,
+                                   argc >= 5 && std::strcmp(argv[4], "together") == 0);
         if (std::getenv("BILLY_PROFILE")) std::exit(code);
         std::_Exit(code);
     }

@@ -457,44 +457,163 @@ bool Blender::pair(const gx::Frame& prev, const gx::Frame& cur) {
 constexpr float kTextureJump = 0.25f;
 constexpr size_t kTexRows = offsetof(gx::State, posmtx) + 30 * sizeof(float[4]), kTexBytes = 30 * sizeof(float[4]);
 
+// Whether a block of the newer frame's states and one of the older's hold the same bytes: asked of
+// the bytes once for each pair (states share their blocks, and most of a scene's are the same in
+// both frames).
+bool Blender::same_block(const gx::Frame& prev, const gx::Frame& cur, uint32_t older, uint32_t newer) {
+    BlockPair& e = block_same_[newer];
+    if (e.older != older)
+        e.older = older, e.same = std::memcmp(prev.states.block_bytes(older), cur.states.block_bytes(newer), gx::States::kBlock) == 0;
+    return e.same;
+}
+
+namespace {
+// What says two states draw the same material, as the parts of each block of a state they are in:
+// its images and palettes (BP 0x88-0x8B, 0x94-0x9B and 0xA8-0xAB, 0xB4-0xBB), its texgens' sources
+// and post-transform choices (State::xf's words 5 and 6 and rows 2 to 5), the post-transform
+// matrices, and the coordinates' scales. (None in a state's last block, which is cut short.)
+struct MaterialParts {
+    struct Part {
+        uint16_t at, bytes;  // in the block
+    };
+    struct InBlock {
+        uint8_t block, first, count;  // parts[first .. first + count)
+    };
+    Part parts[24];
+    InBlock blocks[gx::States::kBlocks];
+    unsigned block_count = 0;
+};
+constexpr MaterialParts material_parts() {
+    constexpr size_t kBlock = gx::States::kBlock;
+    struct Field {
+        size_t at, bytes;
+    };
+    const Field fields[] = {
+        {gx::bp_offset(0x88), 16}, {gx::bp_offset(0x94), 16}, {gx::bp_offset(0x98), 16}, {gx::bp_offset(0xA8), 16},
+        {gx::bp_offset(0xB4), 16}, {gx::bp_offset(0xB8), 16},
+        {offsetof(gx::State, xf) + 5 * sizeof(uint32_t), 2 * sizeof(uint32_t)}, {offsetof(gx::State, xf) + 2 * sizeof(uint32_t[4]), 4 * sizeof(uint32_t[4])},
+        {offsetof(gx::State, postmtx), sizeof(gx::State::postmtx)}, {offsetof(gx::State, texdims), sizeof(gx::State::texdims)},
+    };
+    MaterialParts m{};
+    unsigned used = 0;
+    for (size_t b = 0; b + 1 < gx::States::kBlocks; ++b) {
+        MaterialParts::InBlock in{uint8_t(b), uint8_t(used), 0};
+        for (const Field& f : fields) {
+            const size_t lo = std::max(f.at, b * kBlock), hi = std::min(f.at + f.bytes, (b + 1) * kBlock);
+            if (lo < hi) m.parts[used++] = {uint16_t(lo - b * kBlock), uint16_t(hi - lo)}, ++in.count;
+        }
+        if (in.count) m.blocks[m.block_count++] = in;
+    }
+    return m;
+}
+constexpr MaterialParts kMaterial = material_parts();
+static_assert(offsetof(gx::State, texdims) + sizeof(gx::State::texdims) <= (gx::States::kBlocks - 1) * gx::States::kBlock,
+              "a material's parts are all in whole blocks");
+}  // namespace
+
+// The same material in a state of the newer frame and one of the older: each pair of blocks asked
+// once, whole first (a scene's are mostly the same in both frames), then only the material's parts
+// of it (the block may differ in a colour that fades).
+bool Blender::same_material(const gx::Frame& prev, const gx::Frame& cur, const uint32_t* older, const uint32_t* newer) {
+    for (unsigned k = 0; k < kMaterial.block_count; ++k) {
+        const MaterialParts::InBlock& in = kMaterial.blocks[k];
+        BlockPair& e = block_same_[newer[in.block]];
+        if (e.older != older[in.block]) {
+            const uint8_t* x = prev.states.block_bytes(older[in.block]);
+            const uint8_t* y = cur.states.block_bytes(newer[in.block]);
+            e.older = older[in.block];
+            e.same = e.material = std::memcmp(x, y, gx::States::kBlock) == 0;
+            if (!e.same) {
+                e.material = true;
+                for (unsigned p = in.first; p < unsigned(in.first) + in.count; ++p)
+                    e.material = e.material && std::memcmp(x + kMaterial.parts[p].at, y + kMaterial.parts[p].at, kMaterial.parts[p].bytes) == 0;
+            }
+        }
+        if (!e.material) return false;
+    }
+    return true;
+}
+
+// Each of the newer frame's states takes its texture matrices' older values from the state of the
+// older frame that drew the same material: under one position load a model's materials come one
+// after another, each with its own state, so the states under a paired load pair in their order,
+// where both frames have as many and the two draw with the same images, palettes, texgens,
+// post-transform matrices and coordinate scales. (The first state under the load for all of them
+// made a later material's texture move towards another's matrix. As Mario Kart: Double Dash!!
+// QilinRecomp's, 0.1.2 and 0.1.4.)
 void Blender::pair_textures(const gx::Frame& prev, const gx::Frame& cur) {
     tex_.clear(), tex_from_.clear();
     if (!counts_.paired || prev.state_info.size() != prev.states.size()) return;
-    prev_state_of_.assign(prev.loads.size(), gx::kNoLoad);
-    for (size_t j = 0; j < prev.state_info.size(); ++j)
+    constexpr size_t kBlock = gx::States::kBlock;
+    constexpr size_t kW = offsetof(gx::State, projection) + 14 * sizeof(float);  // projection[3][2]: -1 for a perspective one
+    const auto flat = [](const gx::States& states, size_t i) {  // (flat drawing isn't blended)
+        float w;
+        std::memcpy(&w, states.block_bytes(states.blocks_of(i)[kW / kBlock]) + kW % kBlock, sizeof w);
+        return w != -1.0f;
+    };
+    // The older frame's states under each of its paired loads (the first paired one a state has), in order.
+    const size_t older_loads = prev.loads.size();
+    tex_loads_.assign(older_loads, TexLoad{});
+    for (const Prepared& pr : prepared_)
+        if (pr.how == 1 && pr.prev < older_loads) tex_loads_[pr.prev].paired = true;
+    tex_next_.resize(prev.states.size());
+    for (size_t j = 0; j < prev.states.size(); ++j) {
+        if (flat(prev.states, j)) continue;
         for (uint32_t l : prev.state_info[j].load)
-            if (l < prev_state_of_.size() && prev_state_of_[l] == gx::kNoLoad) prev_state_of_[l] = uint32_t(j);
-    from_of_.assign(prev.states.size(), kNone);
-    // A state with the same texture matrix blocks as the state before, and the same older state,
-    // comes out as that did (most draws change a colour or a texture, not a texture matrix).
-    constexpr size_t kFirst = kTexRows / gx::States::kBlock, kLast = (kTexRows + kTexBytes - 1) / gx::States::kBlock;
-    uint32_t last_ids[gx::States::kBlocks], last_j = kNone, last_groups = 0, last_textures = 0, last_snaps = 0;
-    float to[30][4];
-    for (size_t i = 0; i < cur.states.size(); ++i) {
-        float w;  // projection[3][2]: -1 for a perspective projection (flat drawing isn't blended)
-        cur.states.read(i, offsetof(gx::State, projection) + 14 * sizeof(float), sizeof w, &w);
-        if (w != -1.0f) continue;
-        uint32_t j = gx::kNoLoad;
-        for (uint32_t l : cur.state_info[i].load)
-            if (l != gx::kNoLoad && prepared_[l].how == 1 && prepared_[l].prev < prev_state_of_.size()) {
-                j = prev_state_of_[prepared_[l].prev];
+            if (l < older_loads && tex_loads_[l].paired) {
+                TexLoad& tl = tex_loads_[l];
+                if (tl.count++ == 0) tl.next = uint32_t(j);
+                else tex_next_[tl.last] = uint32_t(j);
+                tl.last = uint32_t(j);
                 break;
             }
-        if (j == gx::kNoLoad) continue;
-        uint32_t ids[gx::States::kBlocks];
-        cur.states.place(i, ids);
-        if (j == last_j && std::equal(ids + kFirst, ids + kLast + 1, last_ids + kFirst)) {
+    }
+    // The newer frame's, by the older load theirs pairs with: how many, then each with the older
+    // frame's next.
+    tex_under_.assign(cur.states.size(), kNone);
+    for (size_t i = 0; i < cur.states.size(); ++i) {
+        if (flat(cur.states, i)) continue;
+        for (uint32_t l : cur.state_info[i].load)
+            if (l != gx::kNoLoad && prepared_[l].how == 1 && prepared_[l].prev < older_loads) {
+                tex_under_[i] = prepared_[l].prev, ++tex_loads_[prepared_[l].prev].newer;
+                break;
+            }
+    }
+    block_same_.assign(cur.states.blocks(), BlockPair{});
+    from_by_block_.assign(prev.states.blocks(), FromOf{});
+    constexpr size_t kFirst = kTexRows / kBlock, kLast = (kTexRows + kTexBytes - 1) / kBlock;
+    static_assert(kLast - kFirst == 2, "FromOf::rest holds the two blocks after the first");
+    // A state with the same texture matrix blocks as the state before, from an older state with the
+    // same as that one's, comes out as it did.
+    uint32_t last_new[3] = {}, last_old[3] = {}, last_from = kNone, last_groups = 0, last_textures = 0, last_snaps = 0;
+    bool last = false;
+    float from[30][4], to[30][4];
+    for (size_t i = 0; i < cur.states.size(); ++i) {
+        const uint32_t load = tex_under_[i];
+        if (load == kNone) continue;
+        TexLoad& tl = tex_loads_[load];
+        if (tl.newer != tl.count) continue;  // (materials came or went: which is which isn't known)
+        const uint32_t j = tl.next;
+        tl.next = tex_next_[j];
+        const uint32_t* older = prev.states.blocks_of(j);
+        const uint32_t* newer = cur.states.blocks_of(i);
+        // Nothing moved (most states, and all there is to ask of them): the texture matrices' blocks
+        // the same, or what they hold of them (the first and last hold other matrices too).
+        bool moved = false;
+        for (size_t b = kFirst; b <= kLast && !moved; ++b) {
+            if (same_block(prev, cur, older[b], newer[b])) continue;
+            const size_t lo = std::max(kTexRows, b * kBlock), hi = std::min(kTexRows + kTexBytes, (b + 1) * kBlock);
+            moved = std::memcmp(prev.states.block_bytes(older[b]) + (lo - b * kBlock), cur.states.block_bytes(newer[b]) + (lo - b * kBlock), hi - lo) != 0;
+        }
+        if (!moved || !same_material(prev, cur, older, newer)) continue;
+        if (last && std::equal(last_new, last_new + 3, newer + kFirst) && std::equal(last_old, last_old + 3, older + kFirst)) {
             counts_.textures += last_textures, counts_.texture_snaps += last_snaps;
-            if (last_groups) tex_.push_back({uint32_t(i), last_groups, from_of_[j]});
+            if (last_groups) tex_.push_back({uint32_t(i), last_groups, last_from});
             continue;
         }
-        std::memcpy(last_ids, ids, sizeof ids);
-        last_j = j, last_groups = last_textures = last_snaps = 0;
-        if (from_of_[j] == kNone) {
-            from_of_[j] = uint32_t(tex_from_.size());
-            prev.states.read(j, kTexRows, kTexBytes, tex_from_.emplace_back().rows);
-        }
-        const float (*from)[4] = tex_from_[from_of_[j]].rows;
+        std::copy(newer + kFirst, newer + kFirst + 3, last_new), std::copy(older + kFirst, older + kFirst + 3, last_old);
+        last = true, last_from = kNone, last_groups = last_textures = last_snaps = 0;
+        prev.states.read(j, kTexRows, kTexBytes, from);
         cur.states.read(i, kTexRows, kTexBytes, to);
         for (unsigned g = 0; g < 10; ++g) {
             if (std::memcmp(from[3 * g], to[3 * g], 3 * sizeof(float[4])) == 0) continue;
@@ -504,7 +623,16 @@ void Blender::pair_textures(const gx::Frame& prev, const gx::Frame& cur) {
             else last_groups |= 1u << g, ++last_textures;
         }
         counts_.textures += last_textures, counts_.texture_snaps += last_snaps;
-        if (last_groups) tex_.push_back({uint32_t(i), last_groups, from_of_[j]});
+        if (!last_groups) continue;
+        // The older frame's matrices, kept once for the states whose blocks hold them (place's groups key on which).
+        FromOf& known = from_by_block_[older[kFirst]];
+        if (known.from == kNone || known.rest[0] != older[kFirst + 1] || known.rest[1] != older[kFirst + 2]) {
+            known.from = uint32_t(tex_from_.size());
+            known.rest[0] = older[kFirst + 1], known.rest[1] = older[kFirst + 2];
+            std::memcpy(tex_from_.emplace_back().rows, from, sizeof from);
+        }
+        last_from = known.from;
+        tex_.push_back({uint32_t(i), last_groups, last_from});
     }
 }
 
