@@ -8,6 +8,8 @@
 
 - **Fixed**: changing the anisotropic filtering or the texture LOD bias while pictures between frames were being drawn destroyed samplers and texture sets the held frame's recorded draws still bound; and going back to pictures between frames (the frame rate changed, the display's rate crossed 60) blended one picture from a frame any number of frames old. The frames held are now let go first (`Renderer::discard_held`, as Mario Kart: Double Dash!! QilinRecomp 0.1.1's); `billyhatcher_render_test` holds both.
 
+- **Fixed** (pictures between frames): a position matrix written in part, across two slots, or again with the same values by an untagged write kept the tag of the load its slot had before, so the draws after it moved between frames as the earlier object did. Such a write now takes the load from every slot it reaches; a whole load names it again (as Mario Kart: Double Dash!! QilinRecomp 0.1.4's; a case in `billyhatcher_enhance_test`).
+
 ## [0.2.1] - 2026-12-02
 
 - **Fixed**: game code compiled for the player's own x86-64 processor with AVX (the launcher's -march=native on Windows and Linux) lost writes or crashed: a Clang bug (a vzeroupper after preserve_all) hit the rare floating-point helpers, which now use the usual calling convention there.
