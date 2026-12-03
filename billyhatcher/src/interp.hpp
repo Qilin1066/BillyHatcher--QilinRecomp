@@ -187,6 +187,7 @@ private:
     };
     std::vector<Key> prev_keys_, cur_keys_;
     std::vector<float> prev_models_, cur_models_;  // each keyed load's own matrix (the view taken off), twelve floats a load
+    uint64_t keyed_serial_ = ~uint64_t{0};         // the frame cur_keys_ and cur_models_ are of (gx::Frame::serial)
     struct Candidate {
         float d;      // squared distance apart
         uint32_t i, j;  // in the group: the newer frame's, the older's
