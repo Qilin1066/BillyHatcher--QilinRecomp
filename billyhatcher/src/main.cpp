@@ -527,7 +527,8 @@ int main(int argc, char** argv) {
     billy::load_game(folder);
 
     const std::filesystem::path data = qilin::host::user_folder();
-    billy::Settings settings = billy::load_settings(data);
+    std::vector<std::string> settings_problems;  // (billy.ini's lines that didn't read: said on screen once the menu is there)
+    billy::Settings settings = billy::load_settings(data, &settings_problems);
     // SRAM's language and sound mode; progressive scan always (its flag on, a component cable in: vi.cpp takes the yes).
     billy::set_console(settings.language, settings.sound != 0, true);
     // The picture's shape (enhance.hpp: the cameras' aspect widened); 4:3 by default.
@@ -584,6 +585,11 @@ int main(int argc, char** argv) {
         if (!offscreen) {
             menu = std::make_unique<billy::Menu>(*display, settings, data);
             menu->set_running_scale(scale);
+            if (!settings_problems.empty()) {
+                std::string text;
+                for (const std::string& line : settings_problems) text += (text.empty() ? "" : "\n") + line;
+                menu->notify(text);
+            }
         }
         apply_texture_packs();
     }
@@ -612,8 +618,11 @@ int main(int argc, char** argv) {
         bound_reset.clear();
         for (const billy::Binding& b : settings.reset) {
             int key = -1;
-            if (b.kind == billy::Binding::kKey && display && display->sdl_window() && (key = display->key_code(b.key.c_str())) < 0)
-                rt::fatal(nullptr, "billy.ini: [controls] reset = key:%s, but there's no key called '%s'", b.key.c_str(), b.key.c_str());
+            if (b.kind == billy::Binding::kKey && display && display->sdl_window() && (key = display->key_code(b.key.c_str())) < 0) {
+                // (A key this keyboard layout or SDL version doesn't name: left out, not a reason to stop.)
+                rt::log("billy.ini: [controls] reset = key:%s, but there's no key called '%s' here: left out", b.key.c_str(), b.key.c_str());
+                continue;
+            }
             bound_reset.push_back({b.kind, b.pad, key});
         }
         for (unsigned p = 0; p < billy::kPlayers; ++p) {
@@ -621,9 +630,11 @@ int main(int argc, char** argv) {
             for (unsigned c = 0; c < billy::kControlCount; ++c)
                 for (const billy::Binding& b : settings.players[p].controls[c]) {
                     int key = -1;
-                    if (b.kind == billy::Binding::kKey && display && display->sdl_window() && (key = display->key_code(b.key.c_str())) < 0)
-                        rt::fatal(nullptr, "billy.ini: [player%u] %s = key:%s, but there's no key called '%s'", p + 1,
-                                  billy::control_name(static_cast<billy::Control>(c)), b.key.c_str(), b.key.c_str());
+                    if (b.kind == billy::Binding::kKey && display && display->sdl_window() && (key = display->key_code(b.key.c_str())) < 0) {
+                        rt::log("billy.ini: [player%u] %s = key:%s, but there's no key called '%s' here: left out", p + 1,
+                                billy::control_name(static_cast<billy::Control>(c)), b.key.c_str(), b.key.c_str());
+                        continue;
+                    }
                     if (b.kind != billy::Binding::kPad) bound[p].has_keys = true;
                     bound[p].controls[c].push_back({b.kind, b.pad, key});
                 }
@@ -743,6 +754,11 @@ int main(int argc, char** argv) {
             if (audio) audio->set_paused(false);
         }
 #endif
+        // Full screen as last left (F11, Alt+Enter), kept for the next start.
+        if (display && display->take_fullscreen_changed() && display->fullscreen() != settings.fullscreen) {
+            settings.fullscreen = display->fullscreen();
+            if (!billy::save_settings(data, settings)) rt::log("the settings can't be saved");
+        }
         if (menu) {
             menu->tick();
             if (menu->quit_requested()) {

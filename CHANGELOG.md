@@ -18,6 +18,10 @@
 
 - **Fixed** (save recovery): a restore that can't be carried out (its backup gone, a damaged request) stopped every start until `restore-save.txt` was deleted by hand; the request is now set aside as `restore-save.failed.txt`, so the next start plays the current save. The menu lists the previous saves in the computer's own time instead of UTC. As Mario Kart: Double Dash!! QilinRecomp 0.1.5's.
 
+- **A mistake in `billy.ini` no longer stops the game** (as Mario Kart: Double Dash!! QilinRecomp 0.1.6's): the lines that read are kept, the others go back to their defaults, the file as it was is kept as `billy.ini.bad`, and what was wrong is said on screen for 20 seconds and in the log. A key name this keyboard layout doesn't have is left out of the controls with a line in the log instead of stopping the start. A setting that is refused leaves nothing behind (an `anisotropy` or `msaa` that isn't a power of two, half a list of inputs), and a monitor, GPU or sound device name that begins or ends with a tab or other white space reads back as written.
+
+- **Fixed**: full screen switched with F11 or Alt+Enter was forgotten at the next start unless the settings menu was opened afterwards, and F3 could write back the old setting; it is now saved when it changes. "Back to the defaults" on the Controls page also takes those inputs off the console's Reset button, and the Game page's save-recovery message is its own (it used the Controls page's). As Mario Kart: Double Dash!! QilinRecomp 0.1.5's.
+
 ## [0.2.1] - 2026-12-02
 
 - **Fixed**: game code compiled for the player's own x86-64 processor with AVX (the launcher's -march=native on Windows and Linux) lost writes or crashed: a Clang bug (a vzeroupper after preserve_all) hit the rare floating-point helpers, which now use the usual calling convention there.

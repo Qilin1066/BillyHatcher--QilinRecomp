@@ -21,6 +21,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <thread>
+#include <utility>
 
 #include "qilin/host/pacing.hpp"
 #include "qilin/host/vulkan.hpp"
@@ -139,6 +140,7 @@ struct Display::Impl {
     Image frame;      // the uploaded frame
     Image target;     // headless: what's presented
     bool need_rebuild = false;
+    bool fullscreen_changed = false;  // (take_fullscreen_changed)
     bool vsync_built = true;  // the present mode the swapchain has
     // iPadOS: the app isn't in front (in the background, or the system's view
     // over it). Nothing is drawn or submitted then (in_background).
@@ -691,6 +693,7 @@ bool Display::poll() {
         if (e.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED || e.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED ||
             e.type == SDL_EVENT_WINDOW_RESTORED || e.type == SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED)
             d.need_rebuild = true, d.suboptimal_rebuilds = 0;
+        if (e.type == SDL_EVENT_WINDOW_ENTER_FULLSCREEN || e.type == SDL_EVENT_WINDOW_LEAVE_FULLSCREEN) d.fullscreen_changed = true;
 #if defined(QILIN_IOS)
         // iPadOS allows no GPU work in the background: from "will enter the
         // background" (the app no longer in front: Control Centre, a call,
@@ -1120,6 +1123,7 @@ void Display::fullscreen_on(bool on, uint32_t display) {
     SDL_SetWindowFullscreen(impl_->window, on);
 }
 const std::string& Display::mode_note() const { return impl_->mode_note; }
+bool Display::take_fullscreen_changed() { return std::exchange(impl_->fullscreen_changed, false); }
 
 std::vector<std::string> Display::monitors() const {
     std::vector<std::string> out;
