@@ -32,6 +32,8 @@
 
 - CI: each job has a time limit, a newer push to a branch replaces the run before it, compiler messages become annotations on the commit (`.github/matchers/compilers.json`, as Toy Commander QilinRecomp's), and the toolchain and MoltenVK downloads are retried. The macOS download's check now tests `qilin identify`'s contract as the Linux one does.
 
+- A PC with no sound device at start (none connected, a driver that doesn't answer) no longer stops the game: it plays without sound, and a device connected later is opened as one is after the last was unplugged. As Toy Commander QilinRecomp's. **Not tried on a PC without a device**: the sound output's test (SDL's dummy driver) passes as before.
+
 ## [0.2.1] - 2026-12-02
 
 - **Fixed**: game code compiled for the player's own x86-64 processor with AVX (the launcher's -march=native on Windows and Linux) lost writes or crashed: a Clang bug (a vzeroupper after preserve_all) hit the rare floating-point helpers, which now use the usual calling convention there.
