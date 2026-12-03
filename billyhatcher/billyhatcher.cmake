@@ -185,7 +185,11 @@ elseif(QILIN_DISC_IMAGE)
     add_dependencies(billyhatcher billyhatcher_game_lift)
     billy_game_target(billyhatcher)
     target_include_directories(billyhatcher PRIVATE "${game_dir}")
-    set_source_files_properties(${game_sources} "${dsp_source}" PROPERTIES COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/w;/bigobj,-w>")
+    if(QILIN_SANITIZE AND NOT QILIN_SANITIZE_LIFTED)  # (CMakeLists.txt: the lifted code without them)
+        set_source_files_properties(${game_sources} "${dsp_source}" PROPERTIES COMPILE_OPTIONS "-w;-fno-sanitize=all;-g0")
+    else()
+        set_source_files_properties(${game_sources} "${dsp_source}" PROPERTIES COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/w;/bigobj,-w>")
+    endif()
     # One captured AX frame mixed again without the game: the DSP's host time and output (tests/dsp_bench.cpp).
     add_executable(billyhatcher_dsp_bench EXCLUDE_FROM_ALL billyhatcher/tests/dsp_bench.cpp host/src/dsp_core.cpp host/src/dsp_ax.cpp "${dsp_source}")
     target_include_directories(billyhatcher_dsp_bench PRIVATE ${billy_src} host/src)
@@ -245,6 +249,13 @@ if(BUILD_TESTING)
     set_tests_properties(billyhatcher_decode_full_test PROPERTIES ENVIRONMENT BILLY_FULL_VERTICES=1)
     if(NOT MSVC)  # (Vulkan structures written {sType}, the rest zeroed, as the renderer's)
         set_source_files_properties(billyhatcher/tests/render_test.cpp PROPERTIES COMPILE_OPTIONS -Wno-missing-field-initializers)
+    endif()
+    # More environment for the tests that open a Vulkan device (VAR=value;...): CI's LeakSanitizer
+    # run preloads the driver, so the loader's dlclose at vkDestroyInstance doesn't unmap it before
+    # the leak check, which then can't name (or suppress) what the driver keeps.
+    set(QILIN_GRAPHICS_TEST_ENV "" CACHE STRING "Extra environment for the tests that draw (VAR=value;...)")
+    if(QILIN_GRAPHICS_TEST_ENV)
+        set_property(TEST billyhatcher_render_test APPEND PROPERTY ENVIRONMENT ${QILIN_GRAPHICS_TEST_ENV})
     endif()
 
     add_executable(billyhatcher_threads_test billyhatcher/tests/threads_test.cpp ${billy_src}/threads.cpp ${billy_src}/os.cpp
