@@ -26,6 +26,8 @@
 
 - **Fixed** (macOS): the game asked for the Vulkan loader's portability enumeration without looking whether it is offered; with MoltenVK's own library and no loader (the macOS download's app) that can refuse the start. Asked for only where offered, as Mario Kart: Double Dash!!, Toy Commander and Punch-Out!! QilinRecomp do. **Not tried on a Mac here**: the macOS jobs build it.
 
+- Two checks this project had dropped are back, from Punch-Out!! and Mario Kart: Double Dash!! QilinRecomp: `qilin_fp_check` (the runtime's floating-point helpers against exact rational arithmetic, 40,000 cases: rounding, the NI flush, the 25-bit rounding of a single multiply, the single multiply-add's one rounding, conversions, quantisation, and the fres/frsqrte tables with hardware results), which is the only check of the arithmetic that doesn't share the helpers it checks, and `tools/check/verify_decoder.py` (the decoder against GNU objdump over a sweep of the encoding space, run by CI). The float helpers changed since the fork (the int conversion split, `single_to_f`, the quantisation by selects) pass it unchanged.
+
 ## [0.2.1] - 2026-12-02
 
 - **Fixed**: game code compiled for the player's own x86-64 processor with AVX (the launcher's -march=native on Windows and Linux) lost writes or crashed: a Clang bug (a vzeroupper after preserve_all) hit the rare floating-point helpers, which now use the usual calling convention there.

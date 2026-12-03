@@ -233,6 +233,21 @@ if(BUILD_TESTING)
     set_source_files_properties("${seq_cases}" PROPERTIES COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/w;/bigobj,-w>")
     add_test(NAME qilin_seqtest COMMAND qilin_seqtest)
 
+    # The runtime's floating-point helpers against exact rational arithmetic
+    # (recomp/tests/fp/fp_check.py): rounding, the NI flush, round25, the single multiply-add's one
+    # rounding, conversions, quantisation, and fres/frsqrte (with hardware results for frsqrte).
+    # The differential tests' reference calls the same helpers as lifted code, so this is the check
+    # of the arithmetic itself. Built with this compiler and run on this CPU, so each CI platform
+    # checks its own FPU's part in the results. (From Punch-Out!! and Mario Kart: Double Dash!!
+    # QilinRecomp.)
+    add_executable(qilin_fp_eval recomp/tests/fp/fp_eval.cpp)
+    target_link_libraries(qilin_fp_eval PRIVATE qilin_rt qilin_warnings)
+    find_package(Python3 COMPONENTS Interpreter)
+    if(Python3_FOUND)
+        add_test(NAME qilin_fp_check COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/recomp/tests/fp/fp_check.py
+                 $<TARGET_FILE:qilin_fp_eval> --cases 40000)
+    endif()
+
     # The source tree's scripts (Play and Update Billy Hatcher.bat run build-billy.ps1;
     # billy.sh and the player kit's packaging scripts are POSIX sh): they parse.
     find_program(QILIN_POWERSHELL NAMES pwsh powershell)
