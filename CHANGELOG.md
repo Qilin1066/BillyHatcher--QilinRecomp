@@ -16,6 +16,8 @@
 
 - **Fixed** (saves): two `.gci` files holding the same save (a download dropped beside the game's own) both went on the card, where opening, writing and deleting then hit one or the other by turns. The second is now left out with a line in the log, the file under the game's own name being the one kept; and a file was called "not a card file" when listing the folder before it had failed. As Mario Kart: Double Dash!! QilinRecomp 0.1.6's, with its test case.
 
+- **Fixed** (save recovery): a restore that can't be carried out (its backup gone, a damaged request) stopped every start until `restore-save.txt` was deleted by hand; the request is now set aside as `restore-save.failed.txt`, so the next start plays the current save. The menu lists the previous saves in the computer's own time instead of UTC. As Mario Kart: Double Dash!! QilinRecomp 0.1.5's.
+
 ## [0.2.1] - 2026-12-02
 
 - **Fixed**: game code compiled for the player's own x86-64 processor with AVX (the launcher's -march=native on Windows and Linux) lost writes or crashed: a Clang bug (a vzeroupper after preserve_all) hit the rare floating-point helpers, which now use the usual calling convention there.

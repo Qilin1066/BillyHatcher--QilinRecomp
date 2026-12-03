@@ -523,7 +523,7 @@ int main(int argc, char** argv) {
     }
     std::string restore_error;
     if (!billy::apply_save_restore(qilin::host::user_folder(), restore_error))
-        rt::fatal(nullptr, "save recovery: %s (the restore request is restore-save.txt in the save folder)", restore_error.c_str());
+        rt::fatal(nullptr, "save recovery: %s", restore_error.c_str());
     billy::load_game(folder);
 
     const std::filesystem::path data = qilin::host::user_folder();
