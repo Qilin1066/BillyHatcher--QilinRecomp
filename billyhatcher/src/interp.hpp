@@ -130,6 +130,10 @@ public:
         uint32_t textures = 0, texture_snaps = 0;  // texture matrices blended, and left as the newer frame has them (a wrap, a jump)
     };
     const Counts& counts() const { return counts_; }
+    // The groups of blocks place() blends for each picture of the pair (the stats line): matrices,
+    // and lights and projections.
+    size_t matrix_groups() const { return matrix_jobs_.size(); }
+    size_t scene_groups() const { return scene_jobs_.size(); }
 
 private:
     void pair_textures(const gx::Frame& prev, const gx::Frame& cur);

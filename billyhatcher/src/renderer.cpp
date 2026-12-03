@@ -438,6 +438,7 @@ struct Renderer::Impl {
     uint64_t between_gpu_ns = 0, between_gpu_timed = 0;
     uint64_t cost_frames = 0, cost_pictures = 0, cost_cpu_ns = 0, cost_gpu_ns = 0, cost_gpu_timed = 0;  // BILLY_INTERP_LOG
     uint64_t cost_wait_ns = 0, cost_place_ns = 0;  // of cost_cpu_ns: the fence waited for, Blender::place
+    uint64_t cost_pair_ns = 0;                     // Blender::pair, once a frame
     // GPU time per frame: two timestamps a slot, where the queue has them.
     VkQueryPool timestamps = VK_NULL_HANDLE;
     double ns_per_tick = 0;
@@ -2879,11 +2880,11 @@ struct Renderer::Impl {
         if (costs && ++cost_frames >= 600) {
             const double each = cost_pictures ? 1e6 * double(cost_pictures) : 1.0;
             rt::log("render: pictures between frames, the last 600 frames: %llu pictures, %.3f ms each on this thread (waiting for the GPU %.3f, "
-                    "blending %.3f), %.3f ms on the GPU (%u views, %llu draws in the newest frame)",
+                    "blending %.3f), %.3f ms on the GPU, pairing %.3f ms a frame (%u views, %llu draws in the newest frame, %zu and %zu groups blended)",
                     static_cast<unsigned long long>(cost_pictures), double(cost_cpu_ns) / each, double(cost_wait_ns) / each, double(cost_place_ns) / each,
-                    cost_gpu_timed ? double(cost_gpu_ns) / 1e6 / double(cost_gpu_timed) : 0.0, blender.counts().views,
-                    static_cast<unsigned long long>(held ? held->draws.size() : 0));
-            cost_frames = cost_pictures = cost_cpu_ns = cost_gpu_ns = cost_gpu_timed = cost_wait_ns = cost_place_ns = 0;
+                    cost_gpu_timed ? double(cost_gpu_ns) / 1e6 / double(cost_gpu_timed) : 0.0, double(cost_pair_ns) / 6e8, blender.counts().views,
+                    static_cast<unsigned long long>(held ? held->draws.size() : 0), blender.matrix_groups(), blender.scene_groups());
+            cost_frames = cost_pictures = cost_cpu_ns = cost_gpu_ns = cost_gpu_timed = cost_wait_ns = cost_place_ns = cost_pair_ns = 0;
         }
         // A foretold copy already known to be wrong: the frame is drawn with the real one.
         if (const gx::RealCopy r = gx::real_copy(); f->foretold && !f->copies.empty() && r.serial == f->serial)
@@ -2916,7 +2917,9 @@ struct Renderer::Impl {
             if (pk.kind == gx::Packet::kConvert) return because(20, "none, the frame changes the EFB's pixel format part way");
         between_clear = last;
         can_replay = true;
+        const uint64_t pair0 = gx::now_ns();
         can_blend = blender.pair(*held_prev, *held);
+        cost_pair_ns += gx::now_ns() - pair0;
         because(can_blend ? 0 : 21, can_blend ? "drawn" : "none, nothing pairs with the frame before (a change of scene)");
     }
 
