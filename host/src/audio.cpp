@@ -47,10 +47,16 @@ AudioOut::AudioOut(const Options& options) : options_(options) {
     if (open(false)) return;
     // The settings' device is connected but won't open (taken by another program in exclusive
     // mode, say): the system's default, as for one that isn't connected.
-    if (options_.device.empty() || device_name_ != options_.device) fail("no sound output device");
-    std::fprintf(stderr, "billy: the settings' sound device \"%s\" can't be opened (%s): using the system's default\n",
-                 options_.device.c_str(), SDL_GetError());
-    if (!open(true)) fail("no sound output device");
+    if (!options_.device.empty() && device_name_ == options_.device) {
+        std::fprintf(stderr, "billy: the settings' sound device \"%s\" can't be opened (%s): using the system's default\n",
+                     options_.device.c_str(), SDL_GetError());
+        if (open(true)) return;
+    }
+    // No sound device at all (none connected, a driver that doesn't answer): not a reason to stop.
+    // The game plays without sound, and keep_playing opens a device once there is one, as it does
+    // after the last one is unplugged. (As Toy Commander QilinRecomp's.)
+    std::fprintf(stderr, "billy: no sound output device (%s): silent until one is connected\n", SDL_GetError());
+    device_name_ = "none";
 }
 
 // The stream on the device the options name (or, `fallback`, the system's
