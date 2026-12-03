@@ -5,6 +5,7 @@
 #include "interp.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <cmath>
@@ -450,12 +451,17 @@ constexpr float kTextureJump = 0.25f;
 constexpr size_t kTexRows = offsetof(gx::State, posmtx) + 30 * sizeof(float[4]), kTexBytes = 30 * sizeof(float[4]);
 
 void Blender::pair_textures(const gx::Frame& prev, const gx::Frame& cur) {
-    tex_.clear();
+    tex_.clear(), tex_from_.clear();
     if (!counts_.paired || prev.state_info.size() != prev.states.size()) return;
     prev_state_of_.assign(prev.loads.size(), gx::kNoLoad);
     for (size_t j = 0; j < prev.state_info.size(); ++j)
         for (uint32_t l : prev.state_info[j].load)
             if (l < prev_state_of_.size() && prev_state_of_[l] == gx::kNoLoad) prev_state_of_[l] = uint32_t(j);
+    from_of_.assign(prev.states.size(), kNone);
+    // A state with the same texture matrix blocks as the state before, and the same older state,
+    // comes out as that did (most draws change a colour or a texture, not a texture matrix).
+    constexpr size_t kFirst = kTexRows / gx::States::kBlock, kLast = (kTexRows + kTexBytes - 1) / gx::States::kBlock;
+    uint32_t last_ids[gx::States::kBlocks], last_j = kNone, last_groups = 0, last_textures = 0, last_snaps = 0;
     float to[30][4];
     for (size_t i = 0; i < cur.states.size(); ++i) {
         float w;  // projection[3][2]: -1 for a perspective projection (flat drawing isn't blended)
@@ -468,18 +474,30 @@ void Blender::pair_textures(const gx::Frame& prev, const gx::Frame& cur) {
                 break;
             }
         if (j == gx::kNoLoad) continue;
-        TexBlend& tb = tex_.emplace_back();
-        tb.state = uint32_t(i), tb.groups = 0;
-        prev.states.read(j, kTexRows, kTexBytes, tb.from);
+        uint32_t ids[gx::States::kBlocks];
+        cur.states.place(i, ids);
+        if (j == last_j && std::equal(ids + kFirst, ids + kLast + 1, last_ids + kFirst)) {
+            counts_.textures += last_textures, counts_.texture_snaps += last_snaps;
+            if (last_groups) tex_.push_back({uint32_t(i), last_groups, from_of_[j]});
+            continue;
+        }
+        std::memcpy(last_ids, ids, sizeof ids);
+        last_j = j, last_groups = last_textures = last_snaps = 0;
+        if (from_of_[j] == kNone) {
+            from_of_[j] = uint32_t(tex_from_.size());
+            prev.states.read(j, kTexRows, kTexBytes, tex_from_.emplace_back().rows);
+        }
+        const float (*from)[4] = tex_from_[from_of_[j]].rows;
         cur.states.read(i, kTexRows, kTexBytes, to);
         for (unsigned g = 0; g < 10; ++g) {
-            if (std::memcmp(tb.from[3 * g], to[3 * g], 3 * sizeof(float[4])) == 0) continue;
+            if (std::memcmp(from[3 * g], to[3 * g], 3 * sizeof(float[4])) == 0) continue;
             bool jump = false;
-            for (unsigned r = 3 * g; r < 3 * g + 3; ++r) jump |= !(std::fabs(to[r][3] - tb.from[r][3]) <= kTextureJump);
-            if (jump) ++counts_.texture_snaps;
-            else tb.groups |= 1u << g, ++counts_.textures;
+            for (unsigned r = 3 * g; r < 3 * g + 3; ++r) jump |= !(std::fabs(to[r][3] - from[r][3]) <= kTextureJump);
+            if (jump) ++last_snaps;
+            else last_groups |= 1u << g, ++last_textures;
         }
-        if (!tb.groups) tex_.pop_back();
+        counts_.textures += last_textures, counts_.texture_snaps += last_snaps;
+        if (last_groups) tex_.push_back({uint32_t(i), last_groups, from_of_[j]});
     }
 }
 
@@ -564,11 +582,12 @@ void Blender::blend_matrices(gx::State& s, const gx::StateInfo& info, const TexB
     }
     if (!tb) return;
     float (*rows)[4] = s.posmtx + 30;
+    const float (*from)[4] = tex_from_[tb->from].rows;
     const float t = t_;
     for (unsigned g = 0; g < 10; ++g)
         if ((tb->groups >> g) & 1)
             for (unsigned r = 3 * g; r < 3 * g + 3; ++r)
-                for (unsigned k = 0; k < 4; ++k) rows[r][k] = tb->from[r][k] + (rows[r][k] - tb->from[r][k]) * t;
+                for (unsigned k = 0; k < 4; ++k) rows[r][k] = from[r][k] + (rows[r][k] - from[r][k]) * t;
 }
 
 // A state's lights and projection under its view, blended in place.
@@ -682,6 +701,31 @@ void Blender::emit(const gx::States& states, const uint8_t* block, uint32_t coun
     }
 }
 
+namespace {
+// The blocks a matrix slot's position and normal rows are in, and those of the texture matrix at row 30 + 3g.
+constexpr auto kSlotBlocks = [] {
+    std::array<uint32_t, gx::kMatrixSlots> m{};
+    for (unsigned slot = 0; slot < gx::kMatrixSlots; ++slot)
+        m[slot] = blocks_over(offsetof(gx::State, posmtx) + 48 * slot, 48) | blocks_over(offsetof(gx::State, nrmmtx) + 48 * slot, 48);
+    return m;
+}();
+constexpr auto kTexBlocks = [] {
+    std::array<uint32_t, 10> m{};
+    for (unsigned g = 0; g < 10; ++g) m[g] = blocks_over(offsetof(gx::State, posmtx) + 48 * (10 + g), 48);
+    return m;
+}();
+constexpr uint64_t mix(uint64_t h, uint64_t v) { return (h ^ v) * 0x9E3779B97F4A7C15ull; }
+// A slot of an open table (plan's): the job with hash `h` that `same` takes, or a new one `make` adds.
+template <class Same, class Make>
+uint32_t find_or_add(std::vector<uint32_t>& table, uint64_t h, Same same, Make make) {
+    const size_t mask = table.size() - 1;
+    for (size_t at = size_t(h >> 40) & mask;; at = (at + 1) & mask) {
+        if (table[at] == 0xFFFFFFFFu) return table[at] = make();
+        if (same(table[at])) return table[at];
+    }
+}
+}  // namespace
+
 // The blocks blending changes and which states take them, once a pair: a state's matrix blocks are
 // those its blended slots' position and normal rows and its blended texture matrices are in; states
 // with the same such blocks and loads (most draws change a colour or a texture, not a matrix) take
@@ -695,8 +739,9 @@ void Blender::plan(const gx::Frame& cur) {
     states.place_blocks(index_.data());
     index_own_ = true;
     matrix_jobs_.clear(), scene_jobs_.clear(), uses_.clear();
-    std::unordered_map<uint64_t, uint32_t> matrices, scenes;  // a group's key's hash: the first job with it
-    const auto mix = [](uint64_t h, uint64_t v) { return (h ^ v) * 0x100000001B3ull; };
+    size_t room = 16;
+    while (room < 2 * n) room *= 2;
+    matrix_table_.assign(room, kNone), scene_table_.assign(room, kNone);
     size_t next_tex = 0;
     for (size_t i = 0; i < n; ++i) {
         const uint32_t* row = index_.data() + i * kBlocks;
@@ -711,53 +756,43 @@ void Blender::plan(const gx::Frame& cur) {
             uint32_t mask = 0;
             for (unsigned slot = 0; slot < gx::kMatrixSlots; ++slot) {
                 const uint32_t l = info.load[slot];
-                if (l == gx::kNoLoad || prepared_[l].how == 0 || prepared_[l].how == 3) continue;
-                mask |= blocks_over(offsetof(gx::State, posmtx) + 48 * slot, 48) | blocks_over(offsetof(gx::State, nrmmtx) + 48 * slot, 48);
+                if (l != gx::kNoLoad && (prepared_[l].how == 1 || prepared_[l].how == 2)) mask |= kSlotBlocks[slot];
             }
-            if (tex != kNone)
+            const TexBlend* tb = tex != kNone ? &tex_[tex] : nullptr;
+            if (tb)
                 for (unsigned g = 0; g < 10; ++g)
-                    if ((tex_[tex].groups >> g) & 1) mask |= blocks_over(offsetof(gx::State, posmtx) + 48 * (10 + g), 48);
+                    if ((tb->groups >> g) & 1) mask |= kTexBlocks[g];
             MatrixJob job{uint32_t(i), tex, 0, {}, {}, {}};
-            uint64_t h = 0xCBF29CE484222325ull;
+            uint64_t h = tb ? mix(tb->from, tb->groups) : 0;
             for (uint32_t m = mask; m; m &= m - 1) {
                 const unsigned b = unsigned(std::countr_zero(m));
                 job.block[job.count] = uint8_t(b), job.from[job.count++] = row[b];
-                h = mix(mix(h, b), row[b]);
+                h = mix(h, (uint64_t(b) << 32) | row[b]);
             }
             for (uint32_t l : info.load) h = mix(h, l);
-            const TexBlend* tb = tex != kNone ? &tex_[tex] : nullptr;
-            if (tb) {
-                h = mix(h, tb->groups);
-                for (unsigned g = 0; g < 10; ++g)
-                    if ((tb->groups >> g) & 1)
-                        for (unsigned r = 3 * g; r < 3 * g + 3; ++r)
-                            for (unsigned k = 0; k < 4; ++k) h = mix(h, std::bit_cast<uint32_t>(tb->from[r][k]));
-            }
-            const auto same = [&](const MatrixJob& o) {
+            const auto same = [&](uint32_t k) {
+                const MatrixJob& o = matrix_jobs_[k];
                 if ((o.tex == kNone) != (tex == kNone) || o.count != job.count || std::memcmp(o.block, job.block, job.count) != 0 ||
                     std::memcmp(o.from, job.from, job.count * sizeof(uint32_t)) != 0 ||
                     std::memcmp(cur.state_info[o.state].load, info.load, sizeof info.load) != 0)
                     return false;
-                if (!tb) return true;
-                const TexBlend& ob = tex_[o.tex];
-                if (ob.groups != tb->groups) return false;
-                for (unsigned g = 0; g < 10; ++g)
-                    if (((tb->groups >> g) & 1) && std::memcmp(ob.from[3 * g], tb->from[3 * g], 3 * sizeof(float[4])) != 0) return false;
-                return true;
+                return !tb || (tex_[o.tex].from == tb->from && tex_[o.tex].groups == tb->groups);
             };
-            const auto [it, fresh] = matrices.try_emplace(h, uint32_t(matrix_jobs_.size()));
-            if (!fresh && same(matrix_jobs_[it->second])) use.matrices = it->second;
-            else use.matrices = uint32_t(matrix_jobs_.size()), matrix_jobs_.push_back(job);
+            use.matrices = find_or_add(matrix_table_, h, same, [&] {
+                matrix_jobs_.push_back(job);
+                return uint32_t(matrix_jobs_.size() - 1);
+            });
         }
         if (!slots.on_screen && info.view != gx::kNoView && views_[info.view].blend) {
-            SceneJob job{{row[kSceneFirst], row[kSceneFirst + 1], row[kSceneFirst + 2]}, {}, info.view};
-            uint64_t h = 0xCBF29CE484222325ull;
-            for (uint32_t f : job.from) h = mix(h, f);
-            h = mix(h, info.view);
-            const auto [it, fresh] = scenes.try_emplace(h, uint32_t(scene_jobs_.size()));
-            const SceneJob* o = fresh ? nullptr : &scene_jobs_[it->second];
-            if (o && o->view == job.view && std::memcmp(o->from, job.from, sizeof job.from) == 0) use.scene = it->second;
-            else use.scene = uint32_t(scene_jobs_.size()), scene_jobs_.push_back(job);
+            const SceneJob job{{row[kSceneFirst], row[kSceneFirst + 1], row[kSceneFirst + 2]}, {}, info.view};
+            const uint64_t h = mix(mix(mix(mix(0, job.from[0]), job.from[1]), job.from[2]), info.view);
+            use.scene = find_or_add(
+                scene_table_, h,
+                [&](uint32_t k) { return scene_jobs_[k].view == job.view && std::memcmp(scene_jobs_[k].from, job.from, sizeof job.from) == 0; },
+                [&] {
+                    scene_jobs_.push_back(job);
+                    return uint32_t(scene_jobs_.size() - 1);
+                });
         }
         if (use.matrices != kNone || use.scene != kNone) uses_.push_back(use);
     }

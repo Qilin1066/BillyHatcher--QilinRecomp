@@ -164,9 +164,14 @@ private:
     // loaded in): an animated texture (a scroll, water) moves between frames as its model does.
     struct TexBlend {
         uint32_t state, groups;  // groups: bit g, the matrix at row 30 + 3g
-        float from[30][4];
+        uint32_t from;           // tex_from_'s
     };
     std::vector<TexBlend> tex_;
+    struct TexRows {
+        float rows[30][4];
+    };
+    std::vector<TexRows> tex_from_;  // the older frame's texture matrices, once for each of its states drawn from
+    std::vector<uint32_t> from_of_;  // pair_textures' scratch: each older state's tex_from_ (kNone: none yet)
     std::vector<uint32_t> prev_state_of_;  // the older frame's first state each of its loads is in
     struct ViewPair {
         bool blend;
@@ -207,7 +212,7 @@ private:
     std::vector<MatrixJob> matrix_jobs_;
     std::vector<SceneJob> scene_jobs_;
     std::vector<Use> uses_;
-    std::vector<uint64_t> job_keys_;  // plan's scratch
+    std::vector<uint32_t> matrix_table_, scene_table_;  // plan's scratch: open tables of the jobs, by their keys' hashes
     uint64_t pairs_ = 0, plan_pair_ = ~uint64_t{0};  // pair() calls, and the one the plan is of
     bool index_own_ = false;                         // index_ is the frame's own rows (no picture's)
     std::vector<ViewPair> views_;

@@ -2886,8 +2886,9 @@ int bench_between_dff(const char* path, unsigned times) {
 // picture between frames) on the captured frame, as --between-picture-dff holds it (three frames, the
 // camera a little to the right each time, so every matrix is blended): first place() is checked
 // against the whole states (Blender::states) byte for byte at several phases, then timed at phases
-// a quarter apart. No GPU. `scroll`: every texture matrix of the older frame's states a hundredth
-// to the left, as on the title, where some 850 states a frame blend texture matrices.
+// a quarter apart, and with pair() before each (a frame's whole cost, at 120 Hz). No GPU. `scroll`:
+// the older frame's texture matrices moved to the left, by one of 61 steps by state, as on the
+// title, where some 1000 states a frame blend texture matrices.
 int place_dff(const char* path, unsigned times, bool scroll) {
     std::vector<std::unique_ptr<gx::Frame>> frames;
     float step = 0.0f;
@@ -2904,7 +2905,7 @@ int place_dff(const char* path, unsigned times, bool scroll) {
         gx::States moved;
         for (size_t i = 0; i < prev.states.size(); ++i) {
             gx::State s = prev.states[i];
-            for (unsigned r = 30; r < 60; ++r) s.posmtx[r][3] -= 0.01f;
+            for (unsigned r = 30; r < 60; ++r) s.posmtx[r][3] -= 0.001f * float(1 + i % 61);
             moved.push(s);
         }
         prev.states = std::move(moved);
@@ -2941,6 +2942,16 @@ int place_dff(const char* path, unsigned times, bool scroll) {
     }
     std::sort(ms.begin(), ms.end());
     std::printf("place, %s, %u: median %.4f ms, fastest %.4f\n", path, times, ms[ms.size() / 2], ms.front());
+    ms.clear();
+    for (unsigned i = 0; i < times / 4 + 5; ++i) {
+        const uint64_t t0 = gx::now_ns();
+        b.pair(prev, cur);
+        b.place(cur, 0.5f);
+        const uint64_t t1 = gx::now_ns();
+        if (i >= 5) ms.push_back(double(t1 - t0) / 1e6);
+    }
+    std::sort(ms.begin(), ms.end());
+    std::printf("pair and place, %s, %u: median %.4f ms, fastest %.4f\n", path, times / 4, ms[ms.size() / 2], ms.front());
     std::fflush(nullptr);
     for (auto& f : frames) gx::recycle_frame(std::move(f));
     return differ ? 1 : 0;
