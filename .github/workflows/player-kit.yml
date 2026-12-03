@@ -54,6 +54,7 @@ env:
 jobs:
   windows:
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
         with:
@@ -64,8 +65,8 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/tools" && cd "$RUNNER_TEMP/tools"
           base=https://github.com/mstorsjo/llvm-mingw/releases/download/$LLVM_MINGW
-          curl -sSfL -o cross.tar.xz "$base/llvm-mingw-$LLVM_MINGW-ucrt-ubuntu-22.04-x86_64.tar.xz"
-          curl -sSfL -o windows.zip "$base/llvm-mingw-$LLVM_MINGW-ucrt-x86_64.zip"
+          curl -sSfL --retry 3 --retry-all-errors -o cross.tar.xz "$base/llvm-mingw-$LLVM_MINGW-ucrt-ubuntu-22.04-x86_64.tar.xz"
+          curl -sSfL --retry 3 --retry-all-errors -o windows.zip "$base/llvm-mingw-$LLVM_MINGW-ucrt-x86_64.zip"
           echo "$LLVM_MINGW_CROSS_SHA256  cross.tar.xz" | sha256sum -c
           echo "$LLVM_MINGW_WINDOWS_SHA256  windows.zip" | sha256sum -c
           mkdir cross windows
@@ -93,6 +94,7 @@ jobs:
           - { arch: arm64, zig: aarch64, runner: ubuntu-22.04-arm }
     name: linux-${{ matrix.target.arch }}
     runs-on: ${{ matrix.target.runner }}
+    timeout-minutes: 45
     env:
       ZIG_GLOBAL_CACHE_DIR: ${{ github.workspace }}/../zig-cache
       ZIG_LOCAL_CACHE_DIR: ${{ github.workspace }}/../zig-cache
@@ -151,6 +153,7 @@ jobs:
   # project (unsigned), and the Simulator's run there in its self test.
   ios-kit:
     runs-on: macos-15   # Apple silicon, Xcode 16 with the iOS SDK and Simulator
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
         with:
@@ -160,10 +163,10 @@ jobs:
           set -eu
           mkdir -p "$RUNNER_TEMP/tools/moltenvk-ios" "$RUNNER_TEMP/tools/moltenvk-all" && cd "$RUNNER_TEMP/tools"
           base="https://github.com/KhronosGroup/MoltenVK/releases/download/$MOLTENVK_VERSION"
-          curl -sSfL -o MoltenVK-ios.tar "$base/MoltenVK-ios.tar"
+          curl -sSfL --retry 3 --retry-all-errors -o MoltenVK-ios.tar "$base/MoltenVK-ios.tar"
           echo "$MOLTENVK_IOS_SHA256  MoltenVK-ios.tar" | shasum -a 256 -c
           tar xf MoltenVK-ios.tar -C moltenvk-ios MoltenVK/MoltenVK/static/MoltenVK.xcframework/ios-arm64/libMoltenVK.a
-          curl -sSfL -o MoltenVK-all.tar "$base/MoltenVK-all.tar"
+          curl -sSfL --retry 3 --retry-all-errors -o MoltenVK-all.tar "$base/MoltenVK-all.tar"
           echo "$MOLTENVK_ALL_SHA256  MoltenVK-all.tar" | shasum -a 256 -c
           tar xf MoltenVK-all.tar -C moltenvk-all MoltenVK/MoltenVK/static/MoltenVK.xcframework/ios-arm64_x86_64-simulator/libMoltenVK.a
           rm MoltenVK-ios.tar MoltenVK-all.tar
@@ -187,6 +190,7 @@ jobs:
   macos:
     needs: ios-kit
     runs-on: macos-15   # Apple silicon, Xcode 16
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
         with:
@@ -195,11 +199,11 @@ jobs:
         run: |
           set -eu
           mkdir -p "$RUNNER_TEMP/tools/moltenvk" "$RUNNER_TEMP/tools/notices" && cd "$RUNNER_TEMP/tools"
-          curl -sSfL -o MoltenVK-macos.tar "https://github.com/KhronosGroup/MoltenVK/releases/download/$MOLTENVK_VERSION/MoltenVK-macos.tar"
+          curl -sSfL --retry 3 --retry-all-errors -o MoltenVK-macos.tar "https://github.com/KhronosGroup/MoltenVK/releases/download/$MOLTENVK_VERSION/MoltenVK-macos.tar"
           echo "$MOLTENVK_SHA256  MoltenVK-macos.tar" | shasum -a 256 -c
           tar xf MoltenVK-macos.tar -C moltenvk MoltenVK/LICENSE MoltenVK/MoltenVK/dynamic/dylib/macOS/libMoltenVK.dylib
           get() {  # <name> <url> <sha256>
-            curl -sSfL -o "notices/$1-LICENSE" "$2"
+            curl -sSfL --retry 3 --retry-all-errors -o "notices/$1-LICENSE" "$2"
             echo "$3  notices/$1-LICENSE" | shasum -a 256 -c
           }
           raw=https://raw.githubusercontent.com
@@ -232,6 +236,7 @@ jobs:
   macos-intel:
     needs: macos
     runs-on: macos-15-intel
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
       - uses: actions/download-artifact@v4
@@ -250,6 +255,7 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [windows, linux, macos, macos-intel]
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/download-artifact@v4
         with:

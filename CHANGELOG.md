@@ -30,6 +30,8 @@
 
 - Builds with sanitizers (GCC and Clang), as Mario Kart: Double Dash!! QilinRecomp's: `-DQILIN_SANITIZE=address,undefined` (or `thread`) builds everything with them and stops at the first report; the game's lifted code is left out unless `QILIN_SANITIZE_LIFTED` is on. CI runs every test under AddressSanitizer, LeakSanitizer and UndefinedBehaviorSanitizer (the render test on lavapipe; `tools/check/lsan.supp` names what the graphics stack and SDL keep until exit), and the guest threads', guest clock's, disc reader's and enhancement hooks' tests under ThreadSanitizer. CMake now says when the compiler is too old (GCC 14, Clang 19, Xcode 16, Visual Studio 2022 17.10) and no longer scans the sources for C++ modules (a second pass over every lifted file with Ninja and Clang).
 
+- CI: each job has a time limit, a newer push to a branch replaces the run before it, compiler messages become annotations on the commit (`.github/matchers/compilers.json`, as Toy Commander QilinRecomp's), and the toolchain and MoltenVK downloads are retried. The macOS download's check now tests `qilin identify`'s contract as the Linux one does.
+
 ## [0.2.1] - 2026-12-02
 
 - **Fixed**: game code compiled for the player's own x86-64 processor with AVX (the launcher's -march=native on Windows and Linux) lost writes or crashed: a Clang bug (a vzeroupper after preserve_all) hit the rare floating-point helpers, which now use the usual calling convention there.
