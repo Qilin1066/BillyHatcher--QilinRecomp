@@ -164,8 +164,10 @@ private:
         SlerpArc arc;   // paired and both rigid: from's rotation to to's
     };
     // A state's texture matrices (XF rows 30-59, GX_TEXMTX0-9) blended from those of the older
-    // frame's state that drew the same thing (the state its first paired position matrix was
-    // loaded in): an animated texture (a scroll, water) moves between frames as its model does.
+    // frame's state that drew the same material: of the states under its first paired position
+    // load, the one at the same place in their order, where both frames have as many there and the
+    // two draw with the same images and texgens. An animated texture (a scroll, water) moves between
+    // frames as its model does, and never towards another material's matrix.
     struct TexBlend {
         uint32_t state, groups;  // groups: bit g, the matrix at row 30 + 3g
         uint32_t from;           // tex_from_'s
@@ -174,9 +176,27 @@ private:
     struct TexRows {
         float rows[30][4];
     };
-    std::vector<TexRows> tex_from_;  // the older frame's texture matrices, once for each of its states drawn from
-    std::vector<uint32_t> from_of_;  // pair_textures' scratch: each older state's tex_from_ (kNone: none yet)
-    std::vector<uint32_t> prev_state_of_;  // the older frame's first state each of its loads is in
+    std::vector<TexRows> tex_from_;  // the older frame's texture matrices, once for the states whose blocks hold them
+    // pair_textures' scratch. Each of the older frame's loads: paired, its states (how many, the
+    // next to pair and the last, chained by tex_next_), and how many of the newer frame's go with
+    // them; the older load each newer state is under (kNone: none).
+    struct TexLoad {
+        uint32_t count = 0, newer = 0, next = 0, last = 0;
+        bool paired = false;
+    };
+    std::vector<TexLoad> tex_loads_;
+    std::vector<uint32_t> tex_next_, tex_under_;
+    struct BlockPair {  // a block of the newer frame's: the older frame's block last compared with it, whether they're the
+        uint32_t older = 0xFFFFFFFFu;  // same, and whether a material's parts of them are (same_material's blocks)
+        bool same = false, material = false;
+    };
+    std::vector<BlockPair> block_same_;
+    struct FromOf {  // by the older frame's first block of texture matrices: the two after it, and their tex_from_
+        uint32_t rest[2] = {}, from = 0xFFFFFFFFu;
+    };
+    std::vector<FromOf> from_by_block_;
+    bool same_block(const gx::Frame& prev, const gx::Frame& cur, uint32_t older, uint32_t newer);
+    bool same_material(const gx::Frame& prev, const gx::Frame& cur, const uint32_t* older, const uint32_t* newer);
     struct ViewPair {
         bool blend;
         Pose from, to;      // the camera: rotation and eye position

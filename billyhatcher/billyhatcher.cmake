@@ -347,4 +347,10 @@ if(BUILD_TESTING)
     target_include_directories(billyhatcher_enhance_test PRIVATE ${billy_src} host/include)
     target_link_libraries(billyhatcher_enhance_test PRIVATE qilin_rt qilin_host qilin_warnings)  # (texture.cpp's packs: PNG files)
     add_test(NAME billyhatcher_enhance_test COMMAND billyhatcher_enhance_test)
+
+    # Pictures between frames: which older state a state's texture matrices blend from (frames made by hand; no GPU).
+    add_executable(billyhatcher_interp_test billyhatcher/tests/interp_test.cpp ${billy_src}/interp.cpp)
+    target_include_directories(billyhatcher_interp_test PRIVATE ${billy_src} host/include)
+    target_link_libraries(billyhatcher_interp_test PRIVATE qilin_rt qilin_warnings)
+    add_test(NAME billyhatcher_interp_test COMMAND billyhatcher_interp_test)
 endif()
