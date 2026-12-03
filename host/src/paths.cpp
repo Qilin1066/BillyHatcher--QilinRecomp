@@ -22,6 +22,7 @@
 #endif
 
 #include "qilin/host/vulkan.hpp"
+#include "qilin/path.hpp"
 #if defined(QILIN_IOS)
 #include "qilin/host/ios.hpp"
 #endif
@@ -31,7 +32,10 @@ namespace qilin::host {
 namespace {
 std::filesystem::path user_data_base() {
 #if defined(_WIN32)
-    if (const char* p = std::getenv("LOCALAPPDATA"); p && *p) return p;
+    // Wide: a narrow getenv gives it in the ANSI code page, which can't hold every user name
+    // (Japanese on an English Windows, say) where the UTF-8 manifest isn't in effect (Windows
+    // before 10 version 1903, a program built without it).
+    if (const wchar_t* p = _wgetenv(L"LOCALAPPDATA"); p && *p) return p;
 #elif defined(QILIN_IOS)
     // The app's Documents, which the Files app shows (UIFileSharingEnabled):
     // the player can copy saves and the log out, and backups include them.
@@ -52,8 +56,13 @@ std::filesystem::path user_folder() {
         std::error_code ec;
         // BILLY_SAVE_DIR, or QILIN_SAVE_DIR, which the player kit's launcher takes for the same folder
         // (tools/player-kit/launcher/kit.hpp): its disc choice and build cache stay beside the saves.
+#if defined(_WIN32)
+        const wchar_t* env = _wgetenv(L"BILLY_SAVE_DIR");  // (wide, as LOCALAPPDATA above)
+        if (!env || !*env) env = _wgetenv(L"QILIN_SAVE_DIR");
+#else
         const char* env = std::getenv("BILLY_SAVE_DIR");
         if (!env || !*env) env = std::getenv("QILIN_SAVE_DIR");
+#endif
         if (env && *env) {
             p = env;
         } else {
@@ -62,7 +71,7 @@ std::filesystem::path user_folder() {
             p = base / "qilin" / "billy";
         }
         std::filesystem::create_directories(p, ec);
-        if (ec) die("can't create %s: %s", p.string().c_str(), ec.message().c_str());
+        if (ec) die("can't create %s: %s", utf8_path(p).c_str(), ec.message().c_str());
         return p;
     }();
     return folder;
@@ -90,7 +99,7 @@ bool lock_user_folder(unsigned wait_ms) {
         const DWORD error = GetLastError();
         if (error != ERROR_SHARING_VIOLATION && error != ERROR_LOCK_VIOLATION) {
             std::fprintf(stderr, "billy: %s can't be opened (error %lu): another copy of the game on this folder won't be noticed\n",
-                         path.string().c_str(), static_cast<unsigned long>(error));
+                         utf8_path(path).c_str(), static_cast<unsigned long>(error));
             return true;
         }
 #else

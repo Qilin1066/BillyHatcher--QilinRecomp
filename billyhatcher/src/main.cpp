@@ -52,6 +52,8 @@
 #include "save_history.hpp"
 #include "build.hpp"
 #include "qilin/host/paths.hpp"
+#include "qilin/path.hpp"
+#include "qilin/rt/file.hpp"
 #include "qilin/rt/report.hpp"
 #include "renderer.hpp"
 #include "recorder.hpp"
@@ -412,7 +414,7 @@ int main(int argc, char** argv) {
     // copy started again by the game's reset (restart.cpp) waits for the old one to let go.
     // (Side-by-side test runs give each its own folder: BILLY_SAVE_DIR.)
     if (!bench_dff && !render_dff && !qilin::host::lock_user_folder(3000)) {
-        const std::string text = "Billy Hatcher is already running with the data folder " + qilin::host::user_folder().string() +
+        const std::string text = "Billy Hatcher is already running with the data folder " + qilin::utf8_path(qilin::host::user_folder()) +
                                  ". Close it first: two copies would overwrite each other's saves and settings.";
         std::fprintf(stderr, "billyhatcher: %s\n", text.c_str());
         if (!headless && !offscreen) SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_WARNING, "Billy Hatcher", text.c_str(), nullptr);
@@ -429,7 +431,7 @@ int main(int argc, char** argv) {
     qilin::host::set_fatal_handler([](const char* message) { rt::fatal(nullptr, "%s", message); });
 #if defined(QILIN_IOS)
     // stderr is the log already (ios::start: billy.log in the data folder).
-    static const std::string ios_log = g_ios_log.string();
+    static const std::string ios_log = qilin::utf8_path(g_ios_log);
     if (!ios_log.empty()) rt::set_log_path(ios_log.c_str());
 #else
     if (!bench_dff && !render_dff) {  // (a benchmark or a replay leaves the game's log alone)
@@ -437,8 +439,8 @@ int main(int argc, char** argv) {
         std::error_code ec;
         std::filesystem::create_directories(dir, ec);
         std::filesystem::rename(log, dir / "billy.old.log", ec);
-        static const std::string log_path = log.string();
-        if (std::FILE* f = std::fopen(log_path.c_str(), "w")) {
+        static const std::string log_path = qilin::utf8_path(log);
+        if (std::FILE* f = qilin::rt::open_file(log, "w")) {
             rt::set_log_file(f);  // open until the process ends
             rt::set_log_path(log_path.c_str());
         } else {
@@ -521,11 +523,12 @@ int main(int argc, char** argv) {
     }
     std::string restore_error;
     if (!billy::apply_save_restore(qilin::host::user_folder(), restore_error))
-        rt::fatal(nullptr, "save recovery: %s (the restore request is restore-save.txt in the save folder)", restore_error.c_str());
+        rt::fatal(nullptr, "save recovery: %s", restore_error.c_str());
     billy::load_game(folder);
 
     const std::filesystem::path data = qilin::host::user_folder();
-    billy::Settings settings = billy::load_settings(data);
+    std::vector<std::string> settings_problems;  // (billy.ini's lines that didn't read: said on screen once the menu is there)
+    billy::Settings settings = billy::load_settings(data, &settings_problems);
     // SRAM's language and sound mode; progressive scan always (its flag on, a component cable in: vi.cpp takes the yes).
     billy::set_console(settings.language, settings.sound != 0, true);
     // The picture's shape (enhance.hpp: the cameras' aspect widened); 4:3 by default.
@@ -543,6 +546,8 @@ int main(int argc, char** argv) {
                                      settings.texture_dump ? data / "textures" / "dump" : std::filesystem::path{});
     };
     unsigned renderer_scale = 1;
+    // What the system's sound mixer and the like call the game (before SDL starts its video or sound).
+    SDL_SetHint(SDL_HINT_APP_NAME, "Billy Hatcher and the Giant Egg");
     if (!headless) {
         qilin::host::Gpu::prefer(settings.gpu);
         qilin::host::Display::Options o;
@@ -582,6 +587,11 @@ int main(int argc, char** argv) {
         if (!offscreen) {
             menu = std::make_unique<billy::Menu>(*display, settings, data);
             menu->set_running_scale(scale);
+            if (!settings_problems.empty()) {
+                std::string text;
+                for (const std::string& line : settings_problems) text += (text.empty() ? "" : "\n") + line;
+                menu->notify(text);
+            }
         }
         apply_texture_packs();
     }
@@ -610,8 +620,11 @@ int main(int argc, char** argv) {
         bound_reset.clear();
         for (const billy::Binding& b : settings.reset) {
             int key = -1;
-            if (b.kind == billy::Binding::kKey && display && display->sdl_window() && (key = display->key_code(b.key.c_str())) < 0)
-                rt::fatal(nullptr, "billy.ini: [controls] reset = key:%s, but there's no key called '%s'", b.key.c_str(), b.key.c_str());
+            if (b.kind == billy::Binding::kKey && display && display->sdl_window() && (key = display->key_code(b.key.c_str())) < 0) {
+                // (A key this keyboard layout or SDL version doesn't name: left out, not a reason to stop.)
+                rt::log("billy.ini: [controls] reset = key:%s, but there's no key called '%s' here: left out", b.key.c_str(), b.key.c_str());
+                continue;
+            }
             bound_reset.push_back({b.kind, b.pad, key});
         }
         for (unsigned p = 0; p < billy::kPlayers; ++p) {
@@ -619,9 +632,11 @@ int main(int argc, char** argv) {
             for (unsigned c = 0; c < billy::kControlCount; ++c)
                 for (const billy::Binding& b : settings.players[p].controls[c]) {
                     int key = -1;
-                    if (b.kind == billy::Binding::kKey && display && display->sdl_window() && (key = display->key_code(b.key.c_str())) < 0)
-                        rt::fatal(nullptr, "billy.ini: [player%u] %s = key:%s, but there's no key called '%s'", p + 1,
-                                  billy::control_name(static_cast<billy::Control>(c)), b.key.c_str(), b.key.c_str());
+                    if (b.kind == billy::Binding::kKey && display && display->sdl_window() && (key = display->key_code(b.key.c_str())) < 0) {
+                        rt::log("billy.ini: [player%u] %s = key:%s, but there's no key called '%s' here: left out", p + 1,
+                                billy::control_name(static_cast<billy::Control>(c)), b.key.c_str(), b.key.c_str());
+                        continue;
+                    }
                     if (b.kind != billy::Binding::kPad) bound[p].has_keys = true;
                     bound[p].controls[c].push_back({b.kind, b.pad, key});
                 }
@@ -741,6 +756,11 @@ int main(int argc, char** argv) {
             if (audio) audio->set_paused(false);
         }
 #endif
+        // Full screen as last left (F11, Alt+Enter), kept for the next start.
+        if (display && display->take_fullscreen_changed() && display->fullscreen() != settings.fullscreen) {
+            settings.fullscreen = display->fullscreen();
+            if (!billy::save_settings(data, settings)) rt::log("the settings can't be saved");
+        }
         if (menu) {
             menu->tick();
             if (menu->quit_requested()) {
@@ -866,6 +886,10 @@ int main(int argc, char** argv) {
         // between: the frames as they come, with no tick of latency added.)
         const bool between = billy::interp::between_frames() && (billy::interp::unlimited() || billy::interp::custom() || present_hz > 60.5);
         if (between != was_between) {
+            // (The frames held before are no history for the pictures to come, nor are their times.)
+            renderer->discard_held();
+            arrived_ns = next_present_ns = 0;
+            vi_pending = false;
             rt::log(between ? "frame rate: pictures between the game's frames (%s)" : "frame rate: the game's own%s",
                     !between ? "" : billy::interp::unlimited() ? "unlimited, no vsync" : billy::interp::custom() ? "a number of the player's own" : "the display's refresh rate");
             was_between = between;

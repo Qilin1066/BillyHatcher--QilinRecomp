@@ -3,7 +3,9 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <string>
+#include <vector>
 
 #include "settings.hpp"
 #include "qilin/host/pad.hpp"
@@ -421,8 +423,27 @@ int main() {
         check(billy::parse_settings(billy::settings_text(s), back, e) && same(back, s), "every setting reads back as written");
     }
     {
+        // Names from drivers can end in a tab: quoted, so reading doesn't trim it (found by fuzzing
+        // Mario Kart: Double Dash!! QilinRecomp's parser, which this one was).
+        billy::Settings s = billy::default_settings(), back;
+        s.sound_device = "\tUSB Audio\t", s.monitor = "Dell\v";
+        std::string e;
+        check(billy::parse_settings(billy::settings_text(s), back, e) && back.sound_device == s.sound_device && back.monitor == s.monitor,
+              "white space other than a space at a name's ends reads back");
+    }
+    {
+        // A rejected line leaves nothing behind: reading on past it, the setting is the default's.
+        std::vector<std::string> errors;
+        const billy::Settings s = billy::parse_settings_keeping_going("[display]\nanisotropy = 3\nmsaa = 3\n[player1]\na = key:Q, pad:Nope\n", errors);
+        check(errors.size() == 3 && s.anisotropy == d.anisotropy && s.msaa == d.msaa &&
+                  s.players[0].controls[billy::kCtlA] == d.players[0].controls[billy::kCtlA],
+              "a value read and then refused isn't kept, nor half a list of inputs");
+    }
+    {
         // The data folder's file: written with the defaults, then kept.
-        const std::filesystem::path dir = std::filesystem::temp_directory_path() / "billy_settings_test";
+        // (Named outside the code page, as a Japanese or accented user name makes
+        // %LOCALAPPDATA%; this test has no UTF-8 manifest.)
+        const std::filesystem::path dir = std::filesystem::temp_directory_path() / u8"billy_settings_test_設定_Ærø";
         std::filesystem::remove_all(dir);
         std::filesystem::create_directories(dir);
         const billy::Settings s = billy::load_settings(dir);
@@ -438,6 +459,30 @@ int main() {
         const billy::Settings unwritable = billy::load_settings(dir / "not-a-folder");
         check(same(unwritable, d), "a folder that can't be written: the defaults, without stopping");
         check(!billy::save_settings(dir / "not-a-folder", changed), "and saving there says it failed");
+        // A file with mistakes: the game starts, the good lines kept, the bad ones at their defaults.
+        const std::string broken = "[display]\nlook = crt\nvsync = maybe\nanisotropy = 3\n[nonsense]\nvolume = 3\n[sound]\nvolume = 40\n"
+                                   "[player1]\na = key:Q, pad:Nope\nb = key:W\n[player2]\ncontroller = same\n[player3]\ncontroller = same\n";
+        { std::ofstream(dir / "billy.ini", std::ios::binary) << broken; }
+        std::vector<std::string> problems;
+        const billy::Settings kept = billy::load_settings(dir, &problems);
+        check(kept.look == host::Look::crt && kept.vsync == d.vsync && kept.anisotropy == d.anisotropy && kept.volume == 40 &&
+                  kept.players[0].controls[billy::kCtlA] == d.players[0].controls[billy::kCtlA] &&
+                  kept.players[0].controls[billy::kCtlB] == std::vector<Binding>{{Binding::kKey, 0, "W"}} &&
+                  kept.players[1].controller == "same" && kept.players[2].controller.empty(),
+              "a file with mistakes keeps every line that reads; the others (and a whole unknown section) are the defaults");
+        check(!problems.empty() && problems[0].find("5 lines") != std::string::npos, "and the problems are told: five of them");
+        check(std::filesystem::exists(dir / "billy.ini.bad") && [&] {
+                  std::ifstream in(dir / "billy.ini.bad", std::ios::binary);
+                  return std::string(std::istreambuf_iterator<char>(in), {}) == broken;
+              }(),
+              "the file as it was is kept as billy.ini.bad");
+        std::string e;
+        billy::Settings reread;
+        check([&] {
+                  std::ifstream in(dir / "billy.ini", std::ios::binary);
+                  return billy::parse_settings(std::string(std::istreambuf_iterator<char>(in), {}), reread, e) && same(reread, kept);
+              }(),
+              "and billy.ini is written back clean");
         std::filesystem::remove_all(dir);
     }
     std::printf("%s\n", g_failures ? "FAILED" : "all passed");

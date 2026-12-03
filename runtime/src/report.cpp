@@ -91,6 +91,9 @@ void install_crash_handler() {
 }
 
 void prepare_crash_stack() {
+    // Microsoft's runtime keeps the terminate handler per thread (the standard's is the
+    // program's): each thread that asks gets it (found by Rhythm Heaven Fever's exception test).
+    std::set_terminate(on_terminate);
 #if defined(_WIN32)
     // What is left for the handler once the stack has overflowed: without it, a
     // report of the overflow would overflow again and end the program silently.

@@ -47,10 +47,16 @@ AudioOut::AudioOut(const Options& options) : options_(options) {
     if (open(false)) return;
     // The settings' device is connected but won't open (taken by another program in exclusive
     // mode, say): the system's default, as for one that isn't connected.
-    if (options_.device.empty() || device_name_ != options_.device) fail("no sound output device");
-    std::fprintf(stderr, "billy: the settings' sound device \"%s\" can't be opened (%s): using the system's default\n",
-                 options_.device.c_str(), SDL_GetError());
-    if (!open(true)) fail("no sound output device");
+    if (!options_.device.empty() && device_name_ == options_.device) {
+        std::fprintf(stderr, "billy: the settings' sound device \"%s\" can't be opened (%s): using the system's default\n",
+                     options_.device.c_str(), SDL_GetError());
+        if (open(true)) return;
+    }
+    // No sound device at all (none connected, a driver that doesn't answer): not a reason to stop.
+    // The game plays without sound, and keep_playing opens a device once there is one, as it does
+    // after the last one is unplugged. (As Toy Commander QilinRecomp's.)
+    std::fprintf(stderr, "billy: no sound output device (%s): silent until one is connected\n", SDL_GetError());
+    device_name_ = "none";
 }
 
 // The stream on the device the options name (or, `fallback`, the system's
@@ -79,6 +85,8 @@ bool AudioOut::open(bool fallback) {
     }
     const SDL_AudioSpec spec{SDL_AUDIO_S16, static_cast<int>(channels_), static_cast<int>(rate_)};
     surround_.set_rate(rate_);
+    transitions_.set_rate(rate_);
+    discontinuity_ = false;
     // The device asks for sound as it needs it (feed): nothing waits inside SDL.
     const SDL_AudioStreamCallback feed_it = [](void* self, SDL_AudioStream* stream, int additional, int) {
         static_cast<AudioOut*>(self)->feed(stream, additional);
@@ -224,13 +232,17 @@ void AudioOut::feed(SDL_AudioStream* stream, int bytes) {
     bool ran_dry;
     const size_t n = queue_.pull(feeding_.data(), frames, ran_dry);
     if (ran_dry) empty_.fetch_add(1, std::memory_order_relaxed);
+    // Everything asked for is given, what the queue lacks as silence: the gap's edges are ramped
+    // (AudioTransitions), and the surround decoder and SDL's resampler run on through it.
+    transitions_.process(feeding_.data(), n, frames, discontinuity_);
+    discontinuity_ = false;
     const int16_t* data = feeding_.data();
-    if (n && channels_ == 6) {
-        decoded_.resize(n * 6);
-        surround_.decode(feeding_.data(), n, decoded_.data());
+    if (channels_ == 6) {
+        decoded_.resize(frames * 6);
+        surround_.decode(feeding_.data(), frames, decoded_.data());
         data = decoded_.data();
     }
-    if (n && !SDL_PutAudioStreamData(stream, data, static_cast<int>(n * frame_bytes))) fail("sound callback cannot queue data");  // (short of it, the device plays silence)
+    if (!SDL_PutAudioStreamData(stream, data, static_cast<int>(frames * frame_bytes))) fail("sound callback cannot queue data");
 }
 
 void AudioOut::push(const int16_t* lr, size_t frames, unsigned rate) {
@@ -249,6 +261,8 @@ void AudioOut::push(const int16_t* lr, size_t frames, unsigned rate) {
             if (!SDL_SetAudioStreamFormat(stream_, &spec, nullptr)) fail("the sound rate can't change");
             rate_ = rate;
             surround_.set_rate(rate_);
+            transitions_.set_rate(rate_);
+            discontinuity_ = false;
             queue_.clear();
             queue_.set_limits(frames_of(target_ms_, rate_), frames_of(cap_ms_, rate_));
         }
@@ -256,6 +270,7 @@ void AudioOut::push(const int16_t* lr, size_t frames, unsigned rate) {
         dropped = queue_.push(lr, frames);
     }
     if (dropped) {
+        discontinuity_ = true;
         dropped_.fetch_add(1, std::memory_order_relaxed);
         dropped_us_.fetch_add(static_cast<uint64_t>(double(dropped) * 1e6 / double(rate)), std::memory_order_relaxed);
         smoothed_ms_ = target_ms_;

@@ -494,6 +494,33 @@ void test_game_side() {
     enhance::set_aspect(4.0f / 3.0f, billy::Hud::edges);
 }
 
+// A position matrix written in part (here its translation, and the next slot's first word with
+// it) is no longer the matrix its slot's load named: the draws after it have no load to pair by,
+// until a whole load names one again. (As Mario Kart: Double Dash!! QilinRecomp's.)
+void test_partial_matrix() {
+    Gx g;
+    g.setup();
+    const float view[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+    gx::matrix_loaded(0, g.xf, 0x80001000, view);
+    g.quad(20, 20, 100, 60);
+    gx::matrix_loaded(12, g.xf, 0x80002000, view);
+    g.xf[11] = f2u(3);
+    gx::xf_changed(11, 2);
+    g.quad(120, 20, 200, 60);
+    gx::matrix_loaded(0, g.xf, 0x80003000, view);
+    g.quad(220, 20, 300, 60);
+    const auto f = g.end();
+    check(f && f->draws.size() == 3, "a matrix written in part: three draws, each with its state");
+    if (!f || f->draws.size() != 3) return;
+    const auto& before = f->state_info[f->draws[0].state];
+    const auto& partial = f->state_info[f->draws[1].state];
+    const auto& after = f->state_info[f->draws[2].state];
+    check(before.load[0] != gx::kNoLoad && f->loads[before.load[0]].tag == 0x80001000, "the draw before it keeps its load");
+    check(partial.load[0] == gx::kNoLoad && partial.load[1] == gx::kNoLoad && f->draws[1].tag == 0,
+          "a write in part takes the load from every slot it reaches");
+    check(after.load[0] != gx::kNoLoad && f->loads[after.load[0]].tag == 0x80003000, "a whole load after it names the slot's load again");
+}
+
 const rt::FunctionEntry kNoFunctions[] = {{0x80004000u, [](rt::Cpu&) {}}};
 
 }  // namespace
@@ -504,6 +531,7 @@ int main() {
     test_hud();
     test_frames();
     test_game_side();
+    test_partial_matrix();
     if (g_failures) {
         std::printf("enhance_test: %d check(s) failed\n", g_failures);
         return 1;

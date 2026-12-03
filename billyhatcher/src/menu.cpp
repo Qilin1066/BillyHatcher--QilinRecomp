@@ -21,6 +21,7 @@
 #include "video.hpp"
 #include "qilin/host/capture.hpp"
 #include "qilin/host/pacing.hpp"
+#include "qilin/path.hpp"
 #include "qilin/rt/system.hpp"
 
 #ifndef BILLY_VERSION
@@ -155,9 +156,14 @@ bool Menu::take_reload_textures() {
     return was;
 }
 
+void Menu::notify(const std::string& text, uint64_t ms) {
+    banner_ = text;
+    banner_until_ = SDL_GetTicks() + ms;
+}
+
 void Menu::save() {
     s_.fullscreen = display_.fullscreen();
-    if (!save_settings(folder_, s_)) qilin::rt::log("the settings can't be saved to %s", settings_file(folder_).string().c_str());
+    if (!save_settings(folder_, s_)) qilin::rt::log("the settings can't be saved to %s", qilin::utf8_path(settings_file(folder_)).c_str());
 }
 
 bool Menu::handle(const void* event) {
@@ -194,8 +200,7 @@ bool Menu::handle(const void* event) {
             }
             if (!e.key.repeat && e.key.key == SDLK_F3) {  // the frame-time readout, kept in the settings
                 s_.performance_overlay = !s_.performance_overlay;
-                if (!save_settings(folder_, s_))
-                    qilin::rt::log("the settings can't be saved to %s", settings_file(folder_).string().c_str());
+                save();  // (with the window's full screen as it is now, not as last saved)
                 return true;
             }
             if (!e.key.repeat && e.key.key == SDLK_F9) {  // a capture of the next frames, for a report
@@ -411,7 +416,7 @@ void Menu::finish_capture() {
     tar.add(name + "/info.txt", info.data(), info.size());
     const bool ok = tar.close();
     frames_.clear();
-    banner_ = ok ? "Captured for a report: " + file.string() : "The capture couldn't be written to " + file.string();
+    banner_ = ok ? "Captured for a report: " + qilin::utf8_path(file) : "The capture couldn't be written to " + qilin::utf8_path(file);
     banner_until_ = SDL_GetTicks() + kBannerMs;
     qilin::rt::log("%s", banner_.c_str());
 }
@@ -671,6 +676,12 @@ void Menu::controls_page() {
     if (ImGui::Button("Back to the defaults")) {
         // (Keys the first player's defaults name leave whoever had them: a key presses one control.)
         default_controls(s_, player_);
+        // The reset button too: a default (Return is Start) left on it as well would reset the game at a press.
+        std::erase_if(s_.reset, [&](const Binding& b) {
+            for (unsigned k = 0; k < kControlCount; ++k)
+                if (std::find(controls[k].begin(), controls[k].end(), b) != controls[k].end()) return true;
+            return false;
+        });
         for (unsigned p = 0; p < kPlayers; ++p)
             for (unsigned c = 0; p != player_ && c < kControlCount; ++c)
                 std::erase_if(s_.players[p].controls[c], [&](const Binding& b) {
@@ -967,22 +978,22 @@ void Menu::game_page() {
             ImGui::TextWrapped("%s", backups[i].label.c_str());
             if (ImGui::Button("Restore and restart")) {
                 s_.fullscreen = display_.fullscreen();
-                if (!save_settings(folder_, s_)) note_ = "Settings could not be saved; restore was not queued.";
-                else if (request_save_restore(folder_, backups[i].file, note_)) restart_program();
+                if (!save_settings(folder_, s_)) restore_note_ = "Settings could not be saved; restore was not queued.";
+                else if (request_save_restore(folder_, backups[i].file, restore_note_)) restart_program();
             }
             ImGui::PopID();
         }
         ImGui::TreePop();
     }
-    if (!note_.empty()) ImGui::TextWrapped("%s", note_.c_str());
+    if (!restore_note_.empty()) ImGui::TextWrapped("%s", restore_note_.c_str());
 
     ImGui::SeparatorText("About");
     ImGui::TextWrapped("Billy Hatcher and the Giant Egg QilinRecomp %s: a static recompilation, the game's own code compiled for this computer.",
                        BILLY_VERSION);
     ImGui::TextWrapped("Graphics: Vulkan. Window, sound and input: SDL3 (zlib). Menu: Dear ImGui (MIT). SMAA (MIT, Jimenez et al.). "
                        "AMD FidelityFX FSR 1 (MIT).");
-    ImGui::TextWrapped("Settings file: %s", settings_file(folder_).string().c_str());
-    ImGui::TextWrapped("Saves, captures and the pipeline cache: %s", folder_.string().c_str());
+    ImGui::TextWrapped("Settings file: %s", qilin::utf8_path(settings_file(folder_)).c_str());
+    ImGui::TextWrapped("Saves, captures and the pipeline cache: %s", qilin::utf8_path(folder_).c_str());
 }
 
 }  // namespace billy

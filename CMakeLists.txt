@@ -9,6 +9,21 @@ project(BillyHatcherQilinRecomp VERSION 0.2.1 LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+# No C++ modules anywhere: without this, Ninja builds scan every C++ source for them with
+# clang-scan-deps (a second pass over each lifted file), which zig's Clang doesn't have.
+set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
+# The oldest compilers with the C++23 language and library features used (std::expected,
+# std::print, std::format): GCC 14, Clang 19, Xcode 16 (AppleClang 16), Visual Studio 2022 17.10.
+# Said here rather than by an error deep in a standard header.
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 14)
+    message(FATAL_ERROR "GCC ${CMAKE_CXX_COMPILER_VERSION} is too old: C++23 <print> needs GCC 14 or newer")
+elseif(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 19)
+    message(FATAL_ERROR "Clang ${CMAKE_CXX_COMPILER_VERSION} is too old: needs Clang 19 or newer")
+elseif(CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 16)
+    message(FATAL_ERROR "AppleClang ${CMAKE_CXX_COMPILER_VERSION} is too old: needs Xcode 16 or newer")
+elseif(MSVC AND MSVC_VERSION LESS 1940)
+    message(FATAL_ERROR "MSVC ${MSVC_VERSION} is too old: needs Visual Studio 2022 17.10 or newer")
+endif()
 if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
     message(FATAL_ERROR "QilinRecomp requires a 64-bit host")
 endif()
@@ -19,6 +34,20 @@ endif()
 option(QILIN_VULKAN "Build the Vulkan 1.3 host" ON)
 option(QILIN_NATIVE "Optimize for the local CPU with GCC/Clang" OFF)
 option(QILIN_WERROR "Treat warnings in this project's own code as errors (CI)" OFF)
+# Sanitizers (GCC and Clang): -DQILIN_SANITIZE=address,undefined builds everything with them, and
+# the first report stops the program. The code lifted from the game is left out unless
+# QILIN_SANITIZE_LIFTED is on (32 large files: several times the build time); the lifter's output
+# is covered either way by the differential tests, whose lifted code always gets them. (As Mario
+# Kart: Double Dash!! QilinRecomp's; CI's sanitize and tsan jobs use it.)
+set(QILIN_SANITIZE "" CACHE STRING "Sanitizers to build with, e.g. address,undefined (GCC, Clang)")
+option(QILIN_SANITIZE_LIFTED "With QILIN_SANITIZE: the game's lifted code too" OFF)
+if(QILIN_SANITIZE)
+    if(MSVC)
+        message(FATAL_ERROR "QILIN_SANITIZE is for GCC and Clang")
+    endif()
+    add_compile_options(-fsanitize=${QILIN_SANITIZE} -fno-sanitize-recover=all -fno-omit-frame-pointer -g)
+    add_link_options(-fsanitize=${QILIN_SANITIZE})
+endif()
 # iPadOS and iOS: the game's runtime only (the iOS kit, for the Mac download's
 # "Play on iPad"), for a device or the Simulator. QILIN_IOS is defined for every
 # compile: the host layer's iOS side (host/src/ios.cpp), the disc from the app's
@@ -232,6 +261,21 @@ if(BUILD_TESTING)
     target_link_libraries(qilin_seqtest PRIVATE qilin_core qilin_rt qilin_warnings)
     set_source_files_properties("${seq_cases}" PROPERTIES COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/w;/bigobj,-w>")
     add_test(NAME qilin_seqtest COMMAND qilin_seqtest)
+
+    # The runtime's floating-point helpers against exact rational arithmetic
+    # (recomp/tests/fp/fp_check.py): rounding, the NI flush, round25, the single multiply-add's one
+    # rounding, conversions, quantisation, and fres/frsqrte (with hardware results for frsqrte).
+    # The differential tests' reference calls the same helpers as lifted code, so this is the check
+    # of the arithmetic itself. Built with this compiler and run on this CPU, so each CI platform
+    # checks its own FPU's part in the results. (From Punch-Out!! and Mario Kart: Double Dash!!
+    # QilinRecomp.)
+    add_executable(qilin_fp_eval recomp/tests/fp/fp_eval.cpp)
+    target_link_libraries(qilin_fp_eval PRIVATE qilin_rt qilin_warnings)
+    find_package(Python3 COMPONENTS Interpreter)
+    if(Python3_FOUND)
+        add_test(NAME qilin_fp_check COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/recomp/tests/fp/fp_check.py
+                 $<TARGET_FILE:qilin_fp_eval> --cases 40000)
+    endif()
 
     # The source tree's scripts (Play and Update Billy Hatcher.bat run build-billy.ps1;
     # billy.sh and the player kit's packaging scripts are POSIX sh): they parse.

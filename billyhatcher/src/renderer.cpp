@@ -45,6 +45,7 @@
 #include <vector>
 
 #include "qilin/host/paths.hpp"
+#include "qilin/rt/file.hpp"
 #include "qilin/rt/system.hpp"
 #include "shaders.inc"
 #include "pipeline_seed.inc"  // kPipelineSeed: pipelines.keys as this build's runs left it
@@ -668,6 +669,7 @@ struct Renderer::Impl {
         const float a = std::clamp(float(level), 1.0f, gpu.max_anisotropy);
         if (a == anisotropy) return;
         vkDeviceWaitIdle(gpu.device);  // the samplers may be in use
+        discard_held();  // (its recorded draws bind the sets and samplers about to go)
         forget_texture_sets();
         for (auto& [k, v] : samplers) vkDestroySampler(gpu.device, v, nullptr);
         samplers.clear();
@@ -677,6 +679,7 @@ struct Renderer::Impl {
         const float b = std::clamp(bias, -2.0f, 2.0f);
         if (b == lod_bias) return;
         vkDeviceWaitIdle(gpu.device);  // the samplers may be in use
+        discard_held();  // (its recorded draws bind the sets and samplers about to go)
         forget_texture_sets();
         for (auto& [k, v] : samplers) vkDestroySampler(gpu.device, v, nullptr);
         samplers.clear();
@@ -1232,7 +1235,7 @@ struct Renderer::Impl {
         if (keys_header_ok(kPipelineSeed, sizeof kPipelineSeed))
             queue_remembered(kPipelineSeed + kKeysHeader, sizeof kPipelineSeed - kKeysHeader, uber, spec);
         std::vector<uint8_t> file;
-        if (FILE* f = std::fopen(keys_path.string().c_str(), "rb")) {
+        if (FILE* f = rt::open_file(keys_path, "rb")) {
             uint8_t buf[65536];
             for (size_t n; (n = std::fread(buf, 1, sizeof buf, f)) > 0;) file.insert(file.end(), buf, buf + n);
             std::fclose(f);
@@ -1463,7 +1466,7 @@ struct Renderer::Impl {
     }
     void save_now(const std::vector<uint8_t>& keys) {
         if (!keys.empty() && !keys_path.empty())
-            if (FILE* f = std::fopen(keys_path.string().c_str(), "ab")) {
+            if (FILE* f = rt::open_file(keys_path, "ab")) {
                 std::fwrite(keys.data(), 1, keys.size(), f);
                 std::fclose(f);
             }
@@ -1471,8 +1474,9 @@ struct Renderer::Impl {
         if (cache_path.empty() || vkGetPipelineCacheData(gpu.device, pipeline_cache, &size, nullptr) != VK_SUCCESS || size == 0) return;
         std::vector<char> data(size);
         if (vkGetPipelineCacheData(gpu.device, pipeline_cache, &size, data.data()) != VK_SUCCESS) return;
-        const auto tmp = cache_path.string() + ".tmp";
-        if (FILE* f = std::fopen(tmp.c_str(), "wb")) {
+        std::filesystem::path tmp = cache_path;
+        tmp += ".tmp";
+        if (FILE* f = rt::open_file(tmp, "wb")) {
             const bool ok = std::fwrite(data.data(), 1, size, f) == size;
             if (std::fclose(f) == 0 && ok) {
                 std::error_code ec;
@@ -1489,7 +1493,7 @@ struct Renderer::Impl {
         std::vector<char> data;
         if (specialize != Specialize::kOff) {
             cache_path = host::user_folder() / "pipelines.bin";
-            if (FILE* f = std::fopen(cache_path.string().c_str(), "rb")) {
+            if (FILE* f = rt::open_file(cache_path, "rb")) {
                 char buf[65536];
                 for (size_t n; (n = std::fread(buf, 1, sizeof buf, f)) > 0;) data.insert(data.end(), buf, buf + n);
                 std::fclose(f);
@@ -2501,6 +2505,7 @@ struct Renderer::Impl {
     }
 
     void render(gx::Frame& f) {
+        if (!keep_replay) discard_held();  // (back to the game's own frames: the frames held are history no pair may start from)
         apply_scale();
         collect_specialized();
         poll_readbacks();  // the last frame's, if the GPU is done with it
@@ -2912,6 +2917,21 @@ struct Renderer::Impl {
 
     // ---- pictures between frames (interp.hpp)
 
+    // The frames held are let go (Renderer::discard_held): the held frame's recorded draws
+    // (Slot::segments) bind texture sets and samplers and read its slot's buffers, so the pictures
+    // made from them finish first, and none is made again until two frames in a row are held anew.
+    void discard_held() {
+        if (held) {
+            const VkFence fences[2] = {between[0].fence, between[1].fence};
+            check(vkWaitForFences(gpu.device, 2, fences, VK_TRUE, UINT64_MAX), "vkWaitForFences");
+        }
+        if (held_prev) gx::recycle_frame(std::move(held_prev));
+        if (held) gx::recycle_frame(std::move(held));
+        slots[slot].recorded = false;
+        can_blend = can_replay = false;
+        why_not = -1;
+    }
+
     // The frame just drawn is kept, with the one before it, for render_between.
     void render_held(std::unique_ptr<gx::Frame> f) {
         // BILLY_INTERP_LOG: what the pictures between cost, every 600 frames (with interp.cpp's lines in its file).
@@ -3203,6 +3223,7 @@ void Renderer::render_held(std::unique_ptr<gx::Frame> frame) {
 const host::Image* Renderer::render_between(float phase) { return impl_->render_between(phase); }
 void Renderer::take_real_copy() { impl_->take_real_copy(); }
 const gx::Frame* Renderer::held() const { return impl_->held.get(); }
+void Renderer::discard_held() { impl_->discard_held(); }
 const interp::Blender::Counts& Renderer::pairing() const { return impl_->blender.counts(); }
 double Renderer::between_gpu_ms() const {
     return impl_->between_gpu_timed ? double(impl_->between_gpu_ns) / 1e6 / double(impl_->between_gpu_timed) : 0.0;

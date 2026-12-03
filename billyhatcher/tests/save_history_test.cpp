@@ -5,7 +5,8 @@
 #include <cstdio>
 namespace fs = std::filesystem;
 int main() {
-    const fs::path folder = fs::temp_directory_path() / ("billy-history-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    fs::path folder = fs::temp_directory_path() / u8"billy-history-セーブ-é-";  // a name outside the code page
+    folder += std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
     const fs::path save = folder / "card-a" / "GEZE8P-save.gci";
     fs::create_directories(save.parent_path());
     int failures = 0;
@@ -32,7 +33,9 @@ int main() {
     check(!billy::request_save_restore(folder, folder / "../outside.bak", error), "outside path rejected");
     { std::ofstream invalid(folder / "restore-save.txt"); invalid << "../../outside.bak\n"; }
     check(!billy::apply_save_restore(folder, error) && read(save) == selected_data, "bad request cannot modify current save");
-    fs::remove(folder / "restore-save.txt");
+    check(!fs::exists(folder / "restore-save.txt") && fs::exists(folder / "restore-save.failed.txt") &&
+              billy::apply_save_restore(folder, error),
+          "a failed request is set aside: the next start isn't stopped by it again");
     // A request edited on Windows: a byte-order mark and CR LF.
     write("current again");
     const auto second = billy::save_backups(folder).front().file;
@@ -48,7 +51,7 @@ int main() {
     check(!billy::apply_save_restore(folder, error), "oversized request refused");
     fs::remove(folder / "restore-save.txt");
     // A stale staging file from an interrupted operation is never offered as a backup.
-    { std::ofstream partial(backups.front().file.string() + ".tmp"); partial << "partial"; }
+    { fs::path tmp = backups.front().file; tmp += ".tmp"; std::ofstream partial(tmp); partial << "partial"; }
     check(billy::save_backups(folder).size() == 5, "incomplete backups ignored");
     fs::create_directories(folder / "save-backups/card-a/blocked.gci.history");
     const fs::path blocked = folder / "card-a" / "blocked.gci";

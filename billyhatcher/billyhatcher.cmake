@@ -85,7 +85,7 @@ endforeach()
 
 add_library(qilin_host STATIC host/src/vulkan.cpp host/src/display.cpp host/src/post.cpp host/src/fsr_constants.cpp
             host/src/capture.cpp host/src/audio.cpp host/src/wasapi.cpp host/src/paths.cpp host/src/image.cpp)
-target_include_directories(qilin_host PUBLIC host/include PRIVATE ${QILIN_POST_SOURCES})
+target_include_directories(qilin_host PUBLIC host/include PRIVATE ${QILIN_POST_SOURCES} runtime/include)  # (qilin/path.hpp)
 target_link_libraries(qilin_host PUBLIC qilin_volk PRIVATE SDL3::SDL3-static qilin_warnings)
 if(WIN32)  # (WASAPI's exclusive mode: COM, wasapi.cpp)
     target_link_libraries(qilin_host PRIVATE ole32)
@@ -185,7 +185,11 @@ elseif(QILIN_DISC_IMAGE)
     add_dependencies(billyhatcher billyhatcher_game_lift)
     billy_game_target(billyhatcher)
     target_include_directories(billyhatcher PRIVATE "${game_dir}")
-    set_source_files_properties(${game_sources} "${dsp_source}" PROPERTIES COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/w;/bigobj,-w>")
+    if(QILIN_SANITIZE AND NOT QILIN_SANITIZE_LIFTED)  # (CMakeLists.txt: the lifted code without them)
+        set_source_files_properties(${game_sources} "${dsp_source}" PROPERTIES COMPILE_OPTIONS "-w;-fno-sanitize=all;-g0")
+    else()
+        set_source_files_properties(${game_sources} "${dsp_source}" PROPERTIES COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/w;/bigobj,-w>")
+    endif()
     # One captured AX frame mixed again without the game: the DSP's host time and output (tests/dsp_bench.cpp).
     add_executable(billyhatcher_dsp_bench EXCLUDE_FROM_ALL billyhatcher/tests/dsp_bench.cpp host/src/dsp_core.cpp host/src/dsp_ax.cpp "${dsp_source}")
     target_include_directories(billyhatcher_dsp_bench PRIVATE ${billy_src} host/src)
@@ -212,6 +216,16 @@ if(BUILD_TESTING)
     target_link_libraries(qilin_audio_test PRIVATE qilin_host SDL3::SDL3-static qilin_warnings)
     add_test(NAME qilin_audio_test COMMAND qilin_audio_test)
     set_tests_properties(qilin_audio_test PROPERTIES TIMEOUT 120 ENVIRONMENT SDL_AUDIO_DRIVER=dummy)
+    # The bridge over a gap's edges and the silence fed through one (audio.hpp's AudioTransitions); no device.
+    add_executable(qilin_audio_transition_test host/tests/audio_transition_test.cpp)
+    target_include_directories(qilin_audio_transition_test PRIVATE host/include)
+    target_link_libraries(qilin_audio_transition_test PRIVATE qilin_warnings)
+    add_test(NAME qilin_audio_transition_test COMMAND qilin_audio_transition_test)
+    # The data folder from BILLY_SAVE_DIR named in Japanese and with accents, with no UTF-8
+    # manifest: created where it says, a file written and read back there.
+    add_executable(qilin_paths_test host/tests/paths_test.cpp)
+    target_link_libraries(qilin_paths_test PRIVATE qilin_host qilin_rt qilin_warnings)
+    add_test(NAME qilin_paths_test COMMAND qilin_paths_test)
     add_executable(billyhatcher_render_test billyhatcher/tests/render_test.cpp ${billy_src}/recorder.cpp ${billy_src}/latency.cpp
                    ${billy_src}/texture.cpp ${billy_src}/renderer.cpp ${billy_src}/priority.cpp ${billy_src}/gpu.cpp
                    ${billy_src}/interp.cpp ${billy_src}/mtxtag.cpp ${billy_src}/hud.cpp)
@@ -235,6 +249,13 @@ if(BUILD_TESTING)
     set_tests_properties(billyhatcher_decode_full_test PROPERTIES ENVIRONMENT BILLY_FULL_VERTICES=1)
     if(NOT MSVC)  # (Vulkan structures written {sType}, the rest zeroed, as the renderer's)
         set_source_files_properties(billyhatcher/tests/render_test.cpp PROPERTIES COMPILE_OPTIONS -Wno-missing-field-initializers)
+    endif()
+    # More environment for the tests that open a Vulkan device (VAR=value;...): CI's LeakSanitizer
+    # run preloads the driver, so the loader's dlclose at vkDestroyInstance doesn't unmap it before
+    # the leak check, which then can't name (or suppress) what the driver keeps.
+    set(QILIN_GRAPHICS_TEST_ENV "" CACHE STRING "Extra environment for the tests that draw (VAR=value;...)")
+    if(QILIN_GRAPHICS_TEST_ENV)
+        set_property(TEST billyhatcher_render_test APPEND PROPERTY ENVIRONMENT ${QILIN_GRAPHICS_TEST_ENV})
     endif()
 
     add_executable(billyhatcher_threads_test billyhatcher/tests/threads_test.cpp ${billy_src}/threads.cpp ${billy_src}/os.cpp
@@ -268,6 +289,14 @@ if(BUILD_TESTING)
     target_include_directories(billyhatcher_dsp_dma_test PRIVATE host/src)
     target_link_libraries(billyhatcher_dsp_dma_test PRIVATE qilin_warnings)
     add_test(NAME billyhatcher_dsp_dma_test COMMAND billyhatcher_dsp_dma_test)
+
+    # The audio DMA's registers and clock and the AI's sample counter (dsp.cpp), without the game's
+    # microcode or a host device.
+    add_executable(billyhatcher_audio_dma_test billyhatcher/tests/audio_dma_test.cpp ${billy_src}/dsp.cpp ${billy_src}/dsp_trace.cpp
+                   ${billy_src}/dsp_no_ucode.cpp host/src/dsp_core.cpp host/src/dsp_ax.cpp)
+    target_include_directories(billyhatcher_audio_dma_test PRIVATE ${billy_src} host/src)
+    target_link_libraries(billyhatcher_audio_dma_test PRIVATE qilin_rt qilin_warnings)
+    add_test(NAME billyhatcher_audio_dma_test COMMAND billyhatcher_audio_dma_test)
 
     # The DVD replacements over a small synthetic disc image (later.cpp: DVDCancelAsync's callback).
     add_executable(billyhatcher_dvd_test billyhatcher/tests/dvd_test.cpp ${billy_src}/dvd.cpp ${billy_src}/later.cpp ${billy_src}/priority.cpp)
@@ -318,4 +347,10 @@ if(BUILD_TESTING)
     target_include_directories(billyhatcher_enhance_test PRIVATE ${billy_src} host/include)
     target_link_libraries(billyhatcher_enhance_test PRIVATE qilin_rt qilin_host qilin_warnings)  # (texture.cpp's packs: PNG files)
     add_test(NAME billyhatcher_enhance_test COMMAND billyhatcher_enhance_test)
+
+    # Pictures between frames: which older state a state's texture matrices blend from (frames made by hand; no GPU).
+    add_executable(billyhatcher_interp_test billyhatcher/tests/interp_test.cpp ${billy_src}/interp.cpp)
+    target_include_directories(billyhatcher_interp_test PRIVATE ${billy_src} host/include)
+    target_link_libraries(billyhatcher_interp_test PRIVATE qilin_rt qilin_warnings)
+    add_test(NAME billyhatcher_interp_test COMMAND billyhatcher_interp_test)
 endif()

@@ -95,6 +95,45 @@ private:
     bool playing_ = false;
 };
 
+// A gap (the queue ran dry, or starts again) or a trim of the queue is a jump in the samples: a
+// click. Just that boundary is bridged over 2 ms; continuous sound passes through bit for bit.
+// Silence is input too, so that the surround decoder's delay lines and SDL's resampler move on
+// through a gap instead of keeping old sound until playing resumes. (From Mario Kart: Double
+// Dash!! QilinRecomp.)
+class AudioTransitions {
+public:
+    void set_rate(unsigned rate) {
+        ramp_ = std::max(1u, rate / 500);
+        remaining_ = 0;
+        last_[0] = last_[1] = 0;
+        sounding_ = false;
+    }
+    // `data` has room for `frames` stereo pairs, of which the first `valid` hold sound: the rest
+    // become silence, with a short ramp down to it.
+    void process(int16_t* data, size_t valid, size_t frames, bool discontinuity = false) {
+        for (size_t i = 0; i < frames; ++i) {
+            const bool sounding = i < valid;
+            const int16_t raw[2] = {sounding ? data[2 * i] : int16_t{0}, sounding ? data[2 * i + 1] : int16_t{0}};
+            if ((i == 0 && discontinuity) || sounding != sounding_) {
+                for (unsigned c = 0; c < 2; ++c) offset_[c] = float(last_[c]) - raw[c];
+                remaining_ = ramp_;
+            }
+            sounding_ = sounding;
+            for (unsigned c = 0; c < 2; ++c) {
+                const float v = raw[c] + (remaining_ ? offset_[c] * float(remaining_) / float(ramp_) : 0);
+                data[2 * i + c] = last_[c] = static_cast<int16_t>(std::clamp(v, -32768.0f, 32767.0f));
+            }
+            if (remaining_) --remaining_;
+        }
+    }
+
+private:
+    unsigned ramp_ = 64, remaining_ = 0;
+    int16_t last_[2] = {};
+    float offset_[2] = {};
+    bool sounding_ = false;
+};
+
 // What the device is given: the game's two channels as they are; 5.1 decoded
 // from them (SurroundDecoder); or whichever suits the device (surround where
 // it has six channels or more).
@@ -237,6 +276,8 @@ private:
     // SDL stream lock protects the queue, format and resampler state, including callbacks.
     float gain_ = 1.0f;
     AudioQueue queue_{0, 0};
+    AudioTransitions transitions_;
+    bool discontinuity_ = false;  // under the stream lock: a producer trimmed the queue
     std::vector<int16_t> feeding_;  // the device thread's own
     std::atomic<uint64_t> sum_us_{0}, dropped_us_{0};
     std::atomic<uint32_t> max_us_{0}, pushes_{0}, empty_{0}, dropped_{0}, ratio_ppm_{1000000}, callbacks_{0};

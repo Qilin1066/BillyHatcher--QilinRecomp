@@ -1300,6 +1300,46 @@ void between_frames(Target& t, Stream& st) {
     check(t.between(0.5f).empty() && t.renderer.pairing().cuts == 1, "a camera cut gives no picture between");
 }
 
+// The frames held are history only while each follows the last: a frame drawn at the game's own
+// rate, a change of the frame rate's mode and a change of the texture filtering each let them go
+// (the filtering's destroys the samplers and texture sets the held frame's recorded draws bind),
+// and pictures between start again with the second frame held after it. (As Mario Kart: Double
+// Dash!! QilinRecomp's.)
+void replay_changes(Target& t, Stream& st, bool anisotropy) {
+    const auto frame = [&](float x, bool held) {
+        stream_begin(st);
+        perspective(st);
+        object(st, camera_at(0), model_at(x, 0), 0x80100000u);
+        st.end_frame();
+        st.send();
+        t.shown(held);
+    };
+    frame(0, true), frame(0.2f, true);
+    check(!t.between(0.5f).empty(), "two frames held in a row give a picture between");
+    frame(0.4f, false);
+    check(!t.renderer.held() && t.between(0.5f).empty(), "a frame drawn at the game's own rate lets the frames held go");
+    frame(0.6f, true);
+    check(t.between(0.5f).empty(), "the first frame held again isn't blended from one before the gap");
+    frame(0.8f, true);
+    check(!t.between(0.5f).empty(), "the second frame held again gives a picture between");
+    t.renderer.discard_held();
+    check(!t.renderer.held() && t.between(0.5f).empty(), "a change of mode lets the frames held go before a new one comes");
+    frame(1.0f, true), frame(1.2f, true);
+    check(!t.between(0.5f).empty(), "pictures between before the LOD bias changes");
+    t.renderer.set_lod_bias(-0.5f);
+    check(!t.renderer.held() && t.between(0.5f).empty(), "a new LOD bias lets go the frame whose draws bind the old samplers");
+    t.renderer.set_lod_bias(0.0f);
+    if (anisotropy) {
+        frame(1.4f, true), frame(1.6f, true);
+        check(!t.between(0.5f).empty(), "pictures between before the filtering changes");
+        t.renderer.set_anisotropy(2);
+        check(!t.renderer.held() && t.between(0.5f).empty(), "new filtering lets go the frame whose draws bind the old samplers");
+        t.renderer.set_anisotropy(1);
+    }
+    frame(1.8f, true), frame(2.0f, true);
+    check(!t.between(0.5f).empty(), "and pictures between come back after it");
+}
+
 // Four views of one model (one tag, drawn four times): each view's camera is
 // blended by itself, and the one that cuts shows the newer frame's view.
 void between_four_views(Target& t, Stream& st) {
@@ -2947,9 +2987,10 @@ int bench_between_dff(const char* path, unsigned times) {
 // camera a little to the right each time, so every matrix is blended): first place() is checked
 // against the whole states (Blender::states) byte for byte at several phases, then timed at phases
 // a quarter apart, and with pair() before each (a frame's whole cost, at 120 Hz). No GPU. `scroll`:
-// the older frame's texture matrices moved to the left, by one of 61 steps by state, as on the
-// title, where some 1000 states a frame blend texture matrices.
-int place_dff(const char* path, unsigned times, bool scroll) {
+// the older frame's texture matrices moved to the left, by one of 61 steps by state (the most there
+// is to blend: every material's own); `together`: all by the same step, as a matrix the game loads
+// once a frame leaves them (the states go on sharing their blocks).
+int place_dff(const char* path, unsigned times, bool scroll, bool together = false) {
     std::vector<std::unique_ptr<gx::Frame>> frames;
     float step = 0.0f;
     billy::replay_dff(path, 3, [&](gx::Frame& f) {
@@ -2961,11 +3002,11 @@ int place_dff(const char* path, unsigned times, bool scroll) {
     if (frames.size() < 2) return std::puts("--place-dff: fewer than two frames"), 1;
     gx::Frame& prev = *frames[frames.size() - 2];
     const gx::Frame& cur = *frames.back();
-    if (scroll) {
+    if (scroll || together) {
         gx::States moved;
         for (size_t i = 0; i < prev.states.size(); ++i) {
             gx::State s = prev.states[i];
-            for (unsigned r = 30; r < 60; ++r) s.posmtx[r][3] -= 0.001f * float(1 + i % 61);
+            for (unsigned r = 30; r < 60; ++r) s.posmtx[r][3] -= 0.001f * float(together ? 7 : 1 + i % 61);
             moved.push(s);
         }
         prev.states = std::move(moved);
@@ -3079,7 +3120,8 @@ int main(int argc, char** argv) {
             std::atexit([] { sampler.report(); });
         }
 #endif
-        const int code = place_dff(argv[2], argc >= 4 ? unsigned(std::max(1, std::atoi(argv[3]))) : 2000, argc >= 5 && std::strcmp(argv[4], "scroll") == 0);
+        const int code = place_dff(argv[2], argc >= 4 ? unsigned(std::max(1, std::atoi(argv[3]))) : 2000, argc >= 5 && std::strcmp(argv[4], "scroll") == 0,
+                                   argc >= 5 && std::strcmp(argv[4], "together") == 0);
         if (std::getenv("BILLY_PROFILE")) std::exit(code);
         std::_Exit(code);
     }
@@ -3169,6 +3211,7 @@ int main(int argc, char** argv) {
         z_before_alpha_test(t, st);
         address_bits(t, st);
         between_frames(t, st);
+        replay_changes(t, st, gpu.max_anisotropy >= 2.0f);
         between_four_views(t, st);
         between_copies_and_screen(t, st);
         between_textures(t, st);

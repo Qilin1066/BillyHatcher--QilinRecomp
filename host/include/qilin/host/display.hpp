@@ -29,7 +29,7 @@ inline constexpr int kPlayerPlaces = 4;  // the controllers that can each play a
 class Display {
 public:
     struct Options {
-        const char* title = "Mario Kart: Double Dash!!";
+        const char* title = "Billy Hatcher and the Giant Egg";
         uint32_t width = 960, height = 720;  // the window's, or the headless target's, size
         bool headless = false;
         bool fullscreen = false;              // borderless, at the desktop's mode
@@ -124,6 +124,9 @@ public:
     const Picture& picture() const;
     bool fullscreen() const;
     void set_fullscreen(bool on);
+    // The window went into or out of full screen since the last call (F11, Alt+Enter, the menu,
+    // the window manager), so the setting can follow it.
+    bool take_fullscreen_changed();
     // The displays connected, by name, and moving the window to one (empty: the main one).
     std::vector<std::string> monitors() const;
     void move_to(const std::string& monitor);
