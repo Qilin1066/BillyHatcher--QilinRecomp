@@ -2942,6 +2942,81 @@ int bench_between_dff(const char* path, unsigned times) {
     std::_Exit(0);  // (as render_dff)
 }
 
+// billy_render_test --place-dff <file.dff> [times] [scroll]: Blender::place alone (the main thread's share of a
+// picture between frames) on the captured frame, as --between-picture-dff holds it (three frames, the
+// camera a little to the right each time, so every matrix is blended): first place() is checked
+// against the whole states (Blender::states) byte for byte at several phases, then timed at phases
+// a quarter apart, and with pair() before each (a frame's whole cost, at 120 Hz). No GPU. `scroll`:
+// the older frame's texture matrices moved to the left, by one of 61 steps by state, as on the
+// title, where some 1000 states a frame blend texture matrices.
+int place_dff(const char* path, unsigned times, bool scroll) {
+    std::vector<std::unique_ptr<gx::Frame>> frames;
+    float step = 0.0f;
+    billy::replay_dff(path, 3, [&](gx::Frame& f) {
+        f.views.assign(1, gx::View{{1, 0, 0, step, 0, 1, 0, 0, 0, 0, 1, 0}, {}, false});
+        step += 0.25f;
+        for (size_t i = 0; i < f.loads.size(); ++i) f.loads[i].tag = 1, f.loads[i].id = uint32_t(i), f.loads[i].view = 0;
+        frames.push_back(std::make_unique<gx::Frame>(std::move(f)));
+    });
+    if (frames.size() < 2) return std::puts("--place-dff: fewer than two frames"), 1;
+    gx::Frame& prev = *frames[frames.size() - 2];
+    const gx::Frame& cur = *frames.back();
+    if (scroll) {
+        gx::States moved;
+        for (size_t i = 0; i < prev.states.size(); ++i) {
+            gx::State s = prev.states[i];
+            for (unsigned r = 30; r < 60; ++r) s.posmtx[r][3] -= 0.001f * float(1 + i % 61);
+            moved.push(s);
+        }
+        prev.states = std::move(moved);
+    }
+    billy::interp::Blender b;
+    if (!b.pair(prev, cur)) return std::puts("--place-dff: the frames don't pair"), 1;
+    const size_t n = cur.states.size(), own = cur.states.blocks();
+    std::vector<gx::State> whole(n);
+    size_t differ = 0, made = 0;
+    for (float phase : {0.0f, 0.25f, 0.5f, 0.75f, 1.0f, 1.5f}) {
+        b.states(cur, phase, whole.data());
+        b.place(cur, phase);
+        made += b.made().size();
+        for (size_t i = 0; i < n; ++i) {
+            const auto* want = reinterpret_cast<const uint8_t*>(&whole[i]);
+            const uint32_t* at = b.placed(i);
+            for (size_t k = 0; k < gx::States::kBlocks; ++k) {
+                const size_t bytes = std::min(gx::States::kBlock, sizeof(gx::State) - k * gx::States::kBlock);
+                const uint8_t* got = at[k] < own ? cur.states.block_bytes(at[k]) : b.made()[at[k] - own].bytes;
+                differ += std::memcmp(got, want + k * gx::States::kBlock, bytes) != 0;
+            }
+        }
+    }
+    const auto& c = b.counts();
+    std::printf("place, %s: %zu states, %u loads (%u paired), %u texture matrices, %zu blocks made over 6 phases, %zu differ from the whole states\n",
+                path, n, c.loads, c.paired, c.textures, made, differ);
+    std::vector<double> ms;
+    for (unsigned i = 0; i < times + 20; ++i) {
+        const float phase = 0.25f * float(1 + i % 3);
+        const uint64_t t0 = gx::now_ns();
+        b.place(cur, phase);
+        const uint64_t t1 = gx::now_ns();
+        if (i >= 20) ms.push_back(double(t1 - t0) / 1e6);
+    }
+    std::sort(ms.begin(), ms.end());
+    std::printf("place, %s, %u: median %.4f ms, fastest %.4f\n", path, times, ms[ms.size() / 2], ms.front());
+    ms.clear();
+    for (unsigned i = 0; i < times / 4 + 5; ++i) {
+        const uint64_t t0 = gx::now_ns();
+        b.pair(prev, cur);
+        b.place(cur, 0.5f);
+        const uint64_t t1 = gx::now_ns();
+        if (i >= 5) ms.push_back(double(t1 - t0) / 1e6);
+    }
+    std::sort(ms.begin(), ms.end());
+    std::printf("pair and place, %s, %u: median %.4f ms, fastest %.4f\n", path, times / 4, ms[ms.size() / 2], ms.front());
+    std::fflush(nullptr);
+    for (auto& f : frames) gx::recycle_frame(std::move(f));
+    return differ ? 1 : 0;
+}
+
 // billy_render_test --between-picture-dff <file.dff> <out.ppm> [phase] [scale]: a picture between
 // frames of the captured frame, as a PPM: the frame replayed and held three times, each under a
 // camera a little to the right of the one before (so the picture's matrices are blended, its
@@ -2994,6 +3069,19 @@ int main(int argc, char** argv) {
     if (argc >= 3 && std::strcmp(argv[1], "--bench-dff") == 0) {
         gx::set_rendering(true);
         return bench_dff(argv[2], argc >= 4 ? unsigned(std::atoi(argv[3])) : 200);
+    }
+    if (argc >= 3 && std::strcmp(argv[1], "--place-dff") == 0) {
+        gx::set_rendering(true);
+#if defined(_MSC_VER) && defined(_M_X64)
+        if (const char* e = std::getenv("BILLY_PROFILE"); e && *e && *e != '0') {  // (as --bench-dff's)
+            static Sampler sampler;
+            sampler.start();
+            std::atexit([] { sampler.report(); });
+        }
+#endif
+        const int code = place_dff(argv[2], argc >= 4 ? unsigned(std::max(1, std::atoi(argv[3]))) : 2000, argc >= 5 && std::strcmp(argv[4], "scroll") == 0);
+        if (std::getenv("BILLY_PROFILE")) std::exit(code);
+        std::_Exit(code);
     }
     if (argc >= 3 && std::strcmp(argv[1], "--hash-dff") == 0) {
         gx::set_rendering(true);

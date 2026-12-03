@@ -95,6 +95,13 @@ double phase(uint64_t arrived_ns, uint64_t now_ns);
 // renderer's pictures read these through a table (state.glsl's BLENDED: keep the two in step).
 constexpr uint32_t kBlendedBlocks = 0x1C3Fu;
 
+// The arc a slerp (interp.cpp) takes between two rotations, found once a pair of frames for every
+// picture between them.
+struct SlerpArc {
+    float sign, angle, sin;
+    bool straight;  // so near that the blend is a straight line
+};
+
 class Blender {
 public:
     // Pair `cur`'s matrix loads and views with `prev`'s (once a frame, as it
@@ -123,6 +130,10 @@ public:
         uint32_t textures = 0, texture_snaps = 0;  // texture matrices blended, and left as the newer frame has them (a wrap, a jump)
     };
     const Counts& counts() const { return counts_; }
+    // The groups of blocks place() blends for each picture of the pair (the stats line): matrices,
+    // and lights and projections.
+    size_t matrix_groups() const { return matrix_jobs_.size(); }
+    size_t scene_groups() const { return scene_jobs_.size(); }
 
 private:
     void pair_textures(const gx::Frame& prev, const gx::Frame& cur);
@@ -131,11 +142,11 @@ private:
         bool moved, on_screen;
     };
     bool begin_picture(const gx::Frame& cur, float phase);
-    void blend_matrices(const gx::State& was, gx::State& s, const gx::StateInfo& info, const TexBlend* tb) const;
-    void blend_scene(const gx::State& was, gx::State& s, uint16_t view) const;
+    void blend_matrices(gx::State& s, const gx::StateInfo& info, const TexBlend* tb) const;
+    void blend_scene(gx::State& s, uint16_t view) const;
     Slots slots_of(const gx::StateInfo& info) const;
-    const Slots* frame_slots(const gx::Frame& cur);
-    void emit(const gx::States& states, uint32_t mask, const gx::State& s, uint32_t* row, uint32_t own);
+    void plan(const gx::Frame& cur);
+    void emit(const gx::States& states, const uint8_t* block, uint32_t count, const uint32_t* from, uint32_t* out, uint32_t own);
     struct Key {
         uint64_t key;  // tag and id
         uint32_t slot, index;
@@ -150,25 +161,33 @@ private:
         Pose from, to;
         float mv0[12];  // paired: the older frame's matrix as it was loaded (phase 0 is exactly it)
         uint32_t prev;  // paired: the older frame's load
+        SlerpArc arc;   // paired and both rigid: from's rotation to to's
     };
     // A state's texture matrices (XF rows 30-59, GX_TEXMTX0-9) blended from those of the older
     // frame's state that drew the same thing (the state its first paired position matrix was
     // loaded in): an animated texture (a scroll, water) moves between frames as its model does.
     struct TexBlend {
         uint32_t state, groups;  // groups: bit g, the matrix at row 30 + 3g
-        float from[30][4];
+        uint32_t from;           // tex_from_'s
     };
     std::vector<TexBlend> tex_;
+    struct TexRows {
+        float rows[30][4];
+    };
+    std::vector<TexRows> tex_from_;  // the older frame's texture matrices, once for each of its states drawn from
+    std::vector<uint32_t> from_of_;  // pair_textures' scratch: each older state's tex_from_ (kNone: none yet)
     std::vector<uint32_t> prev_state_of_;  // the older frame's first state each of its loads is in
     struct ViewPair {
         bool blend;
         Pose from, to;      // the camera: rotation and eye position
+        SlerpArc arc;
         float inverse[12];  // of the newer view
         float projection[2][6];
         bool has_projection;
     };
     std::vector<Key> prev_keys_, cur_keys_;
     std::vector<float> prev_models_, cur_models_;  // each keyed load's own matrix (the view taken off), twelve floats a load
+    uint64_t keyed_serial_ = ~uint64_t{0};         // the frame cur_keys_ and cur_models_ are of (gx::Frame::serial)
     struct Candidate {
         float d;      // squared distance apart
         uint32_t i, j;  // in the group: the newer frame's, the older's
@@ -179,18 +198,38 @@ private:
     std::vector<uint32_t> match_;
     std::vector<uint8_t> taken_;
     std::vector<Prepared> prepared_;  // one for each of cur's loads
-    // Each of cur's states' slots_of, made once a pair() (frame_slots) for every picture after it.
-    std::vector<Slots> state_slots_;
-    uint64_t pairs_ = 0, slots_pair_ = ~uint64_t{0};  // pair() calls, and the one state_slots_ is of
+    // What place() does for each picture of a pair, worked out at its first (plan): the groups of
+    // blocks to blend, each once however many states share it, and the states that take each.
+    struct MatrixJob {  // a state's matrix blocks (those its blended slots and texture matrices are in)
+        uint32_t state;  // the first state with them (its loads and texture matrices)
+        uint32_t tex;    // index into tex_, or kNone
+        uint32_t count;  // blocks
+        uint8_t block[6];
+        uint32_t from[6], out[6];  // the frame's own, and the picture's
+    };
+    struct SceneJob {  // a state's lights and projection under its view
+        uint32_t from[3], out[3];
+        uint16_t view;
+    };
+    struct Use {
+        uint32_t state, matrices, scene;  // the jobs it takes (kNone: none)
+    };
+    std::vector<MatrixJob> matrix_jobs_;
+    std::vector<SceneJob> scene_jobs_;
+    std::vector<Use> uses_;
+    std::vector<uint32_t> matrix_table_, scene_table_;  // plan's scratch: open tables of the jobs, by their keys' hashes
+    uint64_t pairs_ = 0, plan_pair_ = ~uint64_t{0};  // pair() calls, and the one the plan is of
+    bool index_own_ = false;                         // index_ is the frame's own rows (no picture's)
     std::vector<ViewPair> views_;
     std::vector<float> last_step_;    // each view's eye movement in the pair before (below 0: not known)
     uint64_t stepped_serial_ = ~uint64_t{0};  // the newer frame of the pair last_step_ is from (gx::Frame::serial)
     std::vector<float> blended_;      // scratch: twelve floats a load, then two a view (begin_picture)
+    std::vector<float> inverse_;      // scratch: ten floats a load, its blended matrix's 3x3 inverse and 1 (0: none)
     float t_ = 1.0f;                  // the picture's phase (begin_picture)
     std::vector<uint32_t> index_;     // place(): kBlocks a state
     std::vector<Block, gx::Unfilled<Block>> made_;
     uint32_t last_made_[gx::States::kBlocks];  // of made_: the last made at each place in a state
-    gx::State was_, now_;             // scratch: the blocks of one state being blended, before and after
+    gx::State now_;                   // scratch: the blocks of one state being blended
     Counts counts_;
 };
 
