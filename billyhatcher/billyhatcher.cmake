@@ -212,6 +212,11 @@ if(BUILD_TESTING)
     target_link_libraries(qilin_audio_test PRIVATE qilin_host SDL3::SDL3-static qilin_warnings)
     add_test(NAME qilin_audio_test COMMAND qilin_audio_test)
     set_tests_properties(qilin_audio_test PROPERTIES TIMEOUT 120 ENVIRONMENT SDL_AUDIO_DRIVER=dummy)
+    # The bridge over a gap's edges and the silence fed through one (audio.hpp's AudioTransitions); no device.
+    add_executable(qilin_audio_transition_test host/tests/audio_transition_test.cpp)
+    target_include_directories(qilin_audio_transition_test PRIVATE host/include)
+    target_link_libraries(qilin_audio_transition_test PRIVATE qilin_warnings)
+    add_test(NAME qilin_audio_transition_test COMMAND qilin_audio_transition_test)
     # The data folder from BILLY_SAVE_DIR named in Japanese and with accents, with no UTF-8
     # manifest: created where it says, a file written and read back there.
     add_executable(qilin_paths_test host/tests/paths_test.cpp)

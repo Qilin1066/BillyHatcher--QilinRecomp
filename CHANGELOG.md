@@ -22,6 +22,8 @@
 
 - **Fixed**: full screen switched with F11 or Alt+Enter was forgotten at the next start unless the settings menu was opened afterwards, and F3 could write back the old setting; it is now saved when it changes. "Back to the defaults" on the Controls page also takes those inputs off the console's Reset button, and the Game page's save-recovery message is its own (it used the Controls page's). As Mario Kart: Double Dash!! QilinRecomp 0.1.5's.
 
+- **Fixed** (sound): clicks at gaps. Where the queue ran dry, started again or was trimmed, the samples jumped; just that boundary is now bridged over 2 ms (continuous sound passes through bit for bit, and nothing more is queued), and silence is fed through a gap, so the surround decoder's delay lines and SDL's resampler move on instead of giving old rear-channel sound back when new sound comes. As Mario Kart: Double Dash!! QilinRecomp 0.1.4's, in shared and exclusive mode alike; `qilin_audio_transition_test` is its test.
+
 ## [0.2.1] - 2026-12-02
 
 - **Fixed**: game code compiled for the player's own x86-64 processor with AVX (the launcher's -march=native on Windows and Linux) lost writes or crashed: a Clang bug (a vzeroupper after preserve_all) hit the rare floating-point helpers, which now use the usual calling convention there.
