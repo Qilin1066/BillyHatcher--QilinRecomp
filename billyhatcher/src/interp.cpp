@@ -345,7 +345,14 @@ bool Blender::pair(const gx::Frame& prev, const gx::Frame& cur) {
             return a.key != b.key ? a.key < b.key : a.slot != b.slot ? a.slot < b.slot : a.index < b.index;
         });
     };
-    keys_of(prev, prev_keys_, prev_models_), keys_of(cur, cur_keys_, cur_models_);
+    // (The older frame was the newer one of the pair before, as a rule: its keys are those.)
+    if (prev.serial == keyed_serial_ && cur_models_.size() == 12 * prev.loads.size()) {
+        std::swap(prev_keys_, cur_keys_), std::swap(prev_models_, cur_models_);
+    } else {
+        keys_of(prev, prev_keys_, prev_models_);
+    }
+    keys_of(cur, cur_keys_, cur_models_);
+    keyed_serial_ = cur.serial;
     for (size_t i = 0; i < loads; ++i)
         if (mtxtag::on_screen(cur.loads[i].tag)) prepared_[i].how = 3;
     // A jump (a respawn, a cannon, a teleport): more than a 128th of the view's depth in
