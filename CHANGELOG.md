@@ -34,6 +34,8 @@
 
 - A PC with no sound device at start (none connected, a driver that doesn't answer) no longer stops the game: it plays without sound, and a device connected later is opened as one is after the last was unplugged. As Toy Commander QilinRecomp's. **Not tried on a PC without a device**: the sound output's test (SDL's dummy driver) passes as before.
 
+- The game tells Vulkan and SDL its own name: the Vulkan application name and the host's default window title still said Mario Kart: Double Dash!! (what a driver's per-game settings and GPU tools see), and the system's sound mixer now calls it Billy Hatcher and the Giant Egg instead of SDL's default name.
+
 ## [0.2.1] - 2026-12-02
 
 - **Fixed**: game code compiled for the player's own x86-64 processor with AVX (the launcher's -march=native on Windows and Linux) lost writes or crashed: a Clang bug (a vzeroupper after preserve_all) hit the rare floating-point helpers, which now use the usual calling convention there.
