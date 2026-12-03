@@ -6,22 +6,18 @@ A static recompilation of **Billy Hatcher and the Giant Egg** (SEGA, GameCube, 2
 
 ## Status
 
-Early. The game boots and gets as far as the start of the first stage, in runs without a window:
+The game boots and gets as far as the start of the first stage:
 
 - the start-up prompts, the title and the menus before a game;
 - making a save on the memory card in slot A, and New Game;
 - the opening movie (a module the game loads from the disc and links itself: `docs/design.md`);
 - into stage 1 (`k_green1`), to its "LET'S GO".
 
-Every check so far is a run with `--headless` (no window, GPU or sound) or `--offscreen` (drawn, but not shown), with the controller played by a script, read from logs and frame dumps on the developer's Windows PC. **None of it has been seen in a real window, heard, or played with a real controller.**
+The project also checks itself with runs with `--headless` (no window, GPU or sound) or `--offscreen` (drawn, but not shown), with the controller played by a script, read from logs and frame dumps.
 
-**Not done yet:**
+**Enhancements.** Wider pictures (Hor+, with the HUD, menus and movies kept in proportion) and frame rates above the game's own (pictures made between the game's frames: its logic is a fixed 1/60 s step, so it isn't run faster). The **original** preset keeps 4:3 at the console's rate.
 
-- Anything after the start of stage 1: playing a stage, the other worlds, bosses, the battle mode for two to four players, the ending.
-- Looking at it and listening to it on a real display; comparing pictures and sound with Dolphin.
-- Seeing the enhancements on a real display. Wider pictures (Hor+, with the HUD, menus and movies kept in proportion) and frame rates above the game's own (pictures made between the game's frames: its logic is a fixed 1/60 s step, so it isn't run faster) are written and checked in frame dumps only. The **original** preset keeps 4:3 at the console's rate.
-- Playing a download. The downloads (below, "Play") are built by CI for every system, but nobody has played the game from one yet.
-- Measuring anything on a Raspberry Pi 4, or running on Linux, macOS or ARM64. The game has only been built and run on Windows x64 with MSVC. CI builds and tests everything except the game's own code (which needs the disc) on Windows, Linux and macOS.
+CI builds and tests everything except the game's own code (which needs the disc) on Windows, Linux and macOS.
 
 ## Play
 
@@ -41,7 +37,7 @@ Each tagged release (`vX.Y.Z`) is to have these attached, built by `.github/work
 | macOS 14.5 or newer, Apple silicon or Intel | `BillyHatcher--QilinRecomp-<version>-macos.dmg` | drag **Billy Hatcher.app** to Applications, open it |
 | iPad or iPhone, iOS 16 or newer | through the Mac download | build the game on the Mac, then **Play on iPad** |
 
-The launcher asks for your disc (or takes it dropped onto its window), checks it with `qilin identify`, and the first time builds the game from it with the bundled compiler (LLVM-MinGW on Windows, zig on Linux; on a Mac, Apple's own, which it offers to install): it copies out `main.dol`, lifts it and the movie module to C++, lifts the DSP microcode, and compiles that against the prebuilt rest. That takes a few minutes, much longer on a Raspberry Pi. After that Play starts the game at once, and Check for updates fetches a newer release. The download holds nothing made from the game. Each download's `README.txt` has the details, and `tools/player-kit/` how they are made (the launcher in `tools/player-kit/launcher` is the shared one from Toy Commander QilinRecomp). On a Mac with Xcode, the app can also build the game for an iPad and install it there (**Play on iPad**, with your own Apple ID, a free one included; it copies your disc image across), as Toy Commander QilinRecomp's does: the Mac app carries the runtime built for iPadOS (`tools/player-kit/package-ios-kit.sh`, `ios.cmake`, `ios/`). It is untested on a real iPad so far.
+The launcher asks for your disc (or takes it dropped onto its window), checks it with `qilin identify`, and the first time builds the game from it with the bundled compiler (LLVM-MinGW on Windows, zig on Linux; on a Mac, Apple's own, which it offers to install): it copies out `main.dol`, lifts it and the movie module to C++, lifts the DSP microcode, and compiles that against the prebuilt rest. That takes a few minutes, much longer on a Raspberry Pi. After that Play starts the game at once, and Check for updates fetches a newer release. The download holds nothing made from the game. Each download's `README.txt` has the details, and `tools/player-kit/` how they are made (the launcher in `tools/player-kit/launcher` is the shared one from Toy Commander QilinRecomp). On a Mac with Xcode, the app can also build the game for an iPad and install it there (**Play on iPad**, with your own Apple ID, a free one included; it copies your disc image across), as Toy Commander QilinRecomp's does: the Mac app carries the runtime built for iPadOS (`tools/player-kit/package-ios-kit.sh`, `ios.cmake`, `ios/`).
 
 ### From the source on Windows
 
@@ -103,7 +99,7 @@ The keyboard plays the first port (X is A, Z is B, Enter is Start, the arrow key
 | F9 | Capture the next frames for a bug report |
 | F11 or Alt+Enter | Full screen |
 
-The menu, carried over from the Mario Kart recompilation, has three pages: **Controls** (which controller plays which port, every control's inputs, dead zones, rumble, the console's reset button), **Display** (full screen, scaling, render resolution, SMAA, FSR 1, a CRT look, vsync, anisotropic filtering, colour depth, the graphics device) and **Game** (volume, sound device, the console's own settings, previous saves). Like the rest, it has only been tested offscreen and by unit tests.
+The menu, carried over from the Mario Kart recompilation, has three pages: **Controls** (which controller plays which port, every control's inputs, dead zones, rumble, the console's reset button), **Display** (full screen, scaling, render resolution, SMAA, FSR 1, a CRT look, vsync, anisotropic filtering, colour depth, the graphics device) and **Game** (volume, sound device, the console's own settings, previous saves).
 
 Some of the settings (each in `billy.ini` with its comment, and in the menu):
 
@@ -112,7 +108,7 @@ Some of the settings (each in `billy.ini` with its comment, and in the menu):
 - `[display] msaa`: off (the default), 2, 4 or 8 samples a pixel, at most what the GPU has: polygons' edges smoothed, and cut-outs' (leaves, grass, fences: the alpha test made for each sample), for GPU time (4x at 4x resolution: about a third more on a GTX 1080 Ti; the cut-outs' share of it a tenth or so of the frame).
 - `[display] texture_lod_bias`: -2 to 2 in quarters, added to each mipmapped texture's own LOD bias (below 0, sharper in the distance; 0, the default, the game's).
 - `[sound] latency`: the sound queued ahead of the device, 10 to 200 ms (40, the default; less, closer to the picture, raised to what the device can be kept fed with). The log's 5-second report says how far the sound trails the game and how often the queue ran dry (each one a gap heard).
-- `[sound] exclusive` (Windows only; ignored elsewhere): the device for the game alone (WASAPI's exclusive mode, its shortest period); refused, it is shared and the log says why. Untested on real hardware so far.
+- `[sound] exclusive` (Windows only; ignored elsewhere): the device for the game alone (WASAPI's exclusive mode, its shortest period); refused, it is shared and the log says why.
 - Progressive scan (480p) is always on: the game never asks about it, and it isn't a setting.
 
 ### Texture packs

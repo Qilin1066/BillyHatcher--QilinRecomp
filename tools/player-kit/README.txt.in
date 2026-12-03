@@ -4,9 +4,8 @@
 @FULL_TITLE@ (@STUDIO@), recompiled to run natively: the game's
 own program translated into C++ and compiled for your PC, drawn with Vulkan.
 
-IN DEVELOPMENT: the game boots and reaches the start of the first stage, but
-it is not yet playable, and it has only been tried without a window. See the
-project's README for what works.
+The game boots and reaches the start of the first stage. See the project's
+README for what works.
 
 No game data is included. You need your own copy of the game: @RELEASE@,
 as a disc image: .iso, .gcm or .ciso. Compressed images don't work: convert

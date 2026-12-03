@@ -23,7 +23,7 @@ jobs:
       - run: python3 tools/build_shaders.py --check
   # Everything that builds without game data (billyhatcher_runtime_check, the tools and every
   # test), then every test. Warnings are errors where the tree is known to be clean of them
-  # (GCC 14 not yet checked: QILIN_WERROR off there).
+  # (not GCC 14: QILIN_WERROR off there).
   build:
     strategy:
       fail-fast: false

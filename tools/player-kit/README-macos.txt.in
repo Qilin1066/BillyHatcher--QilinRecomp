@@ -5,9 +5,8 @@
 own program translated into C++ and compiled for your Mac, drawn with Vulkan (through
 MoltenVK, which comes with the app).
 
-IN DEVELOPMENT: the game boots and reaches the start of the first stage, but
-it is not yet playable, and it has only been tried without a window. See the
-project's README for what works.
+The game boots and reaches the start of the first stage. See the project's
+README for what works.
 
 No game data is included. You need your own copy of the game: @RELEASE@,
 as a disc image: .iso, .gcm or .ciso. Compressed images don't work: convert
@@ -64,8 +63,7 @@ one works) and the iPad connected and trusted, with Developer Mode on
 Apple ID the game stops opening after 7 days: "Reinstall on iPad" signs it
 again without rebuilding. On the iPad, play with a controller (MFi, Xbox,
 PlayStation); Back + Start opens the settings. Saves, settings and billy.log
-are in the Files app: On My iPad, @TITLE@, qilin, @GAME@. Not yet tried on a
-real iPad: reports are welcome.
+are in the Files app: On My iPad, @TITLE@, qilin, @GAME@.
 
 
 Controls

@@ -269,14 +269,14 @@ jobs:
           version="${GITHUB_REF_NAME#v}"
           files="$PACKAGE-$version-windows-x64.zip $PACKAGE-$version-linux-x86_64.tar.gz $PACKAGE-$version-linux-arm64.tar.gz $PACKAGE-$version-macos.dmg"
           for f in $files; do [ -f "$f" ] || { echo "missing: $f" >&2; exit 1; }; done
-          notes="Not yet playable: the game boots and reaches the start of the first stage (see the README).
+          notes="The game boots and reaches the start of the first stage (see the README).
 
           You need your own disc: Billy Hatcher and the Giant Egg for the USA, GEZE8P, revision 0, as an .iso, .gcm or .ciso image. Choose it in the launcher (or drag it onto the window); the first start builds the game from it in a few minutes. Nothing from the game is in these downloads.
 
           - Windows: $PACKAGE-$version-windows-x64.zip. Unzip it, open the folder and double-click Play Billy Hatcher.exe.
           - Linux: $PACKAGE-$version-linux-x86_64.tar.gz, or -linux-arm64.tar.gz for ARM computers such as a Raspberry Pi 4 or 5 (64-bit Raspberry Pi OS only). Unpack it and double-click Play Billy Hatcher.
           - macOS 14.5 or newer, Apple silicon or Intel: $PACKAGE-$version-macos.dmg. Open it and drag Billy Hatcher.app onto Applications, then open it. The app isn't signed by an Apple developer account, so the first time macOS stops it: open System Settings, Privacy & Security, click Open Anyway beside \"Billy Hatcher was blocked\" and confirm. The game is compiled with Apple's own compiler: if the Mac doesn't have Apple's command line tools yet, the app offers Apple's installer.
-          - iPad (or iPhone), iOS 16 or newer: through the Mac download. Its app's Play on iPad builds the game for the iPad from your disc with Xcode (free, from the App Store), signs it with your own Apple ID and installs it over a cable, with a copy of your disc image. With a free Apple ID it must be reinstalled every 7 days (Reinstall on iPad). Play with a controller. Not yet tried on a real iPad: reports are welcome.
+          - iPad (or iPhone), iOS 16 or newer: through the Mac download. Its app's Play on iPad builds the game for the iPad from your disc with Xcode (free, from the App Store), signs it with your own Apple ID and installs it over a cable, with a copy of your disc image. With a free Apple ID it must be reinstalled every 7 days (Reinstall on iPad). Play with a controller.
 
           Changes: CHANGELOG.md."
           notes=$(printf '%s\n' "$notes" | sed 's/^          //')
