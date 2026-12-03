@@ -45,6 +45,7 @@
 #include <vector>
 
 #include "qilin/host/paths.hpp"
+#include "qilin/rt/file.hpp"
 #include "qilin/rt/system.hpp"
 #include "shaders.inc"
 #include "pipeline_seed.inc"  // kPipelineSeed: pipelines.keys as this build's runs left it
@@ -1234,7 +1235,7 @@ struct Renderer::Impl {
         if (keys_header_ok(kPipelineSeed, sizeof kPipelineSeed))
             queue_remembered(kPipelineSeed + kKeysHeader, sizeof kPipelineSeed - kKeysHeader, uber, spec);
         std::vector<uint8_t> file;
-        if (FILE* f = std::fopen(keys_path.string().c_str(), "rb")) {
+        if (FILE* f = rt::open_file(keys_path, "rb")) {
             uint8_t buf[65536];
             for (size_t n; (n = std::fread(buf, 1, sizeof buf, f)) > 0;) file.insert(file.end(), buf, buf + n);
             std::fclose(f);
@@ -1465,7 +1466,7 @@ struct Renderer::Impl {
     }
     void save_now(const std::vector<uint8_t>& keys) {
         if (!keys.empty() && !keys_path.empty())
-            if (FILE* f = std::fopen(keys_path.string().c_str(), "ab")) {
+            if (FILE* f = rt::open_file(keys_path, "ab")) {
                 std::fwrite(keys.data(), 1, keys.size(), f);
                 std::fclose(f);
             }
@@ -1473,8 +1474,9 @@ struct Renderer::Impl {
         if (cache_path.empty() || vkGetPipelineCacheData(gpu.device, pipeline_cache, &size, nullptr) != VK_SUCCESS || size == 0) return;
         std::vector<char> data(size);
         if (vkGetPipelineCacheData(gpu.device, pipeline_cache, &size, data.data()) != VK_SUCCESS) return;
-        const auto tmp = cache_path.string() + ".tmp";
-        if (FILE* f = std::fopen(tmp.c_str(), "wb")) {
+        std::filesystem::path tmp = cache_path;
+        tmp += ".tmp";
+        if (FILE* f = rt::open_file(tmp, "wb")) {
             const bool ok = std::fwrite(data.data(), 1, size, f) == size;
             if (std::fclose(f) == 0 && ok) {
                 std::error_code ec;
@@ -1491,7 +1493,7 @@ struct Renderer::Impl {
         std::vector<char> data;
         if (specialize != Specialize::kOff) {
             cache_path = host::user_folder() / "pipelines.bin";
-            if (FILE* f = std::fopen(cache_path.string().c_str(), "rb")) {
+            if (FILE* f = rt::open_file(cache_path, "rb")) {
                 char buf[65536];
                 for (size_t n; (n = std::fread(buf, 1, sizeof buf, f)) > 0;) data.insert(data.end(), buf, buf + n);
                 std::fclose(f);
