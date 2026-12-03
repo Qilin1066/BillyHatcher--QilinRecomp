@@ -546,6 +546,8 @@ int main(int argc, char** argv) {
                                      settings.texture_dump ? data / "textures" / "dump" : std::filesystem::path{});
     };
     unsigned renderer_scale = 1;
+    // What the system's sound mixer and the like call the game (before SDL starts its video or sound).
+    SDL_SetHint(SDL_HINT_APP_NAME, "Billy Hatcher and the Giant Egg");
     if (!headless) {
         qilin::host::Gpu::prefer(settings.gpu);
         qilin::host::Display::Options o;

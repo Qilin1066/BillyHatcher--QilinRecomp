@@ -29,7 +29,7 @@ inline constexpr int kPlayerPlaces = 4;  // the controllers that can each play a
 class Display {
 public:
     struct Options {
-        const char* title = "Mario Kart: Double Dash!!";
+        const char* title = "Billy Hatcher and the Giant Egg";
         uint32_t width = 960, height = 720;  // the window's, or the headless target's, size
         bool headless = false;
         bool fullscreen = false;              // borderless, at the desktop's mode
