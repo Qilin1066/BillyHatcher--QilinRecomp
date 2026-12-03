@@ -13,6 +13,7 @@
 #include <system_error>
 
 #include "qilin/host/pad.hpp"
+#include "qilin/path.hpp"
 #include "qilin/rt/file.hpp"
 #include "qilin/rt/system.hpp"
 
@@ -742,21 +743,21 @@ Settings load_settings(const std::filesystem::path& folder) {
         Settings s;
         std::string error;
         if (!parse_settings(text, s, error))
-            qilin::rt::fatal(nullptr, "%s, %s (fix it, or delete the file to get the defaults back)", file.string().c_str(),
+            qilin::rt::fatal(nullptr, "%s, %s (fix it, or delete the file to get the defaults back)", qilin::utf8_path(file).c_str(),
                              error.c_str());
-        qilin::rt::log("settings: read %s", file.string().c_str());
+        qilin::rt::log("settings: read %s", qilin::utf8_path(file).c_str());
         return s;
     }
     std::error_code read_ec;
     if (std::filesystem::exists(file, read_ec) || read_ec)
-        qilin::rt::fatal(nullptr, "cannot read %s (the existing settings have been kept)", file.string().c_str());
+        qilin::rt::fatal(nullptr, "cannot read %s (the existing settings have been kept)", qilin::utf8_path(file).c_str());
     const Settings s = default_settings();
     // A folder that can't be written (read-only, full) needn't stop the game: the defaults, said so.
     if (!save_settings(folder, s))
         qilin::rt::log("settings: %s can't be written (a read-only or full folder?): playing with the defaults, and changes "
-                       "made in the menu won't be kept", file.string().c_str());
+                       "made in the menu won't be kept", qilin::utf8_path(file).c_str());
     else
-        qilin::rt::log("settings: wrote the defaults to %s", file.string().c_str());
+        qilin::rt::log("settings: wrote the defaults to %s", qilin::utf8_path(file).c_str());
     return s;
 }
 

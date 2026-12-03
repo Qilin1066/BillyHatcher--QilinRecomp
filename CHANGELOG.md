@@ -12,6 +12,8 @@
 
 - **Fixed** (sound): after a stall of 100 ms or more (pipelines compiling, a slow disc) the audio DMA neither reloaded its buffer nor raised its interrupt, so the stale buffer was played a period later and the game was asked for new sound late; the old buffer is now dropped, the next one loaded and the interrupt raised at once. And changing the AI stream's rate while its sample counter ran counted all the time before at the new rate (the counter jumped); the count is now kept. Both as Mario Kart: Double Dash!! QilinRecomp's (0.1.3, 0.1.4), with its test (`billyhatcher_audio_dma_test`).
 
+- **Fixed** (Windows): saves, settings, the log, the pipeline cache and the save history with a Windows user name or data folder outside the system's code page (Japanese on an English Windows, say) where the UTF-8 manifest isn't in effect (Windows 10 before 1903): `LOCALAPPDATA`, `BILLY_SAVE_DIR` and `QILIN_SAVE_DIR` are read wide, files are opened through their UTF-16 names and paths are put into messages as UTF-8 (a narrow `path::string()` threw there). As Mario Kart: Double Dash!! QilinRecomp 0.2.1's; `qilin_paths_test` is new, and the card and save-history tests now run in a folder so named.
+
 ## [0.2.1] - 2026-12-02
 
 - **Fixed**: game code compiled for the player's own x86-64 processor with AVX (the launcher's -march=native on Windows and Linux) lost writes or crashed: a Clang bug (a vzeroupper after preserve_all) hit the rare floating-point helpers, which now use the usual calling convention there.

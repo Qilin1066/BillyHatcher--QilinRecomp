@@ -48,6 +48,7 @@
 #include "save_history.hpp"
 #include "threads.hpp"
 #include "qilin/host/paths.hpp"
+#include "qilin/path.hpp"
 #include "qilin/rt/file.hpp"
 
 namespace billy {
@@ -189,7 +190,7 @@ void scan(uint32_t slot) {
         if (!it->is_regular_file(ec)) continue;
         if (it->path().extension() == kTempSuffix) {
             rt::log("saves: a write to %s was cut short last time: the file before it is kept",
-                    it->path().stem().string().c_str());
+                    qilin::utf8_path(it->path().stem()).c_str());
             std::error_code gone;
             fs::remove(it->path(), gone);
         } else if (it->path().extension() == kSuffix) {
@@ -213,12 +214,12 @@ void scan(uint32_t slot) {
         const uint32_t blocks = blocks_of(f);
         if (!read || ec || f.e[kGame] == 0xFF || f.e[kGame] == 0 || blocks == 0 ||
             size != kEntrySize + uintmax_t{blocks} * kCardSectorSize) {
-            rt::log("saves: %s isn't a card file (.gci: a 64-byte entry and its 8 KiB blocks): left alone", p.string().c_str());
+            rt::log("saves: %s isn't a card file (.gci: a 64-byte entry and its 8 KiB blocks): left alone", qilin::utf8_path(p).c_str());
             continue;
         }
         const auto free = std::find(k.dir.begin(), k.dir.end(), std::nullopt);
         if (free == k.dir.end() || used + blocks > kCardBlocks) {
-            rt::log("saves: %s doesn't fit on the card in slot %c (251 blocks, 127 files): left out", p.string().c_str(), 'A' + slot);
+            rt::log("saves: %s doesn't fit on the card in slot %c (251 blocks, 127 files): left out", qilin::utf8_path(p).c_str(), 'A' + slot);
             continue;
         }
         used += blocks;
@@ -256,13 +257,13 @@ bool rewrite(Entry& f, const std::array<uint8_t, kEntrySize>& entry, const uint8
              uint32_t length = 0) {
     std::vector<uint8_t> image;
     if (!read_whole(f.host, image) || image.size() != kEntrySize + size_t{blocks_of(f)} * kCardSectorSize) {
-        rt::log("saves: %s can't be read back", f.host.string().c_str());
+        rt::log("saves: %s can't be read back", qilin::utf8_path(f.host).c_str());
         return false;
     }
     std::memcpy(image.data(), entry.data(), kEntrySize);
     if (length) std::memcpy(image.data() + kEntrySize + offset, data, length);
     if (!replace_file(f.host, image)) {
-        rt::log("saves: %s couldn't be written: the one before it is kept", f.host.string().c_str());
+        rt::log("saves: %s couldn't be written: the one before it is kept", qilin::utf8_path(f.host).c_str());
         return false;
     }
     f.e = entry;
@@ -300,7 +301,7 @@ void pull_card(uint32_t slot) {
     std::error_code ec;
     fs::remove_all(to, ec);
     fs::rename(card_folder(slot), to, ec);
-    rt::log("card: slot %c pulled out mid-write (BILLY_CARD_PULL_AT): it is now %s%s", 'A' + slot, to.string().c_str(),
+    rt::log("card: slot %c pulled out mid-write (BILLY_CARD_PULL_AT): it is now %s%s", 'A' + slot, qilin::utf8_path(to).c_str(),
             ec ? (": " + ec.message()).c_str() : "");
     if (ec || g_pulled_for <= 0) return;
     run_after(ticks_from_us(static_cast<uint64_t>(g_pulled_for * 1e6)), [slot, to](Cpu&) {
@@ -413,7 +414,7 @@ Outcome do_format(uint32_t slot) {
             std::error_code ec;
             f->kept = false;  // what it holds now is what is lost
             if (!keep(*f) || !fs::remove(f->host, ec) || ec) {
-                rt::log("saves: %s couldn't be removed to format the card: it stays", f->host.string().c_str());
+                rt::log("saves: %s couldn't be removed to format the card: it stays", qilin::utf8_path(f->host).c_str());
                 result = kIoError;
                 continue;
             }
@@ -473,7 +474,7 @@ Outcome do_create(Cpu& c, uint32_t slot, const std::string& name, uint32_t size,
         std::vector<uint8_t> image(kEntrySize + size, 0xFF);  // its blocks as a formatted card's: erased
         std::memcpy(image.data(), f.e.data(), kEntrySize);
         if (!replace_file(f.host, image)) {
-            rt::log("saves: %s couldn't be created", f.host.string().c_str());
+            rt::log("saves: %s couldn't be created", qilin::utf8_path(f.host).c_str());
             return kIoError;
         }
         g_cards[slot].dir[no] = f;
@@ -499,7 +500,7 @@ Outcome do_read(uint32_t info, uint32_t buffer, uint32_t length, uint32_t offset
     if (ok) std::memcpy(rt::guest_ptr(buffer), bytes.data(), length);
     if (in) std::fclose(in);
     if (!ok) {
-        rt::log("saves: %s can't be read", f->host.string().c_str());
+        rt::log("saves: %s can't be read", qilin::utf8_path(f->host).c_str());
         return after(read_ticks(length), kIoError);
     }
     rt::poke32(info + kInfoOffset, offset + length);
@@ -536,7 +537,7 @@ Outcome do_delete(Card& k, uint32_t no) {
         f->kept = false;
         std::error_code ec;
         if (!keep(*f) || !fs::remove(f->host, ec) || ec) {
-            rt::log("saves: %s couldn't be deleted", f->host.string().c_str());
+            rt::log("saves: %s couldn't be deleted", qilin::utf8_path(f->host).c_str());
             return kIoError;
         }
         g_cards[slot].dir[no].reset();
@@ -706,8 +707,8 @@ void CARDInit(Cpu&) {
     }
     std::error_code ec;
     fs::create_directories(card_folder(0), ec);
-    if (ec) rt::fatal(nullptr, "can't create the memory card's folder %s: %s", card_folder(0).string().c_str(), ec.message().c_str());
-    rt::log("saves: memory card A is %s%s", card_folder(0).string().c_str(),
+    if (ec) rt::fatal(nullptr, "can't create the memory card's folder %s: %s", qilin::utf8_path(card_folder(0)).c_str(), ec.message().c_str());
+    rt::log("saves: memory card A is %s%s", qilin::utf8_path(card_folder(0)).c_str(),
             card_present(1) ? ", and there is a card B beside it" : "");
 }
 void CARDProbeEx(Cpu& c) { finish(c, c.r[3], do_probe(c.r[3], c.r[4], c.r[5]), "CARDProbeEx"); }  // (slot, memSize*, sectorSize*)

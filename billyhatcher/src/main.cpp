@@ -52,6 +52,8 @@
 #include "save_history.hpp"
 #include "build.hpp"
 #include "qilin/host/paths.hpp"
+#include "qilin/path.hpp"
+#include "qilin/rt/file.hpp"
 #include "qilin/rt/report.hpp"
 #include "renderer.hpp"
 #include "recorder.hpp"
@@ -412,7 +414,7 @@ int main(int argc, char** argv) {
     // copy started again by the game's reset (restart.cpp) waits for the old one to let go.
     // (Side-by-side test runs give each its own folder: BILLY_SAVE_DIR.)
     if (!bench_dff && !render_dff && !qilin::host::lock_user_folder(3000)) {
-        const std::string text = "Billy Hatcher is already running with the data folder " + qilin::host::user_folder().string() +
+        const std::string text = "Billy Hatcher is already running with the data folder " + qilin::utf8_path(qilin::host::user_folder()) +
                                  ". Close it first: two copies would overwrite each other's saves and settings.";
         std::fprintf(stderr, "billyhatcher: %s\n", text.c_str());
         if (!headless && !offscreen) SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_WARNING, "Billy Hatcher", text.c_str(), nullptr);
@@ -429,7 +431,7 @@ int main(int argc, char** argv) {
     qilin::host::set_fatal_handler([](const char* message) { rt::fatal(nullptr, "%s", message); });
 #if defined(QILIN_IOS)
     // stderr is the log already (ios::start: billy.log in the data folder).
-    static const std::string ios_log = g_ios_log.string();
+    static const std::string ios_log = qilin::utf8_path(g_ios_log);
     if (!ios_log.empty()) rt::set_log_path(ios_log.c_str());
 #else
     if (!bench_dff && !render_dff) {  // (a benchmark or a replay leaves the game's log alone)
@@ -437,8 +439,8 @@ int main(int argc, char** argv) {
         std::error_code ec;
         std::filesystem::create_directories(dir, ec);
         std::filesystem::rename(log, dir / "billy.old.log", ec);
-        static const std::string log_path = log.string();
-        if (std::FILE* f = std::fopen(log_path.c_str(), "w")) {
+        static const std::string log_path = qilin::utf8_path(log);
+        if (std::FILE* f = qilin::rt::open_file(log, "w")) {
             rt::set_log_file(f);  // open until the process ends
             rt::set_log_path(log_path.c_str());
         } else {

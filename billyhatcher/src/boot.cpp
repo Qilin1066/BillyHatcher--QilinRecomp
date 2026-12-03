@@ -10,6 +10,7 @@
 #include "build.hpp"
 #include "dol.hpp"
 #include "qilin/disc/disc.hpp"
+#include "qilin/path.hpp"
 #include "os.hpp"
 #include "threads.hpp"
 #include "qilin/rt/system.hpp"
@@ -84,16 +85,16 @@ void load_game(const std::filesystem::path& path) {
     g_disc.emplace(std::move(*disc));
     const qilin::disc::Header& header = g_disc->header();
     if (header.game_id != build::kDiscId || header.revision != 0)
-        rt::fatal(nullptr, "%s is %s revision %u, not Billy Hatcher and the Giant Egg's USA disc (GEZE8P, revision 0)", path.string().c_str(),
+        rt::fatal(nullptr, "%s is %s revision %u, not Billy Hatcher and the Giant Egg's USA disc (GEZE8P, revision 0)", qilin::utf8_path(path).c_str(),
                   header.game_id.c_str(), header.revision);
     const auto file = g_disc->dol();
     if (!file) rt::fatal(nullptr, "%s", file.error().c_str());
     auto dol = qilin::Dol::parse(*file);
-    if (!dol) rt::fatal(nullptr, "%s: main.dol: %s", path.string().c_str(), dol.error().c_str());
+    if (!dol) rt::fatal(nullptr, "%s: main.dol: %s", qilin::utf8_path(path).c_str(), dol.error().c_str());
     const qilin::KnownBuild* known = qilin::known_build(dol->sha256);
     if (!known || known->disc_id != build::kDiscId)
         rt::fatal(nullptr, "%s: main.dol isn't the supported build (Billy Hatcher and the Giant Egg USA, GEZE8P revision 0): SHA-256 %s",
-                  path.string().c_str(), dol->sha256.c_str());
+                  qilin::utf8_path(path).c_str(), dol->sha256.c_str());
     // The image covers every section and the BSS; bytes outside the sections are zero.
     std::memcpy(rt::guest_ptr(dol->base()), dol->image().data(), dol->image().size());
     write_boot_info(g_disc->boot_bin(), g_disc->bi2_bin(), g_disc->fst());

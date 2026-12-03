@@ -36,7 +36,11 @@ fs::path user_folder() { return folder; }
 }
 
 int main() {
-    folder = fs::temp_directory_path() / ("billy-card-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    // A data folder named outside the system's code page (Japanese, accents), as a player's own
+    // %LOCALAPPDATA% can be, and no UTF-8 manifest in this test: every card file and message goes
+    // through it.
+    folder = fs::temp_directory_path() / u8"billy-card-メモリーカード-Ærø-";
+    folder += std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
     fs::create_directories(folder);
     rt::init({kFunctions, {}});
     auto cpu = rt::new_cpu();
@@ -87,6 +91,7 @@ int main() {
     const auto set_status = [&](uint32_t slot, uint32_t no) { return wait(call("CARDSetStatusAsync", slot, no, stat, done), slot); };
     const auto remove = [&](uint32_t slot, uint32_t at) { return wait(call("CARDDeleteAsync", slot, at, done), slot); };
     const auto set = [&](uint32_t at, const char* text) { std::strcpy(reinterpret_cast<char*>(rt::guest_ptr(at)), text); };
+    const auto tmp_of = [](fs::path p) { p += ".tmp"; return p; };  // (not through string(): the folder's name)
     const auto bytes = [&](const fs::path& p) { std::ifstream in(p, std::ios::binary); return std::string(std::istreambuf_iterator<char>(in), {}); };
     const auto free_bytes = [&] { return call("CARDFreeBlocks", 0, out, out + 4) == 0 ? static_cast<int32_t>(rt::peek32(out)) : -1; };
     const auto free_files = [&] { return rt::peek32(out + 4); };
@@ -170,9 +175,9 @@ int main() {
 
     // ---- safe writes
     const std::string good = bytes(save);
-    { std::ofstream cut(save.string() + ".tmp", std::ios::binary); cut << "half a save"; }
+    { std::ofstream cut(tmp_of(save), std::ios::binary); cut << "half a save"; }
     check(call("CARDUnmount", 0) == 0 && call("CARDFreeBlocks", 0, out, out + 4) == -3 && call("CARDUnmount", 0) == -3, "unmounting; then there is no card to ask");
-    check(mount(0) == 0 && !fs::exists(save.string() + ".tmp") && bytes(save) == good && free_bytes() == 248 * 8192,
+    check(mount(0) == 0 && !fs::exists(tmp_of(save)) && bytes(save) == good && free_bytes() == 248 * 8192,
           "a write cut short by a crash is discarded at the next mount: the save before it stands");
     check(call("CARDOpen", 0, name, info) == 0 && rt::peek32(info + 4) == 0, "the file keeps its number across a mount");
     fs::rename(folder / "save-backups", folder / "saved-history");
@@ -261,7 +266,7 @@ int main() {
               callbacks[1] == Callback{detach_cb, 1, 0xFFFFFFFDu, t + ms(300)},
           "pulled out 100 ms into it: the write's callback says NOCARD, then the detach callback");
     check(call("CARDGetResultCode", 1) == -3, "and so does the result code");
-    check(bytes(ghost_out) == ghost_before && !fs::exists(ghost_out.string() + ".tmp") && billy::save_backups(folder).size() == history_before,
+    check(bytes(ghost_out) == ghost_before && !fs::exists(tmp_of(ghost_out)) && billy::save_backups(folder).size() == history_before,
           "the card holds the file as it was, and the history has nothing new");
     fs::rename(folder / "card-b-out", folder / "card-b");
     callbacks.clear();
@@ -279,7 +284,7 @@ int main() {
     std::memset(rt::guest_ptr(buffer), 0x55, 0x2000);
     check(write(info, buffer, 0x2000, 0x2000) == -3 && took == ms(300),
           "BILLY_CARD_PULL_AT=1: card A pulled out halfway through a write, which says NOCARD when its time is over");
-    check(bytes(pulled) == save_before && !fs::exists(pulled.string() + ".tmp") && callbacks.empty() &&
+    check(bytes(pulled) == save_before && !fs::exists(tmp_of(pulled)) && callbacks.empty() &&
               call("CARDProbeEx", 0, out, out + 4) == -3,
           "the file is as it was; no detach callback (none was given); the slot is empty");
     fs::rename(folder / "card-a.pulled", folder / "card-a");

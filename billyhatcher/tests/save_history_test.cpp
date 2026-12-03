@@ -5,7 +5,8 @@
 #include <cstdio>
 namespace fs = std::filesystem;
 int main() {
-    const fs::path folder = fs::temp_directory_path() / ("billy-history-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    fs::path folder = fs::temp_directory_path() / u8"billy-history-セーブ-é-";  // a name outside the code page
+    folder += std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
     const fs::path save = folder / "card-a" / "GEZE8P-save.gci";
     fs::create_directories(save.parent_path());
     int failures = 0;
@@ -48,7 +49,7 @@ int main() {
     check(!billy::apply_save_restore(folder, error), "oversized request refused");
     fs::remove(folder / "restore-save.txt");
     // A stale staging file from an interrupted operation is never offered as a backup.
-    { std::ofstream partial(backups.front().file.string() + ".tmp"); partial << "partial"; }
+    { fs::path tmp = backups.front().file; tmp += ".tmp"; std::ofstream partial(tmp); partial << "partial"; }
     check(billy::save_backups(folder).size() == 5, "incomplete backups ignored");
     fs::create_directories(folder / "save-backups/card-a/blocked.gci.history");
     const fs::path blocked = folder / "card-a" / "blocked.gci";
