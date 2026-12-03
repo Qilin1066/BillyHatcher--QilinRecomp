@@ -866,6 +866,10 @@ int main(int argc, char** argv) {
         // between: the frames as they come, with no tick of latency added.)
         const bool between = billy::interp::between_frames() && (billy::interp::unlimited() || billy::interp::custom() || present_hz > 60.5);
         if (between != was_between) {
+            // (The frames held before are no history for the pictures to come, nor are their times.)
+            renderer->discard_held();
+            arrived_ns = next_present_ns = 0;
+            vi_pending = false;
             rt::log(between ? "frame rate: pictures between the game's frames (%s)" : "frame rate: the game's own%s",
                     !between ? "" : billy::interp::unlimited() ? "unlimited, no vsync" : billy::interp::custom() ? "a number of the player's own" : "the display's refresh rate");
             was_between = between;

@@ -6,6 +6,8 @@
 
 - **Reload texture pack** on the menu's Display page (beside Load texture packs, as Toy Commander QilinRecomp's): `textures/load` read again while the game runs; files added, edited (their time or size changed) or removed are drawn as they now are once the menu closes, and the textures whose files didn't change are not made again. `billyhatcher_pack_test` checks all three.
 
+- **Fixed**: changing the anisotropic filtering or the texture LOD bias while pictures between frames were being drawn destroyed samplers and texture sets the held frame's recorded draws still bound; and going back to pictures between frames (the frame rate changed, the display's rate crossed 60) blended one picture from a frame any number of frames old. The frames held are now let go first (`Renderer::discard_held`, as Mario Kart: Double Dash!! QilinRecomp 0.1.1's); `billyhatcher_render_test` holds both.
+
 ## [0.2.1] - 2026-12-02
 
 - **Fixed**: game code compiled for the player's own x86-64 processor with AVX (the launcher's -march=native on Windows and Linux) lost writes or crashed: a Clang bug (a vzeroupper after preserve_all) hit the rare floating-point helpers, which now use the usual calling convention there.
