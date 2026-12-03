@@ -24,6 +24,8 @@
 
 - **Fixed** (sound): clicks at gaps. Where the queue ran dry, started again or was trimmed, the samples jumped; just that boundary is now bridged over 2 ms (continuous sound passes through bit for bit, and nothing more is queued), and silence is fed through a gap, so the surround decoder's delay lines and SDL's resampler move on instead of giving old rear-channel sound back when new sound comes. As Mario Kart: Double Dash!! QilinRecomp 0.1.4's, in shared and exclusive mode alike; `qilin_audio_transition_test` is its test.
 
+- **Fixed** (macOS): the game asked for the Vulkan loader's portability enumeration without looking whether it is offered; with MoltenVK's own library and no loader (the macOS download's app) that can refuse the start. Asked for only where offered, as Mario Kart: Double Dash!!, Toy Commander and Punch-Out!! QilinRecomp do. **Not tried on a Mac here**: the macOS jobs build it.
+
 ## [0.2.1] - 2026-12-02
 
 - **Fixed**: game code compiled for the player's own x86-64 processor with AVX (the launcher's -march=native on Windows and Linux) lost writes or crashed: a Clang bug (a vzeroupper after preserve_all) hit the rare floating-point helpers, which now use the usual calling convention there.
