@@ -668,6 +668,7 @@ struct Renderer::Impl {
         const float a = std::clamp(float(level), 1.0f, gpu.max_anisotropy);
         if (a == anisotropy) return;
         vkDeviceWaitIdle(gpu.device);  // the samplers may be in use
+        discard_held();  // (its recorded draws bind the sets and samplers about to go)
         forget_texture_sets();
         for (auto& [k, v] : samplers) vkDestroySampler(gpu.device, v, nullptr);
         samplers.clear();
@@ -677,6 +678,7 @@ struct Renderer::Impl {
         const float b = std::clamp(bias, -2.0f, 2.0f);
         if (b == lod_bias) return;
         vkDeviceWaitIdle(gpu.device);  // the samplers may be in use
+        discard_held();  // (its recorded draws bind the sets and samplers about to go)
         forget_texture_sets();
         for (auto& [k, v] : samplers) vkDestroySampler(gpu.device, v, nullptr);
         samplers.clear();
@@ -2501,6 +2503,7 @@ struct Renderer::Impl {
     }
 
     void render(gx::Frame& f) {
+        if (!keep_replay) discard_held();  // (back to the game's own frames: the frames held are history no pair may start from)
         apply_scale();
         collect_specialized();
         poll_readbacks();  // the last frame's, if the GPU is done with it
@@ -2912,6 +2915,21 @@ struct Renderer::Impl {
 
     // ---- pictures between frames (interp.hpp)
 
+    // The frames held are let go (Renderer::discard_held): the held frame's recorded draws
+    // (Slot::segments) bind texture sets and samplers and read its slot's buffers, so the pictures
+    // made from them finish first, and none is made again until two frames in a row are held anew.
+    void discard_held() {
+        if (held) {
+            const VkFence fences[2] = {between[0].fence, between[1].fence};
+            check(vkWaitForFences(gpu.device, 2, fences, VK_TRUE, UINT64_MAX), "vkWaitForFences");
+        }
+        if (held_prev) gx::recycle_frame(std::move(held_prev));
+        if (held) gx::recycle_frame(std::move(held));
+        slots[slot].recorded = false;
+        can_blend = can_replay = false;
+        why_not = -1;
+    }
+
     // The frame just drawn is kept, with the one before it, for render_between.
     void render_held(std::unique_ptr<gx::Frame> f) {
         // BILLY_INTERP_LOG: what the pictures between cost, every 600 frames (with interp.cpp's lines in its file).
@@ -3203,6 +3221,7 @@ void Renderer::render_held(std::unique_ptr<gx::Frame> frame) {
 const host::Image* Renderer::render_between(float phase) { return impl_->render_between(phase); }
 void Renderer::take_real_copy() { impl_->take_real_copy(); }
 const gx::Frame* Renderer::held() const { return impl_->held.get(); }
+void Renderer::discard_held() { impl_->discard_held(); }
 const interp::Blender::Counts& Renderer::pairing() const { return impl_->blender.counts(); }
 double Renderer::between_gpu_ms() const {
     return impl_->between_gpu_timed ? double(impl_->between_gpu_ns) / 1e6 / double(impl_->between_gpu_timed) : 0.0;

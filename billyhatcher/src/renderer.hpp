@@ -39,6 +39,11 @@ public:
     // The frame held (the newer), what the pairing of its matrices with the frame before's
     // found, and the GPU's time for a picture between, averaged over those timed so far.
     const gx::Frame* held() const;
+    // The frames held are let go, once the pictures made from them are done: a change of the frame
+    // rate's mode ends their history (the next pair is of two frames in a row), and so does
+    // anything that destroys what the held frame's recorded draws bind (set_anisotropy,
+    // set_lod_bias and render do it themselves).
+    void discard_held();
     const interp::Blender::Counts& pairing() const;
     double between_gpu_ms() const;
     // The EFB's scale from the next frame drawn (1 to 8): it is made again at
