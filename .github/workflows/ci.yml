@@ -4,12 +4,13 @@ on:
   pull_request:
 permissions:
   contents: read
-# A newer push to a branch or pull request replaces the run of the one before it; every commit on
-# main is checked to its end. Each job has a time limit (a hung test or download would otherwise
-# hold its runner for six hours).
+# A newer push to a branch or pull request replaces the run of the one before it. Every commit on
+# main is checked to its end: its runs each have a group of their own (in one group a run still
+# waiting would be dropped for a newer one, cancel-in-progress or not). Each job has a time limit
+# (a hung test or download would otherwise hold its runner for six hours).
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  group: ci-${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
+  cancel-in-progress: true
 jobs:
   # The committed SPIR-V (billyhatcher/src/shaders.inc, host/src/*shaders.inc) made from the GLSL as it is:
   # tools/build_shaders.py --check compares the sources' hashes and compiles every shader.
