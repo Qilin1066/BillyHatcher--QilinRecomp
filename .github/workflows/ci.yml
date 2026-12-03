@@ -92,10 +92,10 @@ jobs:
       - name: Scripts compile
         if: matrix.sweep
         run: python3 -m py_compile tools/check/*.py tools/build_shaders.py recomp/tests/fp/fp_check.py
-  # Every test with AddressSanitizer (and LeakSanitizer) and UndefinedBehaviorSanitizer: GCC 14, the
-  # first report fails the run. The render test draws with Mesa's lavapipe under Xvfb, as the build
-  # job's does; what the graphics stack and SDL keep until exit is suppressed (tools/check/lsan.supp).
-  # (As Mario Kart: Double Dash!! QilinRecomp's.)
+  # Every test with AddressSanitizer (and LeakSanitizer, but for the render test) and
+  # UndefinedBehaviorSanitizer: GCC 14, the first report fails the run. The render test draws with
+  # Mesa's lavapipe under Xvfb, as the build job's does; what the graphics stack and SDL keep until
+  # exit is suppressed (tools/check/lsan.supp). (As Mario Kart: Double Dash!! QilinRecomp's.)
   sanitize:
     name: linux-x64-asan-ubsan
     runs-on: ubuntu-24.04
@@ -128,7 +128,18 @@ jobs:
           ASAN_SYMBOLIZER_PATH: /usr/bin/llvm-symbolizer-18
           LSAN_OPTIONS: suppressions=${{ github.workspace }}/tools/check/lsan.supp:print_suppressions=0
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
-        run: xvfb-run -a env QILIN_REQUIRE_GRAPHICS=1 ctest --test-dir build --output-on-failure --timeout 1500
+        run: xvfb-run -a env QILIN_REQUIRE_GRAPHICS=1 ctest --test-dir build --output-on-failure --timeout 600 -E '^billyhatcher_render_test$'
+      # The render test apart, without the leak check: with whole stacks kept for every allocation,
+      # lavapipe took seven minutes to compile the ubershader's 90 pipelines, which the test does four
+      # times (each renderer it makes, and again for multisampling), and passed 25 minutes unfinished.
+      # Its memory errors and undefined behaviour are still the first report's; what the renderer
+      # leaks isn't looked for here.
+      - name: Test the renderer
+        env:
+          ASAN_OPTIONS: detect_leaks=0
+          ASAN_SYMBOLIZER_PATH: /usr/bin/llvm-symbolizer-18
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: xvfb-run -a env QILIN_REQUIRE_GRAPHICS=1 ctest --test-dir build --output-on-failure -R '^billyhatcher_render_test$'
   # The guest threads' handoffs, the guest clock, the disc's reader thread and the hooks the HUD and
   # the enhancements publish, with ThreadSanitizer (Clang 19). Newer kernels randomise mmap over
   # more bits than TSan's memory layout allows: lowered for the run.
