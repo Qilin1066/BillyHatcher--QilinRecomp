@@ -686,7 +686,8 @@ void decode(Cpu& c, const uint8_t* data, size_t size, size_t& used, bool in_disp
                     g_xf[addr + i] = v;
                 }
             if (addr + count > g_xf.size()) [[unlikely]] xf_past_end(addr, count);
-            if (changed) gx::xf_changed(addr, count);  // the same values again change nothing
+            // (The same values again change nothing, but for a position matrix's: whose they are changes.)
+            if (changed || addr < 120) gx::xf_changed(addr, count);
             if (addr < 120 && count == 12) {  // a position matrix: with its tag, if the loader gave one
                 MatrixTag tag;
                 const MatrixTag* t = !in_display_list && data == g_fifo.data() && take_tag(g_stream_base + at, tag) ? &tag : nullptr;
@@ -713,7 +714,7 @@ void decode(Cpu& c, const uint8_t* data, size_t size, size_t& used, bool in_disp
                     g_xf[addr + i] = word;
                 }
             if (addr + words > g_xf.size()) [[unlikely]] xf_past_end(addr, words);
-            if (changed) gx::xf_changed(addr, words);
+            if (changed || addr < 120) gx::xf_changed(addr, words);
             if (addr < 120 && words == 12) gx::matrix_loaded(addr, &g_xf[addr], src | 1u, nullptr);  // tagged by where it comes from
             n = 5;
             break;
