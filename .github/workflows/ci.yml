@@ -4,11 +4,18 @@ on:
   pull_request:
 permissions:
   contents: read
+# A newer push to a branch or pull request replaces the run of the one before it; every commit on
+# main is checked to its end. Each job has a time limit (a hung test or download would otherwise
+# hold its runner for six hours).
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   # The committed SPIR-V (billyhatcher/src/shaders.inc, host/src/*shaders.inc) made from the GLSL as it is:
   # tools/build_shaders.py --check compares the sources' hashes and compiles every shader.
   shaders:
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq glslang-tools
@@ -21,7 +28,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: linux-x64-gcc14,     os: ubuntu-24.04,     cc: gcc-14,   cxx: g++-14,     werror: OFF }
+          - { name: linux-x64-gcc14,     os: ubuntu-24.04,     cc: gcc-14,   cxx: g++-14,     werror: OFF, sweep: true }
           - { name: linux-x64-clang19,   os: ubuntu-24.04,     cc: clang-19, cxx: clang++-19, werror: ON }
           - { name: linux-arm64-gcc14,   os: ubuntu-24.04-arm, cc: gcc-14,   cxx: g++-14,     werror: OFF }
           - { name: linux-arm64-clang19, os: ubuntu-24.04-arm, cc: clang-19, cxx: clang++-19, werror: ON }
@@ -30,8 +37,13 @@ jobs:
           - { name: windows-x64,         os: windows-2022,                                    werror: ON }
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
+      # GCC's, Clang's and Visual Studio's errors and warnings as annotations on the commit.
+      - name: Annotate compiler messages
+        shell: bash
+        run: echo "::add-matcher::.github/matchers/compilers.json"
       - name: Check for tracked local data and build files
         shell: bash
         run: |
@@ -45,7 +57,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq g++-14 ${{ startsWith(matrix.cc, 'clang') && matrix.cc || '' }}
+          sudo apt-get install -y -qq g++-14 ${{ startsWith(matrix.cc, 'clang') && matrix.cc || '' }} ${{ matrix.sweep && 'binutils-powerpc-linux-gnu' || '' }}
           # What SDL3 (fetched by CMake) builds against on Linux: without X11 or Wayland it refuses to configure.
           sudo apt-get install -y -qq libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxss-dev \
             libxtst-dev libxfixes-dev libxkbcommon-dev libwayland-dev libdecor-0-dev libegl-dev libdrm-dev libgbm-dev \
@@ -71,6 +83,81 @@ jobs:
           else
             ctest --test-dir build -C Release --output-on-failure
           fi
+      # The decoder against GNU objdump over a sweep of the encoding space (no game files needed).
+      - name: Decoder sweep
+        if: matrix.sweep
+        run: python3 tools/check/verify_decoder.py --qilin build/qilin --sweep
+      # The checking scripts, at least compiled.
+      - name: Scripts compile
+        if: matrix.sweep
+        run: python3 -m py_compile tools/check/*.py tools/build_shaders.py recomp/tests/fp/fp_check.py
+  # Every test with AddressSanitizer (and LeakSanitizer) and UndefinedBehaviorSanitizer: GCC 14, the
+  # first report fails the run. The render test draws with Mesa's lavapipe under Xvfb, as the build
+  # job's does; what the graphics stack and SDL keep until exit is suppressed (tools/check/lsan.supp).
+  # (As Mario Kart: Double Dash!! QilinRecomp's.)
+  sanitize:
+    name: linux-x64-asan-ubsan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq g++-14 libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxss-dev \
+            libxtst-dev libxfixes-dev libxkbcommon-dev libwayland-dev libdecor-0-dev libegl-dev libdrm-dev libgbm-dev \
+            libasound2-dev libpulse-dev libudev-dev libdbus-1-dev xvfb xauth libvulkan1 mesa-vulkan-drivers llvm-18
+      - name: Configure
+        run: |
+          # The test that draws preloads lavapipe (after the ASan runtime, which must come first): the Vulkan
+          # loader unloads the driver at vkDestroyInstance, and what it keeps would reach the leak check from
+          # unmapped code, with no module to name or suppress (tools/check/lsan.supp).
+          lvp=/usr/lib/x86_64-linux-gnu/libvulkan_lvp.so
+          test -f "$lvp"
+          # (Warnings are the build job's: GCC's flow warnings under the sanitizers' instrumentation aren't ours.)
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo -DQILIN_SANITIZE=address,undefined \
+            -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14 \
+            "-DQILIN_GRAPHICS_TEST_ENV=LD_PRELOAD=$(gcc-14 -print-file-name=libasan.so):$lvp"
+      - name: Build
+        run: cmake --build build --parallel 4
+      - name: Test
+        env:
+          # Whole stacks through code built without frame pointers (the driver's), symbolised by LLVM's.
+          ASAN_OPTIONS: detect_leaks=1:fast_unwind_on_malloc=0:malloc_context_size=40
+          ASAN_SYMBOLIZER_PATH: /usr/bin/llvm-symbolizer-18
+          LSAN_OPTIONS: suppressions=${{ github.workspace }}/tools/check/lsan.supp:print_suppressions=0
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: xvfb-run -a env QILIN_REQUIRE_GRAPHICS=1 ctest --test-dir build --output-on-failure --timeout 1500
+  # The guest threads' handoffs, the guest clock, the disc's reader thread and the hooks the HUD and
+  # the enhancements publish, with ThreadSanitizer (Clang 19). Newer kernels randomise mmap over
+  # more bits than TSan's memory layout allows: lowered for the run.
+  tsan:
+    name: linux-x64-tsan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq g++-14 clang-19 libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxss-dev \
+            libxtst-dev libxfixes-dev libxkbcommon-dev libwayland-dev libdecor-0-dev libegl-dev libdrm-dev libgbm-dev \
+            libasound2-dev libpulse-dev libudev-dev libdbus-1-dev
+          sudo sysctl vm.mmap_rnd_bits=28
+      - name: Configure
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo -DQILIN_SANITIZE=thread \
+            -DCMAKE_C_COMPILER=clang-19 -DCMAKE_CXX_COMPILER=clang++-19
+      - name: Build
+        run: |
+          cmake --build build --parallel 4 --target billyhatcher_threads_test billyhatcher_guest_clock_test \
+            qilin_guest_clock_test billyhatcher_dvd_test billyhatcher_enhance_test
+      - name: Test
+        env:
+          TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1
+        run: |
+          ctest --test-dir build --output-on-failure --timeout 300 \
+            -R '^(billyhatcher_threads_test|billyhatcher_guest_clock_test|qilin_guest_clock_test|billyhatcher_dvd_test|billyhatcher_enhance_test)$'
   # The lifter's differential tests (the ones that compile lifted code) built for AVX2 processors
   # (x86-64-v3: every GitHub x86-64 runner has it; -march=native would vary between runners), at
   # -O2 and -O3, with Clang: its code generation for lifted code with AVX in reach (the rare paths'
@@ -83,6 +170,7 @@ jobs:
         opt: [O2, O3]
     name: lifted-avx2-clang19-${{ matrix.opt }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
       - name: Install Clang and Ninja
@@ -106,6 +194,7 @@ jobs:
   # (qilin_padtest opens a window).
   windows-x64-llvm-mingw:
     runs-on: windows-2022
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
       - name: Read the toolchain's pin from build-billy.ps1
@@ -128,7 +217,7 @@ jobs:
         shell: pwsh
         run: |
           $name = "llvm-mingw-$env:LLVM_MINGW-ucrt-x86_64"
-          Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/mstorsjo/llvm-mingw/releases/download/$env:LLVM_MINGW/$name.zip" -OutFile llvm-mingw.zip
+          Invoke-WebRequest -UseBasicParsing -MaximumRetryCount 3 -RetryIntervalSec 10 -Uri "https://github.com/mstorsjo/llvm-mingw/releases/download/$env:LLVM_MINGW/$name.zip" -OutFile llvm-mingw.zip
           $hash = (Get-FileHash -Algorithm SHA256 llvm-mingw.zip).Hash.ToLowerInvariant()
           if ($hash -ne $env:LLVM_MINGW_SHA256) { throw "the download isn't the release expected (its SHA-256 is $hash)" }
           Add-Type -AssemblyName System.IO.Compression.FileSystem
