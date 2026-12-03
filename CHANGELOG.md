@@ -10,6 +10,8 @@
 
 - **Fixed** (pictures between frames): a position matrix written in part, across two slots, or again with the same values by an untagged write kept the tag of the load its slot had before, so the draws after it moved between frames as the earlier object did. Such a write now takes the load from every slot it reaches; a whole load names it again (as Mario Kart: Double Dash!! QilinRecomp 0.1.4's; a case in `billyhatcher_enhance_test`).
 
+- **Fixed** (sound): after a stall of 100 ms or more (pipelines compiling, a slow disc) the audio DMA neither reloaded its buffer nor raised its interrupt, so the stale buffer was played a period later and the game was asked for new sound late; the old buffer is now dropped, the next one loaded and the interrupt raised at once. And changing the AI stream's rate while its sample counter ran counted all the time before at the new rate (the counter jumped); the count is now kept. Both as Mario Kart: Double Dash!! QilinRecomp's (0.1.3, 0.1.4), with its test (`billyhatcher_audio_dma_test`).
+
 ## [0.2.1] - 2026-12-02
 
 - **Fixed**: game code compiled for the player's own x86-64 processor with AVX (the launcher's -march=native on Windows and Linux) lost writes or crashed: a Clang bug (a vzeroupper after preserve_all) hit the rare floating-point helpers, which now use the usual calling convention there.

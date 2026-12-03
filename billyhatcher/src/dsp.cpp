@@ -576,19 +576,22 @@ void poll() {
     const uint64_t gap = g_last_poll ? now - g_last_poll : 0;
     g_last_poll = now;
     g_poll_gap_worst = std::max(g_poll_gap_worst, gap);
-    if (now >= dma_end() + kTimerHz / 10) {  // more than 100 ms behind (a stall): start again from now
+    const uint64_t end = dma_end();
+    if (now < end) return;
+    // More than 100 ms behind (a stall): the buffer that was due is old sound and isn't played, and
+    // the next period starts now; but the source is still reloaded and the game still asked for the
+    // buffer after it, at once (as Mario Kart: Double Dash!! QilinRecomp's).
+    const bool stalled = now - end >= kTimerHz / 10;
+    if (stalled) {
         rt::log("audio: %llu ms behind, skipping ahead (the timers were last polled %llu ms before this: %s)",
-                static_cast<unsigned long long>((now - dma_end()) * 1000 / kTimerHz), static_cast<unsigned long long>(gap * 1000 / kTimerHz),
+                static_cast<unsigned long long>((now - end) * 1000 / kTimerHz), static_cast<unsigned long long>(gap * 1000 / kTimerHz),
                 gap >= kTimerHz / 20 ? "the game's thread did not run, or ran without a safe point" : "the DMA fell behind while the timers were polled");
-        g_dma_t0 = now;
         ++g_stats.late_buffers;
-        return;
     }
-    if (now < dma_end()) return;
-    g_dma_late_worst = std::max(g_dma_late_worst, now - dma_end());
+    g_dma_late_worst = std::max(g_dma_late_worst, now - end);
     g_aid_raised = now;
-    play(nullptr, g_dma_current, g_dma_blocks);
-    g_dma_t0 = dma_end();
+    if (!stalled) play(nullptr, g_dma_current, g_dma_blocks);
+    g_dma_t0 = stalled ? now : end;
     g_dma_current = g_dma_source;
     g_dma_blocks = g_dma_control & 0x7FFF;
     if (!g_dma_blocks) rt::fatal(nullptr, "the audio DMA reloaded a buffer of 0 blocks");
@@ -713,7 +716,7 @@ void ai_write(Cpu& c, uint32_t a, uint32_t v, unsigned size) {
             if (v & 4) rt::fatal(&c, "the AI's sample-counter interrupt was enabled (%08X): not handled", v);
             if (g_trace && ((v ^ g_ai_control) & 0x42)) dsp::trace::event("AI control written (rates changed)", v);
             const uint32_t counter = ai_counter();
-            if ((v ^ g_ai_control) & 1) ai_counter_restart(counter);  // run or stop, keeping the count
+            if ((v ^ g_ai_control) & 3) ai_counter_restart(counter);  // run, stop or another stream rate, keeping the count
             g_ai_control = (v & 0x57) & ~0x08u;
             if (v & 0x20) ai_counter_restart(0);
             const unsigned rate = (v & 0x40) ? 32000 : 48000;

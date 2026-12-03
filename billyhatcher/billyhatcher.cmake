@@ -269,6 +269,14 @@ if(BUILD_TESTING)
     target_link_libraries(billyhatcher_dsp_dma_test PRIVATE qilin_warnings)
     add_test(NAME billyhatcher_dsp_dma_test COMMAND billyhatcher_dsp_dma_test)
 
+    # The audio DMA's registers and clock and the AI's sample counter (dsp.cpp), without the game's
+    # microcode or a host device.
+    add_executable(billyhatcher_audio_dma_test billyhatcher/tests/audio_dma_test.cpp ${billy_src}/dsp.cpp ${billy_src}/dsp_trace.cpp
+                   ${billy_src}/dsp_no_ucode.cpp host/src/dsp_core.cpp host/src/dsp_ax.cpp)
+    target_include_directories(billyhatcher_audio_dma_test PRIVATE ${billy_src} host/src)
+    target_link_libraries(billyhatcher_audio_dma_test PRIVATE qilin_rt qilin_warnings)
+    add_test(NAME billyhatcher_audio_dma_test COMMAND billyhatcher_audio_dma_test)
+
     # The DVD replacements over a small synthetic disc image (later.cpp: DVDCancelAsync's callback).
     add_executable(billyhatcher_dvd_test billyhatcher/tests/dvd_test.cpp ${billy_src}/dvd.cpp ${billy_src}/later.cpp ${billy_src}/priority.cpp)
     target_include_directories(billyhatcher_dvd_test PRIVATE ${billy_src})
