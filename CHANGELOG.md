@@ -14,6 +14,8 @@
 
 - **Fixed** (Windows): saves, settings, the log, the pipeline cache and the save history with a Windows user name or data folder outside the system's code page (Japanese on an English Windows, say) where the UTF-8 manifest isn't in effect (Windows 10 before 1903): `LOCALAPPDATA`, `BILLY_SAVE_DIR` and `QILIN_SAVE_DIR` are read wide, files are opened through their UTF-16 names and paths are put into messages as UTF-8 (a narrow `path::string()` threw there). As Mario Kart: Double Dash!! QilinRecomp 0.2.1's; `qilin_paths_test` is new, and the card and save-history tests now run in a folder so named.
 
+- **Fixed** (saves): two `.gci` files holding the same save (a download dropped beside the game's own) both went on the card, where opening, writing and deleting then hit one or the other by turns. The second is now left out with a line in the log, the file under the game's own name being the one kept; and a file was called "not a card file" when listing the folder before it had failed. As Mario Kart: Double Dash!! QilinRecomp 0.1.6's, with its test case.
+
 ## [0.2.1] - 2026-12-02
 
 - **Fixed**: game code compiled for the player's own x86-64 processor with AVX (the launcher's -march=native on Windows and Linux) lost writes or crashed: a Clang bug (a vzeroupper after preserve_all) hit the rare floating-point helpers, which now use the usual calling convention there.
