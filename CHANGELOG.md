@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-04
+
 - **The players' launcher is launcher 6** (copied from Toy Commander's): Play on iPad builds an app that asks for entitlements again without them when a free team can't sign them, and says what that may cost; this game's iPad app asks for none, so nothing changes for it.
 
 - Multisampling smooths cut-outs' edges too (leaves, grass, fences, outlined text: draws whose alpha test can drop pixels): the test is made for each sample, each with the pixel's alpha moved along its slope to the sample's place, so the TEV still runs once a pixel (`gx.frag`'s COVERAGE modules, chosen only with `msaa` above off; no device feature needed). Off draws exactly as before. At 4x on a GTX 1080 Ti the GPU's time rises a tenth to a fifth on the title and stage 1 (title at 2x resolution 0.62 to 0.75 ms, stage 0.56 to 0.62 ms).
