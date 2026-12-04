@@ -1,5 +1,7 @@
 # BillyHatcher--QilinRecomp
 
+**Plays on Windows, macOS, Linux and iPad / iPhone (iOS).** The Mac download installs it on your iPad or iPhone.
+
 A static recompilation of **Billy Hatcher and the Giant Egg** (SEGA, GameCube, 2003) into portable C++23 with a Vulkan 1.3 renderer, for 64-bit Windows, Linux and macOS on x86-64 or ARM64, and for the iPad through the Mac download. The game's own PowerPC code is translated ahead of time; there is no interpreter, JIT or emulator underneath.
 
 > **No game data is included, and none ever will be.** You need your own copy of the game: the USA release, disc `GEZE8P`, revision 0, as an `.iso`, `.gcm` or `.ciso` image or a folder extracted from one. The game's code is generated from it on your own computer and stays in your build folder.
