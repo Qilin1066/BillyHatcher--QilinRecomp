@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-04
+
 - **Fixed** (wider pictures): at 16:9, 21:9 and wider, things at the sides past the 4:3 middle weren't drawn: the stage's objects, enemies, eggs, fruit and effects appeared only once they came into the 4:3 view. The game asks its cameras' visibility test (800070E0, from 107 places) whether each is in sight, against the camera's own 4:3 field of view (its tangent at +0x48 and aspect at +0x4C); while the picture is wider, that test now sees the field across widened as much as the picture, and up and down as it was, and the camera's own numbers are put back as it returns (`enhance.cpp`, a `wrap` in the plan). 4:3 is as before; `billyhatcher_enhance_test` checks both.
 
 ## [0.3.0] - 2026-12-04
