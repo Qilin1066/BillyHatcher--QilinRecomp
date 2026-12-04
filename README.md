@@ -4,6 +4,30 @@ A static recompilation of **Billy Hatcher and the Giant Egg** (SEGA, GameCube, 2
 
 > **No game data is included, and none ever will be.** You need your own copy of the game: the USA release, disc `GEZE8P`, revision 0, as an `.iso`, `.gcm` or `.ciso` image or a folder extracted from one. The game's code is generated from it on your own computer and stays in your build folder.
 
+## Features
+
+**Picture**
+
+- **Any aspect ratio:** 16:10, 16:9, 21:9, 32:9 or anything up to 4:1, or the screen's own; the cameras are widened (Hor+), so you see more at the sides, with the HUD at the edges, in the middle or stretched, and menus, loading screens and movies kept 4:3.
+- **Higher resolution:** the game drawn at 1x to 8x the GameCube's 640x480, or at whatever fills the window line for line.
+- **Anti-aliasing and upscaling:** SMAA, MSAA at 2, 4 or 8 samples (smoothing leaves, grass and fences too), and AMD FSR 1 upscaling with adjustable sharpening.
+- **Sharper textures and colour:** anisotropic filtering up to 16x, a texture LOD bias for sharper distances, and 24-bit colour in place of the console's 18-bit dither.
+- **Texture packs:** replacement textures as PNG files at any size, with a dump of the game's own to start from and a reload while the game runs.
+- **CRT look:** raster lines and phosphor stripes, if you want the old television back.
+
+**Performance**
+
+- **High frame rates:** 120, 144, 240 or any rate up to 1000, your display's own refresh or unlimited, with pictures drawn between the game's frames; the game's own 1/60 s step is unchanged.
+- **Low latency:** vsync off or at most one frame queued, a choice of how far the in-between pictures trail the game, and sound latency down to 10 ms (WASAPI exclusive mode on Windows).
+- **Even frame pacing:** switches a 144 or 165 Hz display to a multiple of 60 Hz in full screen, or follows a G-Sync, FreeSync or VRR display.
+
+**Play**
+
+- **Controllers:** four ports for any SDL3 controller and the keyboard, every control rebound by pressing, rumble for each player.
+- **Save protection:** memory cards as `.gci` files, with the previous versions of each save kept.
+- **Settings menu:** in the game (F1 or Esc), pausing it, for every option above.
+- **Platforms:** Windows, Linux on x86-64 and ARM64 (Raspberry Pi 4 and 5 included), macOS on Apple silicon and Intel, and iPad or iPhone through the Mac download.
+
 ## Status
 
 The game boots and gets as far as the start of the first stage:
