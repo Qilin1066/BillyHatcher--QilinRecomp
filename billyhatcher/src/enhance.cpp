@@ -27,8 +27,32 @@
 // across, from 80007C88) times the depth, or (|y| - r) times its aspect (+0x4C) more than that.
 // So while the picture is wider, the wrapper below (in_view) has the test see the tangent and the
 // aspect both widened as much: the bound across follows the picture, the one up and down stays.
-// The camera's own numbers are put back as the test returns; nothing else reads them changed
-// (the screen markers' placing, 8004C128, and the camera's own framing keep the 4:3 tangent).
+// The camera's own numbers are put back as the test returns; nothing else reads them changed.
+//
+// The other readers of a camera's tangent or aspect, each widened as the picture is (the game's
+// code read for every load of +0x48 and +0x4C from a camera, of the projection block, of the
+// render mode's width beside a point taken into view):
+// - An enemy's life bar (TEnemyLifeBar): 8004C128 (from 8004C0C8, each frame) fades it out while
+//   its enemy is out of sight by the same test (|x| - 30, |y| - 30), and places it at the enemy,
+//   (frame width / 2) / tangent pixels a unit across the depth, kept 20 + a tenth of its width
+//   inside the frame's sides (and 34 inside the top and bottom). It is drawn through the
+//   perspective at its enemy's depth (80011080: pixels times the projection block's +0x54), so
+//   the widened projection itself takes those pixels to where the enemy is drawn. While the
+//   picture is wider, life_bar has it see the tangent, the aspect and the render mode's frame
+//   width all widened as much: the test's bound across follows the picture, the one up and down
+//   and the pixels a unit stay, and the sides it is kept inside are the wider picture's. At 4:3 a
+//   bar at the side faded out over a visible enemy, or stood at the 4:3 edge off its enemy.
+// - The stage's rooms seen through doorways: 8004FEA8 (from 80057B2C) builds the frustum the
+//   doorways are tested against from a camera's field of view and aspect; rooms seen only
+//   through a doorway at the side were left out.
+// - Texture coordinates from where each vertex is drawn on the screen: C_MTXLightPerspective
+//   (801DA638, nine calls, every one with a camera's field of view and aspect), mostly for
+//   effects that read the copy of the frame behind them; with the 4:3 aspect they read it
+//   further out from the middle than they are drawn, by as much as the picture is widened.
+// - The lock-on cursor (800308D4) is the game's 2D, placed at the 4:3 picture's pixels about the
+//   screen's middle (its tangent, read from the camera); mtxtag.cpp marks its loads as following
+//   the scene and hud.cpp squeezes such parts about the middle, onto what they mark.
+// The camera's own framing (8009837C) and the trigger volumes (800A8454) read no field of view.
 //
 // Which frames are shown wide is decided per frame from what it holds
 // (hud.cpp): a frame with a perspective scene across the screen is; one
@@ -44,6 +68,7 @@
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <cmath>
 #include <cstdint>
 
 #include "enhance.hpp"
@@ -58,6 +83,9 @@ namespace {
 
 constexpr uint32_t kSetPerspective = 0x8020CD80u;  // (fov r3, aspect f1, near f2, far f3)
 constexpr uint32_t kInView = 0x800070E0u;          // (cameras r3, point r4, view point out r5, depth f1, radius f2)
+constexpr uint32_t kLifeBar = 0x8004C128u;         // (bar r3, point r4, f1, its width f2): 1 if shown
+constexpr uint32_t kDoorways = 0x8004FEA8u;        // (frustum out r3, fov r4, aspect f1, near f2, far f3)
+constexpr uint32_t kScreenTexture = 0x801DA638u;   // C_MTXLightPerspective (out r3, fov f1, aspect f2, scale and offset f3-f6)
 constexpr float kOriginal = 4.0f / 3.0f;           // the shape the unwidened frame is shown at
 
 std::atomic<float> g_wanted{1.0f};  // the settings' widening (main thread)
@@ -99,6 +127,42 @@ void in_view(Cpu& c) {
     rt::poke32(cam + kCameraAspect, aspect);
 }
 
+// An enemy's life bar, its test and its place (8004C128): it reads the current camera's tangent
+// (for both the test and the pixels a unit, half the frame width over it) and aspect, and the
+// render mode's frame width (for the pixels a unit and the sides it keeps inside). All three
+// widened by one factor, the width's own (whole pixels), leave the pixels a unit as they were.
+// Nothing it calls reads them; they are put back as it returns.
+void life_bar(Cpu& c) {
+    const float w = wanted();
+    const uint32_t cam = w == 1.0f ? 0 : current_camera(rt::peek32(kCameraBlock));
+    const uint32_t mode = rt::peek32(kRenderMode);
+    const bool in_main = mode >= 0x80000000u && mode <= 0x81800000u - 8;
+    const uint16_t width = cam != 0 && in_main ? rt::peek16(mode + 4) : uint16_t(0);
+    const uint32_t wide = width != 0 ? widened_width(width, w) : 0;
+    if (wide == 0) return rt::wrapped(kLifeBar)(c);
+    const float by = float(wide) / float(width);
+    const uint32_t tangent = rt::peek32(cam + kCameraTangent), aspect = rt::peek32(cam + kCameraAspect);
+    rt::poke32(cam + kCameraTangent, std::bit_cast<uint32_t>(std::bit_cast<float>(tangent) * by));
+    rt::poke32(cam + kCameraAspect, std::bit_cast<uint32_t>(std::bit_cast<float>(aspect) * by));
+    rt::poke16(mode + 4, uint16_t(wide));
+    rt::wrapped(kLifeBar)(c);
+    rt::poke16(mode + 4, width);
+    rt::poke32(cam + kCameraTangent, tangent);
+    rt::poke32(cam + kCameraAspect, aspect);
+}
+
+// The frustum the stage's doorways are tested against (8004FEA8; its one caller loads the
+// camera's aspect into f1 with lfs) and C_MTXLightPerspective (801DA638; every caller loads a
+// camera's aspect into f2 with lfs): the aspect widened as the setter's.
+void doorways(Cpu& c) {
+    if (wanted() != 1.0f) c.ps0[1] = c.ps1[1] = widened(float(c.ps0[1]));
+    rt::wrapped(kDoorways)(c);
+}
+void screen_texture(Cpu& c) {
+    if (wanted() != 1.0f) c.ps0[2] = c.ps1[2] = widened(float(c.ps0[2]));
+    rt::wrapped(kScreenTexture)(c);
+}
+
 // The game's 2D: 80217248 loads (8021730C) a matrix that takes screen pixels to the camera's view at a
 // fixed depth, its scale from the same aspect (+0x4C) and the render mode's size, so that through the
 // perspective projection they land on the same pixels at any aspect. Its draws carry that call's tag
@@ -108,6 +172,9 @@ bool screen_space(const gx::Draw& d) { return mtxtag::on_screen(gx::draw_tag(d))
 const rt::Provided kWrappers[] = {
     {0x8020CD80u, "the perspective setter (the cameras' aspect)", set_perspective},
     {kInView, "the cameras' visibility test (what is drawn at the sides)", in_view},
+    {kLifeBar, "an enemy's life bar (shown and placed at the sides)", life_bar},
+    {kDoorways, "the frustum the stage's doorways are tested against (rooms at the sides)", doorways},
+    {kScreenTexture, "C_MTXLightPerspective (texture coordinates from the screen)", screen_texture},
 };
 
 }  // namespace
@@ -120,6 +187,11 @@ uint32_t current_camera(uint32_t cameras) {
 
 float widened_tangent(float tangent, float widening) { return tangent * widening; }
 
+uint32_t widened_width(uint32_t width, float widening) {
+    const long wide = std::lround(double(width) * widening);
+    return wide > 0 && wide <= 0xFFFF ? uint32_t(wide) : 0;
+}
+
 float widened(float aspect) {
     const float w = wanted();
     return w == 1.0f ? aspect : aspect * w;
@@ -131,6 +203,7 @@ void set_aspect(float aspect, Hud hud) {
     hud::set_widening_source(wanted);
     hud::set_shown_sink(frame_shown);
     hud::set_screen_space(screen_space);
+    hud::set_follows_world(mtxtag::follows_world);
 }
 
 void frame_taken(uint64_t serial) {

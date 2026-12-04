@@ -26,8 +26,10 @@ void set_widening_source(float (*source)());
 void set_shown_sink(void (*sink)(uint64_t serial, float widening));
 
 // Whether a flat draw follows something in the 3D scene (a mark over an
-// object): such a part is squeezed about its own centre wherever it is. The
-// recorder's matrix tags could answer this; without a source, nothing does.
+// object, placed by the game at the 4:3 picture's pixels): such a part is
+// squeezed about its view's middle, whatever the place, which puts it where
+// what it marks is drawn. The recorder's matrix contexts answer this
+// (interp.hpp's mtxtag::follows_world); without a source, nothing does.
 void set_follows_world(bool (*source)(const gx::Frame&, const gx::Draw&));
 // Whether a perspective draw is flat drawing in disguise: through a matrix that
 // takes screen coordinates to the camera's view at a fixed depth (enhance.cpp: the
@@ -40,7 +42,7 @@ float place(gx::Frame& frame);
 
 // The rule itself, in EFB pixels: where a part spanning [x0, x1] in a view
 // spanning [left, right] is squeezed about; false if it's left as it is (it
-// fills the view's width, or the HUD is stretched).
+// fills the view's width, or the HUD is stretched and it marks nothing in the scene).
 bool anchor_of(Place p, float left, float right, float x0, float x1, bool follows_world, float& anchor);
 
 // A perspective projection whose x scale is `p00` and y scale `p11`, drawn in a

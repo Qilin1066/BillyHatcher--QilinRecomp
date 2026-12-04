@@ -320,23 +320,21 @@ void test_hud() {
               },
               {{0, kLeave, "a draw a copy reads back"}, {1, 0, "a part drawn after the copy"}, {2, 0, "a part drawn over the copied area later"}}, 3);
 
-        // A mark that follows something in the scene keeps its place and loses only the stretch.
+        // A mark that follows something in the scene, placed by the game at the 4:3 picture's
+        // pixels about the middle (the lock-on cursor), goes about the middle onto its target,
+        // whatever the HUD's place.
         hud::set_follows_world([](const gx::Frame&, const gx::Draw& d) { return d.primitive == 777; });
-        scene("a mark over an object", hud::Place::edges, aspect,
-              [](Gx& g) {
-                  gx::set_primitive_serial(777);
-                  g.quad(40, 100, 80, 120);  // 0: in the left third
-                  gx::set_primitive_serial(0);
-                  g.quad(40, 300, 80, 320);  // 1: an ordinary part beside it
-              },
-              {{0, 60, "a mark at the left"}, {1, 0, "a part at the left"}}, 2);
-        scene("a mark over an object, middle", hud::Place::middle, aspect,
-              [](Gx& g) {
-                  gx::set_primitive_serial(777);
-                  g.quad(40, 100, 80, 120);
-                  gx::set_primitive_serial(0);
-              },
-              {{0, 60, "a mark at the left"}}, 1);
+        const auto marked = [](Gx& g) {
+            gx::set_primitive_serial(777);
+            g.quad(40, 100, 80, 120);  // 0: in the left third
+            gx::set_primitive_serial(0);
+            g.quad(40, 300, 80, 320);  // 1: an ordinary part beside it
+        };
+        scene("a mark over an object", hud::Place::edges, aspect, marked, {{0, 320, "a mark at the left"}, {1, 0, "a part at the left"}}, 2);
+        scene("a mark over an object, middle", hud::Place::middle, aspect, marked,
+              {{0, 320, "a mark at the left"}, {1, 320, "a part at the left"}}, 2);
+        scene("a mark over an object, stretched", hud::Place::stretched, aspect, marked,
+              {{0, 320, "a mark at the left"}, {1, kLeave, "a part at the left"}}, 2);
         hud::set_follows_world(nullptr);
 
         // The game's 2D: a perspective projection through a screen-space matrix (here the identity, at
@@ -360,7 +358,8 @@ void test_hud() {
     float a = 0;
     check(hud::anchor_of(hud::Place::edges, 0, 640, 100, 200, false, a) && a == 0, "centre 150 of 640: the left edge");
     check(hud::anchor_of(hud::Place::edges, 0, 640, 190, 250, false, a) && a == 320, "centre 220: the middle, as the rest of the middle third");
-    check(hud::anchor_of(hud::Place::edges, 0, 640, 190, 250, true, a) && a == 220, "a mark over an object: its own centre");
+    check(hud::anchor_of(hud::Place::edges, 0, 640, 100, 200, true, a) && a == 320, "a mark over an object: the middle");
+    check(hud::anchor_of(hud::Place::stretched, 0, 640, 100, 200, true, a) && a == 320, "... stretched too");
     check(hud::anchor_of(hud::Place::edges, 0, 640, 420, 520, false, a) && a == 640, "centre 470: the right edge");
     check(hud::anchor_of(hud::Place::edges, 0, 640, 80, 306, false, a) && a == 320, "centre 193 but reaching the middle: the middle");
     check(hud::anchor_of(hud::Place::edges, 0, 640, 334, 560, false, a) && a == 320, "... and from the right");
@@ -471,9 +470,12 @@ void test_game_side() {
     check(enhance::widening() == 3.0f, "wider than 4:1 is held to 4:1");
     enhance::set_aspect(1.0f, billy::Hud::edges);
     check(enhance::widening() == 1.0f, "narrower than 4:3 is 4:3");
-    check(enhance::replacements().size() == 2 && enhance::replacements()[0].address == 0x8020CD80u &&
-              enhance::replacements()[1].address == 0x800070E0u,
-          "two wrappers: the perspective setter and the cameras' visibility test");
+    {
+        const auto r = enhance::replacements();
+        check(r.size() == 5 && r[0].address == 0x8020CD80u && r[1].address == 0x800070E0u && r[2].address == 0x8004C128u &&
+                  r[3].address == 0x8004FEA8u && r[4].address == 0x801DA638u,
+              "five wrappers: the perspective setter, the visibility test, the life bars, the doorways' frustum, C_MTXLightPerspective");
+    }
 
     // A frame's shape travels by its serial: placed by the recorder, taken by the main thread.
     enhance::set_aspect(16.0f / 9.0f, billy::Hud::edges);  // (gives hud enhance's own widening and sink)
@@ -550,6 +552,90 @@ void test_visibility() {
     enhance::set_aspect(4.0f / 3.0f, billy::Hud::edges);
 }
 
+// An enemy's life bar (8004C128) reads the current camera's tangent and aspect and the render
+// mode's frame width: while the picture is wider it sees all three widened by the width's own
+// factor, so its test's bound across and the sides it keeps inside follow the picture while the
+// pixels a unit (half the width over the tangent) and the bound up and down stay; all three are
+// put back. At 4:3, or with no camera, it sees the game's own.
+constexpr uint32_t kMode = 0x80310000u;
+float g_bar_tangent = 0, g_bar_aspect = 0;
+uint32_t g_bar_width = 0;
+void life_bar_original(rt::Cpu& c) {
+    g_bar_width = rt::peek16(rt::peek32(enhance::kRenderMode) + 4);
+    const uint32_t block = rt::peek32(enhance::kCameraBlock);
+    c.r[3] = 0;  // (no camera: not shown, as the game's)
+    if (block != kCameras) return;
+    const uint32_t cam = block + 0x20 + 0x98 * rt::peek32(block + 0x3E4);
+    g_bar_tangent = std::bit_cast<float>(rt::peek32(cam + 0x48));
+    g_bar_aspect = std::bit_cast<float>(rt::peek32(cam + 0x4C));
+    c.r[3] = 1;
+}
+
+void test_life_bar() {
+    const float tangent = 0.57735f, aspect = 4.0f / 3.0f;
+    const uint32_t cam = kCameras + 0x20 + 0x98;  // (the second, current one)
+    rt::poke32(kCameras + 0x3E4, 1);
+    rt::poke32(cam + 0x48, f2u(tangent)), rt::poke32(cam + 0x4C, f2u(aspect));
+    rt::poke32(enhance::kCameraBlock, kCameras);
+    rt::poke32(enhance::kRenderMode, kMode);
+    rt::poke16(kMode + 4, 640), rt::poke16(kMode + 6, 480), rt::poke16(kMode + 8, 480);
+    const auto bar = enhance::replacements()[2].fn;
+    const auto run = [&] {
+        rt::Cpu c{};
+        g_bar_tangent = g_bar_aspect = 0, g_bar_width = 0;
+        bar(c);
+        return c.r[3];
+    };
+    enhance::set_aspect(4.0f / 3.0f, billy::Hud::edges);
+    check(run() == 1 && g_bar_tangent == tangent && g_bar_aspect == aspect && g_bar_width == 640, "at 4:3 the life bar sees the camera's own and the frame's 640");
+
+    for (const float shape : {16.0f / 9.0f, 64.0f / 27.0f}) {
+        enhance::set_aspect(shape, billy::Hud::edges);
+        const float w = enhance::widening();
+        const std::string at = shape < 2 ? "at 16:9 " : "at 21:9 ";
+        run();
+        check(g_bar_width == uint32_t(std::lround(640 * w)), at + "the bar's frame is the picture's width: " + std::to_string(g_bar_width));
+        check(close(g_bar_tangent, tangent * w, tangent / 640), at + "its bound across follows the picture");
+        check(close(g_bar_tangent / g_bar_aspect, tangent / aspect, 1e-6f), at + "its bound up and down stays");
+        check(close(0.5f * float(g_bar_width) / g_bar_tangent, 320.0f / tangent, 1e-3f), at + "its pixels a unit stay (they go through the widened projection)");
+        check(rt::peek32(cam + 0x48) == f2u(tangent) && rt::peek32(cam + 0x4C) == f2u(aspect) && rt::peek16(kMode + 4) == 640,
+              at + "the camera's numbers and the frame width are put back");
+    }
+    rt::poke32(enhance::kCameraBlock, 0);
+    check(run() == 0 && g_bar_width == 640 && rt::peek32(cam + 0x48) == f2u(tangent), "with no cameras the bar sees the game's own");
+    rt::poke32(enhance::kCameraBlock, kCameras);
+    check(enhance::widened_width(640, 3.0f) == 1920 && enhance::widened_width(40000, 3.0f) == 0, "a frame width past the halfword: none");
+    enhance::set_aspect(4.0f / 3.0f, billy::Hud::edges);
+}
+
+// The doorways' frustum (8004FEA8, the camera's aspect in f1) and C_MTXLightPerspective (801DA638,
+// the camera's aspect in f2) see the aspect widened as the setter does, both halves of the
+// register; the other arguments as they were.
+double g_seen[2][3];
+void doorways_original(rt::Cpu& c) { g_seen[0][0] = c.ps0[1], g_seen[0][1] = c.ps1[1], g_seen[0][2] = c.ps0[2]; }
+void texgen_original(rt::Cpu& c) { g_seen[1][0] = c.ps0[2], g_seen[1][1] = c.ps1[2], g_seen[1][2] = c.ps0[1]; }
+
+void test_aspects() {
+    const auto r = enhance::replacements();
+    const auto run = [&](size_t i, unsigned reg, unsigned other) {
+        rt::Cpu c{};
+        c.ps0[reg] = c.ps1[reg] = double(4.0f / 3.0f);
+        c.ps0[other] = c.ps1[other] = 0.5;
+        r[i].fn(c);
+    };
+    enhance::set_aspect(4.0f / 3.0f, billy::Hud::edges);
+    run(3, 1, 2), run(4, 2, 1);
+    for (unsigned k = 0; k < 2; ++k)
+        check(g_seen[k][0] == double(4.0f / 3.0f) && g_seen[k][1] == g_seen[k][0] && g_seen[k][2] == 0.5,
+              std::string(k ? "C_MTXLightPerspective" : "the doorways' frustum") + " at 4:3: the camera's own aspect");
+    enhance::set_aspect(64.0f / 27.0f, billy::Hud::edges);
+    run(3, 1, 2), run(4, 2, 1);
+    for (unsigned k = 0; k < 2; ++k)
+        check(close(float(g_seen[k][0]), 64.0f / 27.0f, 1e-5f) && g_seen[k][1] == g_seen[k][0] && g_seen[k][2] == 0.5,
+              std::string(k ? "C_MTXLightPerspective" : "the doorways' frustum") + " at 21:9: the picture's aspect");
+    enhance::set_aspect(4.0f / 3.0f, billy::Hud::edges);
+}
+
 // A position matrix written in part (here its translation, and the next slot's first word with
 // it) is no longer the matrix its slot's load named: the draws after it have no load to pair by,
 // until a whole load names one again. (As Mario Kart: Double Dash!! QilinRecomp's.)
@@ -578,17 +664,20 @@ void test_partial_matrix() {
 }
 
 const rt::FunctionEntry kNoFunctions[] = {{0x80004000u, [](rt::Cpu&) {}}};
-const rt::FunctionEntry kWrapped[] = {{0x800070E0u, visibility_original}};
+const rt::FunctionEntry kWrapped[] = {
+    {0x800070E0u, visibility_original}, {0x8004C128u, life_bar_original}, {0x8004FEA8u, doorways_original}, {0x801DA638u, texgen_original}};
 
 }  // namespace
 
 int main() {
-    rt::init({kNoFunctions, {}, kWrapped});  // guest memory; the visibility test's original
+    rt::init({kNoFunctions, {}, kWrapped});  // guest memory; the wrapped functions' stand-ins
     gx::set_rendering(true);       // (frames are kept for whoever takes them: here, the test)
     test_hud();
     test_frames();
     test_game_side();
     test_visibility();
+    test_life_bar();
+    test_aspects();
     test_partial_matrix();
     if (g_failures) {
         std::printf("enhance_test: %d check(s) failed\n", g_failures);

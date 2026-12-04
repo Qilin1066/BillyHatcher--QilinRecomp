@@ -36,8 +36,8 @@ namespace billy::mtxtag {
 std::span<const qilin::rt::Provided> replacements();
 bool installed();
 // For hud::set_follows_world: a flat draw that follows something in the 3D scene, as far
-// as the tags tell (a load's context; nothing in this game sets one yet).
-bool follows_world(const gx::Frame& frame, const gx::Draw& draw);
+// as the tags tell: its load's context (the lock-on cursor's, 800308D4).
+inline bool follows_world(const gx::Frame&, const gx::Draw& draw) { return gx::draw_context(draw) == gx::kContextFollowsWorld; }
 // Tests (input scripts' Walk): the current camera's heading on the ground, from
 // its eye to what it looks at, x and z normalised. False with no camera set up.
 // Read from the game's memory on the caller's thread, unsynchronised.

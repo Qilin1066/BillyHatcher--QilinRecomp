@@ -1667,8 +1667,8 @@ void address_bits(Target& t, Stream& st) {
 
 // The HUD on a picture shown wider than drawn for (16:9, the HUD at the edges): a flat part
 // near a side is squeezed towards that side, but one whose matrix was loaded under the
-// "follows the 3D scene" context (gx::kContextFollowsWorld; nothing in this game sets it yet) is
-// squeezed about its own middle and stays over what it marks.
+// "follows the 3D scene" context (gx::kContextFollowsWorld: the lock-on cursor's, placed by the
+// game at the 4:3 picture's pixels about the middle) is squeezed about the middle, onto what it marks.
 void marks_follow(Target& t, Stream& st) {
     billy::hud::set_place(billy::hud::Place::edges);
     billy::hud::set_widening_source([]() -> float { return 4.0f / 3.0f; });
@@ -1689,8 +1689,8 @@ void marks_follow(Target& t, Stream& st) {
     const Blob plain = blob(px, 0, 100, 200, 140), mark = blob(px, 0, 300, 200, 340);
     check(std::abs(plain.x - 45.0) < 1.0 && plain.w == 30, "a flat part near the left of a 16:9 picture is squeezed towards the edge: x " +
                                                                num(plain.x) + ", " + std::to_string(plain.w) + " wide (45, 30)");
-    check(std::abs(mark.x - 60.0) < 1.0 && mark.w == 30, "a mark that follows the 3D scene is squeezed where it is: x " + num(mark.x) + ", " +
-                                                             std::to_string(mark.w) + " wide (60, 30)");
+    check(std::abs(mark.x - 125.0) < 1.0 && mark.w == 30, "a mark that follows the 3D scene is squeezed about the middle: x " + num(mark.x) + ", " +
+                                                              std::to_string(mark.w) + " wide (125, 30)");
 }
 
 // GXSetClipMode(GX_CLIP_DISABLE) (XF 0x1005, JPA's particles): a quad nearer than the near plane is cut
@@ -1802,9 +1802,17 @@ int mtxtag_bytes() {
     return 0;
 }
 
+// The lock-on cursor's lifted draw, for mtxtag_check: notes the context its loads would carry.
+uint8_t g_cursor_context = 0;
+void cursor_original(rt::Cpu&) {
+    g_cursor_context = billy::set_matrix_context(0);
+    billy::set_matrix_context(g_cursor_context);
+}
+
 // billy_render_test --mtxtag-check: the tagging GXLoadPosMtxImm (mtxtag.cpp) writes the original's bytes,
 // from a model's draw (802132DC's call, the model kept in r30) and from elsewhere. (The look-at's wrapper,
-// which only reads the view the original leaves, needs the lifted original: not here.)
+// which only reads the view the original leaves, needs the lifted original: not here.) And the lock-on
+// cursor's draw runs its original (here a stand-in that notes it) with its loads following the scene.
 int mtxtag_check() {
     constexpr uint32_t kMatrix = 0x80600000u, kFifo = 0x00700000u;
     billy::init_gpu();
@@ -1820,7 +1828,16 @@ int mtxtag_check() {
     const rt::Provided* loader = nullptr;
     for (const rt::Provided& p : replacements)
         if (p.address == 0x801F7A6Cu) loader = &p;
-    if (!loader || replacements.size() != 2) return std::puts("FAIL mtxtag: GXLoadPosMtxImm and the look-at's wrapper"), 1;
+    const rt::Provided* cursor = nullptr;
+    for (const rt::Provided& p : replacements)
+        if (p.address == 0x800308D4u) cursor = &p;
+    if (!loader || !cursor || replacements.size() != 3)
+        return std::puts("FAIL mtxtag: GXLoadPosMtxImm, the look-at's wrapper and the lock-on cursor's"), 1;
+    g_cursor_context = 0xFF;
+    cursor->fn(c);
+    const uint8_t after = billy::set_matrix_context(0);
+    if (g_cursor_context != gx::kContextFollowsWorld || after != gx::kContextNone)
+        return std::printf("FAIL mtxtag: the lock-on cursor's loads carry context %u (and %u after it)\n", g_cursor_context, after), 1;
     c.r[3] = kMatrix, c.r[4] = 0, c.lr = 0x801F0650u;
     loader->fn(c);
     c.r[3] = kMatrix, c.r[4] = 3, c.lr = 0x80213304u, c.r[30] = 0x80700000u;
@@ -3091,12 +3108,13 @@ int between_picture_dff(const char* path, const char* out, float phase, unsigned
 }
 
 const rt::FunctionEntry kNoFunctions[] = {{0x80004000u, [](rt::Cpu&) {}}};
+const rt::FunctionEntry kWrapped[] = {{0x800308D4u, cursor_original}};  // (mtxtag_check)
 
 }  // namespace
 
 int main(int argc, char** argv) {
     if (argc >= 2 && std::strcmp(argv[1], "--watch-test") == 0) return watch_test();  // (no GPU needed)
-    rt::init({kNoFunctions, {}});  // guest memory, for textures
+    rt::init({kNoFunctions, {}, kWrapped});  // guest memory, for textures
     // (These need no GPU either.)
     if (argc >= 2 && std::strcmp(argv[1], "--decode-test") == 0) return decode_test();
     if (argc >= 2 && std::strcmp(argv[1], "--pack-test") == 0) return pack_test();

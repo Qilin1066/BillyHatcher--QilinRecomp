@@ -136,11 +136,19 @@ void set_screen_space(bool (*source)(const gx::Draw&)) { g_screen.store(source, 
 
 bool anchor_of(Place p, float left, float right, float x0, float x1, bool follows_world, float& anchor) {
     const float width = right - left;
-    if (p == Place::stretched || !(width > 0)) return false;
+    if (!(width > 0)) return false;
     if (std::min(x1, right) - std::max(x0, left) >= kFills * width) return false;
     const float centre = 0.5f * (x0 + x1), middle = 0.5f * (left + right), reach = kReaches * width;
-    if (follows_world) anchor = centre;
-    else if (p == Place::middle) anchor = middle;
+    // A mark over something in the scene (the lock-on cursor): the game places it at the 4:3
+    // picture's pixels about the view's middle, where what it marks is drawn at 4:3. Squeezed
+    // about the middle it lands where that is drawn on the wider picture, at its own proportions,
+    // whatever the HUD's place (stretched or about its own centre, it stood off its target).
+    if (follows_world) {
+        anchor = middle;
+        return true;
+    }
+    if (p == Place::stretched) return false;
+    if (p == Place::middle) anchor = middle;
     // Mostly at a side but reaching the view's middle (Mario Kart's countdown: speed lines trail its number
     // from the left to the middle): about the middle, so the inner end stays where it was drawn and
     // what it leads to (the number: perspective, never squeezed) keeps it. Pulled to the edge, the
@@ -359,7 +367,9 @@ float place(gx::Frame& f) {
     if (w > 1.001f) {
         if (has_scene(f)) {
             shown = w;
-            if (const Place p = g_place.load(std::memory_order_relaxed); p != Place::stretched) squeeze(f, w, p);
+            // (Stretched, only marks that follow the scene are placed.)
+            const Place p = g_place.load(std::memory_order_relaxed);
+            if (p != Place::stretched || g_follows.load(std::memory_order_relaxed)) squeeze(f, w, p);
         } else {
             narrow(f, w);
         }

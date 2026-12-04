@@ -33,7 +33,10 @@
 // (interp.hpp's on_screen).
 //
 // The tags also tell the game's screen-space 2D apart (enhance.cpp), which the
-// wider picture needs; so this is always in.
+// wider picture needs; so this is always in. So does the context loads are made
+// under: the lock-on cursor (800308D4, the camera's TCamLockOnCursor, drawn as
+// the game's 2D over what it locks on to) loads under "follows the scene", so a
+// wider picture's HUD placing (hud.cpp) puts it on its target.
 #include <atomic>
 #include <bit>
 #include <cmath>
@@ -51,6 +54,7 @@ using rt::Cpu;
 namespace {
 
 constexpr uint32_t kLookAt = 0x8020CC6Cu;   // the camera's look-at, into the current matrix
+constexpr uint32_t kLockOnCursor = 0x800308D4u;  // the lock-on cursor's draw (a virtual function: r3 the cursor)
 constexpr uint32_t kCurrent = 0x802C6200u;  // the matrix stack's current level (its address)
 
 // The view: the camera's look-at as it last made it (the game's thread). Identity until a camera
@@ -94,9 +98,18 @@ void look_at(Cpu& c) {
     for (unsigned i = 0; i < 12; ++i) g_view[i] = std::bit_cast<float>(rt::peek32(m + 4 * i));
 }
 
+// The lock-on cursor: its marks are placed where what they mark is drawn (at the 4:3 picture's
+// pixels about the screen's middle), so its loads carry the follows-the-scene context.
+void lock_on_cursor(Cpu& c) {
+    const uint8_t before = set_matrix_context(gx::kContextFollowsWorld);
+    rt::wrapped(kLockOnCursor)(c);
+    set_matrix_context(before);
+}
+
 const rt::Provided kReplacements[] = {
     {0x801F7A6Cu, "GXLoadPosMtxImm", GXLoadPosMtxImm},
     {kLookAt, "the camera's look-at (the view)", look_at},
+    {kLockOnCursor, "the lock-on cursor's draw (marks that follow the scene)", lock_on_cursor},
 };
 
 }  // namespace
@@ -129,9 +142,5 @@ bool player_position(float& x, float& z) {
     x = std::bit_cast<float>(rt::peek32(0x80279800u)), z = std::bit_cast<float>(rt::peek32(0x80279808u));
     return std::isfinite(x) && std::isfinite(z) && (x != 0 || z != 0);
 }
-
-// No call site is known to draw marks that follow the 3D scene; a load made under the
-// follows-world context (gpu.hpp's set_matrix_context) would say so.
-bool follows_world(const gx::Frame&, const gx::Draw& d) { return gx::draw_context(d) == gx::kContextFollowsWorld; }
 
 }  // namespace billy::mtxtag

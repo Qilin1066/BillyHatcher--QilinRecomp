@@ -39,8 +39,10 @@ float widening();
 inline bool frame_rate_supported() { return interp::supported(); }
 inline void set_frame_rate(FrameRate rate, double present_hz) { interp::set_frame_rate(rate, present_hz); }
 
-// The wrappers of the perspective setter (8020CD80) and of the cameras' visibility test
-// (800070E0), for rt::provide; the plan wraps both.
+// The wrappers of the perspective setter (8020CD80), the cameras' visibility test (800070E0),
+// the life bars' placing (8004C128), the rooms' view through doorways (8004FEA8) and the
+// screen copy's texture coordinates (C_MTXLightPerspective, 801DA638), for rt::provide; the
+// plan wraps all five, in this order.
 std::span<const qilin::rt::Provided> replacements();
 
 // For the tests: the aspect the setter's wrapper passes on for the game's `aspect`.
@@ -51,5 +53,11 @@ uint32_t current_camera(uint32_t cameras);
 constexpr uint32_t kCameraTangent = 0x48, kCameraAspect = 0x4C;
 // The tangent the visibility test sees, `widening` times wider than 4:3.
 float widened_tangent(float tangent, float widening);
+// Where the cameras' block and the render mode (a GXRenderModeObj, its frame buffer's width a
+// halfword at +4) are kept: pointers in the small data.
+constexpr uint32_t kCameraBlock = 0x802C4B40u, kRenderMode = 0x802C61BCu;
+// The frame buffer width a life bar is placed in while the picture is `widening` times wider:
+// `width` times that, to a whole pixel (0 if that doesn't fit the halfword).
+uint32_t widened_width(uint32_t width, float widening);
 
 }  // namespace billy::enhance
