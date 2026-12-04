@@ -471,7 +471,9 @@ void test_game_side() {
     check(enhance::widening() == 3.0f, "wider than 4:1 is held to 4:1");
     enhance::set_aspect(1.0f, billy::Hud::edges);
     check(enhance::widening() == 1.0f, "narrower than 4:3 is 4:3");
-    check(enhance::replacements().size() == 1 && enhance::replacements()[0].address == 0x8020CD80u, "the one wrapper: the perspective setter");
+    check(enhance::replacements().size() == 2 && enhance::replacements()[0].address == 0x8020CD80u &&
+              enhance::replacements()[1].address == 0x800070E0u,
+          "two wrappers: the perspective setter and the cameras' visibility test");
 
     // A frame's shape travels by its serial: placed by the recorder, taken by the main thread.
     enhance::set_aspect(16.0f / 9.0f, billy::Hud::edges);  // (gives hud enhance's own widening and sink)
@@ -491,6 +493,60 @@ void test_game_side() {
     }
     if (wide) gx::recycle_frame(std::move(wide));
     if (flat) gx::recycle_frame(std::move(flat));
+    enhance::set_aspect(4.0f / 3.0f, billy::Hud::edges);
+}
+
+// The cameras' visibility test (800070E0) sees the current camera's tangent and aspect widened
+// as the picture is, through its lifted original (here a stand-in that notes what it reads), and
+// they are as they were once it returns; at 4:3 it reads the camera's own.
+constexpr uint32_t kCameras = 0x80300000u;
+float g_seen_tangent = 0, g_seen_aspect = 0;
+uint32_t g_seen_r3 = 0;
+void visibility_original(rt::Cpu& c) {
+    const uint32_t cam = kCameras + 0x20 + 0x98 * rt::peek32(kCameras + 0x3E4);
+    g_seen_tangent = std::bit_cast<float>(rt::peek32(cam + 0x48));
+    g_seen_aspect = std::bit_cast<float>(rt::peek32(cam + 0x4C));
+    g_seen_r3 = c.r[3];
+    c.r[3] = 1;  // (in sight)
+}
+
+void test_visibility() {
+    const float tangent = 0.57735f, aspect = 4.0f / 3.0f;
+    for (uint32_t n = 0; n < 4; ++n) {  // four cameras; the second is the current one
+        const uint32_t cam = kCameras + 0x20 + 0x98 * n;
+        rt::poke32(cam + 0x48, f2u(tangent * float(n + 1)));
+        rt::poke32(cam + 0x4C, f2u(aspect));
+    }
+    rt::poke32(kCameras + 0x3E4, 1);
+    const uint32_t cam = kCameras + 0x20 + 0x98;
+    check(enhance::current_camera(kCameras) == cam, "the current camera is the block's +0x3E4th, 0x98 bytes each from +0x20");
+    rt::poke32(kCameras + 0x3E4, 4);
+    check(enhance::current_camera(kCameras) == 0, "a camera number past the four: none");
+    rt::poke32(kCameras + 0x3E4, 1);
+    check(enhance::current_camera(0x1000u) == 0, "a block outside main memory: none");
+
+    const auto test = enhance::replacements()[1].fn;
+    const auto run = [&] {
+        rt::Cpu c{};
+        c.r[3] = kCameras;
+        g_seen_tangent = g_seen_aspect = 0;
+        test(c);
+        return c.r[3];
+    };
+    enhance::set_aspect(4.0f / 3.0f, billy::Hud::edges);
+    check(run() == 1 && g_seen_r3 == kCameras, "the original runs with the game's arguments and gives its answer");
+    check(g_seen_tangent == tangent * 2 && g_seen_aspect == aspect, "at 4:3 the test sees the camera's own tangent and aspect");
+
+    enhance::set_aspect(64.0f / 27.0f, billy::Hud::edges);
+    const float w = enhance::widening();
+    run();
+    check(close(g_seen_tangent, tangent * 2 * w, 1e-6f), "at 21:9 the bound across is the tangent times the widening");
+    check(close(g_seen_tangent / g_seen_aspect, tangent * 2 / aspect, 1e-6f), "and the bound up and down is as it was");
+    check(rt::peek32(cam + 0x48) == f2u(tangent * 2) && rt::peek32(cam + 0x4C) == f2u(aspect),
+          "the camera's own numbers are put back, bit for bit");
+    check(rt::peek32(kCameras + 0x20 + 0x48) == f2u(tangent) && rt::peek32(kCameras + 0x20 + 0x98 * 2 + 0x48) == f2u(tangent * 3),
+          "the other cameras are not touched");
+    check(enhance::widened_tangent(1.0f, w) == w, "the tangent widens as the picture does");
     enhance::set_aspect(4.0f / 3.0f, billy::Hud::edges);
 }
 
@@ -522,15 +578,17 @@ void test_partial_matrix() {
 }
 
 const rt::FunctionEntry kNoFunctions[] = {{0x80004000u, [](rt::Cpu&) {}}};
+const rt::FunctionEntry kWrapped[] = {{0x800070E0u, visibility_original}};
 
 }  // namespace
 
 int main() {
-    rt::init({kNoFunctions, {}});  // guest memory
+    rt::init({kNoFunctions, {}, kWrapped});  // guest memory; the visibility test's original
     gx::set_rendering(true);       // (frames are kept for whoever takes them: here, the test)
     test_hud();
     test_frames();
     test_game_side();
+    test_visibility();
     test_partial_matrix();
     if (g_failures) {
         std::printf("enhance_test: %d check(s) failed\n", g_failures);

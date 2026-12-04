@@ -30,5 +30,6 @@
 801D68A8	801D6A7C	wrap	dolphin/os: OSUnlink
 8000F59C	8000F604	wrap	game: whether to ask about progressive scan at start-up (vi.cpp: the saved setting without asking)
 8020CD80	8020CF0C	wrap	game: the perspective setter (enhance.cpp: the cameras' aspect, for a wider picture)
+800070E0	800071E8	wrap	game: the cameras' visibility test (enhance.cpp: what is drawn at the sides of a wider picture)
 801F7A6C	801F7ABC	replace	dolphin/gx: GXLoadPosMtxImm (mtxtag.cpp: tagged matrix loads, for pictures between frames)
 8020CC6C	8020CC9C	wrap	game: the camera's look-at (mtxtag.cpp: the view matrix loads are tagged with)

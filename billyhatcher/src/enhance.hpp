@@ -39,10 +39,17 @@ float widening();
 inline bool frame_rate_supported() { return interp::supported(); }
 inline void set_frame_rate(FrameRate rate, double present_hz) { interp::set_frame_rate(rate, present_hz); }
 
-// The perspective setter's wrapper (8020CD80), for rt::provide; the plan wraps it.
+// The wrappers of the perspective setter (8020CD80) and of the cameras' visibility test
+// (800070E0), for rt::provide; the plan wraps both.
 std::span<const qilin::rt::Provided> replacements();
 
-// For the tests: the aspect the wrapper passes on for the game's `aspect`.
+// For the tests: the aspect the setter's wrapper passes on for the game's `aspect`.
 float widened(float aspect);
+// The current camera in the block of cameras at `cameras` (the visibility test's r3), or 0 if
+// that isn't one; its tangent across (half its field of view) and its aspect are at these offsets.
+uint32_t current_camera(uint32_t cameras);
+constexpr uint32_t kCameraTangent = 0x48, kCameraAspect = 0x4C;
+// The tangent the visibility test sees, `widening` times wider than 4:3.
+float widened_tangent(float tangent, float widening);
 
 }  // namespace billy::enhance

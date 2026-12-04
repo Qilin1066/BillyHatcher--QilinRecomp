@@ -58,6 +58,6 @@ The shaders are committed as SPIR-V word arrays (`billyhatcher/src/shaders.inc`,
 
 ## Limitations
 
-- The enhancements (wider pictures through the perspective setter 8020CD80, `enhance.cpp` and `hud.cpp`; pictures between frames through the camera look-at 8020CC6C and tagged matrix loads, `interp.cpp` and `mtxtag.cpp`) are checked in frame dumps. A true frame-rate unlock is out of reach: the game steps everything by a fixed 1/60 s.
+- The enhancements (wider pictures through the perspective setter 8020CD80 and the cameras' visibility test 800070E0, `enhance.cpp` and `hud.cpp`; pictures between frames through the camera look-at 8020CC6C and tagged matrix loads, `interp.cpp` and `mtxtag.cpp`) are checked in frame dumps. A true frame-rate unlock is out of reach: the game steps everything by a fixed 1/60 s.
 - The player kit's downloads (Windows, Linux, macOS with the iOS kit) are built by CI.
 - The pipeline seed (`billyhatcher/src/pipeline_seed.inc`) is empty: a first run compiles its pipelines as the game needs them.
