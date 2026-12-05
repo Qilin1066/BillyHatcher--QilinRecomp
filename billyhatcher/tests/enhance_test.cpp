@@ -1,3 +1,4 @@
+#include <array>
 // The widened picture without the game (enhance.cpp, hud.cpp): the aspect the
 // perspective setter's wrapper passes on, which frames are shown wide, cameras
 // narrowed back in the others, and the HUD's placing on frames recorded through
@@ -19,6 +20,7 @@
 #include "hud.hpp"
 #include "qilin/rt/system.hpp"
 #include "recorder.hpp"
+#include "texture.hpp"
 
 namespace {
 
@@ -667,9 +669,34 @@ const rt::FunctionEntry kNoFunctions[] = {{0x80004000u, [](rt::Cpu&) {}}};
 const rt::FunctionEntry kWrapped[] = {
     {0x800070E0u, visibility_original}, {0x8004C128u, life_bar_original}, {0x8004FEA8u, doorways_original}, {0x801DA638u, texgen_original}};
 
+void test_rgba8_tiles() {
+    // A 7x6 image has one full tile and three clipped tiles. Fill the AR and
+    // GB planes with different bytes and check every channel and output guard.
+    constexpr unsigned width = 7, height = 6;
+    std::array<uint8_t, 4 * 64> src{};
+    for (unsigned i = 0; i < src.size(); ++i) src[i] = uint8_t(i);
+    std::array<uint8_t, width * height * 4 + 2> image{};
+    image.front() = 0xD1;
+    image.back() = 0xE2;
+    gx::decode_texture(6, src.data(), width, height, nullptr, 0, image.data() + 1);
+
+    bool pixels_match = true;
+    for (unsigned y = 0; y < height; ++y) {
+        for (unsigned x = 0; x < width; ++x) {
+            const unsigned tile = (y / 4) * 2 + x / 4;
+            const unsigned ar = tile * 64 + ((y % 4) * 4 + x % 4) * 2;
+            const uint8_t expected[] = {src[ar + 1], src[ar + 32], src[ar + 33], src[ar]};
+            pixels_match &= std::memcmp(expected, image.data() + 1 + (y * width + x) * 4, sizeof expected) == 0;
+        }
+    }
+    check(pixels_match, "full and clipped GX RGBA8 tiles produce the same channel order");
+    check(image.front() == 0xD1 && image.back() == 0xE2, "GX RGBA8 decode stays inside the output rectangle");
+}
+
 }  // namespace
 
 int main() {
+    test_rgba8_tiles();
     rt::init({kNoFunctions, {}, kWrapped});  // guest memory; the wrapped functions' stand-ins
     gx::set_rendering(true);       // (frames are kept for whoever takes them: here, the test)
     test_hud();

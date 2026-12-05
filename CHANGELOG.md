@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- **Performance**: full GX RGBA8 texture tiles interleave their colour planes in vector rows on x86-64 and AArch64.
 - **Performance**: verified SDK routines now use native host memory operations in cached guest RAM (`memcpy`, `__fill_mem`, `strlen`, `strncmp`). Transfers that need the original interrupt or hardware behaviour use the lifted routines.
 
 ## [0.3.2] - 2026-12-04
