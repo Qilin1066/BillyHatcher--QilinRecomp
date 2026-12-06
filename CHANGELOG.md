@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+- The saver stays alive until shader compiler workers finish, so its final snapshot includes their results.
+
+- Pipeline cache persistence uses Road Rage's checked, synced, unique temporary replacement. Failed writes remain pending for retry without losing concurrent pipeline additions. Shader-key batches are replaced whole so a short write cannot corrupt their journal.
+
 ## [0.3.2] - 2026-12-04
 
 - **Fixed** (wider pictures): the rest of what still kept to the 4:3 view at 16:9, 21:9 and wider, found by reading every place the game uses a camera's field of view or the frame's width beside a point it takes into view. An enemy's life bar faded out while its enemy stood at a side past the 4:3 middle, and one near a side stood at the 4:3 edge, off its enemy: its placing (8004C128) tests and places it against the camera's tangent and aspect and the render mode's frame width, and while the picture is wider it now sees all three widened alike, so the bar shows over its enemy anywhere in the picture, keeps inside the wider picture's edges and is placed at the same pixels a unit as before. Rooms seen only through a doorway at a side were left out: the frustum the stage's doorways are tested against (8004FEA8) is built from the camera's aspect, now widened. Effects that read the copy of the frame behind them, with texture coordinates from where each vertex is drawn (C_MTXLightPerspective with a camera's field of view and aspect, nine calls), read it further out from the middle by as much as the picture is widened; their aspect is now widened too. The lock-on cursor, drawn as the game's 2D at the 4:3 picture's pixels, was pulled towards a side with the HUD at the edges, and stood off its target with the HUD stretched: its matrix loads now carry the follows-the-scene context (`mtxtag.cpp`), and the HUD's placing squeezes such parts about the middle, onto what they mark, whatever the HUD's place (`hud.cpp`). Four `wrap` rows in the plan; 4:3 is as before. `billyhatcher_enhance_test` checks the wrappers and the placing, `billyhatcher_render_test` the cursor's context and where a mark is drawn.

@@ -21,12 +21,14 @@
 //
 // Runtime code: no std::format (macOS 10.15).
 #include "renderer.hpp"
+#include "qilin/host/cache_file.hpp"
 #include "interp.hpp"
 #include "recorder.hpp"
 #include "priority.hpp"
 #include "texture.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cmath>
@@ -538,7 +540,8 @@ struct Renderer::Impl {
     // (and at the end), never the drawing thread.
     std::thread saver;
     std::condition_variable save_wake;
-    bool save_wanted = false;
+    bool save_wanted = false, save_quit = false;
+    std::atomic<bool> save_retry{false};
     std::vector<uint8_t> keys_to_write;  // under spec_lock
     std::chrono::steady_clock::time_point last_save{};
     uint64_t stalls = 0;      // pipelines compiled on the drawing thread
@@ -1425,7 +1428,7 @@ struct Renderer::Impl {
         take_done();
         const size_t have = specialized.size() + pipelines.size();
         const auto now = std::chrono::steady_clock::now();
-        if (!cache_path.empty() && (have > cache_saved_at || !keys_new.empty()) && now - last_save > std::chrono::seconds(20)) {
+        if (!cache_path.empty() && (have > cache_saved_at || !keys_new.empty() || save_retry.load(std::memory_order_relaxed)) && now - last_save > std::chrono::seconds(20)) {
             last_save = now;
             cache_saved_at = have;
             std::lock_guard lock(spec_lock);
@@ -1455,34 +1458,32 @@ struct Renderer::Impl {
             bool quit;
             {
                 std::unique_lock lock(spec_lock);
-                save_wake.wait(lock, [&] { return save_wanted || spec_quit; });
-                quit = spec_quit;
+                save_wake.wait(lock, [&] { return save_wanted || save_quit; });
+                quit = save_quit;
                 keys.swap(keys_to_write);
                 save_wanted = false;
+                save_retry.store(false, std::memory_order_relaxed);
             }
-            save_now(keys);
+            const auto [keys_written, cache_written] = save_now(keys);
+            if (!keys_written || !cache_written) {
+                std::lock_guard lock(spec_lock);
+                if (!keys_written) keys_to_write.insert(keys_to_write.begin(), keys.begin(), keys.end());
+                save_retry.store(true, std::memory_order_relaxed);
+            }
             if (quit) return;
         }
     }
-    void save_now(const std::vector<uint8_t>& keys) {
-        if (!keys.empty() && !keys_path.empty())
-            if (FILE* f = rt::open_file(keys_path, "ab")) {
-                std::fwrite(keys.data(), 1, keys.size(), f);
-                std::fclose(f);
-            }
+    std::pair<bool, bool> save_now(const std::vector<uint8_t>& keys) {
+        const bool keys_written = keys.empty() || keys_path.empty() ||
+            host::cache_file::append(keys_path, {reinterpret_cast<const char*>(keys.data()), keys.size()});
+        if (cache_path.empty()) return {keys_written, true};
         size_t size = 0;
-        if (cache_path.empty() || vkGetPipelineCacheData(gpu.device, pipeline_cache, &size, nullptr) != VK_SUCCESS || size == 0) return;
+        if (vkGetPipelineCacheData(gpu.device, pipeline_cache, &size, nullptr) != VK_SUCCESS || size == 0)
+            return {keys_written, false};
         std::vector<char> data(size);
-        if (vkGetPipelineCacheData(gpu.device, pipeline_cache, &size, data.data()) != VK_SUCCESS) return;
-        std::filesystem::path tmp = cache_path;
-        tmp += ".tmp";
-        if (FILE* f = rt::open_file(tmp, "wb")) {
-            const bool ok = std::fwrite(data.data(), 1, size, f) == size;
-            if (std::fclose(f) == 0 && ok) {
-                std::error_code ec;
-                std::filesystem::rename(tmp, cache_path, ec);
-            }
-        }
+        if (vkGetPipelineCacheData(gpu.device, pipeline_cache, &size, data.data()) != VK_SUCCESS)
+            return {keys_written, false};
+        return {keys_written, host::cache_file::write(cache_path, {data.data(), size})};
     }
 
     // The pipeline cache, from disk if there (the driver checks it's its own
@@ -1526,6 +1527,10 @@ struct Renderer::Impl {
         spec_wake.notify_all();
         for (std::thread& t : spec_workers) t.join();
         take_done();
+        {
+            std::lock_guard lock(spec_lock);
+            save_quit = true;  // final snapshot follows the compile workers
+        }
         save_wake.notify_all();
         if (saver.joinable()) saver.join();  // writes the cache and the keys a last time
         for (auto& [k, p] : specialized) vkDestroyPipeline(gpu.device, p, nullptr);

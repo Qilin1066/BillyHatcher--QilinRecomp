@@ -202,6 +202,10 @@ elseif(QILIN_PLAYER_KIT)
 endif()
 
 if(BUILD_TESTING)
+    add_executable(qilin_cache_file_test host/tests/cache_file_test.cpp host/src/cache_file.cpp)
+    target_include_directories(qilin_cache_file_test PRIVATE host/include)
+    target_link_libraries(qilin_cache_file_test PRIVATE qilin_warnings)
+    add_test(NAME qilin_cache_file_test COMMAND qilin_cache_file_test)
     set(dsp_synth "${CMAKE_CURRENT_BINARY_DIR}/dsp_test/dsp_synth.cpp")
     set(dsp_fixture "${CMAKE_CURRENT_SOURCE_DIR}/host/tests/dsp_synth.txt")
     add_custom_command(OUTPUT "${dsp_synth}"
@@ -294,4 +298,9 @@ if(BUILD_TESTING)
             add_test(NAME billyhatcher_sh_syntax_test_${name} COMMAND ${QILIN_SH} -n ${CMAKE_CURRENT_SOURCE_DIR}/${script})
         endforeach()
     endif()
+endif()
+
+# Checked cache persistence is part of the host archive shipped in player kits.
+if(TARGET qilin_host)
+    target_sources(qilin_host PRIVATE host/src/cache_file.cpp)
 endif()
