@@ -197,6 +197,45 @@ void decode_rgba8_tile(const uint8_t* src, uint8_t* dst, size_t pitch) {
 #endif
 }
 
+#if defined(__x86_64__) || defined(_M_X64)
+// Decode eight big-endian RGB565 or RGB5A3 texels into two RGBA8 rows.
+template<bool HasAlpha>
+void decode_rgb16_tile(const uint8_t* src, uint8_t* dst, size_t pitch) {
+    const auto expand5 = [](__m128i v) {
+        v = _mm_and_si128(v, _mm_set1_epi16(31));
+        return _mm_or_si128(_mm_slli_epi16(v, 3), _mm_srli_epi16(v, 2));
+    };
+    const auto expand4 = [](__m128i v) {
+        return _mm_mullo_epi16(_mm_and_si128(v, _mm_set1_epi16(15)), _mm_set1_epi16(17));
+    };
+    const auto pair = [](__m128i low, __m128i high) { return _mm_or_si128(low, _mm_slli_epi16(high, 8)); };
+    const auto select = [](__m128i mask, __m128i a, __m128i b) {
+        return _mm_or_si128(_mm_and_si128(mask, a), _mm_andnot_si128(mask, b));
+    };
+    const __m128i opaque = _mm_set1_epi16(255);
+    for (unsigned y = 0; y < 4; y += 2) {
+        const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + y * 8));
+        const __m128i v = _mm_or_si128(_mm_slli_epi16(raw, 8), _mm_srli_epi16(raw, 8));
+        __m128i rg, ba;
+        if constexpr (HasAlpha) {
+            const __m128i rgb555 = _mm_srai_epi16(v, 15);
+            const __m128i a3 = _mm_and_si128(_mm_srli_epi16(v, 12), _mm_set1_epi16(7));
+            const __m128i alpha = _mm_or_si128(_mm_mullo_epi16(a3, _mm_set1_epi16(36)), _mm_srli_epi16(a3, 1));
+            rg = select(rgb555, pair(expand5(_mm_srli_epi16(v, 10)), expand5(_mm_srli_epi16(v, 5))),
+                        pair(expand4(_mm_srli_epi16(v, 8)), expand4(_mm_srli_epi16(v, 4))));
+            ba = select(rgb555, pair(expand5(v), opaque), pair(expand4(v), alpha));
+        } else {
+            const __m128i g6 = _mm_and_si128(_mm_srli_epi16(v, 5), _mm_set1_epi16(63));
+            const __m128i green = _mm_or_si128(_mm_slli_epi16(g6, 2), _mm_srli_epi16(g6, 4));
+            rg = pair(expand5(_mm_srli_epi16(v, 11)), green);
+            ba = pair(expand5(v), opaque);
+        }
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + y * pitch), _mm_unpacklo_epi16(rg, ba));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + (y + 1) * pitch), _mm_unpackhi_epi16(rg, ba));
+    }
+}
+#endif
+
 struct Layout {
     unsigned bw, bh, block;  // tile size in pixels, bytes per tile
 };
@@ -253,9 +292,21 @@ void decode_texture(unsigned format, const uint8_t* src, uint32_t w, uint32_t h,
                     for (unsigned i = 0; i < 16; ++i) ia8(px(x0 + i % 4, y0 + i / 4), src[2 * i], src[2 * i + 1]);
                     break;
                 case 4:  // RGB565
+#if defined(__x86_64__) || defined(_M_X64)
+                    if (w - x0 >= 4 && h - y0 >= 4) {
+                        decode_rgb16_tile<false>(src, px(x0, y0), size_t(w) * 4);
+                        break;
+                    }
+#endif
                     for (unsigned i = 0; i < 16; ++i) rgb565(px(x0 + i % 4, y0 + i / 4), uint16_t((src[2 * i] << 8) | src[2 * i + 1]));
                     break;
                 case 5:  // RGB5A3
+#if defined(__x86_64__) || defined(_M_X64)
+                    if (w - x0 >= 4 && h - y0 >= 4) {
+                        decode_rgb16_tile<true>(src, px(x0, y0), size_t(w) * 4);
+                        break;
+                    }
+#endif
                     for (unsigned i = 0; i < 16; ++i) rgb5a3(px(x0 + i % 4, y0 + i / 4), uint16_t((src[2 * i] << 8) | src[2 * i + 1]));
                     break;
                 case 6:  // RGBA8: AR pairs, then GB pairs

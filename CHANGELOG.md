@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- **Performance**: GX RGB565 and RGB5A3 texture decoding uses vector rows for full tiles on x86-64.
 - **Performance**: GX CMPR decompression blends packed colours and writes pixel rows in blocks.
 - **Performance**: skip GX texture-cache sweeps until an idle entry can expire.
 - **Performance**: GX C4 and C8 textures expand the palette once before decoding large mip levels.

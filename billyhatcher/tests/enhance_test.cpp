@@ -766,6 +766,40 @@ void test_cmpr_palette_modes() {
     check(image.front() == 0xa5 && image.back() == 0x5a, "CMPR decode stays inside the output rectangle");
 }
 
+void test_rgb16_tiles() {
+    // Each 4x4 block has the same four source words, shifted by one entry
+    // between blocks. Compare the whole 7x5 image, including clipped edges.
+    constexpr std::array<uint16_t, 4> words{0xf800, 0x07e0, 0x481f, 0x8000};
+    constexpr uint8_t expected[2][4][4] = {
+        {{255, 0, 0, 255}, {0, 255, 0, 255}, {74, 0, 255, 255}, {132, 0, 0, 255}},
+        {{247, 0, 0, 255}, {119, 238, 0, 0}, {136, 17, 255, 146}, {0, 0, 0, 255}},
+    };
+    std::array<uint8_t, 128> src{};
+    for (unsigned block = 0; block < 4; ++block) {
+        for (unsigned i = 0; i < 16; ++i) {
+            const uint16_t word = words[(block + i) % words.size()];
+            src[block * 32 + i * 2] = uint8_t(word >> 8);
+            src[block * 32 + i * 2 + 1] = uint8_t(word);
+        }
+    }
+    for (unsigned format = 4; format <= 5; ++format) {
+        std::array<uint8_t, 7 * 5 * 4 + 2> image{};
+        image.front() = 0xa5;
+        image.back() = 0x5a;
+        gx::decode_texture(format, src.data(), 7, 5, nullptr, 0, image.data() + 1);
+        bool match = true;
+        for (unsigned y = 0; y < 5; ++y) {
+            for (unsigned x = 0; x < 7; ++x) {
+                const unsigned block = (y / 4) * 2 + x / 4;
+                const unsigned index = (block + x) % 4;
+                match &= std::memcmp(image.data() + 1 + (y * 7 + x) * 4, expected[format - 4][index], 4) == 0;
+            }
+        }
+        check(match, format == 4 ? "RGB565 full and clipped tiles" : "RGB5A3 full and clipped tiles");
+        check(image.front() == 0xa5 && image.back() == 0x5a, "16-bit texture decode stays inside the output rectangle");
+    }
+}
+
 void test_rgba8_tiles() {
     // A 7x6 image has one full tile and three clipped tiles. Fill the AR and
     // GB planes with different bytes and check every channel and output guard.
@@ -794,6 +828,7 @@ void test_rgba8_tiles() {
 
 int main() {
     test_rgba8_tiles();
+    test_rgb16_tiles();
     test_cmpr_palette_modes();
     test_indexed_tiles();
     rt::init({kNoFunctions, {}, kWrapped});  // guest memory; the wrapped functions' stand-ins
