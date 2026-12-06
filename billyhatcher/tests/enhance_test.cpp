@@ -669,6 +669,44 @@ const rt::FunctionEntry kNoFunctions[] = {{0x80004000u, [](rt::Cpu&) {}}};
 const rt::FunctionEntry kWrapped[] = {
     {0x800070E0u, visibility_original}, {0x8004C128u, life_bar_original}, {0x8004FEA8u, doorways_original}, {0x801DA638u, texgen_original}};
 
+void test_indexed_tiles() {
+    // Exercise the expanded palette with right and bottom clipped tiles,
+    // including a C4 row whose last pixel uses only the high nibble.
+    for (unsigned format : {8u, 9u}) {
+        const bool four_bit = format == 8;
+        const unsigned tile_height = four_bit ? 8 : 4;
+        const unsigned row_bytes = four_bit ? 4 : 8;
+        const unsigned width = four_bit ? 11 : 35;
+        const unsigned height = four_bit ? 9 : 31;
+        const unsigned tile_columns = (width + 7) / 8;
+        std::vector<uint8_t> src(gx::texture_bytes(format, width, height));
+        for (unsigned i = 0; i < src.size(); ++i) src[i] = uint8_t(i * 47 + 17);
+        std::array<uint8_t, 512> palette{};
+        for (unsigned i = 0; i < 256; ++i) {
+            palette[2 * i] = uint8_t(255 - i);
+            palette[2 * i + 1] = uint8_t(i);
+        }
+        std::vector<uint8_t> image(width * height * 4 + 8, 0xCB);
+        gx::decode_texture(format, src.data(), width, height, palette.data(), 0, image.data() + 4);
+        bool match = true;
+        for (unsigned y = 0; y < height; ++y) {
+            for (unsigned x = 0; x < width; ++x) {
+                const unsigned tile = (y / tile_height) * tile_columns + x / 8;
+                const unsigned row = tile * 32 + (y % tile_height) * row_bytes;
+                const unsigned value = four_bit ? (src[row + (x % 8) / 2] >> ((x & 1) ? 0 : 4)) & 15
+                                                : src[row + x % 8];
+                const uint8_t index = uint8_t(value);
+                const uint8_t expected[] = {index, index, index, uint8_t(255 - index)};
+                match &= std::memcmp(expected, image.data() + 4 + (y * width + x) * 4, sizeof expected) == 0;
+            }
+        }
+        check(match, four_bit ? "GX C4 clipped tile palette lookup" : "GX C8 clipped tile palette lookup");
+        for (unsigned i = 0; i < 4; ++i)
+            check(image[i] == 0xCB && image[image.size() - i - 1] == 0xCB,
+                  "GX indexed decode stays inside the output rectangle");
+    }
+}
+
 void test_rgba8_tiles() {
     // A 7x6 image has one full tile and three clipped tiles. Fill the AR and
     // GB planes with different bytes and check every channel and output guard.
@@ -697,6 +735,7 @@ void test_rgba8_tiles() {
 
 int main() {
     test_rgba8_tiles();
+    test_indexed_tiles();
     rt::init({kNoFunctions, {}, kWrapped});  // guest memory; the wrapped functions' stand-ins
     gx::set_rendering(true);       // (frames are kept for whoever takes them: here, the test)
     test_hud();

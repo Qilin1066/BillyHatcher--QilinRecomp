@@ -83,6 +83,42 @@ void palette(uint8_t* p, const uint8_t* tlut, unsigned index, unsigned format) {
     }
 }
 
+
+// Expand the TLUT once, then write RGBA pixels with a single indexed copy.
+// A clipped tile still advances by the full encoded row width.
+template<bool FourBit>
+void decode_indexed(const uint8_t* src, uint32_t w, uint32_t h, const uint8_t* tlut,
+                    unsigned tf, uint8_t* out) {
+    constexpr unsigned kEntries = FourBit ? 16 : 256;
+    constexpr unsigned kTileHeight = FourBit ? 8 : 4;
+    constexpr unsigned kSourcePitch = FourBit ? 4 : 8;
+    uint8_t rgba[kEntries][4];
+    for (unsigned i = 0; i < kEntries; ++i) palette(rgba[i], tlut, i, tf);
+
+    const size_t pitch = size_t(w) * 4;
+    for (uint32_t y0 = 0; y0 < h; y0 += kTileHeight) {
+        const unsigned rows = std::min(h - y0, kTileHeight);
+        for (uint32_t x0 = 0; x0 < w; x0 += 8, src += 32) {
+            const unsigned columns = std::min(w - x0, 8u);
+            for (unsigned y = 0; y < rows; ++y) {
+                const uint8_t* row = src + y * kSourcePitch;
+                uint8_t* dst = out + (size_t(y0) + y) * pitch + size_t(x0) * 4;
+                if constexpr (FourBit) {
+                    unsigned x = 0;
+                    for (; x + 1 < columns; x += 2) {
+                        const uint8_t pair = row[x / 2];
+                        std::memcpy(dst + x * 4, rgba[pair >> 4], 4);
+                        std::memcpy(dst + x * 4 + 4, rgba[pair & 15], 4);
+                    }
+                    if (x < columns) std::memcpy(dst + x * 4, rgba[row[x / 2] >> 4], 4);
+                } else {
+                    for (unsigned x = 0; x < columns; ++x) std::memcpy(dst + x * 4, rgba[row[x]], 4);
+                }
+            }
+        }
+    }
+}
+
 // A full RGBA8 tile stores the AR and GB byte pairs in separate planes.
 // Interleave them in four-pixel rows, matching the host RGBA byte order.
 void decode_rgba8_tile(const uint8_t* src, uint8_t* dst, size_t pitch) {
@@ -134,6 +170,10 @@ uint32_t texture_bytes(unsigned format, uint32_t w, uint32_t h) {
 
 void decode_texture(unsigned format, const uint8_t* src, uint32_t w, uint32_t h, const uint8_t* tlut, unsigned tf,
                     uint8_t* out) {
+    // Small mips can decode directly without paying to expand a whole palette.
+    const uint64_t pixels = uint64_t(w) * h;
+    if (format == 8 && pixels >= 64) return decode_indexed<true>(src, w, h, tlut, tf, out);
+    if (format == 9 && pixels >= 1024) return decode_indexed<false>(src, w, h, tlut, tf, out);
     const Layout l = layout(format);
     const uint32_t tiles_x = (w + l.bw - 1) / l.bw, tiles_y = (h + l.bh - 1) / l.bh;
     const auto px = [&](uint32_t x, uint32_t y) -> uint8_t* {
