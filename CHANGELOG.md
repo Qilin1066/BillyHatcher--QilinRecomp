@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- **Performance**: skip GX texture-cache sweeps until an idle entry can expire.
 - **Performance**: GX C4 and C8 textures expand the palette once before decoding large mip levels.
 - **Performance**: full GX RGBA8 texture tiles interleave their colour planes in vector rows on x86-64 and AArch64.
 - **Performance**: verified SDK routines now use native host memory operations in cached guest RAM (`memcpy`, `__fill_mem`, `strlen`, `strncmp`). Transfers that need the original interrupt or hardware behaviour use the lifted routines.

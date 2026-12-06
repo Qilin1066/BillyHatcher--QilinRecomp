@@ -1415,20 +1415,26 @@ void textures_end_frame(Frame& frame) {
     ++g_hash_frame;
     forget_memo();
     constexpr uint64_t kKeep = 600;  // ten seconds unused
-    for (auto it = g_cache.begin(); it != g_cache.end();)
-        if (g_frame - it->second.used > kKeep) {
-            frame.released.push_back(it->second.id);
-            it = g_cache.erase(it);
-        } else {
-            ++it;
+    static uint64_t until_sweep = kKeep + 1;
+    if (--until_sweep != 0) return;
+
+    // The next possible expiry is set by the oldest surviving entry. A new
+    // entry or a cache hit can only move its own deadline later.
+    until_sweep = kKeep + 1;
+    const auto expire_unused = [&](auto& entries) {
+        for (auto it = entries.begin(); it != entries.end();) {
+            const uint64_t age = g_frame - it->second.used;
+            if (age > kKeep) {
+                frame.released.push_back(it->second.id);
+                it = entries.erase(it);
+            } else {
+                until_sweep = std::min(until_sweep, kKeep + 1 - age);
+                ++it;
+            }
         }
-    for (auto it = g_copies.begin(); it != g_copies.end();)
-        if (g_frame - it->second.used > kKeep) {
-            frame.released.push_back(it->second.id);
-            it = g_copies.erase(it);
-        } else {
-            ++it;
-        }
+    };
+    expire_unused(g_cache);
+    expire_unused(g_copies);
 }
 
 }  // namespace billy::gx
