@@ -736,6 +736,36 @@ void test_indexed_tiles() {
     }
 }
 
+void test_cmpr_palette_modes() {
+    // A 7x5 tile clips the right and bottom blocks. The selector row visits
+    // all four palette entries, including the transparent averaged colour.
+    const std::array<uint8_t, 32> src{
+        0xf8, 0x00, 0x00, 0x1f, 0x1b, 0x1b, 0x1b, 0x1b,
+        0x00, 0x1f, 0xf8, 0x00, 0x1b, 0x1b, 0x1b, 0x1b,
+        0x07, 0xe0, 0x07, 0xe0, 0x1b, 0x1b, 0x1b, 0x1b,
+        0x00, 0x1f, 0xf8, 0x00, 0xff, 0xff, 0xff, 0xff,
+    };
+    constexpr uint8_t colors[4][4][4] = {
+        {{255, 0, 0, 255}, {0, 0, 255, 255}, {159, 0, 95, 255}, {95, 0, 159, 255}},
+        {{0, 0, 255, 255}, {255, 0, 0, 255}, {127, 0, 127, 255}, {127, 0, 127, 0}},
+        {{0, 255, 0, 255}, {0, 255, 0, 255}, {0, 255, 0, 255}, {0, 255, 0, 0}},
+        {{127, 0, 127, 0}, {127, 0, 127, 0}, {127, 0, 127, 0}, {127, 0, 127, 0}},
+    };
+    std::array<uint8_t, 7 * 5 * 4 + 2> image{};
+    image.front() = 0xa5;
+    image.back() = 0x5a;
+    gx::decode_texture(14, src.data(), 7, 5, nullptr, 0, image.data() + 1);
+    bool match = true;
+    for (unsigned y = 0; y < 5; ++y) {
+        for (unsigned x = 0; x < 7; ++x) {
+            const unsigned block = (y / 4) * 2 + x / 4;
+            match &= std::memcmp(image.data() + 1 + (y * 7 + x) * 4, colors[block][x % 4], 4) == 0;
+        }
+    }
+    check(match, "CMPR opaque and transparent palette modes in clipped blocks");
+    check(image.front() == 0xa5 && image.back() == 0x5a, "CMPR decode stays inside the output rectangle");
+}
+
 void test_rgba8_tiles() {
     // A 7x6 image has one full tile and three clipped tiles. Fill the AR and
     // GB planes with different bytes and check every channel and output guard.
@@ -764,6 +794,7 @@ void test_rgba8_tiles() {
 
 int main() {
     test_rgba8_tiles();
+    test_cmpr_palette_modes();
     test_indexed_tiles();
     rt::init({kNoFunctions, {}, kWrapped});  // guest memory; the wrapped functions' stand-ins
     gx::set_rendering(true);       // (frames are kept for whoever takes them: here, the test)

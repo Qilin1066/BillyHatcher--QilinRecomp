@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- **Performance**: GX CMPR decompression blends packed colours and writes pixel rows in blocks.
 - **Performance**: skip GX texture-cache sweeps until an idle entry can expire.
 - **Performance**: GX C4 and C8 textures expand the palette once before decoding large mip levels.
 - **Performance**: full GX RGBA8 texture tiles interleave their colour planes in vector rows on x86-64 and AArch64.

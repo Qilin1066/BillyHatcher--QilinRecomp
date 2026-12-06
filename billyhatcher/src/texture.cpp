@@ -119,6 +119,55 @@ void decode_indexed(const uint8_t* src, uint32_t w, uint32_t h, const uint8_t* t
     }
 }
 
+void decode_cmpr(const uint8_t* src, uint32_t w, uint32_t h, uint8_t* out) {
+    static_assert(std::endian::native == std::endian::little);
+    constexpr uint32_t kAlpha = 0xFF000000u;
+    const size_t pitch = size_t(w) * 4;
+    const auto expand = [](unsigned v) {
+        return uint32_t(c5(v >> 11)) | (uint32_t(c6((v >> 5) & 63)) << 8) | (uint32_t(c5(v & 31)) << 16);
+    };
+    // Red and blue have room for their weighted sums in independent lanes.
+    const auto mix = [](uint32_t a, uint32_t b, unsigned wa, unsigned wb, unsigned shift) {
+        constexpr uint32_t kRB = 0x00FF00FFu, kG = 0x0000FF00u;
+        const uint32_t rb = ((a & kRB) * wa + (b & kRB) * wb) >> shift;
+        const uint32_t g = ((a & kG) * wa + (b & kG) * wb) >> shift;
+        return (rb & kRB) | (g & kG);
+    };
+    for (uint32_t ty = 0; ty < h; ty += 8) {
+        for (uint32_t tx = 0; tx < w; tx += 8, src += 32) {
+            for (unsigned b = 0; b < 4; ++b) {
+                const uint32_t bx = tx + (b & 1) * 4, by = ty + (b >> 1) * 4;
+                if (bx >= w || by >= h) continue;
+                const uint8_t* block = src + b * 8;
+                const unsigned v0 = (block[0] << 8) | block[1], v1 = (block[2] << 8) | block[3];
+                const uint32_t a = expand(v0), c = expand(v1);
+                uint32_t colors[4] = {a | kAlpha, c | kAlpha, 0, 0};
+                if (v0 > v1) {
+                    colors[2] = mix(a, c, 5, 3, 3) | kAlpha;
+                    colors[3] = mix(a, c, 3, 5, 3) | kAlpha;
+                } else {
+                    colors[3] = mix(a, c, 1, 1, 1);  // transparent, with the same RGB as index 2
+                    colors[2] = colors[3] | kAlpha;
+                }
+
+                const unsigned rows = std::min(h - by, 4u), columns = std::min(w - bx, 4u);
+                for (unsigned y = 0; y < rows; ++y) {
+                    uint8_t* dst = out + (size_t(by) + y) * pitch + size_t(bx) * 4;
+                    const unsigned indices = block[4 + y];
+                    if (columns == 4) {
+                        const uint32_t row[] = {colors[indices >> 6], colors[(indices >> 4) & 3],
+                                                colors[(indices >> 2) & 3], colors[indices & 3]};
+                        std::memcpy(dst, row, sizeof row);
+                    } else {
+                        for (unsigned x = 0; x < columns; ++x)
+                            std::memcpy(dst + x * 4, &colors[(indices >> (6 - 2 * x)) & 3], 4);
+                    }
+                }
+            }
+        }
+    }
+}
+
 // A full RGBA8 tile stores the AR and GB byte pairs in separate planes.
 // Interleave them in four-pixel rows, matching the host RGBA byte order.
 void decode_rgba8_tile(const uint8_t* src, uint8_t* dst, size_t pitch) {
@@ -170,6 +219,7 @@ uint32_t texture_bytes(unsigned format, uint32_t w, uint32_t h) {
 
 void decode_texture(unsigned format, const uint8_t* src, uint32_t w, uint32_t h, const uint8_t* tlut, unsigned tf,
                     uint8_t* out) {
+    if (format == 14) return decode_cmpr(src, w, h, out);
     // Small mips can decode directly without paying to expand a whole palette.
     const uint64_t pixels = uint64_t(w) * h;
     if (format == 8 && pixels >= 64) return decode_indexed<true>(src, w, h, tlut, tf, out);
@@ -224,32 +274,6 @@ void decode_texture(unsigned format, const uint8_t* src, uint32_t w, uint32_t h,
                     break;
                 case 10:  // C14X2
                     for (unsigned i = 0; i < 16; ++i) palette(px(x0 + i % 4, y0 + i / 4), tlut, ((src[2 * i] << 8) | src[2 * i + 1]) & 0x3FFF, tf);
-                    break;
-                case 14:  // CMPR: four 4x4 blocks, in reading order
-                    for (unsigned b = 0; b < 4; ++b) {
-                        const uint8_t* s = src + 8 * b;
-                        const unsigned v1 = (s[0] << 8) | s[1], v2 = (s[2] << 8) | s[3];
-                        int c[4][4];
-                        const auto ex = [](unsigned v, int* o) { o[0] = c5(v >> 11); o[1] = c6((v >> 5) & 63); o[2] = c5(v & 31); o[3] = 255; };
-                        ex(v1, c[0]);
-                        ex(v2, c[1]);
-                        for (int k = 0; k < 3; ++k) {
-                            if (v1 > v2) {  // 3/8 and 5/8, as the console blends
-                                c[2][k] = (c[1][k] * 3 + c[0][k] * 5) >> 3;
-                                c[3][k] = (c[0][k] * 3 + c[1][k] * 5) >> 3;
-                            } else {
-                                c[2][k] = c[3][k] = (c[0][k] + c[1][k]) / 2;
-                            }
-                        }
-                        c[2][3] = 255;
-                        c[3][3] = v1 > v2 ? 255 : 0;  // the average, transparent: not black
-                        const uint32_t bx = x0 + (b & 1) * 4, by = y0 + (b >> 1) * 4;
-                        for (unsigned y = 0; y < 4; ++y)
-                            for (unsigned x = 0; x < 4; ++x) {
-                                const int* k = c[(s[4 + y] >> (6 - 2 * x)) & 3];
-                                put(px(bx + x, by + y), k[0], k[1], k[2], k[3]);
-                            }
-                    }
                     break;
                 default: rt::fatal(nullptr, "texture format %u: not a GX texture format", format);
             }
