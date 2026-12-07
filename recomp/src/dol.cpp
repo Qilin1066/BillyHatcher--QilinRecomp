@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <fstream>
+#include <system_error>
 #include <iterator>
 
 #include "sha256.hpp"
@@ -40,14 +41,21 @@ const KnownBuild* known_build(std::string_view sha256_hex) {
 std::span<const KnownBuild> known_builds() { return kKnownBuilds; }
 
 std::expected<Dol, std::string> Dol::load(const std::filesystem::path& path) {
-    // (The path in messages as UTF-8: string() throws on Windows for a name
-    // the code page can't hold.)
-    const std::u8string u8 = path.u8string();
-    const std::string shown(u8.begin(), u8.end());
-    std::ifstream f(path, std::ios::binary);
+    const auto native = path.u8string();
+    const std::string shown(native.begin(), native.end());
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(path, ec) || ec) return fail("not a regular DOL file: " + shown);
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
     if (!f) return fail("cannot open " + shown);
-    std::vector<uint8_t> bytes{std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()};
-    if (f.bad()) return fail("cannot read " + shown);
+    const std::streamoff size = f.tellg();
+    if (size < 0) return fail("cannot measure " + shown);
+    if (size < static_cast<std::streamoff>(kHeaderSize)) return fail("not a DOL: shorter than its 256-byte header");
+    if (size > static_cast<std::streamoff>(kMem1Size + kHeaderSize)) return fail("not a DOL: larger than MEM1");
+    std::vector<uint8_t> bytes(static_cast<size_t>(size));
+    f.seekg(0);
+    f.read(reinterpret_cast<char*>(bytes.data()), size);
+    if (!f) return fail("cannot read the complete DOL: " + shown);
+    if (f.peek() != std::char_traits<char>::eof() || f.bad()) return fail("DOL changed while being read: " + shown);
     return parse(bytes);
 }
 

@@ -201,7 +201,7 @@ public:
     static std::vector<std::string> playback_devices();
 
     AudioOut();  // the system's default device, stereo
-    explicit AudioOut(const Options& options);  // fails loudly if there's no playback device
+    explicit AudioOut(const Options& options);  // silent while audio is unavailable; keep_playing retries
     ~AudioOut();
     AudioOut(const AudioOut&) = delete;
     AudioOut& operator=(const AudioOut&) = delete;
@@ -259,6 +259,7 @@ private:
     // keep_playing while it replaces the stream (null: no device for now).
     std::mutex device_lock_;
     SDL_AudioStream* stream_ = nullptr;
+    bool audio_up_ = false;
 #if defined(_WIN32)
     std::unique_ptr<wasapi::Exclusive> exclusive_;  // the device exclusively, which owns stream_ (null: SDL's device stream)
     std::string exclusive_refused_;                 // why it was last refused (said once)

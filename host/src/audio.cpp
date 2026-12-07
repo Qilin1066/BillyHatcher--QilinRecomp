@@ -42,8 +42,13 @@ std::vector<std::string> AudioOut::playback_devices() {
 AudioOut::AudioOut() : AudioOut(Options{}) {}
 
 AudioOut::AudioOut(const Options& options) : options_(options) {
-    if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) fail("SDL audio can't start");
     rate_ = 32000;
+    audio_up_ = SDL_InitSubSystem(SDL_INIT_AUDIO);
+    if (!audio_up_) {
+        std::fprintf(stderr, "billy: audio can't start (%s): playing silently until it can be initialized\n", SDL_GetError());
+        device_name_ = "none";
+        return;
+    }
     if (open(false)) return;
     // The settings' device is connected but won't open (taken by another program in exclusive
     // mode, say): the system's default, as for one that isn't connected.
@@ -149,7 +154,7 @@ bool AudioOut::open(bool fallback) {
 
 AudioOut::~AudioOut() {
     close();
-    SDL_QuitSubSystem(SDL_INIT_AUDIO);
+    if (audio_up_) SDL_QuitSubSystem(SDL_INIT_AUDIO);
 }
 
 // The stream and its device gone (exclusive: its thread stopped first, which owns the stream).
@@ -206,6 +211,10 @@ std::string AudioOut::keep_playing() {
     const std::lock_guard l(device_lock_);
     close();
     silent_ = 0;
+    if (!audio_up_) {
+        audio_up_ = SDL_InitSubSystem(SDL_INIT_AUDIO);
+        if (!audio_up_) return {};
+    }
     if (!open(true)) {
         device_name_ = "none";
         return was == "none" ? std::string() : "sound: " + was + " stopped, and there is no other sound device: silent until one is connected";

@@ -1,6 +1,8 @@
 // The settings file (billyhatcher/src/settings.cpp): what it writes reads back
 // the same, edits are read, and mistakes are reported with their line.
+#include <clocale>
 #include <cstdio>
+#include <limits>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -49,9 +51,15 @@ std::string error_of(const std::string& text) {
 }
 bool error_has(const std::string& text, const char* part) { return error_of(text).find(part) != std::string::npos; }
 
+#include "settings_locale_regressions.inc"
+
+#include "settings_cross_regressions.inc"
+
 }  // namespace
 
 int main() {
+    test_cross_game_settings();
+    test_settings_locale();
     using billy::Binding;
     namespace host = qilin::host;
     const billy::Settings d = billy::default_settings();

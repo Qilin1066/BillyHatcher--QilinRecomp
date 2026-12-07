@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <initializer_list>
+#include <locale>
 #include <set>
 #include <span>
 #include <sstream>
@@ -265,7 +266,7 @@ float aspect_ratio(const Settings& s, float screen) {
 unsigned render_scale(const Settings& s, int height_pixels) {
     if (s.scale) return s.scale < 8 ? s.scale : 8;
     if (height_pixels <= 0) return 3;
-    const int k = (height_pixels + 479) / 480;
+    const int k = height_pixels / 480 + (height_pixels % 480 != 0);
     return unsigned(k < 1 ? 1 : k > 8 ? 8 : k);
 }
 
@@ -283,6 +284,7 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
             errors.push_back("line " + std::to_string(n) + ": " + why);
             return false;
         };
+        if (line.find('\0') != std::string::npos) return fail("a setting contains a NUL character");
         if (n == 1 && line.starts_with("\xEF\xBB\xBF")) line.erase(0, 3);
         // A # starts a comment, except inside a value written in double quotes (a display or a
         // sound device can be called "Speakers #2"); there, "" is a quote.
@@ -419,9 +421,12 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
                 s.msaa = m;
             } else if (name == "texture_lod_bias") {
                 // A decimal in quarters, -2 to +2: "-0.5", "1", "0.25".
-                char* end = nullptr;
-                const double q = std::strtod(v.c_str(), &end) * 4.0;
-                if (v.empty() || end != v.c_str() + v.size() || !(q >= -8.0 && q <= 8.0) || q != std::floor(q))
+                std::istringstream input(v);
+                input.imbue(std::locale::classic());
+                double bias = 0;
+                const bool parsed = static_cast<bool>(input >> bias) && input.peek() == std::char_traits<char>::eof();
+                const double q = bias * 4.0;
+                if (!parsed || !(q >= -8.0 && q <= 8.0) || q != std::floor(q))
                     return fail("texture_lod_bias is -2 to 2, in quarters (-0.5, 0, 0.25, 1)");
                 s.lod_bias = int(q);
             } else if (name == "true_color") {

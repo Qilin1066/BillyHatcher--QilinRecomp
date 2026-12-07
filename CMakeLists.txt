@@ -304,3 +304,11 @@ endif()
 if(TARGET qilin_host)
     target_sources(qilin_host PRIVATE host/src/cache_file.cpp)
 endif()
+
+# Bounded DOL loading, including an allocation-limited oversized-file regression.
+add_executable(qilin_dol_load_test recomp/tests/dol_load_test.cpp)
+target_link_libraries(qilin_dol_load_test PRIVATE qilin_dol qilin_warnings)
+if(COMMAND qilin_tool)
+    qilin_tool(qilin_dol_load_test)
+endif()
+add_test(NAME qilin_dol_load_test COMMAND qilin_dol_load_test "${CMAKE_CURRENT_BINARY_DIR}/dol-load-check-$<CONFIG>")
