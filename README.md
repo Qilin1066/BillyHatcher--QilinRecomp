@@ -158,6 +158,6 @@ build/qilin-dsp lift path/to/main.dol -o dsp_ucode.cpp            # the DSP micr
 
 ## Licence
 
-This project's own code and documentation are under the [GNU General Public License, version 3](LICENSE). [`docs/provenance.md`](docs/provenance.md) says what came from where, and the licences of the dependencies CMake fetches.
+All rights reserved. No license is granted for this project's own code or documentation. Previously released versions remain subject to the licenses under which they were distributed. [`docs/provenance.md`](docs/provenance.md) says what came from where, and the licences of the dependencies CMake fetches.
 
 This is an independent project with no affiliation with or endorsement from SEGA or Nintendo. Billy Hatcher and the Giant Egg itself, its code and data, belong to SEGA and are not covered by anything here: you need your own copy, and nothing built from it may be shared.
