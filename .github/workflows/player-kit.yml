@@ -138,7 +138,7 @@ jobs:
       # The launcher's build test and its portable parts, built with the bundled zig.
       - name: Launcher tests (zig)
         run: |
-          cmake --build build-player-kit-linux --target qilin_launcher_test qilin_launcher_build_test qilin_launcher_stub --parallel
+          cmake --build build-player-kit-linux --target qilin_launcher_cleanup_test qilin_launcher_test qilin_launcher_build_test qilin_launcher_stub --parallel
           ctest --test-dir build-player-kit-linux -R qilin_launcher --output-on-failure
       - name: Smoke test (the unpacked download)
         run: tools/player-kit/smoke-linux.sh "$TARBALL" "$GLIBC_FLOOR"
