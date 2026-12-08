@@ -65,6 +65,8 @@ jobs:
             libasound2-dev libpulse-dev libudev-dev libdbus-1-dev
           # A software Vulkan device (lavapipe) and a virtual display for the tests that draw.
           sudo apt-get install -y -qq xvfb xauth libvulkan1 mesa-vulkan-drivers
+          sudo apt-get install -y -qq locales
+          sudo locale-gen de_DE.UTF-8
       - name: Configure
         shell: bash
         run: |
@@ -108,6 +110,8 @@ jobs:
           sudo apt-get install -y -qq g++-14 libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxss-dev \
             libxtst-dev libxfixes-dev libxkbcommon-dev libwayland-dev libdecor-0-dev libegl-dev libdrm-dev libgbm-dev \
             libasound2-dev libpulse-dev libudev-dev libdbus-1-dev xvfb xauth libvulkan1 mesa-vulkan-drivers llvm-18
+          sudo apt-get install -y -qq locales
+          sudo locale-gen de_DE.UTF-8
       - name: Configure
         run: |
           # The test that draws preloads lavapipe (after the ASan runtime, which must come first): the Vulkan
