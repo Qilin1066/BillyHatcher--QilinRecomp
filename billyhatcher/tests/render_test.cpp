@@ -209,7 +209,7 @@ void quad(Gx& g, float x0, float y0, float x1, float y1, float z, uint8_t r, uin
 struct Target {
     host::Gpu& gpu;
     billy::Renderer renderer;
-    Target(host::Gpu& g) : gpu(g), renderer(g, 1, 1, env_msaa()) {}
+    Target(host::Gpu& g, unsigned scale = 1) : gpu(g), renderer(g, scale, 1, env_msaa()) {}
 
     std::vector<uint8_t> finish(Gx& g, bool clear_after = true) {
         g.BP(0x49, 0), g.BP(0x4A, 639u | (527u << 10));
@@ -494,6 +494,25 @@ void copy_filter(Target& t, Gx& g) {
     check(a == 255 && std::abs(b - 191) <= 1 && std::abs(c - 63) <= 1 && d == 0,
           "the copy filter blends the lines around an edge: " + std::to_string(a) + " " + std::to_string(b) + " " +
               std::to_string(c) + " " + std::to_string(d) + " (255 191 63 0)");
+}
+
+// At 2x the frame buffer copy's deflicker filter keeps to the line itself: an edge across the
+// console's lines stays sharp (from Wii Sports QilinRecomp).
+void scaled_copy_filter(host::Gpu& gpu) {
+    Target t(gpu, 2);
+    Gx g;
+    g.setup();
+    quad(g, 0, 0, 640, 264, -0.5f, 255, 255, 255);
+    g.BP(0x53, 8u | (8u << 6) | (10u << 12) | (12u << 18));
+    g.BP(0x54, 10u | (8u << 6) | (8u << 12));
+    const auto px = t.finish(g, false);
+    g.BP(0x53, 0x595000), g.BP(0x54, 0x15);  // GXInit's again
+    const host::Image* image = t.renderer.xfb(kXfb);
+    check(image && image->width == 1280 && image->height == 1056, "a 2x copy keeps its full resolution");
+    if (!image || image->width != 1280 || image->height != 1056) return;
+    const auto green = [&](unsigned y) { return px[(size_t(y) * 1280 + 640) * 4 + 1]; };
+    check(green(527) == 255 && green(528) == 0,
+          "at 2x the copy filter keeps an edge across the console's lines sharp: " + std::to_string(green(527)) + " " + std::to_string(green(528)));
 }
 
 // dst (255,0,255) op src (255,255,0), per channel on 0/255.
@@ -3182,6 +3201,11 @@ int main(int argc, char** argv) {
     std::printf("device: %s (logic ops %s, wide lines %s, large points %s)\n", gpu.name.c_str(), gpu.logic_op ? "yes" : "no",
                 gpu.wide_lines ? "yes" : "no", gpu.large_points ? "yes" : "no");
     gx::set_rendering(true);
+    if (argc >= 2 && std::strcmp(argv[1], "--scaled-copy-test") == 0) {  // (a renderer at 2x of its own, in its own run)
+        scaled_copy_filter(gpu);
+        gpu.destroy();
+        return g_failures ? 1 : 0;
+    }
     if (argc >= 3 && std::strcmp(argv[1], "--zwait-dff") == 0) {
         const int code = zwait_dff(gpu, argv[2], argc >= 4 ? unsigned(std::atoi(argv[3])) : 50);
         gpu.destroy();

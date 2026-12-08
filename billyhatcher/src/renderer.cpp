@@ -2122,6 +2122,11 @@ struct Renderer::Impl {
         p.flags = (c.half_scale ? 1u : 0u) | (c.from_depth && !c.to_xfb ? 2u : 0u) | (c.efb_alpha ? 4u : 0u) | (true_color ? 8u : 0u);
         p.gamma = c.gamma;
         for (int i = 0; i < 3; ++i) p.filter[i] = c.filter[i];
+        // The copy to the frame buffer's vertical (deflicker) filter weighs the console's lines, so at a
+        // render resolution above 1x it blurs across several rows of the sharper picture: there it
+        // keeps only the line itself. Copies with other weights (effects) and texture copies keep
+        // theirs. (From Wii Sports QilinRecomp.)
+        if (c.to_xfb && scale > 1 && c.filter[0] + c.filter[1] + c.filter[2] == 64) p.filter[0] = p.filter[2] = 0, p.filter[1] = 64;
         // Without the clamp bits the hardware reads past the rectangle, into the EFB around it.
         p.line = 1.0f / float(kEfbHeight);
         p.clamp_top = (float(c.clamp_top ? c.src[1] : 0) + 0.5f) / float(kEfbHeight);
