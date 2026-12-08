@@ -13,6 +13,7 @@
 
 ### Changed
 
+- Launcher 16 (`tools/player-kit/launcher/`): the same launcher folder as every sister project, the union of their copies (Toy Commander's several games per download, Wii Play's Dolphin disc images, Road Rage's image extraction, shader preparation, disc library scan and crash report, Metropolis Street Racer's bounded file reads and safer program swaps, and the shared JSON, version and command parser tests). Each game-specific feature is a `game.txt` key, off by default, so nothing changes for this game's players beyond the shared fixes; ADOPTING.md lists the keys.
 - docs/design.md no longer says the picture is 4:3 and the frame rate the game's own: both enhancements work in play.
 
 ## [0.3.4] - 2026-12-08
