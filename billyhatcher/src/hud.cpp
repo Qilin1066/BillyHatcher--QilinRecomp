@@ -31,6 +31,13 @@
 // Draws on one line (most of their height shared, no more than 3% of the
 // view's width apart) are one part and move together, so a line of text or
 // an icon and its number aren't pulled apart.
+//
+// The HUD moved in from the screen's edges (the settings' custom placement,
+// as Simpsons Road Rage QilinRecomp has it): in a frame holding a scene, at
+// the game's own shape or widened, a part at a side of its view (not reaching
+// its middle) is moved toward the middle by a share of the view's width, and
+// one also in the top or bottom third by a share of its height, through the
+// same copy of the projection (a translation added to rows 0 and 1).
 #include "hud.hpp"
 
 #include <algorithm>
@@ -43,6 +50,7 @@ namespace billy::hud {
 namespace {
 
 std::atomic<Place> g_place{Place::edges};
+std::atomic<float> g_inset_across{0.0f}, g_inset_down{0.0f};  // fractions of the view (set_insets)
 // Set on the main thread (enhance.cpp's set_aspect, whenever the settings change), read on the
 // recording thread at each frame's end: atomic.
 std::atomic<float (*)()> g_widening{nullptr};
@@ -95,8 +103,10 @@ bool is_port(const gx::Draw& d) {
 struct Flat {
     uint32_t draw;
     float left, right;     // the view, EFB pixels
+    float top, bottom;
     float x0, x1, y0, y1;  // the draw's extent (inside its clip), EFB pixels
     float sign;            // the vertex shader's flip of x (the viewport's width negative)
+    float flip;            // and of y (as the extent's y is found)
     bool follows;
     bool clip;             // its scissor clips a pane: squeezed with it
 };
@@ -129,6 +139,27 @@ void extent(const gx::Frame& f, const gx::Draw& d, const gx::State& s, const V* 
 }  // namespace
 
 void set_place(Place p) { g_place.store(p, std::memory_order_relaxed); }
+void set_insets(float across, float down) {
+    g_inset_across.store(std::clamp(across, 0.0f, 0.25f), std::memory_order_relaxed);
+    g_inset_down.store(std::clamp(down, 0.0f, 0.25f), std::memory_order_relaxed);
+}
+
+bool inset_of(float left, float right, float top, float bottom, float x0, float x1, float y0, float y1, float across, float down,
+              float& dx, float& dy) {
+    dx = dy = 0;
+    const float width = right - left, height = bottom - top;
+    if (!(width > 0) || !(height > 0) || !(across > 0 || down > 0)) return false;
+    if (std::min(x1, right) - std::max(x0, left) >= kFills * width) return false;
+    const float centre = 0.5f * (x0 + x1), middle = 0.5f * (left + right), reach = kReaches * width;
+    // At a side, and not reaching the middle (anchor_of keeps such a part about the middle).
+    if (centre < left + width / 3 && x1 < middle - reach) dx = across * width;
+    else if (centre > right - width / 3 && x0 > middle + reach) dx = -across * width;
+    else return false;
+    const float level = 0.5f * (y0 + y1);
+    if (level < top + height / 3) dy = down * height;
+    else if (level > bottom - height / 3) dy = -down * height;
+    return dx != 0 || dy != 0;
+}
 void set_widening_source(float (*source)()) { g_widening.store(source, std::memory_order_relaxed); }
 void set_shown_sink(void (*sink)(uint64_t, float)) { g_shown.store(sink, std::memory_order_relaxed); }
 void set_follows_world(bool (*source)(const gx::Frame&, const gx::Draw&)) { g_follows.store(source, std::memory_order_relaxed); }
@@ -224,7 +255,9 @@ void narrow(gx::Frame& f, float w) {
     }
 }
 
-void squeeze(gx::Frame& f, float w, Place p) {
+// The flat parts placed: squeezed back to their proportions on a picture `w` times wider than the
+// game drew it for (1: not widened), and moved in by the insets (fractions of the view).
+void squeeze(gx::Frame& f, float w, Place p, float across, float down) {
 
     // The frame's views: what any draw's scissor bounds when it covers most of its viewport.
     thread_local std::vector<Box> ports;
@@ -262,6 +295,7 @@ void squeeze(gx::Frame& f, float w, Place p) {
         const float a = vx + (fl.sign * lo[0] + 1) * 0.5f * vw, b = vx + (fl.sign * hi[0] + 1) * 0.5f * vw;
         fl.x0 = std::min(a, b), fl.x1 = std::max(a, b);
         const float flip = s.pixel_center[1] < 0 ? 1.0f : -1.0f;  // (the shader's, then Vulkan's y down)
+        fl.flip = flip;
         const float ya = d.viewport[1] + (1 - flip * lo[1]) * 0.5f * d.viewport[3], yb = d.viewport[1] + (1 - flip * hi[1]) * 0.5f * d.viewport[3];
         fl.y0 = std::min(ya, yb), fl.y1 = std::max(ya, yb);
         fl.clip = !is_port(d);
@@ -281,6 +315,7 @@ void squeeze(gx::Frame& f, float w, Place p) {
             view = in;
         }
         fl.left = view.x0, fl.right = view.x1;
+        fl.top = view.y0, fl.bottom = view.y1;
         if (!(fl.right > fl.left)) continue;
         if (std::min(fl.x1, fl.right) - std::max(fl.x0, fl.left) >= kFills * (fl.right - fl.left)) continue;
         // Read back by a texture copy later in the frame: something's work area.
@@ -316,44 +351,60 @@ void squeeze(gx::Frame& f, float w, Place p) {
             if (std::max(a.x0, b.x0) - std::min(a.x1, b.x1) > kLineGap * (a.right - a.left)) continue;
             part[root(i)] = root(j);
         }
-    thread_local std::vector<float> x0, x1;
+    thread_local std::vector<float> x0, x1, y0, y1;
     x0.assign(flats.size(), 1e30f), x1.assign(flats.size(), -1e30f);
+    y0.assign(flats.size(), 1e30f), y1.assign(flats.size(), -1e30f);
     for (uint32_t i = 0; i < flats.size(); ++i) {
         const uint32_t r = root(i);
         x0[r] = std::min(x0[r], flats[i].x0), x1[r] = std::max(x1[r], flats[i].x1);
+        y0[r] = std::min(y0[r], flats[i].y0), y1[r] = std::max(y1[r], flats[i].y1);
     }
 
     struct Made {
         uint32_t from, to;
-        float anchor;
+        float anchor, dx, dy;
     };
     thread_local std::vector<Made> made;  // states already copied for an anchor, this frame
     made.clear();
-    const float k = 1.0f / w;
+    const bool widened = w > 1.001f;
     for (uint32_t i = 0; i < flats.size(); ++i) {
         const Flat& fl = flats[i];
         const uint32_t r = root(i);
-        float at;
-        if (!anchor_of(p, fl.left, fl.right, x0[r], x1[r], fl.follows, at)) continue;
+        float at = 0;
+        const bool squeezed = widened && anchor_of(p, fl.left, fl.right, x0[r], x1[r], fl.follows, at);
+        float dx = 0, dy = 0;  // the insets' move, EFB pixels (a mark over the scene stays on what it marks)
+        const bool moved = !fl.follows && inset_of(fl.left, fl.right, fl.top, fl.bottom, x0[r], x1[r], y0[r], y1[r], across, down, dx, dy);
+        if (!squeezed && !moved) continue;
+        const float k = squeezed ? 1.0f / w : 1.0f;
         gx::Draw& d = f.draws[fl.draw];
         if (fl.clip) {  // the pane's clip goes with it (to whole EFB pixels, the scissor's unit)
-            const int sl = int(std::lround(at + (float(d.scissor[0]) - at) * k));
-            const int sr = int(std::lround(at + (float(d.scissor[0] + d.scissor[2]) - at) * k));
+            const int sl = int(std::lround(at + (float(d.scissor[0]) - at) * k + dx));
+            const int sr = int(std::lround(at + (float(d.scissor[0] + d.scissor[2]) - at) * k + dx));
             d.scissor[0] = sl, d.scissor[2] = std::max(1, sr - sl);
+            d.scissor[1] += int(std::lround(dy));
         }
-        const float anchor = fl.sign * ((at - d.viewport[0]) / d.viewport[2] * 2 - 1);  // in clip space, before the flip
-        const auto same = std::find_if(made.begin(), made.end(), [&](const Made& m) { return m.from == d.state && m.anchor == anchor; });
+        const float anchor = squeezed ? fl.sign * ((at - d.viewport[0]) / d.viewport[2] * 2 - 1) : 0.0f;  // in clip space, before the flip
+        // The move in clip space: x = vx + (sign c + 1) vw / 2, y = vy + (1 - flip c) vh / 2.
+        const float cdx = fl.sign * 2 * dx / d.viewport[2], cdy = -fl.flip * 2 * dy / d.viewport[3];
+        const auto same = std::find_if(made.begin(), made.end(), [&](const Made& m) {
+            return m.from == d.state && m.anchor == anchor && m.dx == cdx && m.dy == cdy;
+        });
         if (same != made.end()) {
             d.state = same->to;
             continue;
         }
         gx::State placed = f.states[d.state];
-        // x' = k x + anchor (1 - k) w: row 0 times k plus row 3 (w) times anchor (1 - k).
+        // x' = k x + anchor (1 - k) w + dx w: row 0 times k plus row 3 (w) times anchor (1 - k) + dx;
+        // y' = y + dy w.
         float* row = placed.projection[0];
+        float* row1 = placed.projection[1];
         const float* wrow = placed.projection[3];
-        for (unsigned c = 0; c < 4; ++c) row[c] = row[c] * k + wrow[c] * anchor * (1 - k);
+        for (unsigned c = 0; c < 4; ++c) {
+            row[c] = row[c] * k + wrow[c] * (anchor * (1 - k) + cdx);
+            row1[c] += wrow[c] * cdy;
+        }
         const uint32_t to = push_like(f, placed, d.state);
-        made.push_back({d.state, to, anchor});
+        made.push_back({d.state, to, anchor, cdx, cdy});
         d.state = to;
     }
 }
@@ -364,15 +415,19 @@ float place(gx::Frame& f) {
     const auto widening = g_widening.load(std::memory_order_relaxed);
     const float w = widening ? widening() : 1.0f;
     float shown = 1.0f;
+    const float across = g_inset_across.load(std::memory_order_relaxed), down = g_inset_down.load(std::memory_order_relaxed);
+    const bool insets = across > 0 || down > 0;
+    const Place p = g_place.load(std::memory_order_relaxed);
     if (w > 1.001f) {
         if (has_scene(f)) {
             shown = w;
-            // (Stretched, only marks that follow the scene are placed.)
-            const Place p = g_place.load(std::memory_order_relaxed);
-            if (p != Place::stretched || g_follows.load(std::memory_order_relaxed)) squeeze(f, w, p);
+            // (Stretched, only marks that follow the scene are placed, and the insets.)
+            if (p != Place::stretched || g_follows.load(std::memory_order_relaxed) || insets) squeeze(f, w, p, across, down);
         } else {
             narrow(f, w);
         }
+    } else if (insets && has_scene(f)) {
+        squeeze(f, 1.0f, p, across, down);  // the game's own shape: only the insets
     }
     if (const auto sink = g_shown.load(std::memory_order_relaxed)) sink(f.serial, shown);
     return shown;

@@ -133,6 +133,7 @@ std::string lod_text(int quarters) {
 // In their enumerations' order.
 constexpr const char* kFrameRates[] = {"original", "60", "display", "unlimited"};
 constexpr const char* kHuds[] = {"edges", "middle", "stretched"};
+constexpr const char* kHudPlacements[] = {"original", "custom"};
 constexpr const char* kOutputs[] = {"stereo", "surround", "device"};
 
 }  // namespace
@@ -263,6 +264,12 @@ float aspect_ratio(const Settings& s, float screen) {
     return float(s.aspect_w) / float(s.aspect_h);
 }
 
+void hud_insets(const Settings& s, float& across, float& down) {
+    const bool custom = s.hud_placement == HudPlacement::custom;
+    across = custom ? float(std::min(s.hud_inset_x, kHudInsetMost)) / 100.0f : 0.0f;
+    down = custom ? float(std::min(s.hud_inset_y, kHudInsetMost)) / 100.0f : 0.0f;
+}
+
 unsigned render_scale(const Settings& s, int height_pixels) {
     if (s.scale) return s.scale < 8 ? s.scale : 8;
     if (height_pixels <= 0) return 3;
@@ -381,6 +388,13 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
             } else if (name == "hud") {
                 if (!choice(kHuds, pick)) return false;
                 s.hud = Hud(pick);
+            } else if (name == "hud_placement") {
+                if (!choice(kHudPlacements, pick)) return false;
+                s.hud_placement = HudPlacement(pick);
+            } else if (name == "hud_inset_x") {
+                if (!number(s.hud_inset_x, 0, kHudInsetMost)) return false;
+            } else if (name == "hud_inset_y") {
+                if (!number(s.hud_inset_y, 0, kHudInsetMost)) return false;
             } else if (name == "scaling") {
                 if (v == "integer") s.scaling = host::Scaling::integer;
                 else if (v == "fit") s.scaling = host::Scaling::fit;
@@ -463,7 +477,7 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
                 if (!boolean(s.texture_load)) return false;
             } else {
                 return fail("[display] has no '" + name +
-                            "' (preset fullscreen monitor aspect hud scaling smooth smaa fsr sharpness look scanlines mask "
+                            "' (preset fullscreen monitor aspect hud hud_placement hud_inset_x hud_inset_y scaling smooth smaa fsr sharpness look scanlines mask "
                             "render_resolution anisotropy msaa texture_lod_bias true_color vsync low_latency frame_rate interpolation_delay gpu performance_overlay "
                             "match_refresh variable_refresh texture_dump texture_load)");
             }
@@ -614,6 +628,12 @@ std::string settings_text(const Settings& s) {
         "# picture: edges, middle (the middle 4:3) or stretched. Menus, loading screens and movies stay 4:3.\n"
         "aspect = " + (s.aspect_w && s.aspect_h ? std::to_string(s.aspect_w) + ":" + std::to_string(s.aspect_h) : std::string("auto")) + "\n"
         "hud = " + kHuds[unsigned(s.hud)] + "\n"
+        "# Where the HUD sits in play: original (where the game puts it) or custom, its parts at the sides moved in\n"
+        "# from the screen's edges by hud_inset_x percent of the picture's width, and those also at the top or bottom\n"
+        "# by hud_inset_y percent of its height (0 to 25 each); what is in the middle stays.\n"
+        "hud_placement = " + kHudPlacements[unsigned(s.hud_placement)] + "\n"
+        "hud_inset_x = " + std::to_string(s.hud_inset_x) + "\n"
+        "hud_inset_y = " + std::to_string(s.hud_inset_y) + "\n"
         "# The picture's size: integer (whole multiples of the console's, the sharpest), fit (the largest that\n"
         "# keeps its shape) or stretch (the whole window). smooth: filtered; false: nearest pixel.\n"
         "scaling = " + scaling_name(s.scaling) + "\n"

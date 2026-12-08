@@ -572,6 +572,11 @@ int main(int argc, char** argv) {
             aspect = billy::aspect_ratio(settings, window_h > 0 ? float(window_w) / float(window_h) : 4.0f / 3.0f);
             billy::enhance::set_aspect(aspect, settings.hud);
         }
+        {  // the HUD moved in from the screen's edges (a custom placement)
+            float across = 0, down = 0;
+            billy::hud_insets(settings, across, down);
+            billy::hud::set_insets(across, down);
+        }
         if (billy::enhance::frame_rate_supported()) billy::enhance::set_frame_rate(settings.frame_rate, 0);
         else rt::log("frame rate: the game's own (pictures between frames aren't in this build)");
         if (const char* e = std::getenv("BILLY_SCALE")) scale = static_cast<unsigned>(std::clamp(std::atoi(e), 1, 8));
@@ -796,6 +801,11 @@ int main(int argc, char** argv) {
             if (auto* w = static_cast<SDL_Window*>(display->sdl_window())) SDL_GetWindowSizeInPixels(w, &ww, &wh);
             aspect = billy::aspect_ratio(settings, wh > 0 ? float(ww) / float(wh) : 4.0f / 3.0f);
             billy::enhance::set_aspect(aspect, settings.hud);
+        }
+        {
+            float across = 0, down = 0;
+            billy::hud_insets(settings, across, down);
+            billy::hud::set_insets(across, down);
         }
         const auto sample_input = [&] {  // (without a display, --headless: the scripts alone)
             // The four controller ports (input.hpp), each from its player's bindings: the controller

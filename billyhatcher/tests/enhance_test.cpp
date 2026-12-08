@@ -373,6 +373,89 @@ void test_hud() {
 
 std::vector<std::pair<uint64_t, float>> g_told;  // what the sink was told
 
+// Where draw `i` lands down the EFB, in pixels (as hud.cpp finds a flat draw's extent).
+Span span_down(const gx::Frame& f, size_t i) {
+    Span s;
+    const gx::Draw& d = f.draws[i];
+    const gx::State st = f.states[d.state];
+    const float* row = st.projection[1];
+    const float* wrow = st.projection[3];
+    const float flip = st.pixel_center[1] < 0 ? 1.0f : -1.0f;
+    for (uint32_t k = 0; k < d.index_count; ++k) {
+        const uint32_t v = d.direct ? d.first_index + k : f.indices[d.first_index + k];
+        const float* pos = d.pipeline.small_vertices == gx::kLayoutGround ? f.ground[v].pos
+                           : d.pipeline.small_vertices == gx::kLayoutLit  ? f.lit[v].pos
+                           : d.pipeline.small_vertices == gx::kLayoutTiny ? f.tiny[v].pos
+                           : d.pipeline.small_vertices                    ? f.small[v].pos
+                                                                          : f.vertices[v].pos;
+        const float y = row[0] * pos[0] + row[1] * pos[1] + row[2] * pos[2] + row[3];
+        const float w = wrow[0] * pos[0] + wrow[1] * pos[1] + wrow[2] * pos[2] + wrow[3];
+        const float py = d.viewport[1] + (1 - flip * y / w) * 0.5f * d.viewport[3];
+        s.x0 = std::min(s.x0, py), s.x1 = std::max(s.x1, py);
+    }
+    return s;
+}
+
+// The HUD moved in from the screen's edges (a custom placement): the rule, then frames at the
+// game's own shape and widened.
+void test_insets() {
+    float dx = 0, dy = 0;
+    check(hud::inset_of(0, 640, 0, 480, 20, 120, 20, 60, 0.1f, 0.05f, dx, dy) && close(dx, 64) && close(dy, 24),
+          "insets: a part at the top left moves right and down");
+    check(hud::inset_of(0, 640, 0, 480, 500, 600, 420, 460, 0.1f, 0.05f, dx, dy) && close(dx, -64) && close(dy, -24),
+          "insets: a part at the bottom right moves left and up");
+    check(hud::inset_of(0, 640, 0, 480, 20, 120, 220, 260, 0.1f, 0.05f, dx, dy) && close(dx, 64) && dy == 0,
+          "insets: a part at the left halfway down moves across only");
+    check(!hud::inset_of(0, 640, 0, 480, 270, 370, 20, 60, 0.1f, 0.05f, dx, dy), "insets: a part in the middle third stays");
+    check(!hud::inset_of(0, 640, 0, 480, 20, 330, 20, 60, 0.1f, 0.05f, dx, dy), "insets: a part reaching the middle from a side stays");
+    check(!hud::inset_of(0, 640, 0, 480, 0, 640, 0, 40, 0.1f, 0.05f, dx, dy), "insets: a bar across the view stays");
+    check(!hud::inset_of(0, 640, 0, 480, 20, 120, 20, 60, 0, 0, dx, dy), "insets: none, nothing moves");
+
+    hud::set_widening_source([] { return g_test_widening; });
+    hud::set_follows_world(nullptr);
+    hud::set_place(hud::Place::edges);
+    const auto parts = [](Gx& g) {
+        g.quad(20, 20, 120, 60);     // 0: top left
+        g.quad(488, 420, 588, 460);  // 1: bottom right
+        g.quad(254, 20, 354, 60);    // 2: top middle
+        g.quad(20, 220, 120, 260);   // 3: the left, halfway down
+    };
+    for (const float aspect : {4.0f / 3.0f, 16.0f / 9.0f}) {
+        const float w = aspect / (4.0f / 3.0f);
+        Gx g;
+        g_test_widening = w;
+        hud::set_insets(0, 0);
+        g.setup(), parts(g), g.backdrop(w);
+        auto plain = g.end();
+        hud::set_insets(0.1f, 0.05f);
+        g.setup(), parts(g), g.backdrop(w);
+        auto moved = g.end();
+        hud::set_insets(0, 0);
+        const std::string at = "insets at " + std::to_string(aspect).substr(0, 4) + ": ";
+        if (!plain || !moved || plain->draws.size() != 5 || moved->draws.size() != 5) {
+            check(false, at + "the scene records 5 draws");
+            continue;
+        }
+        const struct {
+            size_t draw;
+            float dx, dy;
+            const char* what;
+        } expects[] = {{0, 64, 24, "the top left part"}, {1, -64, -24, "the bottom right part"}, {2, 0, 0, "the top middle part"},
+                       {3, 64, 0, "the left part halfway down"}};
+        for (const auto& e : expects) {
+            const Span ox = span_of(*plain, e.draw), nx = span_of(*moved, e.draw);
+            const Span oy = span_down(*plain, e.draw), ny = span_down(*moved, e.draw);
+            check(close(nx.x0 - ox.x0, e.dx, 0.05f) && close(nx.x1 - ox.x1, e.dx, 0.05f) && close(ny.x0 - oy.x0, e.dy, 0.05f) &&
+                      close(ny.x1 - oy.x1, e.dy, 0.05f),
+                  at + e.what + " moves by " + std::to_string(e.dx) + ", " + std::to_string(e.dy) + " (is " + std::to_string(nx.x0 - ox.x0) + ", " +
+                      std::to_string(ny.x0 - oy.x0) + ")");
+        }
+        gx::recycle_frame(std::move(plain));
+        gx::recycle_frame(std::move(moved));
+    }
+    g_test_widening = 1.0f;
+}
+
 void test_frames() {
     hud::set_place(hud::Place::edges);
     hud::set_shown_sink([](uint64_t serial, float w) { g_told.emplace_back(serial, w); });
@@ -673,6 +756,7 @@ int main() {
     rt::init({kNoFunctions, {}, kWrapped});  // guest memory; the wrapped functions' stand-ins
     gx::set_rendering(true);       // (frames are kept for whoever takes them: here, the test)
     test_hud();
+    test_insets();
     test_frames();
     test_game_side();
     test_visibility();

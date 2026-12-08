@@ -17,7 +17,7 @@ What differs, and was written for Billy Hatcher:
 - It links no OSMessage or OSMutex.
 - It links the GBA library. No Game Boy Advance is ever plugged in: the SI type queries answer a controller or nothing.
 
-Mario Kart's hooks into its own game code came along but are not registered for Billy Hatcher (`enhance.cpp`: the wide picture's cameras; `mtxtag.cpp`, `hud.cpp`: tagged matrices and the HUD, for pictures between frames; `pilot.cpp`). Until Billy Hatcher's counterparts are found, the picture is 4:3 and the frame rate the game's own.
+Mario Kart's hooks into its own game code came along with the seed; Billy Hatcher's own counterparts have since replaced them (`enhance.cpp`: the wide picture's cameras and the other readers of a camera's field of view; `mtxtag.cpp`, `hud.cpp`: tagged matrices and the HUD, for wider pictures and pictures between frames; see the plan below). Wider pictures and frame rates above the game's own work in play; menus, loading screens and movies stay 4:3.
 
 ## The plan
 

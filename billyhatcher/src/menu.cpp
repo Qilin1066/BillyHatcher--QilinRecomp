@@ -757,6 +757,18 @@ void Menu::display_page() {
         if (ImGui::Combo("HUD (wider than 4:3)", &hud, kHud, 3)) s_.hud = Hud(hud);
         ImGui::EndDisabled();
         ImGui::TextDisabled("%s", can ? "(wider: more at the sides; any width:height in billy.ini)" : kNeedsAspect);
+        // The HUD moved in from the screen's edges (hud.hpp's insets), as in the other Qilin recomps.
+        static constexpr const char* kPlacement[] = {"Original", "Custom"};
+        int placement = int(s_.hud_placement);
+        if (ImGui::Combo("HUD placement", &placement, kPlacement, 2)) s_.hud_placement = HudPlacement(placement);
+        if (s_.hud_placement == HudPlacement::custom) {
+            int x = int(s_.hud_inset_x), y = int(s_.hud_inset_y);
+            if (ImGui::SliderInt("Horizontal inset", &x, 0, int(kHudInsetMost), "%d%%", ImGuiSliderFlags_AlwaysClamp)) s_.hud_inset_x = unsigned(x);
+            if (ImGui::SliderInt("Vertical inset", &y, 0, int(kHudInsetMost), "%d%%", ImGuiSliderFlags_AlwaysClamp)) s_.hud_inset_y = unsigned(y);
+        }
+        if (ImGui::Button("Reset to original")) s_.hud_placement = HudPlacement::original, s_.hud_inset_x = s_.hud_inset_y = 0;
+        ImGui::TextDisabled("Parts at the sides move in by the horizontal inset, and those also at the top or bottom by the vertical one;\n"
+                            "the middle stays. In play only: menus and movies keep the game's own layout.");
     }
     {
         // The render resolution, with the size it gives.

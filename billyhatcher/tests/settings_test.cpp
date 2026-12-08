@@ -23,7 +23,8 @@ void check(bool ok, const char* what) {
 
 bool same(const billy::Settings& a, const billy::Settings& b) {
     if (a.preset != b.preset || a.fullscreen != b.fullscreen || a.monitor != b.monitor || a.aspect_w != b.aspect_w ||
-        a.aspect_h != b.aspect_h || a.hud != b.hud || a.scaling != b.scaling || a.smooth != b.smooth || a.smaa != b.smaa ||
+        a.aspect_h != b.aspect_h || a.hud != b.hud || a.hud_placement != b.hud_placement || a.hud_inset_x != b.hud_inset_x ||
+        a.hud_inset_y != b.hud_inset_y || a.scaling != b.scaling || a.smooth != b.smooth || a.smaa != b.smaa ||
         a.fsr != b.fsr || a.sharpness != b.sharpness || a.look != b.look || a.scanlines != b.scanlines || a.mask != b.mask ||
         a.scale != b.scale || a.anisotropy != b.anisotropy || a.msaa != b.msaa || a.lod_bias != b.lod_bias || a.true_color != b.true_color || a.vsync != b.vsync ||
         a.frame_rate != b.frame_rate || a.frame_rate_hz != b.frame_rate_hz || a.interpolation_delay != b.interpolation_delay || a.low_latency != b.low_latency || a.gpu != b.gpu ||
@@ -248,6 +249,26 @@ int main() {
         check(error_has("[display]\nhud = centre\n", "hud is edges, middle or stretched"), "an unknown HUD place");
     }
     {
+        // The HUD moved in from the screen's edges.
+        billy::Settings s;
+        std::string e;
+        float across = 1, down = 1;
+        billy::hud_insets(s, across, down);
+        check(s.hud_placement == billy::HudPlacement::original && s.hud_inset_x == 0 && s.hud_inset_y == 0 && across == 0 && down == 0,
+              "the HUD is where the game puts it by default");
+        check(billy::parse_settings("[display]\nhud_placement = custom\nhud_inset_x = 5\nhud_inset_y = 25\n", s, e) &&
+                  s.hud_placement == billy::HudPlacement::custom && s.hud_inset_x == 5 && s.hud_inset_y == 25,
+              "a custom HUD placement and its insets");
+        billy::hud_insets(s, across, down);
+        check(across > 0.0499f && across < 0.0501f && down > 0.2499f && down < 0.2501f, "the insets as fractions of the picture");
+        s.hud_placement = billy::HudPlacement::original;
+        billy::hud_insets(s, across, down);
+        check(across == 0 && down == 0, "the original placement moves nothing, whatever the insets");
+        check(error_has("[display]\nhud_placement = moved\n", "hud_placement is original or custom"), "an unknown HUD placement");
+        check(error_has("[display]\nhud_inset_x = 26\n", "hud_inset_x is a whole number from 0 to 25"), "an inset over 25%");
+        check(error_has("[display]\nhud_inset_y = -1\n", "hud_inset_y is a whole number from 0 to 25"), "a negative inset");
+    }
+    {
         billy::Settings s;
         std::string e;
         check(billy::parse_settings("[display]\nframe_rate = original\n", s, e) && s.frame_rate == billy::FrameRate::original &&
@@ -411,6 +432,7 @@ int main() {
     {
         billy::Settings s = d;
         s.preset = "desktop", s.fullscreen = true, s.monitor = "\"Odd\" #1 monitor ", s.aspect_w = 64, s.aspect_h = 27, s.hud = billy::Hud::stretched;
+        s.hud_placement = billy::HudPlacement::custom, s.hud_inset_x = 7, s.hud_inset_y = 9;
         s.scaling = host::Scaling::integer, s.smooth = false, s.smaa = true, s.fsr = true, s.sharpness = 35, s.look = host::Look::crt;
         s.scanlines = 80, s.mask = 0, s.scale = 5, s.anisotropy = 8, s.msaa = 8, s.true_color = false, s.vsync = false;
         s.frame_rate = billy::FrameRate::unlimited, s.low_latency = false, s.gpu = "AMD Radeon RX 6600", s.performance_overlay = true;

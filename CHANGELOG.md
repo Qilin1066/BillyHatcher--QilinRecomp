@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- HUD placement: Custom moves the HUD in from the screen's edges, its parts at the sides by a horizontal inset and those also at the top or bottom by a vertical one (0-25% of the picture each; `hud_placement`, `hud_inset_x`, `hud_inset_y` in `[display]`), as Simpsons Road Rage QilinRecomp has it. In play, at 4:3 and on wider pictures; the middle, menus and movies stay as the game lays them out.
+
+### Changed
+
+- docs/design.md no longer says the picture is 4:3 and the frame rate the game's own: both enhancements work in play.
+
 ## [0.3.4] - 2026-12-08
 
 ### Fixed

@@ -10,7 +10,7 @@ A static recompilation of **Billy Hatcher and the Giant Egg** (SEGA, GameCube, 2
 
 **Picture**
 
-- **Any aspect ratio:** 16:10, 16:9, 21:9, 32:9 or anything up to 4:1, or the screen's own; the cameras are widened (Hor+), so you see more at the sides, with the HUD at the edges, in the middle or stretched, and menus, loading screens and movies kept 4:3.
+- **Any aspect ratio:** 16:10, 16:9, 21:9, 32:9 or anything up to 4:1, or the screen's own; the cameras are widened (Hor+), so you see more at the sides, with the HUD at the edges, in the middle or stretched, and menus, loading screens and movies kept 4:3. The HUD can also be moved in from the screen's edges (HUD placement Custom: 0-25% across and down, at any shape).
 - **Higher resolution:** the game drawn at 1x to 8x the GameCube's 640x480, or at whatever fills the window line for line.
 - **Anti-aliasing and upscaling:** SMAA, MSAA at 2, 4 or 8 samples (smoothing leaves, grass and fences too), and AMD FSR 1 upscaling with adjustable sharpening.
 - **Sharper textures and colour:** anisotropic filtering up to 16x, a texture LOD bias for sharper distances, and 24-bit colour in place of the console's 18-bit dither.

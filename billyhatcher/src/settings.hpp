@@ -72,6 +72,10 @@ inline constexpr unsigned kFrameRateLeast = 31, kFrameRateMost = 1000;  // custo
 // The HUD where the picture is wider than 4:3: at the screen's edges, in the
 // middle 4:3, or stretched with the picture.
 enum class Hud : uint8_t { edges, middle, stretched };
+// The HUD's place on the screen: as the game puts it, or moved in from the
+// screen's edges by Settings::hud_inset_x and hud_inset_y (hud.hpp's insets).
+enum class HudPlacement : uint8_t { original, custom };
+inline constexpr unsigned kHudInsetMost = 25;  // percent of the picture's width or height
 
 struct Settings {
     // [display]
@@ -83,6 +87,11 @@ struct Settings {
     // without a 3D scene stay 4:3 (enhance.hpp).
     unsigned aspect_w = 0, aspect_h = 0;
     Hud hud = Hud::edges;
+    // custom: the HUD's parts at the sides moved in by hud_inset_x percent of the picture's width,
+    // and those also at the top or bottom by hud_inset_y percent of its height (0-25 each); the
+    // middle stays where it is. In play only (frames holding a 3D scene).
+    HudPlacement hud_placement = HudPlacement::original;
+    unsigned hud_inset_x = 0, hud_inset_y = 0;
     qilin::host::Scaling scaling = qilin::host::Scaling::fit;
     bool smooth = true;               // bilinear; off: nearest pixel
     bool smaa = false;                // SMAA 1x anti-aliasing
@@ -145,6 +154,9 @@ qilin::host::Picture picture_of(const Settings& s);
 // The shape asked for: width over height, or `screen` (the screen's own, at
 // least 4:3) for auto.
 float aspect_ratio(const Settings& s, float screen);
+// The HUD's insets across and down as fractions of the picture (hud.hpp's
+// set_insets): 0, 0 for the original placement.
+void hud_insets(const Settings& s, float& across, float& down);
 // The render resolution for a window `height_pixels` high: the setting, or
 // for auto the smallest whole multiple whose 480 lines fill it (1-8).
 unsigned render_scale(const Settings& s, int height_pixels);
