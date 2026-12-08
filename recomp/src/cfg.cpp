@@ -726,17 +726,25 @@ Cfg::Explored Cfg::explore(uint32_t start, uint32_t bound) const {
         const Insn in = insn(a);
         if (!((in.op == Op::addi && in.ra() != 0) || in.op == Op::ori)) continue;
         const unsigned high_reg = in.op == Op::addi ? in.ra() : in.rd();
+        std::optional<Insn> writer;
         for (uint32_t p = a; p > start && a - p < 64;) {
             p -= 4;
             const Insn h = insn(p);
             if (!h.valid() || is_terminator(h)) break;
             if (!writes_gpr(h, high_reg)) continue;
-            if (h.op == Op::addis && h.ra() == 0) {
-                const uint32_t v = (h.uimm() << 16) + (in.op == Op::addi ? static_cast<uint32_t>(in.simm()) : in.uimm());
-                if (in_text(v)) f.imm_ptrs.push_back(v);
-            }
+            writer = h;
             break;
         }
+        std::optional<uint32_t> base;
+        if (writer) {
+            if (writer->op == Op::addis && writer->ra() == 0) base = writer->uimm() << 16;
+        } else if (in.op == Op::addi) {
+            // CodeWarrior can hoist the lis out of a loop that uses the pointer.
+            base = constant_reg(start, a, high_reg);
+        }
+        if (!base) continue;
+        const uint32_t v = *base + (in.op == Op::addi ? static_cast<uint32_t>(in.simm()) : in.uimm());
+        if (in_text(v)) f.imm_ptrs.push_back(v);
     }
     return r;
 }

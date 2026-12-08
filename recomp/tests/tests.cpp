@@ -1152,6 +1152,30 @@ void test_fp_single_mode() {
     CHECK(!with_calls({0xC0230000u, 0x40820101u, 0x4E800020u}).code.contains("float"));
 }
 
+// A pointer to a function made from a register set before a loop (CodeWarrior hoists the lis
+// out of the loop that uses it): the function is still found (from Wii Sports QilinRecomp).
+void test_cfg_loop_callback() {
+    Program p;
+    put_be32(p.bytes, 0xE0, 0x80003260);                      // entry
+    p.word(0x80003260, 0x3FC08000);                           // lis r30,0x8000
+    p.word(0x80003264, Program::b(0x80003264, 0x80003180, true));  // bl preserves r30
+    p.word(0x80003268, Program::b(0x80003268, 0x80003270));    // b to loop
+    p.word(0x8000326C, 0x60000000);                           // nop
+    p.word(0x80003270, 0x389E327C);                           // addi r4,r30,0x327C
+    p.word(0x80003274, Program::bc(0x80003274, 4, 2, 0x80003270));  // bne loop
+    p.word(0x80003278, 0x4E800020);                           // blr
+    p.word(0x8000327C, 0x4E800020);                           // empty callback
+
+    auto dol = Dol::parse(p.bytes);
+    CHECK(dol.has_value());
+    if (!dol) return;
+    Cfg cfg(*dol);
+    cfg.run();
+    const auto& functions = cfg.functions();
+    const auto callback = functions.find(0x8000327C);
+    CHECK(callback != functions.end() && callback->second.origin == Origin::ImmPtr);
+}
+
 void test_cfg_switches() {
     using P = Program;
     const uint32_t blr = 0x4E800020, mtctr_r0 = 0x7C0903A6, bctr = 0x4E800420;
@@ -1507,6 +1531,7 @@ int main() {
     test_rel();
     test_decoder();
     test_cfg();
+    test_cfg_loop_callback();
     test_cfg_switches();
     test_cfg_data();
     test_lift();
