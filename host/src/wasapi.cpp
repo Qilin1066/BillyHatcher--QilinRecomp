@@ -119,17 +119,9 @@ struct Exclusive::State {
     std::thread thread;
     HANDLE stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     std::atomic<bool> paused{false};
-    std::atomic<float> gain{1.0f}, system_gain{1.0f};
     SDL_AudioStream* stream = nullptr;
     ~State() {
         if (stop) CloseHandle(stop);
-    }
-    // The game's volume times Windows' where it falls to us; under the stream's lock, so the two
-    // threads that set it agree.
-    void apply_gain() {
-        SDL_LockAudioStream(stream);
-        SDL_SetAudioStreamGain(stream, gain.load(std::memory_order_relaxed) * system_gain.load(std::memory_order_relaxed));
-        SDL_UnlockAudioStream(stream);
     }
 };
 
@@ -247,6 +239,7 @@ void serve(Exclusive::State* st, const std::string& wanted, const SDL_AudioSpec&
     const UINT32 block = wf.Format.nBlockAlign;
     const int bytes = int(frames * block);
     const HANDLE waits[] = {st->stop, event};
+    float system_gain = 1.0f;  // the stream's gain: Windows' volume only (the game's is on the samples: AudioOut's feed)
     for (unsigned n = 0;; ++n) {
         const DWORD woke = WaitForMultipleObjects(2, waits, FALSE, 200);
         if (woke == WAIT_OBJECT_0) break;          // told to stop
@@ -263,7 +256,7 @@ void serve(Exclusive::State* st, const std::string& wanted, const SDL_AudioSpec&
             volume->GetMute(&mute);
             volume->GetMasterVolumeLevelScalar(&level);
             const float g = mute ? 0.0f : level * level;  // (the slider's scalar is about the square root of the gain Windows applies)
-            if (g != st->system_gain.load(std::memory_order_relaxed)) st->system_gain.store(g, std::memory_order_relaxed), st->apply_gain();
+            if (g != system_gain) system_gain = g, SDL_SetAudioStreamGain(stream, g);
         }
     }
     client->Stop();
@@ -310,11 +303,6 @@ Exclusive::~Exclusive() {
         state_->thread.join();
     }
     if (stream_) SDL_DestroyAudioStream(stream_);
-}
-
-void Exclusive::set_gain(float gain) {
-    state_->gain.store(gain, std::memory_order_relaxed);
-    state_->apply_gain();
 }
 
 void Exclusive::set_paused(bool paused) { state_->paused.store(paused, std::memory_order_relaxed); }

@@ -77,9 +77,6 @@ public:
     SDL_AudioStream* stream() const { return stream_; }
     double period_ms() const { return period_ms_; }
     const std::string& description() const { return description_; }  // the device's name, rate, channels and samples, for the log
-    // The game's volume (0-1); Windows' own for the device is applied on top where the device
-    // doesn't apply it itself (exclusive mode bypasses Windows' mixer). Any thread.
-    void set_gain(float gain);
     // Silence, the stream left alone (the app in the background), or playing again.
     void set_paused(bool paused);
 
