@@ -234,6 +234,8 @@ std::string AudioOut::keep_playing() {
         device_name_ = "none";
         return was == "none" ? std::string() : "sound: " + was + " stopped, and there is no other sound device: silent until one is connected";
     }
+    // (As Mario Kart: Double Dash!! QilinRecomp's: no device before isn't one that stopped.)
+    if (was == "none") return "sound: a device is connected: now on " + device_name_ + (surround() ? ", 5.1" : ", stereo");
     return "sound: " + was + (lost ? " failed" : " stopped (unplugged?)") + ": now on " + device_name_ + (surround() ? ", 5.1" : ", stereo");
 }
 
