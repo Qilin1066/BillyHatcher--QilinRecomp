@@ -1345,7 +1345,31 @@ void test_fp_single_mode() {
     // entry, written through to the Cpu and the local, and passed to both.
     const Lifted gqr = fn({0x7C93E3A6u, 0xE0233000u, 0xF0233008u, 0x4E800020u});
     CHECK(gqr.ok && gqr.code.contains("uint32_t gqr3 = c.gqr[3];") && gqr.code.contains("c.gqr[3] = r4; gqr3 = r4;"));
-    CHECK(gqr.code.contains("psq_load_s(m, ea, 3, gqr3, false, f1, p1);") && gqr.code.contains("psq_store_s(m, ea, 3, gqr3, false, f1, p1);"));
+    CHECK(gqr.code.contains("psq_load_v(m, ea, 3, gqr3, false, q1);") && gqr.code.contains("psq_store_v(m, ea, 3, gqr3, false, q1);"));
+    // Paired-single work keeps each FPR as one vector (cpu.hpp, ps::V): psq_l f1,0(r3),0,3;
+    // psq_l f2,8(r3),0,3; ps_madd f3,f1,f2,f1; ps_merge10 f4,f3,f1; ps_nmsub f5,f1,f2,f3;
+    // ps_muls1 f6,f1,f2; fadds f7,f1,f2; fneg f4,f4; psq_st f3,0(r4),0,3; blr.
+    const std::initializer_list<uint32_t> paired_words = {0xE0233000u, 0xE0433008u, 0x106108BAu, 0x10830CA0u, 0x10A118BCu,
+                                                          0x10C1009Au, 0xECE1102Au, 0xFC802050u, 0xF0643000u, 0x4E800020u};
+    const Lifted paired = fn(paired_words);
+    CHECK(paired.ok && paired.code.contains("ps::V q1 = ps::zero();") && !paired.code.contains("float f1"));
+    CHECK(paired.code.contains("psq_load_v(m, ea, 3, gqr3, false, q1);") && paired.code.contains("q3 = ps::madd(q1, q2, q1, false);"));
+    CHECK(paired.code.contains("q4 = ps::merge10(q3, q1);") && paired.code.contains("q5 = ps::neg_unless_nan(ps::madd(q1, q2, q3, true));"));
+    CHECK(paired.code.contains("q6 = ps::mul(q1, ps::dup_hi(q2));") && paired.code.contains("q7 = ps::splat(fp::add_s(ps::lo(q1), ps::lo(q2)));"));
+    CHECK(paired.code.contains("q4 = ps::set_lo(q4, fp::neg_s(ps::lo(q4)));") && paired.code.contains("psq_store_v(m, ea, 3, gqr3, false, q3);"));
+    CHECK(paired.code.contains("c.ps0[3] = fp::to_d(ps::lo(q3)); ") && paired.code.contains("c.ps1[7] = fp::to_d(ps::hi(q7)); "));
+    // As two floats each where asked (qilin lift --no-ps-vectors, to measure against).
+    LiftInput two;
+    two.start = 0x80003000;
+    for (uint32_t a = two.start; uint32_t w : paired_words) two.insns.emplace_back(a, ppc::decode(w)), a += 4;
+    two.paired_vectors = false;
+    const Lifted floats = lift(two);
+    CHECK(floats.ok && floats.code.contains("float f1 = 0.0f;") && floats.code.contains("psq_load_s(m, ea, 3, gqr3, false, f1, p1);"));
+    CHECK(floats.code.contains("const float t0 = fp::madd_s(f1, f2, f1, false); const float t1 = fp::madd_s(p1, p2, p1, false);"));
+    // Halves read first are fetched into the vector's lanes: ps_add f1,f1,f2; blr.
+    const Lifted fetched = fn({0x1021102Au, 0x4E800020u});
+    CHECK(fetched.ok && fetched.code.contains("int(ps::fetch_lo(c.ps0[1], q1)) & int(ps::fetch_lo(c.ps0[2], q2)) & int(ps::fetch_hi(c.ps1[1], q1))"));
+    CHECK(fetched.code.contains("q1 = ps::add(q1, q2);") && fetched.code.contains("static void fn_80003000_d(Cpu& c)"));
     // mtspr GQR3,r4; blr (a setter): written to the Cpu, and no local that nothing reads.
     const Lifted setter = fn({0x7C93E3A6u, 0x4E800020u});
     CHECK(setter.ok && setter.code.contains("c.gqr[3] = r4;") && !setter.code.contains("gqr3"));

@@ -138,7 +138,7 @@ std::string stack_accesses(std::string s) {
     // (a prologue's stfd and psq_st of the registers it saves, stwu, lmw and stmw, and their
     // loads in the epilogue). Inside that block, each access through ea is the stack's.
     static constexpr std::string_view kEaNames[] = {"read8", "read16", "read32", "read64", "write8", "write16", "write32", "write64",
-                                                    "psq_load", "psq_store", "psq_load_s", "psq_store_s"};
+                                                    "psq_load", "psq_store", "psq_load_s", "psq_store_s", "psq_load_v", "psq_store_v"};
     static constexpr std::string_view kHead = "{ const uint32_t ea = r1";
     for (size_t at = s.find(kHead); at != std::string::npos; at = s.find(kHead, at + 1)) {
         size_t k = at + kHead.size();
@@ -568,8 +568,10 @@ public:
     // With `single`, the function in single mode (the caller has checked it can be).
     // `resume`: for the double version behind a single-mode one, the points it can take over at.
     // `twin`: this is the double version behind a single-mode function (local to its file).
-    explicit Emitter(const LiftInput& f, const SingleInfo* single = nullptr, const SingleInfo* resume = nullptr, bool twin = false)
-        : f_(f), single_(single), resume_(resume && resume->resumes ? resume : nullptr), twin_(twin),
+    // `vectors`: single mode keeps each FPR's halves as one vector (cpu.hpp, ps::V).
+    explicit Emitter(const LiftInput& f, const SingleInfo* single = nullptr, const SingleInfo* resume = nullptr, bool twin = false,
+                     bool vectors = false)
+        : f_(f), single_(single), resume_(resume && resume->resumes ? resume : nullptr), twin_(twin), vec_(single && vectors),
           name_((f.name.empty() ? fn_name(f.start) : f.name) + (twin ? "_d" : "")) {
         for (const auto& [a, in] : f.insns) present_.insert(a);
         for (const JumpTable& t : f.jtabs) tables_[t.at] = &t;
@@ -653,13 +655,17 @@ private:
         return std::format("r{}", n);
     }
     std::string RA0(unsigned n) { return n == 0 ? "0u" : R(n); }
-    std::string F(unsigned n) {  // an FPR's ps0
+    std::string F(unsigned n) {  // an FPR's ps0 (in vector mode, a value: writes go through Q)
         fprs_.insert(n);
-        return std::format("f{}", n);
+        return vec_ ? std::format("ps::lo(q{})", n) : std::format("f{}", n);
     }
     std::string P(unsigned n) {  // an FPR's ps1
         ps1s_.insert(n);
-        return std::format("p{}", n);
+        return vec_ ? std::format("ps::hi(q{})", n) : std::format("p{}", n);
+    }
+    std::string Q(unsigned n) {  // vector mode: an FPR's two halves
+        fprs_.insert(n), ps1s_.insert(n);
+        return std::format("q{}", n);
     }
     std::string CR(unsigned n) {
         crs_.insert(n);
@@ -689,8 +695,15 @@ private:
         if (single_) {
             // Floats, written back only where written (the ways out say which); the halves read
             // first come from the registers, which must hold single-precision values for that.
-            for (unsigned n : fprs_) p += std::format("    float f{0} = 0.0f;\n", n);
-            for (unsigned n : ps1s_) p += std::format("    float p{0} = 0.0f;\n", n);
+            // In vector mode one vector for both halves.
+            if (vec_) {
+                std::set<unsigned> all = fprs_;
+                all.insert(ps1s_.begin(), ps1s_.end());
+                for (unsigned n : all) p += std::format("    ps::V q{0} = ps::zero();\n", n);
+            } else {
+                for (unsigned n : fprs_) p += std::format("    float f{0} = 0.0f;\n", n);
+                for (unsigned n : ps1s_) p += std::format("    float p{0} = 0.0f;\n", n);
+            }
             // The halves written on some paths only: which of them this run has written, one bit
             // each (ps0 of FPR n is bit n, ps1 bit 32 + n).
             if (single_->flags) p += "    uint64_t written = 0;\n";
@@ -698,7 +711,7 @@ private:
                 std::string all;
                 for (unsigned h = 0; h < 64; ++h)
                     if (single_->live_in & (uint64_t{1} << h))
-                        all += std::format("{}int(fp::to_f_exact(c.ps{}[{}], {}))", all.empty() ? "" : " & ", h < 32 ? 0 : 1, h & 31, half(h));
+                        all += std::format("{}int({})", all.empty() ? "" : " & ", fetch_half(h));
                 p += std::format("    if (!({})) [[unlikely]] {{ {}; return; }}\n", all, twin(0));
             }
         } else {
@@ -783,7 +796,15 @@ private:
         }
         return s;
     }
-    static std::string half(unsigned h) { return std::format("{}{}", h < 32 ? 'f' : 'p', h & 31); }
+    std::string half(unsigned h) const {
+        if (vec_) return std::format("ps::{}(q{})", h < 32 ? "lo" : "hi", h & 31);
+        return std::format("{}{}", h < 32 ? 'f' : 'p', h & 31);
+    }
+    // A half fetched from the Cpu's register, true if it holds a single-precision value.
+    std::string fetch_half(unsigned h) const {
+        if (vec_) return std::format("ps::fetch_{}(c.ps{}[{}], q{})", h < 32 ? "lo" : "hi", h < 32 ? 0 : 1, h & 31, h & 31);
+        return std::format("fp::to_f_exact(c.ps{}[{}], {})", h < 32 ? 0 : 1, h & 31, half(h));
+    }
     // Single mode: after writing these halves, their "written" flags (those that have one).
     std::string wrote(uint64_t halves, bool written = true) const {
         const uint64_t m = halves & single_->flags;
@@ -803,7 +824,7 @@ private:
         for (unsigned h = 0; h < 64; ++h)
             if (halves & (uint64_t{1} << h)) {
                 (h < 32 ? fprs_ : ps1s_).insert(h & 31);
-                all += std::format("{}int(fp::to_f_exact(c.ps{}[{}], {}))", all.empty() ? "" : " & ", h < 32 ? 0 : 1, h & 31, half(h));
+                all += std::format("{}int({})", all.empty() ? "" : " & ", fetch_half(h));
             }
         return std::format(" if (!({})) [[unlikely]] {{ {}{}; return; }}", all, out, twin(single_->resume[cur_]));
     }
@@ -1037,7 +1058,9 @@ private:
 
     // A paired result: each half computed from the old values, then both written.
     bool pair(std::string& out, unsigned d, const std::string& v0, const std::string& v1) {
-        if (single_)
+        if (vec_)
+            out = std::format("    {} = ps::make({}, {});{}\n", Q(d), v0, v1, wrote(FP(d)));
+        else if (single_)
             out = std::format("    {{ const float t0 = {}; const float t1 = {}; {} = t0; {} = t1;{} }}\n", v0, v1, F(d), P(d), wrote(FP(d)));
         else
             out = std::format("    {{ const double t0 = {}; const double t1 = {}; {} = t0; {} = t1; }}\n", v0, v1, F(d), P(d));
@@ -1046,11 +1069,24 @@ private:
 
     // A single-precision result: both halves of the FPR (Broadway with paired singles on).
     bool fill(std::string& out, unsigned d, const std::string& value) {
-        if (single_)
+        if (vec_)
+            out = std::format("    {} = ps::splat({});{}\n", Q(d), value, wrote(FP(d)));
+        else if (single_)
             out = std::format("    {{ const float t = {}; {} = t; {} = t;{} }}\n", value, F(d), P(d), wrote(FP(d)));
         else
             out = std::format("    {{ const double t = {}; {} = t; {} = t; }}\n", value, F(d), P(d));
         return true;
+    }
+
+    // Vector mode: a paired result, both halves from one vector expression of the old values.
+    bool vpair(std::string& out, unsigned d, const std::string& v) {
+        out = std::format("    {} = {};{}\n", Q(d), v, wrote(FP(d)));
+        return true;
+    }
+    // ps0 alone (ps1 stays).
+    std::string set_ps0(unsigned d, const std::string& v) {
+        if (vec_) return std::format("{0} = ps::set_lo({0}, {1});", Q(d), v);
+        return std::format("{} = {};", F(d), v);
     }
 
     // Single mode's floating point (cpu.hpp's fp::..._s). False: not one of its instructions.
@@ -1060,7 +1096,7 @@ private:
         auto ea_d = [&]() { return a ? R(a) + plus(in.simm()) : std::format("{}u", static_cast<uint32_t>(in.simm())); };
         auto ea_x = [&]() { return std::format("{} + {}", RA0(a), R(b)); };
         auto op2 = [](const char* f, const std::string& x, const std::string& y) { return std::format("fp::{}({}, {})", f, x, y); };
-        auto one = [&](unsigned dst, const std::string& v) { line(std::format("{} = {};{}", F(dst), v, wrote(F0(dst)))); return true; };
+        auto one = [&](unsigned dst, const std::string& v) { line(std::format("{}{}", set_ps0(dst, v), wrote(F0(dst)))); return true; };
         auto madd = [&](const std::string& x, const std::string& cv, const std::string& y, bool sub, bool neg) {
             const std::string v = std::format("fp::madd_s({}, {}, {}, {})", x, cv, y, sub);
             return neg ? "fp::neg_unless_nan_s(" + v + ")" : v;
@@ -1139,8 +1175,11 @@ private:
         case Op::lfsx: return fill(out, d, std::format("fp::ffrom(read32(m, {}))", ea_x()));
         case Op::lfsu: case Op::lfsux: {
             const std::string ea = in.op == Op::lfsux ? std::format("{} + {}", R(a), R(b)) : R(a) + plus(in.simm());
-            line(std::format("{{ const uint32_t ea = {}; const float t = fp::ffrom(read32(m, ea)); {} = t; {} = t; {} = ea;{} }}", ea, F(d), P(d), R(a),
-                             wrote(FP(d))));
+            if (vec_)
+                line(std::format("{{ const uint32_t ea = {}; {} = ps::splat(fp::ffrom(read32(m, ea))); {} = ea;{} }}", ea, Q(d), R(a), wrote(FP(d))));
+            else
+                line(std::format("{{ const uint32_t ea = {}; const float t = fp::ffrom(read32(m, ea)); {} = t; {} = t; {} = ea;{} }}", ea, F(d), P(d), R(a),
+                                 wrote(FP(d))));
             return true;
         }
         case Op::stfs: line(std::format("write32(m, {}, fp::fbits({}));", ea_d(), F(d))); return true;
@@ -1160,12 +1199,51 @@ private:
             const std::string ea = x ? (base == "0u" ? R(b) : std::format("{} + {}", base, R(b)))
                                      : (base == "0u" ? std::format("{}u", static_cast<uint32_t>(in.psq_d())) : base + plus(in.psq_d()));
             std::string s = std::format("{{ const uint32_t ea = {}; ", ea);
-            s += load ? std::format("psq_load_s(m, ea, {}, {}, {}, {}, {});{}", i, GQR(i), w != 0, F(d), P(d), wrote(FP(d)))
-                      : std::format("psq_store_s(m, ea, {}, {}, {}, {}, {});", i, GQR(i), w != 0, F(d), w ? std::string("0.0f") : P(d));
+            if (vec_)
+                s += load ? std::format("psq_load_v(m, ea, {}, {}, {}, {});{}", i, GQR(i), w != 0, Q(d), wrote(FP(d)))
+                          : std::format("psq_store_v(m, ea, {}, {}, {}, {});", i, GQR(i), w != 0, Q(d));
+            else
+                s += load ? std::format("psq_load_s(m, ea, {}, {}, {}, {}, {});{}", i, GQR(i), w != 0, F(d), P(d), wrote(FP(d)))
+                          : std::format("psq_store_s(m, ea, {}, {}, {}, {}, {});", i, GQR(i), w != 0, F(d), w ? std::string("0.0f") : P(d));
             if (u) s += std::format(" {} = ea;", R(a));
             line(s + " }");
             return true;
         }
+        default: break;
+        }
+        if (vec_) {
+            const bool sub = in.op == Op::ps_msub || in.op == Op::ps_nmsub, neg = in.op == Op::ps_nmadd || in.op == Op::ps_nmsub;
+            auto vop = [&](const char* f, const std::string& x, const std::string& y) { return std::format("ps::{}({}, {})", f, x, y); };
+            switch (in.op) {
+            case Op::ps_add: return vpair(out, d, vop("add", Q(a), Q(b)));
+            case Op::ps_sub: return vpair(out, d, vop("sub", Q(a), Q(b)));
+            case Op::ps_div: return vpair(out, d, vop("div", Q(a), Q(b)));
+            case Op::ps_mul: return vpair(out, d, vop("mul", Q(a), Q(cr)));
+            case Op::ps_muls0: return vpair(out, d, vop("mul", Q(a), std::format("ps::dup_lo({})", Q(cr))));
+            case Op::ps_muls1: return vpair(out, d, vop("mul", Q(a), std::format("ps::dup_hi({})", Q(cr))));
+            case Op::ps_madd: case Op::ps_msub: case Op::ps_nmadd: case Op::ps_nmsub: case Op::ps_madds0: case Op::ps_madds1: {
+                const std::string c = in.op == Op::ps_madds0 ? std::format("ps::dup_lo({})", Q(cr))
+                                    : in.op == Op::ps_madds1 ? std::format("ps::dup_hi({})", Q(cr)) : Q(cr);
+                const std::string v = std::format("ps::madd({}, {}, {}, {})", Q(a), c, Q(b), sub);
+                return vpair(out, d, neg ? "ps::neg_unless_nan(" + v + ")" : v);
+            }
+            case Op::ps_sum0: return vpair(out, d, std::format("ps::sum0({}, {}, {})", Q(a), Q(b), Q(cr)));
+            case Op::ps_sum1: return vpair(out, d, std::format("ps::sum1({}, {}, {})", Q(a), Q(b), Q(cr)));
+            case Op::ps_merge00: return vpair(out, d, vop("merge00", Q(a), Q(b)));
+            case Op::ps_merge01: return vpair(out, d, vop("merge01", Q(a), Q(b)));
+            case Op::ps_merge10: return vpair(out, d, vop("merge10", Q(a), Q(b)));
+            case Op::ps_merge11: return vpair(out, d, vop("merge11", Q(a), Q(b)));
+            case Op::ps_mr: return d == b ? (line("/* ps_mr to itself */" + wrote(FP(d))), true) : vpair(out, d, Q(b));
+            case Op::ps_neg: return vpair(out, d, std::format("ps::neg({})", Q(b)));
+            case Op::ps_abs: return vpair(out, d, std::format("ps::abs({})", Q(b)));
+            case Op::ps_nabs: return vpair(out, d, std::format("ps::nabs({})", Q(b)));
+            case Op::ps_sel: return vpair(out, d, std::format("ps::sel({}, {}, {})", Q(a), Q(cr), Q(b)));
+            case Op::ps_res: return vpair(out, d, std::format("ps::res({})", Q(b)));
+            case Op::ps_rsqrte: return vpair(out, d, std::format("ps::rsqrte({})", Q(b)));
+            default: return false;
+            }
+        }
+        switch (in.op) {
         case Op::ps_add: return pair(out, d, op2("add_s", F(a), F(b)), op2("add_s", P(a), P(b)));
         case Op::ps_sub: return pair(out, d, op2("sub_s", F(a), F(b)), op2("sub_s", P(a), P(b)));
         case Op::ps_div: return pair(out, d, op2("div_s", F(a), F(b)), op2("div_s", P(a), P(b)));
@@ -1218,10 +1296,12 @@ private:
         auto dbl = [&](const std::string& value) { return line(std::format("c.ps0[{}] = {};{}", d, value, wrote(F0(d), false))); };
         // A single-precision result, both halves: floats.
         auto sgl = [&](const std::string& value) {
+            if (vec_) return line(std::format("{} = ps::splat(fp::to_f({}));{}", Q(d), value, wrote(FP(d))));
             return line(std::format("{{ const float t = fp::to_f({}); {} = t; {} = t;{} }}", value, F(d), P(d), wrote(FP(d))));
         };
         // The same for a double rounded to single precision (fp::single's): to_f(single(value)) in one.
         auto rounded = [&](const std::string& value) {
+            if (vec_) return line(std::format("{} = ps::splat(fp::single_to_f({}));{}", Q(d), value, wrote(FP(d))));
             return line(std::format("{{ const float t = fp::single_to_f({}); {} = t; {} = t;{} }}", value, F(d), P(d), wrote(FP(d))));
         };
         auto madd = [&](bool single) {
@@ -1246,8 +1326,9 @@ private:
         case Op::frsp: return rounded(v(b));
         case Op::fres:  // (of a double in the Cpu, the analysis made it a resume point: see analyse_single)
             return line(std::format("{{ const double r = fp::estimate_reciprocal({}); float t; if (!fp::to_f_exact(r, t)) [[unlikely]] {{ {}c.ps0[{}] = r; "
-                                    "c.ps1[{}] = r; {}; return; }} {} = t; {} = t;{} }}",
-                                    v(b), sync_out(), d, d, twin(single_->resume[cur_]), F(d), P(d), wrote(FP(d))));
+                                    "c.ps1[{}] = r; {}; return; }} {} }}",
+                                    v(b), sync_out(), d, d, twin(single_->resume[cur_]),
+                                    vec_ ? std::format("{} = ps::splat(t);{}", Q(d), wrote(FP(d))) : std::format("{} = t; {} = t;{}", F(d), P(d), wrote(FP(d)))));
         case Op::frsqrte: return dbl(std::format("fp::estimate_rsqrt({})", v(b)));
         case Op::fctiw: return dbl(std::format("fp::to_int({}, false)", v(b)));
         case Op::fctiwz: return dbl(std::format("fp::to_int({}, true)", v(b)));
@@ -1258,7 +1339,7 @@ private:
         case Op::fnabs: return dbl(std::format("fp::from_bits(fp::bits({}) | fp::kSign)", v(b)));
         case Op::fsel:  // (choosing between two doubles, or between two floats on a double)
             if (cpu & (F0(b) | F0(cr))) return dbl(std::format("{} >= -0.0 ? {} : {}", v(a), v(cr), v(b)));
-            return line(std::format("{} = {} >= -0.0 ? {} : {};{}", F(d), v(a), F(cr), F(b), wrote(F0(d))));
+            return line(std::format("{}{}", set_ps0(d, std::format("{} >= -0.0 ? {} : {}", v(a), F(cr), F(b))), wrote(F0(d))));
         case Op::fcmpu: case Op::fcmpo: case Op::ps_cmpu0: case Op::ps_cmpo0:
             return line(std::format("{} = fp::compare({}, {});", CR(in.crfd()), v(a), v(b)));
         case Op::ps_cmpu1: case Op::ps_cmpo1: return line(std::format("{} = fp::compare({}, {});", CR(in.crfd()), vp(a), vp(b)));
@@ -1803,6 +1884,7 @@ private:
     const SingleInfo* single_;  // single mode, with its analysis; else null
     const SingleInfo* resume_;  // the double version of a single-mode function with resume points; else null
     bool twin_;
+    bool vec_;  // vector mode (single mode's FPRs as ps::V)
     std::string name_;
     size_t cur_ = 0;  // the instruction being emitted (an index into f_.insns)
     std::set<uint32_t> present_, labels_, callees_;
@@ -1852,6 +1934,18 @@ std::map<uint32_t, RegSet> close_over_calls(const std::map<uint32_t, CallSummary
     return sets;
 }
 
+// Vector mode is for paired-single work: arithmetic, merges, psq_l and psq_st other than a
+// prologue's and epilogue's through the stack pointer. Scalar single-precision code keeps its
+// floats (a vector would only add the moves of each result into both halves).
+bool paired_work(const LiftInput& f) {
+    for (const auto& [a, in] : f.insns) {
+        if ((ppc::spec(in.op).flags & (ppc::kPaired | ppc::kFloat)) != (ppc::kPaired | ppc::kFloat)) continue;  // (not dcbz_l)
+        const bool psq = in.op == Op::psq_l || in.op == Op::psq_lu || in.op == Op::psq_st || in.op == Op::psq_stu;
+        if (!(psq && in.ra() == 1)) return true;
+    }
+    return false;
+}
+
 Lifted lift(const LiftInput& f) {
     Emitter e(f);
     Lifted out = e.run();
@@ -1862,14 +1956,15 @@ Lifted lift(const LiftInput& f) {
     // double version stays, for when they don't hold single-precision values.
     SingleInfo info = analyse_single(f);
     if (!info.ok) return out;
+    const bool vectors = f.paired_vectors && paired_work(f);
     uint64_t read = 0;
     {
-        Emitter first(f, &info);  // finds which "written" flags the ways out (and stfd) read
+        Emitter first(f, &info, nullptr, false, vectors);  // finds which "written" flags the ways out (and stfd) read
         if (!first.run().ok) return out;
         read = first.flags_read();
     }
     info.flags = read;
-    Emitter s(f, &info);
+    Emitter s(f, &info, nullptr, false, vectors);
     Lifted single = s.run();
     if (!single.ok || single.code.contains("c.hooks->idle")) return out;  // (a poll loop reads the registers back)
     single.code = s.expand(single.code);

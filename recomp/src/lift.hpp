@@ -51,6 +51,7 @@ struct LiftInput {
     std::string name;                                   // its C++ name, if not fn_<start> (a wrapped function's body)
     std::string native_entry;                           // optional guarded C++ path before the lifted body
     bool single_leaf_only = false;                      // single mode for leaf functions only, as before v0.23 (to measure against)
+    bool paired_vectors = true;                         // single mode with paired-single work keeps each FPR as one vector (cpu.hpp, ps::V)
     std::function<bool(uint32_t)> is_function;          // a known function start (tail and call targets)
     std::function<bool(uint32_t)> outside_image;        // not in the DOL's image: a `bla` there goes to the dispatcher
     // What a called function, with all it calls, may touch (close_over_calls); null, or a null
