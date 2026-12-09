@@ -11,6 +11,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -24,6 +25,11 @@ std::atomic<void (*)(const char*)> g_show_fatal{nullptr};  // on_fatal
 thread_local Cpu* tl_cpu = nullptr;
 thread_local const char* tl_role = nullptr;  // set_thread_role
 std::string g_log_path;
+// The log file stops taking ordinary lines at 64 MiB (said there once), so that a message repeated
+// without end can't fill the disk; a fatal error or a crash is still written (tl_last_words).
+constexpr uint64_t kLogMost = uint64_t{64} << 20;
+std::atomic<uint64_t> g_log_bytes{0};
+thread_local bool tl_last_words = false;
 
 // One line (or more) to stderr and the log file.
 void vemit(const char* format, va_list args) {
@@ -41,7 +47,12 @@ void vemit(const char* format, va_list args) {
     va_end(again);
     if (n < 0) text = format;
     std::fputs(text, stderr);
-    if (std::FILE* f = g_log_file.load(std::memory_order_acquire)) std::fputs(text, f);
+    if (std::FILE* f = g_log_file.load(std::memory_order_acquire)) {
+        const uint64_t length = std::strlen(text), before = g_log_bytes.fetch_add(length, std::memory_order_relaxed);
+        if (before + length <= kLogMost || tl_last_words) std::fputs(text, f);
+        else if (before <= kLogMost)
+            std::fputs("(the log has reached 64 MiB: what follows is only on stderr, but for a fatal error or a crash)\n", f);
+    }
 }
 void emit(const char* format, ...) QILIN_PRINTF(1, 2);
 void emit(const char* format, ...) {
@@ -298,7 +309,10 @@ uint32_t function_containing(uint32_t address) {
     return it == f.begin() ? 0 : std::prev(it)->address;
 }
 
-void set_log_file(std::FILE* file) { g_log_file.store(file, std::memory_order_release); }
+void set_log_file(std::FILE* file) {
+    g_log_bytes.store(0, std::memory_order_relaxed);
+    g_log_file.store(file, std::memory_order_release);
+}
 void set_thread_cpu(Cpu* c) { tl_cpu = c; }
 Cpu* thread_cpu() { return tl_cpu; }
 void set_log_path(const char* path) { g_log_path = path ? path : ""; }
@@ -306,6 +320,7 @@ void set_log_path(const char* path) { g_log_path = path ? path : ""; }
 void set_thread_role(const char* role) { tl_role = role; }
 
 void report_crash(const char* what) {
+    tl_last_words = true;
     emit("billyhatcher: crashed: %s\n", what);
     if (tl_cpu && g) {
         emit("  the guest's thread here:\n");
@@ -320,6 +335,7 @@ void report_crash(const char* what) {
 void on_fatal(void (*show)(const char* message)) { g_show_fatal.store(show, std::memory_order_release); }
 
 void fatal(Cpu* c, const char* format, ...) {
+    tl_last_words = true;
     va_list args;
     va_start(args, format);
     const auto show = g_show_fatal.load(std::memory_order_acquire);

@@ -804,7 +804,7 @@ bool save_settings(const std::filesystem::path& folder, const Settings& s) {
     ok = std::fclose(out) == 0 && ok;
     std::error_code ec;
     if (ok) {
-        std::filesystem::rename(tmp, file, ec);
+        qilin::rt::rename_file(tmp, file, ec);
         ok = !ec;
     }
     if (!ok) std::filesystem::remove(tmp, ec);

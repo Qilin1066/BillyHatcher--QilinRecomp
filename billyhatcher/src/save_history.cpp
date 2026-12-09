@@ -2,12 +2,14 @@
 #include "qilin/path.hpp"
 #include "qilin/rt/file.hpp"
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <iomanip>
 #include <iterator>
+#include <limits>
 #include <sstream>
 #include <string_view>
 #include <system_error>
@@ -87,7 +89,20 @@ bool backup_save(const fs::path& folder, const fs::path& file, std::string& erro
     const fs::path dir = history_root / history_relative;
     fs::create_directories(dir, ec);
     if (ec) return fail(error, "cannot create save history", ec);
-    const auto ticks = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+    // Named by the time, so that the names sort in the order the copies were made and pruning takes
+    // the oldest. A clock set back (by hand, a flat CMOS battery) would name a new copy before the
+    // ones kept, and the pruning below would take it at once: it is named after the newest instead.
+    long long ticks = std::max<long long>(
+        0, std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::system_clock::now().time_since_epoch()).count());
+    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        const std::string kept = qilin::utf8_path(it->path().filename());
+        long long stamp = 0;
+        if (kept.size() <= 20 || !kept.ends_with(".bak")) continue;
+        const auto read = std::from_chars(kept.data(), kept.data() + 20, stamp);
+        if (read.ec == std::errc() && read.ptr == kept.data() + 20 && stamp < std::numeric_limits<long long>::max())
+            ticks = std::max(ticks, stamp + 1);
+    }
+    if (ec) return fail(error, "cannot list the save's backups", ec);
     fs::path destination;
     for (unsigned sequence = 0;; ++sequence) {
         std::ostringstream name;
@@ -99,7 +114,7 @@ bool backup_save(const fs::path& folder, const fs::path& file, std::string& erro
     }
     fs::path temporary = destination; temporary += ".tmp";
     if (!copy_flushed(file, temporary, error)) return false;
-    fs::rename(temporary, destination, ec);
+    qilin::rt::rename_file(temporary, destination, ec);
     if (ec) { const auto reason = ec; fs::remove(temporary, ec); return fail(error, "cannot commit save backup", reason); }
     std::vector<fs::path> backups;
     for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec))
@@ -161,7 +176,7 @@ bool request_save_restore(const fs::path& folder, const fs::path& backup, std::s
         return fail(error, "cannot request save restore");
     }
     std::error_code ec;
-    fs::rename(temporary, folder / "restore-save.txt", ec);
+    qilin::rt::rename_file(temporary, folder / "restore-save.txt", ec);
     if (ec) return fail(error, "cannot commit restore request", ec);
     error.clear(); return true;
 }
@@ -199,12 +214,12 @@ bool apply_request(const fs::path& folder, std::string& error) {
     fs::remove(temporary, ec); ec.clear();
     if (!copy_flushed(backup, temporary, error)) return false;
     if (fs::exists(target, ec) && !backup_save(folder, target, error)) { fs::remove(temporary, ec); return false; }
-    fs::rename(temporary, target, ec);
+    qilin::rt::rename_file(temporary, target, ec);
 #if defined(_WIN32)
     // A restarted child can reach this before the old process has finished closing its handles.
     for (int attempt = 0; ec && attempt < 25; ++attempt) {
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        fs::rename(temporary, target, ec);
+        qilin::rt::rename_file(temporary, target, ec);
     }
 #endif
     if (ec) { const auto reason = ec; fs::remove(temporary, ec); return fail(error, "cannot restore save", reason); }

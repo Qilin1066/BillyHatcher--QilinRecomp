@@ -100,7 +100,7 @@ add_library(qilin_core STATIC recomp/src/dol_json.cpp recomp/src/decoder.cpp
     recomp/src/cfg.cpp recomp/src/lift.cpp recomp/src/idle.cpp recomp/src/rel.cpp)
 target_link_libraries(qilin_core PUBLIC qilin_dol PRIVATE qilin_warnings)
 
-add_library(qilin_rt STATIC runtime/src/memory.cpp runtime/src/system.cpp runtime/src/report.cpp)
+add_library(qilin_rt STATIC runtime/src/memory.cpp runtime/src/system.cpp runtime/src/report.cpp runtime/src/file.cpp)
 target_include_directories(qilin_rt PUBLIC runtime/include)
 target_link_libraries(qilin_rt PRIVATE qilin_warnings)
 
@@ -234,6 +234,9 @@ if(BUILD_TESTING)
         add_test(NAME qilin_crash_report_test_overflow COMMAND qilin_crash_report_test overflow)
         set_tests_properties(qilin_crash_report_test_overflow PROPERTIES TIMEOUT 30
             PASS_REGULAR_EXPRESSION "crashed: (a stack overflow|a segmentation fault|a bus error)[^\n]*\n  .not on a guest thread: on the test's thread")
+        # The log file stops at 64 MiB, but for a crash report after it.
+        add_test(NAME qilin_crash_report_test_log COMMAND qilin_crash_report_test log)
+        set_tests_properties(qilin_crash_report_test_log PROPERTIES TIMEOUT 120)
     endif()
 
     add_executable(qilin_disc_tests disc/tests/tests.cpp)
