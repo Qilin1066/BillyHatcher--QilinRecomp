@@ -639,8 +639,9 @@ public:
         }
         body += polls_;  // (the body ends in a return or a jump: nothing falls into the safe points' blocks)
         find_dirty();
-        out.code = std::format("{}void {}(Cpu& c{}) {{\n{}{}{}}}\n", twin_ ? "QILIN_TWIN static " : "", name_,
-                               resume_ ? ", unsigned resume" : "", prologue(), enter, body);
+        out.code = std::format("{}void {}(Cpu& c{}) {{\n{}{}{}{}}}\n", twin_ ? "QILIN_TWIN static " : "", name_,
+                               resume_ ? ", unsigned resume" : "", twin_ ? "" : f_.native_entry,
+                               prologue(), enter, body);
         out.ok = true;
         return out;
     }
