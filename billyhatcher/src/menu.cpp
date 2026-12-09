@@ -155,7 +155,19 @@ Menu::Menu(host::Display& display, Settings& settings, std::filesystem::path fol
         return;
     }
     display.set_overlay([this](VkCommandBuffer cb) {
-        if (drawn_) ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), cb);
+        if (!drawn_) return;
+        // Its pipeline for the window's format as it is now: a window minimised at the start had
+        // none yet (no swapchain), and one made again (on another display) can have another.
+        if (const VkFormat now = display_.swap_format(); now != format && now != VK_FORMAT_UNDEFINED) {
+            format = now;
+            vkDeviceWaitIdle(display_.gpu().device);  // (the old pipeline out of use)
+            ImGui_ImplVulkan_PipelineInfo pi{};
+            pi.PipelineRenderingCreateInfo = {};
+            pi.PipelineRenderingCreateInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR;
+            pi.PipelineRenderingCreateInfo.colorAttachmentCount = 1, pi.PipelineRenderingCreateInfo.pColorAttachmentFormats = &format;
+            ImGui_ImplVulkan_CreateMainPipeline(&pi);
+        }
+        ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), cb);
     });
     display.set_event_hook([this](const void* e) { return handle(e); });
     ok_ = true;
