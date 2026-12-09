@@ -2344,6 +2344,17 @@ int pack_test() {
     check(host::save_png(root / "round.png", 3, 2, px.data(), error) && host::load_png(root / "round.png", w, h, back, error) && w == 3 && h == 2 &&
               back == px,
           "packs: a PNG file reads back as written, alpha too " + error);
+    // A PNG whose header says 20000 x 20000 is refused by that, before any of it is decoded (a real one
+    // would take 1.6 GB, twice, first).
+    if (std::FILE* f = std::fopen((root / "huge.png").string().c_str(), "wb")) {
+        static constexpr unsigned char kHeader[] = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0, 0, 0, 13, 'I', 'H', 'D', 'R',
+                                                    0, 0, 0x4e, 0x20, 0, 0, 0x4e, 0x20, 8, 6, 0, 0, 0};
+        std::fwrite(kHeader, 1, sizeof kHeader, f);
+        std::fclose(f);
+    }
+    error.clear();
+    check(!host::load_png(root / "huge.png", w, h, back, error) && error.find("too large picture (20000x20000;") != std::string::npos,
+          "packs: a 20000x20000 PNG is refused by its header: " + error);
 
     // Through the texture cache: an I8 texture with five levels, and a C4 one under two palettes.
     constexpr uint32_t kI8 = 0x00300000, kC4 = 0x00310000, kPalA = 0x00320000, kPalB = 0x00320100;
