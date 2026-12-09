@@ -3,10 +3,12 @@
 #include <initializer_list>
 #include <limits>
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <print>
+#include <random>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -93,6 +95,293 @@ void test_sha256() {
     CHECK(sha256_hex(pattern(1000)) == "1e9bc38cbf860b9ec31918b065f9b52476c549a782e0e7990bed8ce3868d2371");
     const std::vector<uint8_t> million(1000000, 'a');
     CHECK(sha256_hex(million) == "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
+}
+
+// The SDK routines the native paths replace, step by step as their instructions run
+// (each loop, register and CR field as the PowerPC code leaves it), against the native
+// paths from random states: registers, CR, XER, CTR, FPRs and memory must agree, and a
+// call the native path declines must leave everything as it was (the lifted body then
+// runs from the start).
+namespace sdk_model {
+
+uint32_t rotl(uint32_t v, unsigned n) { return n ? (v << n) | (v >> (32 - n)) : v; }
+void set_field(rt::Cpu& c, unsigned f, uint32_t v) {
+    const unsigned shift = 28 - 4 * f;
+    c.cr = (c.cr & ~(0xFu << shift)) | (v << shift);
+}
+void cr0_record(rt::Cpu& c, uint32_t v) { set_field(c, 0, rt::record(v, c.xer_so)); }
+// addic. rX,rX,-1
+void decrement(rt::Cpu& c, uint32_t& r) {
+    c.xer_ca = r != 0;
+    --r;
+    cr0_record(c, r);
+}
+void store32(rt::Cpu& c, uint32_t a, uint32_t v) {
+    v = std::byteswap(v);
+    std::memcpy(c.mem + a, &v, 4);
+}
+
+// The 2007 SDK's memcpy: a byte loop, backwards when the source is below the destination.
+void memcpy_2007(rt::Cpu& c) {
+    auto& r = c.r;
+    set_field(c, 0, rt::compare_unsigned(r[4], r[3], c.xer_so));
+    const bool back = r[4] < r[3];
+    if (back) {
+        r[4] += r[5];
+        r[6] = r[3] + r[5];
+    } else {
+        r[4] -= 1;
+        r[6] = r[3] - 1;
+    }
+    r[5] += 1;
+    for (;;) {
+        decrement(c, r[5]);
+        if (r[5] == 0) return;
+        if (back) {
+            r[0] = c.mem[--r[4]];
+            c.mem[--r[6]] = static_cast<uint8_t>(r[0]);
+        } else {
+            r[0] = c.mem[++r[4]];
+            c.mem[++r[6]] = static_cast<uint8_t>(r[0]);
+        }
+    }
+}
+
+void strlen(rt::Cpu& c) {
+    auto& r = c.r;
+    r[4] = r[3] - 1;
+    r[3] = UINT32_MAX;
+    do {
+        r[0] = c.mem[++r[4]];
+        r[3] += 1;
+        set_field(c, 0, rt::compare_signed(static_cast<int32_t>(r[0]), 0, c.xer_so));
+    } while (r[0] != 0);
+}
+
+void strncmp(rt::Cpu& c) {
+    auto& r = c.r;
+    r[3] -= 1;
+    r[4] -= 1;
+    r[6] = r[5] + 1;
+    for (;;) {
+        decrement(c, r[6]);
+        if (r[6] == 0) break;
+        r[0] = c.mem[++r[3]];
+        r[5] = c.mem[++r[4]];
+        set_field(c, 0, rt::compare_unsigned(r[0], r[5], c.xer_so));
+        if (r[0] != r[5]) {
+            r[3] = r[0] - r[5];
+            return;
+        }
+        set_field(c, 0, rt::compare_signed(static_cast<int32_t>(r[0]), 0, c.xer_so));
+        if (r[0] == 0) break;
+    }
+    r[3] = 0;
+}
+
+// The GameCube SDK's __fill_mem: as the RVL one, with its registers placed differently.
+void fill_mem_gc(rt::Cpu& c) {
+    auto& r = c.r;
+    set_field(c, 0, rt::compare_unsigned(r[5], 32, c.xer_so));
+    r[4] &= 0xFF;
+    r[6] = r[3] - 1;
+    r[7] = r[4];
+    if (r[5] >= 32) {
+        r[0] = ~r[6];
+        r[3] = r[0] & 3;
+        cr0_record(c, r[3]);
+        if (r[3] != 0) {
+            r[5] -= r[3];
+            do {
+                decrement(c, r[3]);
+                c.mem[++r[6]] = static_cast<uint8_t>(r[7]);
+            } while (r[3] != 0);
+        }
+        set_field(c, 0, rt::compare_unsigned(r[7], 0, c.xer_so));
+        if (r[7] != 0) {
+            r[3] = rotl(r[7], 24) & 0xFF000000u;
+            r[0] = rotl(r[7], 16) & 0xFFFF0000u;
+            r[4] = rotl(r[7], 8) & 0xFFFFFF00u;
+            r[0] = r[3] | r[0];
+            r[0] = r[4] | r[0];
+            r[7] = r[7] | r[0];
+        }
+        r[3] = r[5] >> 5;
+        cr0_record(c, r[3]);
+        r[4] = r[6] - 3;
+        if (r[3] != 0) {
+            do {
+                store32(c, r[4] + 4, r[7]);
+                decrement(c, r[3]);
+                for (uint32_t k = 8; k < 32; k += 4) store32(c, r[4] + k, r[7]);
+                r[4] += 32;
+                store32(c, r[4], r[7]);
+            } while (r[3] != 0);
+        }
+        r[3] = (r[5] >> 2) & 7;
+        cr0_record(c, r[3]);
+        if (r[3] != 0) {
+            do {
+                decrement(c, r[3]);
+                r[4] += 4;
+                store32(c, r[4], r[7]);
+            } while (r[3] != 0);
+        }
+        r[6] = r[4] + 3;
+        r[5] &= 3;
+    }
+    set_field(c, 0, rt::compare_unsigned(r[5], 0, c.xer_so));
+    if (r[5] == 0) return;
+    do {
+        decrement(c, r[5]);
+        c.mem[++r[6]] = static_cast<uint8_t>(r[7]);
+    } while (r[5] != 0);
+}
+
+}  // namespace sdk_model
+
+std::string cpu_difference(const rt::Cpu& a, const rt::Cpu& b) {
+    for (unsigned n = 0; n < 32; ++n)
+        if (a.r[n] != b.r[n]) return std::format("r{} {:08X} vs {:08X}", n, a.r[n], b.r[n]);
+    if (a.cr != b.cr) return std::format("cr {:08X} vs {:08X}", a.cr, b.cr);
+    if (a.xer() != b.xer()) return std::format("xer {:08X} vs {:08X}", a.xer(), b.xer());
+    if (a.ctr != b.ctr) return std::format("ctr {:08X} vs {:08X}", a.ctr, b.ctr);
+    if (a.lr != b.lr) return "lr";
+    for (unsigned n = 0; n < 32; ++n) {
+        if (std::bit_cast<uint64_t>(a.ps0[n]) != std::bit_cast<uint64_t>(b.ps0[n])) return std::format("f{}", n);
+        if (std::bit_cast<uint64_t>(a.ps1[n]) != std::bit_cast<uint64_t>(b.ps1[n])) return std::format("f{} ps1", n);
+    }
+    return {};
+}
+
+void test_native_memory_model() {
+    // Windows of MEM1, one ending where it does (an access past it faults).
+    struct Window {
+        uint32_t lo, hi, bank_end;
+    };
+    static constexpr Window windows[] = {{0x80100000u, 0x80110000u, 0x81800000u}, {0x817F0000u, 0x81800000u, 0x81800000u}};
+    rt::GuestMemory mem;
+    bool mapped = mem.reserve();
+    for (const Window& w : windows) mapped = mapped && mem.commit(w.lo, w.hi - w.lo);
+    CHECK(mapped);
+    if (!mapped) return;
+
+    enum Kind { kCopy, kFill, kString, kCompare, kStringCompare };
+    struct Routine {
+        const char* name;
+        bool (*native)(rt::Cpu&);
+        void (*model)(rt::Cpu&);
+        Kind kind;
+        uint32_t min_size;
+    };
+    static constexpr Routine routines[] = {
+        {"memcpy_2007", rt::try_native_memcpy_2007, sdk_model::memcpy_2007, kCopy, 16},
+        {"fill_mem", rt::try_native_fill_mem, sdk_model::fill_mem_gc, kFill, 32},
+        {"strlen", rt::try_native_strlen, sdk_model::strlen, kString, 0},
+        {"strncmp", rt::try_native_strncmp, sdk_model::strncmp, kStringCompare, 1},
+    };
+    std::mt19937 rng(20261209);
+    auto below = [&](uint32_t n) { return static_cast<uint32_t>(rng() % n); };
+    std::vector<uint8_t> before, after;
+    for (const Routine& routine : routines) {
+        unsigned failed = 0, accepted = 0;
+        for (unsigned trial = 0; trial < 3000 && failed < 3; ++trial) {
+            const Window& w = windows[below(std::size(windows))];
+            const uint32_t room = w.hi - w.lo;
+            // The size: often just above the native path's minimum, sometimes below it.
+            uint32_t size = below(4) == 0 ? routine.min_size + below(80) : below(8) == 0 ? below(routine.min_size + 1) : below(6000);
+            if (routine.kind == kString) size = below(3) == 0 ? below(40) : below(3000);
+            // The first range; the second near it (overlapping, for copies) or anywhere in the
+            // window; or one ending at the bank's end, or just past it.
+            uint32_t a = w.lo + 64 + below(room - size - 128);
+            uint32_t b = below(2) ? a + below(96) - 48 : w.lo + 64 + below(room - size - 128);
+            if (b < w.lo || b > w.hi - size) b = a;
+            if (w.hi == w.bank_end && below(3) == 0)
+                a = w.hi - size - below(3) + (routine.kind != kString && below(4) == 0 ? 3 : 0);
+            if (below(2)) std::swap(a, b);
+            const bool two = routine.kind == kCopy || routine.kind == kCompare || routine.kind == kStringCompare;
+            const bool past_end = (two ? std::max(a, b) : a) > w.hi - size;
+            const bool uncached = below(40) == 0;
+
+            rt::Cpu c0{};
+            for (uint32_t& r : c0.r) r = static_cast<uint32_t>(rng());
+            c0.cr = static_cast<uint32_t>(rng());
+            c0.set_xer(static_cast<uint32_t>(rng()));
+            c0.ctr = static_cast<uint32_t>(rng());
+            c0.lr = static_cast<uint32_t>(rng());
+            for (unsigned n = 0; n < 32; ++n) {
+                c0.ps0[n] = std::bit_cast<double>((uint64_t{rng()} << 32) | rng());
+                c0.ps1[n] = std::bit_cast<double>((uint64_t{rng()} << 32) | rng());
+            }
+            c0.mem = mem.base();
+            uint8_t* const m = mem.base();
+            // The bytes the routine may see, with the ranges' surroundings, in the window.
+            const uint32_t low = two ? std::min(a, b) : a;
+            const uint32_t span_lo = low - std::min(low - w.lo, 32u);
+            const uint32_t span_hi = std::min(w.hi, std::max(a, two ? b : a) + size + 32);
+            for (uint32_t x = span_lo; x < span_hi; ++x) m[x] = static_cast<uint8_t>(rng());
+            bool expect = size >= routine.min_size && !past_end;
+            switch (routine.kind) {
+            case kCopy:
+                break;
+            case kFill:
+                c0.r[3] = a, c0.r[5] = size;
+                if (below(4) == 0) c0.r[4] &= ~0xFFu;
+                break;
+            case kString:
+                // A terminator at `size`, or none before the bank's end.
+                for (uint32_t x = a; x < a + size; ++x) m[x] |= m[x] ? 0 : 0x20;
+                if (a + size < w.hi) m[a + size] = 0;
+                else expect = false;
+                if (w.hi == w.bank_end && below(4) == 0) {
+                    for (uint32_t x = a; x < w.hi; ++x) m[x] |= m[x] ? 0 : 1;
+                    expect = false;
+                }
+                c0.r[3] = a;
+                break;
+            case kCompare:
+            case kStringCompare:
+                if (past_end) break;
+                std::memmove(m + b, m + a, size);
+                if (routine.kind == kStringCompare)
+                    for (uint32_t x = 0; x < size; ++x) m[a + x] = m[b + x] = std::max<uint8_t>(m[a + x], 1);
+                if (size && below(3)) m[b + below(size)] ^= static_cast<uint8_t>(1 + below(255));  // a difference
+                if (size && routine.kind == kStringCompare && below(2)) m[a + below(size)] = 0;   // a terminator
+                if (size && routine.kind == kStringCompare && below(3) == 0) m[b + below(size)] = 0;
+                break;
+            }
+            if (two) c0.r[3] = routine.kind == kCopy ? b : a, c0.r[4] = routine.kind == kCopy ? a : b, c0.r[5] = size;
+            if (uncached) {
+                c0.r[3] += 0x40000000u;
+                expect = false;
+            }
+
+            before.assign(m + span_lo, m + span_hi);
+            rt::Cpu native = c0;
+            const bool took = routine.native(native);
+            after.assign(m + span_lo, m + span_hi);
+            std::memcpy(m + span_lo, before.data(), before.size());
+            rt::Cpu model = c0;
+            std::string why;
+            if (took != expect) {
+                why = std::format("native path {} (expected {})", took ? "taken" : "declined", expect ? "taken" : "declined");
+            } else if (!took) {
+                why = cpu_difference(native, c0);
+                if (why.empty() && after != before) why = "memory changed";
+            } else {
+                ++accepted;
+                routine.model(model);
+                why = cpu_difference(native, model);
+                if (why.empty() && !std::equal(after.begin(), after.end(), m + span_lo)) why = "memory differs";
+            }
+            if (!why.empty()) {
+                ++failed;
+                std::println(stderr, "native {}: trial {}: {:08X} {:08X} {}: {}", routine.name, trial, c0.r[3], c0.r[4], c0.r[5], why);
+                ++failures;
+            }
+        }
+        CHECK(accepted > 500);  // (the cases above reach the native paths)
+    }
 }
 
 // ---------------------------------------------------------------- DOL
@@ -1563,6 +1852,7 @@ int main() {
     test_psq_single_mode();
     test_sha256();
     test_native_memory();
+    test_native_memory_model();
     test_dol();
     test_rel();
     test_decoder();
