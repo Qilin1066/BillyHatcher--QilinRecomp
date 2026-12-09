@@ -1216,6 +1216,32 @@ void split_screen(Target& t, Stream& st) {
                   " | " + rgb(at(px, 303, 224)) + " | " + rgb(at(px, 304, 224)));
 }
 
+// XF's viewport left wild (not a number, or millions of pixels across: past what a device's viewport
+// can be): the draw is skipped, as one with an empty viewport, and the draws around it are as ever.
+void wild_viewports(Target& t, Stream& st) {
+    stream_begin(st);
+    st.port(0, 0, 640, 528);
+    stream_quad(st, 0, 0, 640, 528, -0.5f, 0xFF0000FFu);
+    const float nan = std::numeric_limits<float>::quiet_NaN(), mid_x = 342.0f + 320.0f, mid_y = 342.0f + 264.0f;
+    st.xff(0x101A, {nan, -264.0f, 16777215.0f, mid_x, mid_y, 16777215.0f});
+    stream_quad(st, 0, 0, 640, 528, -0.4f, 0x00FF00FFu);
+    st.xff(0x101A, {320.0f, -264.0f, nan, mid_x, mid_y, nan});  // (the depth range)
+    stream_quad(st, 0, 0, 640, 528, -0.4f, 0x00FF00FFu);
+    st.xff(0x101A, {5.0e6f, -264.0f, 16777215.0f, mid_x, mid_y, 16777215.0f});
+    stream_quad(st, 0, 0, 640, 528, -0.4f, 0x0000FFFFu);
+    st.xff(0x101A, {320.0f, -264.0f, 16777215.0f, mid_x - 4.0e6f, mid_y, 16777215.0f});
+    stream_quad(st, 0, 0, 640, 528, -0.4f, 0x0000FFFFu);
+    st.port(0, 0, 640, 528);
+    stream_quad(st, 100, 100, 200, 200, -0.3f, 0xFFFF00FFu);
+    st.end_frame();
+    st.send();
+    const auto px = t.shown();
+    const bool ok = near(at(px, 50, 50), 255, 0, 0) && near(at(px, 600, 500), 255, 0, 0) && near(at(px, 320, 264), 255, 0, 0) &&
+                    near(at(px, 150, 150), 255, 255, 0);
+    check(ok, "a draw with a viewport that's not a number or past the device's is skipped, the others drawn: " + rgb(at(px, 50, 50)) +
+                  " | " + rgb(at(px, 320, 264)) + " | " + rgb(at(px, 150, 150)));
+}
+
 // J3D loads a shape's matrices by index from its own arrays (commands 0x20 and
 // 0x28, which the SDK's API never writes here): a position matrix that moves
 // the quad 200 to the right.
@@ -3335,6 +3361,7 @@ int main(int argc, char** argv) {
         cpu_frame_buffer(t, st);
         if (gpu.dual_src_blend) constant_alpha(t, st, "dual-source blending");
         split_screen(t, st);
+        wild_viewports(t, st);
         indexed_matrices(t, st);
         lod_bias(t, st);
         z_before_alpha_test(t, st);
