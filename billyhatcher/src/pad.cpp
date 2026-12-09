@@ -70,15 +70,13 @@ void reset(uint32_t mask) {
     }
 }
 
-// A trigger the controller sends with four bits in analogue mode 0.
-uint8_t coarse(uint8_t v) { return v & 0xF0; }
-
-// The controller's last four bytes in analogue mode 0, the SDK's default (Billy Hatcher links
-// no PADSetAnalogMode): the C stick at eight bits, the triggers at four, and the pressure of A
-// and B, which a standard controller lacks: 0.
+// The controller's last four bytes in analogue mode 3, the SDK's default: the game's AnalogMode
+// (802C4994) holds 0x300 and nothing writes it, as Billy Hatcher links no PADSetAnalogMode, and
+// its mode-3 arm (801E2BC0) keeps the C stick and both triggers at eight bits and the pressure of
+// A and B, which a standard controller lacks, at 0.
 void write_status(uint32_t s, const GcPad& p) {
     const int8_t cx = p.c_x, cy = p.c_y;
-    const uint8_t l = coarse(p.l), r = coarse(p.r);
+    const uint8_t l = p.l, r = p.r;
     rt::poke16(s, p.buttons & kButtons);
     rt::poke8(s + 2, static_cast<uint8_t>(p.stick_x));
     rt::poke8(s + 3, static_cast<uint8_t>(p.stick_y));

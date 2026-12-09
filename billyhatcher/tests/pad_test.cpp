@@ -50,9 +50,9 @@ int main() {
     check(static_cast<int8_t>(*rt::guest_ptr(status + 2)) == -128 && static_cast<int8_t>(*rt::guest_ptr(status + 3)) == 127 &&
           static_cast<int8_t>(*rt::guest_ptr(status + 4)) == -37 && static_cast<int8_t>(*rt::guest_ptr(status + 5)) == 90,
           "sticks pass through signed");
-    // (Billy Hatcher never calls PADSetAnalogMode: the controller stays in mode 0.)
-    check(*rt::guest_ptr(status + 6) == 0x70 && *rt::guest_ptr(status + 7) == 0xF0 && *rt::guest_ptr(status + 8) == 0 && *rt::guest_ptr(status + 9) == 0,
-          "analogue mode 0: triggers at four bits, no pressure on A and B");
+    // (Billy Hatcher never calls PADSetAnalogMode: the controller stays in the SDK's default, mode 3.)
+    check(*rt::guest_ptr(status + 6) == 0x7B && *rt::guest_ptr(status + 7) == 0xFF && *rt::guest_ptr(status + 8) == 0 && *rt::guest_ptr(status + 9) == 0,
+          "analogue mode 3: triggers at eight bits, no pressure on A and B");
     check(*rt::guest_ptr(status + 11) == 0xAA, "a status is twelve bytes with one of padding, left alone");
 
     call("PADControlMotor", 0, 1);

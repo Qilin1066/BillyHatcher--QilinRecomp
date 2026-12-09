@@ -8,6 +8,7 @@
 
 ### Fixed
 
+- **The analogue triggers read at eight bits, as on a GameCube**: the game's controller code is left in the SDK's default analogue mode 3 (its `AnalogMode` holds 0x300 and Billy Hatcher never changes it), which reports L and R with eight bits. The triggers were cut to four bits, as in mode 0, so a half press moved in 16 steps instead of 256.
 - **A sound error no longer ends the game** (as Punch-Out!! QilinRecomp's host): SDL failing on a running stream (the callback queuing samples, a change of rate, speed or volume) stopped the game with a fatal error. The device now counts as lost, the sound goes nowhere meanwhile, and `keep_playing` opens a device again on its next look, within half a second.
 - **Guest memory on 16 KB pages** (from Mario Kart: Double Dash QilinRecomp): the ranges made usable are aligned to the system's page size, not 4 KB, as `mprotect` needs on Apple silicon and some Android devices.
 - **iPadOS and iOS: a Vulkan failure before the game's own fatal path is set is shown** (from Punch-Out!! QilinRecomp), not left to an app's stderr, which nobody sees.
