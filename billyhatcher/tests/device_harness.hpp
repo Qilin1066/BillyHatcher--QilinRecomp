@@ -28,6 +28,8 @@ inline uint64_t now = 1000;
 inline std::vector<std::function<void(rt::Cpu&)>> pending;
 inline std::vector<std::pair<std::function<void()>, std::function<uint64_t()>>> sources;
 inline std::vector<Callback> callbacks;
+// Run after each callback is recorded, standing in for the guest's own (one that queues more, say).
+inline std::function<void(rt::Cpu&, Callback)> on_callback;
 inline bool in_interrupt = false, woken = false;
 inline int failures = 0;
 
@@ -73,8 +75,9 @@ void add_timer_source(std::function<void()> poll, std::function<uint64_t()> dead
 uint64_t time_base() { return harness::now; }
 void note_deadline(uint64_t) {}  // (no poll clock: the test moves time itself)
 bool in_interrupt() { return harness::in_interrupt; }
-void guest_callback(qilin::rt::Cpu&, uint32_t fn, uint32_t a0, uint32_t a1) {
+void guest_callback(qilin::rt::Cpu& c, uint32_t fn, uint32_t a0, uint32_t a1) {
     harness::callbacks.push_back({fn, a0, a1, harness::now});
+    if (harness::on_callback) harness::on_callback(c, harness::callbacks.back());
 }
 void wait_on(qilin::rt::Cpu& c, uint32_t) {
     harness::woken = false;

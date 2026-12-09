@@ -16,6 +16,7 @@
 #include <cstring>
 #include <ctime>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "audio.hpp"
@@ -124,7 +125,7 @@ constexpr uint32_t kFnHigh = 0x80004000u, kFnLowWaker = 0x80004010u, kFnCounter 
                    kFnSelf = 0x80004060u, kFnCancelled = 0x800040A0u, kFnWake = 0x800040B0u, kFnInterrupt = 0x800040C0u,
                    kFnNothing = 0x800040F0u, kFnResumeA = 0x80004100u, kFnLoopingHandler = 0x80004110u,
                    kFnReset = 0x80004120u, kFnRanInReset = 0x80004130u, kFnCancelledAlarm = 0x80004140u,
-                   kFnRaiser = 0x80004150u, kFnRescheduler = 0x80004160u;
+                   kFnRaiser = 0x80004150u, kFnRescheduler = 0x80004160u, kFnWhichAlarm = 0x80004170u;
 
 // A lifted loop as qilin lift emits it: each time round its back edge tests
 // the poll flag and, when it's set, calls the poll hook (a safe point).
@@ -185,6 +186,9 @@ void fn_rescheduler(Cpu& c) {  // an interrupt's callback as the GBA library's: 
 void fn_interrupt(Cpu& c) {  // an interrupt handler: (interrupt, context)
     note("interrupt " + std::to_string(c.r[3]) + (billy::interrupts_enabled() ? " on" : " off"));
 }
+void fn_which_alarm(Cpu& c) {  // an alarm handler that says which alarm fired
+    note(c.r[3] == kAlarm ? "alarm A" : "alarm B");
+}
 void fn_nothing(Cpu&) {}
 void fn_resume_a(Cpu& c) {  // an alarm handler that readies thread A
     os(c, kResumeThread, kThreadA);
@@ -234,6 +238,7 @@ const rt::FunctionEntry kFunctions[] = {  // sorted at start-up
     {kFnCancelledAlarm, fn_cancelled_alarm},
     {kFnRaiser, fn_raiser},
     {kFnRescheduler, fn_rescheduler},
+    {kFnWhichAlarm, fn_which_alarm},
     {kDVDInit, fn_nothing},  // OSInit calls these four: other libraries', or lifted
     {kInitAudioSystem, fn_nothing},
     {kEXIInit, fn_nothing},
@@ -410,6 +415,47 @@ void test_scheduler_off(Cpu& c) {
            {"0", "still-main", "1", "enabled", "high 6", "after"});
 }
 
+// With the scheduler off, SelectThread (801D8A7C) returns at once: a thread that sleeps or
+// suspends itself runs on, in that state, and leaves the CPU at the first switch after the
+// scheduler is on again; woken or resumed before then, it never leaves.
+void test_scheduler_off_self(Cpu& c) {
+    const uint32_t me = os(c, kGetCurrentThread);
+    const auto state = [me] { return std::to_string(rt::peek16(me + 0x2C8)) + "/" + std::to_string(rt::peek32(me + 0x2CC)); };
+    create(c, kThreadA, kFnWake, 0, kStackA, 20);  // below main: waits
+    os(c, kResumeThread, kThreadA);
+    os(c, kDisableScheduler);
+    os(c, kSleepThread, kSleepQueue);
+    note("slept " + state());
+    os(c, kEnableScheduler);
+    note("enabled");
+    os(c, kReschedule);  // A runs, and its wake-up gives main the CPU back
+    note("back " + state());
+    join(c, kThreadA);
+    expect("with the scheduler off, a sleeping thread runs on until the scheduler next switches",
+           {"slept 4/0", "enabled", "alarm-wakes", "back 2/0"});
+
+    create(c, kThreadA, kFnWake, 0, kStackA, 20);
+    os(c, kResumeThread, kThreadA);
+    os(c, kDisableScheduler);
+    os(c, kSleepThread, kSleepQueue);
+    os(c, kWakeupThread, kSleepQueue);  // woken before it left
+    note("woken " + state());
+    os(c, kEnableScheduler);
+    os(c, kReschedule);  // main is still the best: it stays
+    note("stayed " + state());
+    os(c, kDisableScheduler);
+    const uint32_t suspended = os(c, kSuspendThread, me);  // no switch
+    note(std::to_string(suspended) + " " + state());
+    const uint32_t resumed = os(c, kResumeThread, me);
+    note(std::to_string(resumed) + " " + state());
+    os(c, kEnableScheduler);
+    os(c, kReschedule);
+    note("resumed " + state());
+    join(c, kThreadA);  // A runs only now, and wakes no one
+    expect("woken or resumed while the scheduler is off, it keeps the CPU",
+           {"woken 1/0", "stayed 2/0", "0 1/1", "1 1/0", "resumed 2/0", "alarm-wakes"});
+}
+
 // __OSReschedule: outside an interrupt it switches to a higher thread readied while the
 // scheduler was off; inside one (the GBA library's SI callback) it leaves the switch to the
 // interrupt's end.
@@ -449,6 +495,24 @@ void test_cancellation(Cpu& c) {
     std::vector<std::string> expected;
     for (int i = 0; i < 64; ++i) { expected.push_back("cancel-me"); expected.push_back("high 5"); }
     expect("cancelled threads' addresses can be reused immediately", expected);
+}
+
+// Alarms due together (no safe point came between their times) fire in the order of their times,
+// as the OS's alarm queue has them, whatever their addresses.
+void test_alarm_order(Cpu& c) {
+    const uint64_t ms = billy::kTimerHz / 1000;
+    constexpr uint32_t kAlarmB = kAlarm + 0x40;
+    const auto set = [&](uint32_t alarm, uint64_t ticks) {
+        os(c, kCreateAlarm, alarm);
+        c.r[3] = alarm, c.r[4] = 0, c.r[5] = 0, c.r[6] = static_cast<uint32_t>(ticks), c.r[7] = kFnWhichAlarm;
+        rt::call(c, kSetAlarm);
+    };
+    const uint32_t was = os(c, kDisableInterrupts);
+    set(kAlarm, 3 * ms);
+    set(kAlarmB, 2 * ms);  // the later address, the earlier time
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    os(c, kRestoreInterrupts, was);  // both arrive here
+    expect("alarms due together fire in their times' order", {"alarm B", "alarm A"});
 }
 
 void test_alarm_and_sleep(Cpu& c) {
@@ -677,9 +741,11 @@ int main(int argc, char** argv) {
     test_exit(c);
     test_cancel_ended(c);
     test_scheduler_off(c);
+    test_scheduler_off_self(c);
     test_reschedule(c);
     test_cancellation(c);
     test_alarm_and_sleep(c);
+    test_alarm_order(c);
     test_interrupts(c);
     test_safe_points(c);
     test_sram(c);
