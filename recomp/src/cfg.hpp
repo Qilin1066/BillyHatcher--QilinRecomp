@@ -131,7 +131,10 @@ private:
     Explored explore(uint32_t start, uint32_t bound) const;
     // `fend`: where the function most likely ends (the bound when exploring;
     // the next frame set-up in the linear scan), for the region checks.
-    bool resolve_table(uint32_t start, uint32_t bound, uint32_t fend, uint32_t at, JumpTable& out) const;
+    // `check_pointers` false skips the check that no data points into a region the proof relies on:
+    // only to find another switch's own table, for that same check.
+    bool resolve_table(uint32_t start, uint32_t bound, uint32_t fend, uint32_t at, JumpTable& out,
+                       bool check_pointers = true) const;
     std::optional<uint32_t> constant_reg(uint32_t start, uint32_t at, unsigned r) const;
     // The region proofs: each appends the region [head, end] it relies on,
     // which no pointer in data (but the switch's own table) may point into.
@@ -139,7 +142,7 @@ private:
     std::optional<uint32_t> region_constant(uint32_t start, uint32_t fend, uint32_t at, unsigned r, Regions& regions) const;
     std::optional<unsigned> scaled_index(uint32_t start, uint32_t fend, uint32_t at, unsigned rb, unsigned ri,
                                          Regions& regions) const;
-    bool pointed_into(const Regions& regions, uint32_t table_lo, uint32_t table_hi) const;
+    bool pointed_into(const Regions& regions, const Regions& tables) const;
     bool branched_into(uint32_t lo, uint32_t hi, uint32_t start, uint32_t fend) const;
     bool epilogue_restore(uint32_t a) const;
     bool reaches_alone(uint32_t def, uint32_t use, unsigned r, uint32_t start, uint32_t fend) const;

@@ -1598,6 +1598,50 @@ void test_cfg_switches() {
         const auto f = run_switch(c);
         CHECK(f && (f->jtabs.empty() || !f->jtabs[0].proven));
     }
+    // Two switches in one loop, both table bases set before it (lis r31, lis
+    // r30): each table points into the other's region, from inside it, which
+    // must not count against either proof (nw4r::ef::ParticleManager::Calc).
+    {
+        const SwitchCase c{{{0x80003260, 0x9421FFF0},                            // stwu r1,-16(r1)
+                            {0x80003264, P::li(31, 0)},                          // an earlier use of r31
+                            {0x80003268, 0x3FE08000},                            // lis r31,0x8000 (the region's head)
+                            {0x8000326C, 0x3FC08000},                            // lis r30,0x8000
+                            {0x80003270, P::b(0x80003270, 0x800032BC)},          // b latch: the loop is entered at its test
+                            {0x80003274, 0x28040001},                            // cmplwi r4,1 (loop top)
+                            {0x80003278, P::bc(0x80003278, 12, 1, 0x800032BC)},  // bgt latch
+                            {0x8000327C, 0x5480103A},                            // slwi r0,r4,2
+                            {0x80003280, 0x38BF5040},                            // addi r5,r31,0x5040
+                            {0x80003284, 0x7CA5002E},                            // lwzx r5,r5,r0
+                            {0x80003288, 0x7CA903A6},                            // mtctr r5
+                            {0x8000328C, bctr},
+                            {0x80003290, P::li(3, 0)},
+                            {0x80003294, P::b(0x80003294, 0x8000329C)},
+                            {0x80003298, P::li(3, 1)},
+                            {0x8000329C, 0x28030001},                            // cmplwi r3,1 (the second switch)
+                            {0x800032A0, P::bc(0x800032A0, 12, 1, 0x800032BC)},  // bgt latch
+                            {0x800032A4, 0x5460103A},                            // slwi r0,r3,2
+                            {0x800032A8, 0x38DE5050},                            // addi r6,r30,0x5050
+                            {0x800032AC, 0x7CC6002E},                            // lwzx r6,r6,r0
+                            {0x800032B0, 0x7CC903A6},                            // mtctr r6
+                            {0x800032B4, bctr},
+                            {0x800032B8, P::li(7, 0)},
+                            {0x800032BC, 0x38840001},                            // addi r4,r4,1 (latch)
+                            {0x800032C0, 0x2C040004},                            // cmpwi r4,4
+                            {0x800032C4, P::bc(0x800032C4, 12, 0, 0x80003274)},  // blt loop top
+                            {0x800032C8, blr},
+                            {0x800032CC, P::li(7, 1)},
+                            {0x800032D0, P::b(0x800032D0, 0x800032BC)}},
+                           {0x80003290, 0x80003298},
+                           {{0x80005050, 0x800032B8}, {0x80005054, 0x800032CC}}};  // the second switch's table
+        const auto f = run_switch(c);
+        CHECK(f && f->jtabs.size() == 2 && std::ranges::all_of(f->jtabs, [](const JumpTable& t) { return t.proven; }));
+        // ... but a pointer into the first switch's region from anywhere else
+        // still fails its proof (the second's base needs no region).
+        SwitchCase d = c;
+        d.extra_data.push_back({0x80005060, 0x80003298});
+        const auto g = run_switch(d);
+        CHECK(g && std::ranges::none_of(g->jtabs, [](const JumpTable& t) { return t.at == 0x8000328C && t.proven; }));
+    }
     // A loop with a strength-reduced index: the table is indexed by r19 (+4 a
     // turn) and bounds-checked on r24 (+1 a turn).
     const std::vector<std::pair<uint32_t, uint32_t>> loop_scaled = {

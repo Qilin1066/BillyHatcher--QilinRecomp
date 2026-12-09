@@ -442,15 +442,15 @@ std::optional<unsigned> Cfg::scaled_index(uint32_t start, uint32_t fend, uint32_
     return ri;
 }
 
-// Does a word in data, outside [table_lo, table_hi), hold an address in one
-// of the regions? A switch elsewhere, or a pointer, could then enter it
+// Does a word in data, outside the tables ([lo, hi) each), hold an address in
+// one of the regions? A switch elsewhere, or a pointer, could then enter it
 // without going through its head.
-bool Cfg::pointed_into(const Regions& regions, uint32_t table_lo, uint32_t table_hi) const {
+bool Cfg::pointed_into(const Regions& regions, const Regions& tables) const {
     if (regions.empty()) return false;
     for (const DolSection& s : dol_.sections) {
         if (s.text) continue;
         for (uint32_t a = (s.address + 3) & ~3u; a + 4 <= s.end(); a += 4) {
-            if (a >= table_lo && a < table_hi) continue;
+            if (std::ranges::any_of(tables, [a](const auto& t) { return a >= t.first && a < t.second; })) continue;
             const uint32_t v = dol_.u32(a);
             for (const auto& [head, end] : regions)
                 if (v >= head && v <= end) return true;
@@ -459,7 +459,7 @@ bool Cfg::pointed_into(const Regions& regions, uint32_t table_lo, uint32_t table
     return false;
 }
 
-bool Cfg::resolve_table(uint32_t start, uint32_t bound, uint32_t fend, uint32_t at, JumpTable& out) const {
+bool Cfg::resolve_table(uint32_t start, uint32_t bound, uint32_t fend, uint32_t at, JumpTable& out, bool check_pointers) const {
     Regions regions;
     const uint32_t lo = std::max(start, at >= kTableWindow * 4 ? at - kTableWindow * 4 : 0u);
     // The latest instruction before `before` that writes GPR r, walking back
@@ -595,7 +595,22 @@ bool Cfg::resolve_table(uint32_t start, uint32_t bound, uint32_t fend, uint32_t 
             if (!plausible(target)) return false;
             t.entries.push_back(target);
         }
-        if (pointed_into(regions, table, table + 4 * *count)) return false;
+        // Besides this switch's own table, the tables of other proven switches
+        // inside the regions may point into them: those are entered from
+        // inside, after the head (two switches in one loop whose table bases
+        // are set before it, as in nw4r::ef::ParticleManager::Calc).
+        if (check_pointers) {
+            Regions tables{{table, table + 4 * *count}};
+            for (const auto& [head, end] : regions)
+                for (uint32_t q = head; q <= end; q += 4) {
+                    const Insn b = insn(q);
+                    JumpTable other;
+                    if (q != at && b.op == Op::bcctr && !b.lk() && branch_always(b.rd()) &&
+                        resolve_table(start, bound, fend, q, other, false) && other.proven)
+                        tables.emplace_back(other.table, other.end());
+                }
+            if (pointed_into(regions, tables)) return false;
+        }
         t.proven = true;
     } else {
         if (!regions.empty()) return false;  // a region proof needs its pointer check, which needs the size
