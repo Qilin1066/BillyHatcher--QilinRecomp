@@ -222,6 +222,20 @@ if(BUILD_TESTING)
     add_test(NAME qilin_guest_clock_test COMMAND qilin_guest_clock_test)
     set_tests_properties(qilin_guest_clock_test PROPERTIES TIMEOUT 30)
 
+    # The crash handler's report, from a host thread that says what it is: a bad access, and a stack
+    # overflow (which needs the handler's own stack). Judged by the report; not under the sanitizers,
+    # which take these faults themselves.
+    if(NOT QILIN_SANITIZE)
+        add_executable(qilin_crash_report_test runtime/tests/crash_report_test.cpp)
+        target_link_libraries(qilin_crash_report_test PRIVATE qilin_rt qilin_warnings)
+        add_test(NAME qilin_crash_report_test_fault COMMAND qilin_crash_report_test fault)
+        set_tests_properties(qilin_crash_report_test_fault PROPERTIES TIMEOUT 30
+            PASS_REGULAR_EXPRESSION "crashed: (an access violation|a segmentation fault|a bus error)[^\n]*\n  .not on a guest thread: on the test's thread")
+        add_test(NAME qilin_crash_report_test_overflow COMMAND qilin_crash_report_test overflow)
+        set_tests_properties(qilin_crash_report_test_overflow PROPERTIES TIMEOUT 30
+            PASS_REGULAR_EXPRESSION "crashed: (a stack overflow|a segmentation fault|a bus error)[^\n]*\n  .not on a guest thread: on the test's thread")
+    endif()
+
     add_executable(qilin_disc_tests disc/tests/tests.cpp)
     target_link_libraries(qilin_disc_tests PRIVATE qilin_disc qilin_warnings Threads::Threads)
     add_test(NAME qilin_disc_tests COMMAND qilin_disc_tests)
