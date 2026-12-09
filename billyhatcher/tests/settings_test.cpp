@@ -130,6 +130,17 @@ int main() {
     check(error_of("[player1]\na = Z\n").rfind("line 2: 'Z' isn't an input", 0) == 0, "an input without its kind");
     check(error_of("[player1]\na = wheel:3\n").rfind("line 2: 'wheel' isn't a kind of input", 0) == 0, "an unknown kind of input");
     check(error_has("[player1]\na = key:\n", "needs a key's name"), "a key without a name");
+    {  // the comma key, as the menu binds it (SDL names it ","), is written key:, and read back
+        billy::Settings s = billy::default_settings(), back;
+        s.players[0].controls[billy::kCtlA] = {Binding{Binding::kKey, 0, ","}, Binding{Binding::kPad, host::kPadB, {}}};
+        s.players[0].controls[billy::kCtlB] = {Binding{Binding::kPad, host::kPadA, {}}, Binding{Binding::kKey, 0, ","}};
+        std::string e;
+        check(billy::parse_settings(billy::settings_text(s), back, e) &&
+                  back.players[0].controls[billy::kCtlA] == s.players[0].controls[billy::kCtlA] &&
+                  back.players[0].controls[billy::kCtlB] == s.players[0].controls[billy::kCtlB],
+              "the comma key reads back from the file, first or last in a list");
+        check(error_has("[player1]\na = key:, pad:B\n", "needs a key's name"), "but key: followed by another input is still a key without a name");
+    }
     check(error_has("[player5]\na = pad:A\n", "there's no section [player5]") && error_has("[player0]\n", "no section") &&
               error_has("[player12]\n", "no section") && error_has("[players]\n", "no section"),
           "four players, no more");

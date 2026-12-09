@@ -99,11 +99,29 @@ bool parse_binding(const std::string& text, Binding& b, std::string& why) {
     return false;
 }
 
+// A list of inputs split at its commas. The comma key is written key:, (the settings menu binds it
+// by its SDL name): a "key:" that a comma ends, with nothing but spaces before the next comma or
+// the end, takes that comma as its name.
+std::vector<std::string> input_items(const std::string& value) {
+    std::vector<std::string> items;
+    for (size_t at = 0;;) {
+        size_t comma = value.find(',', at);
+        std::string item = value.substr(at, comma == std::string::npos ? std::string::npos : comma - at);
+        if (comma != std::string::npos && lower(trim(item)) == "key:") {
+            const size_t next = value.find(',', comma + 1);
+            if (trim(value.substr(comma + 1, next == std::string::npos ? std::string::npos : next - comma - 1)).empty())
+                item += ',', comma = next;
+        }
+        items.push_back(std::move(item));
+        if (comma == std::string::npos) return items;
+        at = comma + 1;
+    }
+}
+
 // A comma-separated list of inputs (empty items skipped).
 bool parse_bindings(const std::string& value, std::vector<Binding>& out, std::string& why) {
     std::vector<Binding> list;  // (all or nothing: a bad list leaves the control as it was)
-    std::istringstream items(value);
-    for (std::string item; std::getline(items, item, ',');) {
+    for (const std::string& item : input_items(value)) {
         if (trim(item).empty()) continue;
         Binding b;
         if (!parse_binding(item, b, why)) return false;
