@@ -346,11 +346,22 @@ void DVDCancel(Cpu& c) {  // (block) -> 0
     cancel(c, c.r[3]);
     c.r[3] = 0;
 }
-// (block, callback(result, block)) -> TRUE: cancelled at once; the callback hears 0 at the next safe point.
+// (block, callback(result, block)) -> TRUE: cancelled at once. The callback hears 0 at the next
+// safe point for the read in flight, which the SDK tells when the drive has stopped; for any
+// other block at once, interrupts off, as the game's DVDCancelAsync calls it (801DE898 for an
+// ended, failed or cancelled block, 801DE928 after taking a waiting one out of the queue).
 void DVDCancelAsync(Cpu& c) {
     const uint32_t block = c.r[3], callback = c.r[4];
+    const bool in_flight = rt::peek32(block + kState) == kBusy && g_busy && g_executing.block == block;
     cancel(c, block);
-    if (callback) run_after(1, [block, callback](Cpu& cc) { guest_callback(cc, callback, 0, block); });
+    if (callback && in_flight) {
+        run_after(1, [block, callback](Cpu& cc) { guest_callback(cc, callback, 0, block); });
+    } else if (callback) {
+        const bool enabled = interrupts_enabled();
+        set_interrupts_enabled(false);
+        guest_callback(c, callback, 0, block);
+        set_interrupts_enabled(enabled);
+    }
     c.r[3] = 1;
 }
 // (block) -> the bytes moved so far. A read here moves its bytes at once when it's done, so
