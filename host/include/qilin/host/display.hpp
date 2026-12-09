@@ -149,4 +149,11 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
+// Before SDL starts (the display does this with the program's folder): a gamecontrollerdb.txt in
+// `folder` (a UTF-8 path ending in its separator, as SDL_GetBasePath gives) is read as SDL starts.
+// Its lines (SDL_GameControllerDB's, or a mapping tool's) give controllers SDL has no layout for
+// one, so they can play. SDL_GAMECONTROLLERCONFIG_FILE in the environment, if set, wins. True if
+// there is one.
+bool use_controller_db(const char* folder);
+
 }  // namespace qilin::host

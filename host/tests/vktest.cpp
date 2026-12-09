@@ -4,7 +4,14 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <system_error>
 #include <vector>
+
+#include <SDL3/SDL.h>
 
 #include "qilin/host/display.hpp"
 #include "qilin/host/vulkan.hpp"
@@ -32,9 +39,39 @@ bool vulkan_13_device() {
     vkDestroyInstance(inst, nullptr);
     return ok;
 }
+
+// A gamecontrollerdb.txt in the folder use_controller_db is given: SDL reads its lines as it starts
+// (a controller it had no layout for then has this one); without one, nothing is read.
+int controller_db_test() {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path dir = fs::temp_directory_path(ec) / "qilin-vktest-controller-db";
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir, ec);
+    const std::u8string u8 = (dir / "").u8string();  // (ending in its separator, as SDL_GetBasePath's)
+    const std::string folder(u8.begin(), u8.end());
+    int failures = 0;
+    if (qilin::host::use_controller_db(folder.c_str())) std::puts("vktest: a folder without gamecontrollerdb.txt was taken"), ++failures;
+    const char* const guid = "03000000ff0000007e51000000000000";
+    std::ofstream(dir / "gamecontrollerdb.txt") << "# a test\n" << guid << ",Qilin Test Pad,a:b0,b:b1,x:b2,y:b3,platform:" << SDL_GetPlatform() << ",\n";
+    if (!qilin::host::use_controller_db(folder.c_str())) std::puts("vktest: the folder's gamecontrollerdb.txt wasn't taken"), ++failures;
+    if (!SDL_Init(SDL_INIT_GAMEPAD)) {
+        std::printf("vktest: SDL can't start its gamepads: %s\n", SDL_GetError());
+        ++failures;
+    } else {
+        char* mapping = SDL_GetGamepadMappingForGUID(SDL_StringToGUID(guid));
+        if (!mapping || !std::strstr(mapping, "Qilin Test Pad")) std::printf("vktest: the file's layout isn't SDL's: %s\n", mapping ? mapping : "none"), ++failures;
+        SDL_free(mapping);
+        SDL_Quit();
+    }
+    SDL_ResetHint(SDL_HINT_GAMECONTROLLERCONFIG_FILE);
+    fs::remove_all(dir, ec);
+    return failures;
+}
 }  // namespace
 
 int main() {
+    if (const int failures = controller_db_test()) return failures;
     if (!vulkan_13_device()) {
         std::puts("vktest: no Vulkan 1.3 device here: skipped");
         return std::getenv("QILIN_REQUIRE_GRAPHICS") ? 1 : 77;

@@ -98,7 +98,8 @@ void list_controllers() {
         const char* name = SDL_GetJoystickNameForID(ids[i]);
         say("controllers: \"%s\" (vendor %04x, product %04x)%s", name ? name : "?", SDL_GetJoystickVendorForID(ids[i]),
             SDL_GetJoystickProductForID(ids[i]),
-            SDL_IsGamepad(ids[i]) ? "" : ": SDL doesn't know its button layout, so it can't be used as a pad");
+            SDL_IsGamepad(ids[i]) ? "" : ": SDL doesn't know its button layout, so it can't be used as a pad (its line in a "
+                                         "gamecontrollerdb.txt next to the program gives it one)");
     }
     SDL_free(ids);
 }
@@ -638,6 +639,16 @@ struct Display::Impl {
     }
 };
 
+bool use_controller_db(const char* folder) {
+    if (!folder) return false;
+    const std::string path = std::string(folder) + "gamecontrollerdb.txt";
+    if (!SDL_GetPathInfo(path.c_str(), nullptr)) return false;
+    if (SDL_getenv("SDL_GAMECONTROLLERCONFIG_FILE")) return true;  // (the environment's, which SDL reads itself)
+    SDL_SetHint(SDL_HINT_GAMECONTROLLERCONFIG_FILE, path.c_str());
+    say("controllers: layouts from %s too", path.c_str());
+    return true;
+}
+
 Display::Display(const Options& options) : impl_(std::make_unique<Impl>()) {
     Impl& d = *impl_;
     d.options = options;
@@ -650,6 +661,7 @@ Display::Display(const Options& options) : impl_(std::make_unique<Impl>()) {
         // Controllers work whichever window has the focus (the game is often
         // started from a console, which may keep it).
         SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+        use_controller_db(SDL_GetBasePath());
         if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) die("SDL can't start: %s", SDL_GetError());
         d.log_input = std::getenv("BILLY_INPUT_LOG") != nullptr;
         list_controllers();
