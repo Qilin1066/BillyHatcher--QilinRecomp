@@ -486,11 +486,7 @@ struct Display::Impl {
         vkGetPhysicalDeviceSurfaceFormatsKHR(gpu.physical, surface, &n, nullptr);
         std::vector<VkSurfaceFormatKHR> formats(n);
         vkGetPhysicalDeviceSurfaceFormatsKHR(gpu.physical, surface, &n, formats.data());
-        VkSurfaceFormatKHR chosen = formats.at(0);
-        for (const auto& f : formats)
-            if ((f.format == VK_FORMAT_B8G8R8A8_UNORM || f.format == VK_FORMAT_R8G8B8A8_UNORM) &&
-                f.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)
-                chosen = f;
+        const VkSurfaceFormatKHR chosen = choose_surface_format(formats);
         swap_format = chosen.format;
         need_format(gpu, swap_format, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT, "the window's pixel format");
         // vsync: FIFO (every driver has it). Off: mailbox, else immediate, else FIFO after all.
@@ -641,6 +637,24 @@ struct Display::Impl {
             transition(cmd, src, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     }
 };
+
+VkSurfaceFormatKHR choose_surface_format(const std::vector<VkSurfaceFormatKHR>& formats) {
+    const auto rank = [](const VkSurfaceFormatKHR& f) {
+        if (f.colorSpace != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) return 0;
+        switch (f.format) {
+            case VK_FORMAT_B8G8R8A8_UNORM: case VK_FORMAT_R8G8B8A8_UNORM: return 4;
+            case VK_FORMAT_A2B10G10R10_UNORM_PACK32: case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
+            case VK_FORMAT_R16G16B16A16_UNORM: case VK_FORMAT_A8B8G8R8_UNORM_PACK32: return 3;
+            case VK_FORMAT_B8G8R8A8_SRGB: case VK_FORMAT_R8G8B8A8_SRGB: case VK_FORMAT_A8B8G8R8_SRGB_PACK32: return 1;  // (pale)
+            default: return 2;
+        }
+    };
+    VkSurfaceFormatKHR chosen{VK_FORMAT_UNDEFINED, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR};
+    int best = -1;
+    for (const VkSurfaceFormatKHR& f : formats)
+        if (const int r = rank(f); r > best || (r == best && r == 4)) chosen = f, best = r;  // (8-bit: the last listed, as before)
+    return chosen;
+}
 
 bool use_controller_db(const char* folder) {
     if (!folder) return false;

@@ -157,6 +157,12 @@ private:
 // there is one.
 bool use_controller_db(const char* folder);
 
+// The window's pixel format, of those its surface offers: one that stores the picture's values as they
+// are (UNORM: the picture is gamma-encoded already, and an _SRGB format would encode it again) in
+// sRGB's colour space; 8 bits a channel where offered, else 10 or 16 (a display offering only those);
+// failing those, the first in sRGB's colour space, else the first. UNDEFINED if none is offered.
+VkSurfaceFormatKHR choose_surface_format(const std::vector<VkSurfaceFormatKHR>& formats);
+
 // A controller's key (controllers() and the settings' choice), from `family` (its kind and serial,
 // or its name where it has none) and a number telling identical ones apart: the number it had when
 // last opened at the same SDL path (`path`: its USB port, where SDL gives one) if none of those
