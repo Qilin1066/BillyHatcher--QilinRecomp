@@ -319,8 +319,13 @@ struct Outcome {
     uint64_t ticks = 0;
     bool transfer = false;
     std::function<int32_t()> commit;
+    bool held = true;  // false: refused before the SDK takes the card's control block
 };
 Outcome refuse(int32_t result) { return {result, 0, false, {}}; }
+// A refusal before __CARDGetControlBlock (801EA28C) has taken the card, or by it (NOCARD, BUSY):
+// CARDGetResultCode's answer stays as it was, where a later refusal is stored by
+// __CARDPutControlBlock (801EA344).
+Outcome refuse_early(int32_t result) { return {result, 0, false, {}, false}; }
 Outcome after(uint64_t ticks, int32_t result = kReady) { return {result, ticks, true, {}}; }
 Outcome after(uint64_t ticks, std::function<int32_t()> commit) { return {kReady, ticks, true, std::move(commit)}; }
 // The file a change was asked of, if its card has stayed in since.
@@ -368,14 +373,15 @@ int32_t card_for(uint32_t slot, Card*& out) {
     out = &k;
     return kReady;
 }
-// The file a CARDFileInfo names.
-int32_t file_for(uint32_t info, Card*& k, Entry*& f) {
+// The file a CARDFileInfo names, or why not.
+std::optional<Outcome> file_for(uint32_t info, Card*& k, Entry*& f) {
     const uint32_t slot = rt::peek32(info + kInfoChan), no = rt::peek32(info + kInfoFile);
-    if (slot >= kSlots || no >= kMaxFiles) return kFatal;
-    if (const int32_t r = card_for(slot, k); r < 0) return r;
-    if (!k->dir[no]) return kNoFile;
+    if (slot >= kSlots) return refuse_early(kFatal);
+    if (const int32_t r = card_for(slot, k); r < 0) return refuse_early(r);
+    if (no >= kMaxFiles) return refuse(kFatal);
+    if (!k->dir[no]) return refuse(kNoFile);
     f = &*k->dir[no];
-    return kReady;
+    return std::nullopt;
 }
 int32_t readable(const Entry& f) { return own(f) || (f.e[kPermission] & kPublic) ? kReady : kNoPerm; }
 int32_t writable(const Entry& f) { return own(f) ? kReady : kNoPerm; }
@@ -407,7 +413,7 @@ Outcome do_probe(uint32_t slot, uint32_t mem_size, uint32_t sector_size) {
 Outcome do_mount(uint32_t slot, uint32_t detach_cb) {
     if (slot >= kSlots) return refuse(kFatal);
     Card& k = g_cards[slot];
-    if (k.busy) return refuse(kBusy);
+    if (k.busy) return refuse_early(kBusy);
     if (!card_present(slot)) {
         if (k.mounted) detach(slot);
         return refuse(kNoCard);
@@ -423,20 +429,20 @@ Outcome do_mount(uint32_t slot, uint32_t detach_cb) {
 }
 Outcome do_unmount(uint32_t slot) {
     Card* k = nullptr;
-    if (const int32_t r = card_for(slot, k); r < 0) return refuse(r);
+    if (const int32_t r = card_for(slot, k); r < 0) return refuse_early(r);
     k->mounted = false;
     k->detach = 0;
     return refuse(kReady);
 }
 Outcome do_check(uint32_t slot, uint32_t transferred) {
     Card* k = nullptr;
-    if (const int32_t r = card_for(slot, k); r < 0) return refuse(r);
+    if (const int32_t r = card_for(slot, k); r < 0) return refuse_early(r);
     if (transferred) rt::poke32(transferred, 0);
     return after(0);  // the directory and block map are sound: nothing to repair, nothing transferred
 }
 Outcome do_free_blocks(uint32_t slot, uint32_t bytes, uint32_t files) {
     Card* k = nullptr;
-    if (const int32_t r = card_for(slot, k); r < 0) return refuse(r);
+    if (const int32_t r = card_for(slot, k); r < 0) return refuse_early(r);
     if (bytes) rt::poke32(bytes, free_blocks(*k) * kCardSectorSize);
     if (files) rt::poke32(files, static_cast<uint32_t>(std::count(k->dir.begin(), k->dir.end(), std::nullopt)));
     return refuse(kReady);
@@ -445,8 +451,8 @@ Outcome do_format(uint32_t slot) {
     if (slot >= kSlots) return refuse(kFatal);
     Card& k = g_cards[slot];
     if (k.mounted && !card_present(slot)) detach(slot);
-    if (!k.mounted) return refuse(kNoCard);
-    if (k.busy) return refuse(kBusy);
+    if (!k.mounted) return refuse_early(kNoCard);
+    if (k.busy) return refuse_early(kBusy);
     return after(write_ticks(5), [slot] {
         int32_t result = kReady;
         for (auto& f : g_cards[slot].dir) {
@@ -465,7 +471,7 @@ Outcome do_format(uint32_t slot) {
 }
 Outcome do_open(uint32_t slot, const std::string& name, uint32_t info) {
     Card* k = nullptr;
-    if (const int32_t r = card_for(slot, k); r < 0) return refuse(r);
+    if (const int32_t r = card_for(slot, k); r < 0) return refuse_early(r);
     const int32_t no = find(*k, name);
     if (no < 0) return refuse(kNoFile);
     Entry& f = *k->dir[static_cast<uint32_t>(no)];
@@ -475,14 +481,14 @@ Outcome do_open(uint32_t slot, const std::string& name, uint32_t info) {
 }
 Outcome do_close(uint32_t info) {
     Card* k = nullptr;
-    if (const int32_t r = card_for(rt::peek32(info + kInfoChan), k); r < 0) return refuse(r);
+    if (const int32_t r = card_for(rt::peek32(info + kInfoChan), k); r < 0) return refuse_early(r);
     rt::poke32(info + kInfoChan, 0xFFFFFFFFu);
     return refuse(kReady);
 }
 Outcome do_create(Cpu& c, uint32_t slot, const std::string& name, uint32_t size, uint32_t info) {
-    if (name.size() > kNameLength) return refuse(kNameTooLong);
+    if (name.size() > kNameLength) return refuse_early(kNameTooLong);
     Card* k = nullptr;
-    if (const int32_t r = card_for(slot, k); r < 0) return refuse(r);
+    if (const int32_t r = card_for(slot, k); r < 0) return refuse_early(r);
     if (size == 0 || size % kCardSectorSize != 0) return refuse(kFatal);
     if (find(*k, name) >= 0) return refuse(kExist);
     const auto free = std::find(k->dir.begin(), k->dir.end(), std::nullopt);
@@ -523,10 +529,10 @@ Outcome do_create(Cpu& c, uint32_t slot, const std::string& name, uint32_t size,
 }
 // CARDReadAsync works in 512-byte segments, CARDWriteAsync in whole sectors.
 Outcome do_read(uint32_t info, uint32_t buffer, uint32_t length, uint32_t offset) {
-    if (offset % kSegment || length % kSegment) return refuse(kFatal);
+    if (offset % kSegment || length % kSegment) return refuse_early(kFatal);
     Card* k = nullptr;
     Entry* f = nullptr;
-    if (const int32_t r = file_for(info, k, f); r < 0) return refuse(r);
+    if (auto no = file_for(info, k, f)) return std::move(*no);
     const uint32_t size = blocks_of(*f) * kCardSectorSize;
     if (size <= offset || size < uint64_t{offset} + length) return refuse(kLimit);
     if (const int32_t r = readable(*f); r < 0) return refuse(r);
@@ -547,10 +553,10 @@ Outcome do_read(uint32_t info, uint32_t buffer, uint32_t length, uint32_t offset
     return after(read_ticks(length));
 }
 Outcome do_write(Cpu& c, uint32_t info, uint32_t buffer, uint32_t length, uint32_t offset) {
-    if (offset % kCardSectorSize || length % kCardSectorSize) return refuse(kFatal);
+    if (offset % kCardSectorSize || length % kCardSectorSize) return refuse_early(kFatal);
     Card* k = nullptr;
     Entry* f = nullptr;
-    if (const int32_t r = file_for(info, k, f); r < 0) return refuse(r);
+    if (auto no = file_for(info, k, f)) return std::move(*no);
     const uint32_t size = blocks_of(*f) * kCardSectorSize;
     if (size <= offset || size < uint64_t{offset} + length) return refuse(kLimit);
     if (const int32_t r = writable(*f); r < 0) return refuse(r);
@@ -586,7 +592,7 @@ Outcome do_delete(Card& k, uint32_t no) {
 }
 Outcome do_delete_name(uint32_t slot, const std::string& name) {
     Card* k = nullptr;
-    if (const int32_t r = card_for(slot, k); r < 0) return refuse(r);
+    if (const int32_t r = card_for(slot, k); r < 0) return refuse_early(r);
     const int32_t no = find(*k, name);
     return no < 0 ? refuse(kNoFile) : do_delete(*k, static_cast<uint32_t>(no));
 }
@@ -633,9 +639,9 @@ void write_offsets(uint32_t stat) {
     rt::poke32(stat + kStatOffsetData, at);
 }
 Outcome do_get_status(uint32_t slot, uint32_t no, uint32_t stat) {
-    if (no >= kMaxFiles) return refuse(kFatal);
+    if (no >= kMaxFiles) return refuse_early(kFatal);
     Card* k = nullptr;
-    if (const int32_t r = card_for(slot, k); r < 0) return refuse(r);
+    if (const int32_t r = card_for(slot, k); r < 0) return refuse_early(r);
     if (!k->dir[no]) return refuse(kNoFile);
     const Entry& f = *k->dir[no];
     if (const int32_t r = readable(f); r < 0) return refuse(r);
@@ -655,9 +661,9 @@ Outcome do_set_status(Cpu& c, uint32_t slot, uint32_t no, uint32_t stat) {
     const uint32_t icon = rt::peek32(stat + kStatIconAddr), comment = rt::peek32(stat + kStatCommentAddr);
     if (no >= kMaxFiles || (icon != 0xFFFFFFFFu && icon >= 512) ||
         (comment != 0xFFFFFFFFu && comment % kCardSectorSize > kCardSectorSize - 64))
-        return refuse(kFatal);
+        return refuse_early(kFatal);
     Card* k = nullptr;
-    if (const int32_t r = card_for(slot, k); r < 0) return refuse(r);
+    if (const int32_t r = card_for(slot, k); r < 0) return refuse_early(r);
     if (!k->dir[no]) return refuse(kNoFile);
     Entry& f = *k->dir[no];
     if (const int32_t r = writable(f); r < 0) return refuse(r);
@@ -703,7 +709,7 @@ void finish(Cpu& c, uint32_t slot, const Outcome& o, const char* who) {
     }
     if (o.transfer) result = settle(slot, o);
     // CARDGetResultCode's answer: what the SDK keeps in the control block, which CARDProbeEx leaves alone.
-    if (slot < kSlots && std::strcmp(who, "CARDProbeEx") != 0) g_cards[slot].result = result;
+    if (slot < kSlots && o.held && std::strcmp(who, "CARDProbeEx") != 0) g_cards[slot].result = result;
     if (devices_log()) {
         // (The game probes both slots every frame: only a change of answer is worth a line.)
         static int32_t probed[kSlots] = {1, 1};
@@ -719,7 +725,7 @@ void finish(Cpu& c, uint32_t slot, const Outcome& o, const char* who) {
 void finish_async(Cpu& c, uint32_t slot, Outcome o, uint32_t callback) {
     if (!o.transfer) {
         if (devices_log()) rt::log("card: an asynchronous call (slot %u) = %d", slot, o.result);
-        if (slot < kSlots) g_cards[slot].result = o.result;
+        if (slot < kSlots && o.held) g_cards[slot].result = o.result;
         c.r[3] = static_cast<uint32_t>(o.result);
         return;
     }

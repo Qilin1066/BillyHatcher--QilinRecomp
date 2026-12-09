@@ -108,6 +108,7 @@ int main() {
     check(call("CARDFreeBlocks", 0, out, out + 4) == -3 && call("CARDMountAsync", 1, buffer, 0, done) == -3 && callbacks.empty(),
           "an unmounted card and an empty slot: no card, and no callback");
     check(call("CARDGetResultCode", 1) == -3 && call("CARDGetResultCode", 5) == -128, "CARDGetResultCode: the last call's result; no slot 5");
+    check(call("CARDGetResultCode", 0) == 0, "a call refused for want of a mounted card leaves the result code alone");
     check(call("CARDMountAsync", 0, buffer, 0, done) == 0 && call("CARDGetResultCode", 0) == -1 && call("CARDProbeEx", 0, out, out + 4) == -1 &&
               call("CARDFreeBlocks", 0, out, out + 4) == -1,
           "a mount under way: BUSY to the result code, a probe and other calls");
@@ -121,7 +122,10 @@ int main() {
     check(call("CARDCreateAsync", 0, name, 100, info, done) == -128 && call("CARDCreateAsync", 0, name, 252 * 8192, info, done) == -9,
           "a size that isn't whole sectors is refused outright; one past the card's room for lack of space");
     set(name2, "a name of thirty-three characters");
-    check(call("CARDCreateAsync", 0, name2, 8192, info, done) == -12, "a name over 32 characters is too long");
+    check(call("CARDCreateAsync", 0, name2, 8192, info, done) == -12 && call("CARDGetResultCode", 0) == -9,
+          "a name over 32 characters is too long, refused before the card is taken: the result code stays INSSPACE");
+    check(call("CARDReadAsync", info, buffer, 0x100, 0, done) == -128 && call("CARDGetResultCode", 0) == -9,
+          "so is a read of part of a segment");
     check(create(0, name, 0x6000, info) == 0 && took == ms(300), "creating writes the block map and the directory");
     check(rt::peek32(info) == 0 && rt::peek32(info + 4) == 0 && rt::peek32(info + 12) == 0x6000, "the new file is open: slot 0, file 0");
     check(free_bytes() == 248 * 8192 && free_files() == 126, "3 blocks and a directory entry are taken");
