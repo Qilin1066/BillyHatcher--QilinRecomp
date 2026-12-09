@@ -3,7 +3,9 @@
 
 #include <SDL3/SDL.h>
 
+#include <cstdint>
 #include <cstring>
+#include <string>
 
 namespace qilin::host {
 
@@ -16,6 +18,20 @@ std::string utf8(const std::filesystem::path& p) {
 }
 
 constexpr uint32_t kLargest = 16384;
+
+// A PNG's size from its header (the signature, then IHDR's width and height), read before it's
+// decoded: a picture too large is refused without decoding gigabytes for it first. False: no
+// PNG header there (left to SDL to say what it is).
+bool png_size(const char* file, uint32_t& width, uint32_t& height) {
+    SDL_IOStream* io = SDL_IOFromFile(file, "rb");
+    if (!io) return false;
+    uint8_t b[24];
+    const bool ok = SDL_ReadIO(io, b, sizeof b) == sizeof b && std::memcmp(b, "\x89PNG\r\n\x1a\n", 8) == 0 && std::memcmp(b + 12, "IHDR", 4) == 0;
+    SDL_CloseIO(io);
+    const auto be32 = [](const uint8_t* p) { return uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | p[3]; };
+    if (ok) width = be32(b + 16), height = be32(b + 20);
+    return ok;
+}
 
 }  // namespace
 
@@ -31,7 +47,10 @@ bool save_png(const std::filesystem::path& file, uint32_t width, uint32_t height
 }
 
 bool load_png(const std::filesystem::path& file, uint32_t& width, uint32_t& height, std::vector<uint8_t>& rgba, std::string& error) {
-    SDL_Surface* loaded = SDL_LoadPNG(utf8(file).c_str());
+    const std::string name = utf8(file);
+    if (uint32_t w = 0, h = 0; png_size(name.c_str(), w, h) && (w == 0 || h == 0 || w > kLargest || h > kLargest))
+        return error = "an empty or too large picture (" + std::to_string(w) + "x" + std::to_string(h) + "; at most 16384 pixels each way)", false;
+    SDL_Surface* loaded = SDL_LoadPNG(name.c_str());
     if (!loaded) return error = SDL_GetError(), false;
     SDL_Surface* s = SDL_ConvertSurface(loaded, SDL_PIXELFORMAT_RGBA32);  // (palettes, grey, RGB without alpha: all to RGBA8)
     SDL_DestroySurface(loaded);

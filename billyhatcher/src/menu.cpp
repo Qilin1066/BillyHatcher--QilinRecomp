@@ -528,7 +528,10 @@ void Menu::draw_menu() {
     // Close and Quit, top right on every page, as in the other recomps.
     const ImGuiStyle& st = ImGui::GetStyle();
     const float buttons = ImGui::CalcTextSize("Close (Esc)").x + ImGui::CalcTextSize("Quit the game").x + 4 * st.FramePadding.x + st.ItemSpacing.x;
-    ImGui::SameLine(ImGui::GetContentRegionAvail().x - buttons + ImGui::GetCursorPosX());
+    // (Where the title leaves no room for them, on a line of their own: in a narrow window they were
+    // drawn over the title, and in a very narrow one off the window's left edge, out of reach.)
+    const float right = ImGui::GetContentRegionAvail().x - buttons + ImGui::GetCursorPosX();
+    if (right >= ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x + st.ItemSpacing.x) ImGui::SameLine(right);
     if (ImGui::Button("Close (Esc)")) close_asked_ = true;  // tick() closes it, once the frame is built
     ImGui::SameLine();
     if (ImGui::Button("Quit the game")) quit_ = true;

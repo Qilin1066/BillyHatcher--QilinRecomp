@@ -178,6 +178,10 @@ std::string texture_format_name(unsigned format);
 // load folder again, and only the textures whose file is new, edited (its time or size) or gone are
 // decoded again: a pack is changed while the game runs (the menu's Reload).
 void set_texture_packs(const std::filesystem::path& load, const std::filesystem::path& dump);
+// The largest texture the GPU takes, each way (the renderer's, from its limits; 0: no limit). A
+// replacement larger (16384 pixels where the GPU takes 4096) is halved until it fits, as its levels
+// would be, where making it would have failed.
+void set_largest_texture(uint32_t pixels);
 // Until the packs' thread has nothing left to do (tests).
 void wait_texture_packs();
 // Since start-up, for the log.
