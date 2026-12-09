@@ -23,6 +23,28 @@
 #if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__) && !defined(__FMA__)
 #include <cpuid.h>      // fused(): is the FMA instruction there?
 #endif
+// Single mode's paired singles as vectors (ps::V, at the end): which implementation.
+#if defined(QILIN_PS_SCALAR)
+#define QILIN_PS_IMPL 0
+#elif defined(QILIN_PS_NEON_SHIM) || defined(__aarch64__) || defined(_M_ARM64)
+#define QILIN_PS_IMPL 2
+#elif defined(__x86_64__) || defined(_M_X64)
+#define QILIN_PS_IMPL 1
+#else
+#define QILIN_PS_IMPL 0
+#endif
+#if QILIN_PS_IMPL == 1
+#include <emmintrin.h>
+#if defined(__SSE4_1__) || defined(__AVX__)
+#define QILIN_PS_SSE41 1
+#include <smmintrin.h>
+#endif
+#if defined(__FMA__)
+#include <immintrin.h>  // (MSVC's comes in above)
+#endif
+#elif QILIN_PS_IMPL == 2 && !defined(QILIN_PS_NEON_SHIM)  // (the shim: the NEON code run on x86 by tests)
+#include <arm_neon.h>
+#endif
 
 // The lifted code's hottest helpers are forced inline: in a large lifted
 // function the compiler's own limits otherwise leave a call (and its register
@@ -1139,6 +1161,305 @@ QILIN_INLINE void psq_load_s_stack(Mem m, uint32_t ea, unsigned i, uint32_t g, b
 QILIN_INLINE void psq_store_s_stack(Mem m, uint32_t ea, unsigned i, uint32_t g, bool w, float ps0, float ps1) {
     if ((g & 7) == 0 && !w) [[likely]] return write64_stack(m, ea, uint64_t{psq_bits_s(ps0)} << 32 | psq_bits_s(ps1));
     psq_store_s(m, ea, i, g, w, ps0, ps1);
+}
+
+// ---- single mode's paired singles as one vector ("vector mode", lift.cpp)
+//
+// A single-mode function with paired-single work keeps each FPR as one ps::V: ps0 in lane 0,
+// ps1 in lane 1 (on x86 lanes 2 and 3 are never looked at). Every operation gives, bit for bit,
+// what the scalar single-mode helpers above give for the two halves: the host's own vector
+// arithmetic is, lane by lane, the host's scalar arithmetic those helpers start from, and where
+// a lane's result is not ordinary (fp::ordinary: a NaN, an infinity, at or below the smallest
+// normal single) both lanes are done again by the scalar helpers themselves. Everything else is
+// moving bits (signs, merges, loads and stores). The Cpu keeps its doubles: only a lifted
+// function's locals are vectors. Tested lane by lane against the scalar helpers (qilin_tests).
+//
+// Three implementations: SSE2 (SSE4.1 and FMA where the build has them, FMA also at run time
+// as fp::fused), NEON on ARM64, and plain pairs of floats (QILIN_PS_SCALAR forces it).
+// The rare paths' convention: on Windows x64 vectors go in registers only with __vectorcall.
+#if QILIN_PS_IMPL == 1 && defined(_MSC_VER) && defined(_M_X64)
+#define QILIN_VCALL __vectorcall
+#else
+#define QILIN_VCALL
+#endif
+namespace ps {
+// (Each implementation in a namespace of its own: tests build the others beside the default.)
+#if QILIN_PS_IMPL == 1
+inline namespace sse {
+#elif QILIN_PS_IMPL == 2
+inline namespace neon {
+#else
+inline namespace pairs {
+#endif
+
+#if QILIN_PS_IMPL == 1
+using V = __m128;
+QILIN_INLINE V zero() { return _mm_setzero_ps(); }
+QILIN_INLINE float lo(V q) { return _mm_cvtss_f32(q); }
+QILIN_INLINE float hi(V q) { return _mm_cvtss_f32(_mm_shuffle_ps(q, q, 0x55)); }
+QILIN_INLINE V make(float a, float b) { return _mm_unpacklo_ps(_mm_set_ss(a), _mm_set_ss(b)); }
+QILIN_INLINE V splat(float a) { return _mm_set1_ps(a); }
+QILIN_INLINE V set_lo(V q, float a) { return _mm_move_ss(q, _mm_set_ss(a)); }
+QILIN_INLINE V set_hi(V q, float a) { return _mm_unpacklo_ps(q, _mm_set_ss(a)); }
+QILIN_INLINE __m128i ibits(V q) { return _mm_castps_si128(q); }
+QILIN_INLINE V fbits(__m128i q) { return _mm_castsi128_ps(q); }
+// The lanes (bits 0 and 1) that aren't fp::ordinary_normal: (b << 1) - 0x01000002 <= 0xFDFFFFFC
+// unsigned, as a signed comparison (both sides with the top bit flipped).
+QILIN_INLINE __m128i shifted(V r) { return _mm_add_epi32(ibits(r), ibits(r)); }
+QILIN_INLINE int not_normal(V r) {
+    const __m128i t = _mm_add_epi32(shifted(r), _mm_set1_epi32(0x7EFFFFFE));
+    return _mm_movemask_ps(fbits(_mm_cmpgt_epi32(t, _mm_set1_epi32(0x7DFFFFFC)))) & 3;
+}
+// ... and of those, the ones that aren't zero either (fp::ordinary_rest): not ordinary.
+QILIN_INLINE int not_ordinary(V r) {
+    const __m128i u = shifted(r);
+    const __m128i bad = _mm_cmpgt_epi32(_mm_add_epi32(u, _mm_set1_epi32(0x7EFFFFFE)), _mm_set1_epi32(0x7DFFFFFC));
+    return _mm_movemask_ps(fbits(_mm_andnot_si128(_mm_cmpeq_epi32(u, _mm_setzero_si128()), bad))) & 3;
+}
+QILIN_INLINE V add_fast(V a, V b) { return _mm_add_ps(a, b); }
+QILIN_INLINE V sub_fast(V a, V b) { return _mm_sub_ps(a, b); }
+QILIN_INLINE V mul_fast(V a, V b) { return _mm_mul_ps(a, b); }
+QILIN_INLINE V div_fast(V a, V b) { return _mm_div_ps(a, b); }
+QILIN_INLINE V sign() { return _mm_set1_ps(-0.0f); }
+QILIN_INLINE V neg(V q) { return _mm_xor_ps(q, sign()); }
+QILIN_INLINE V abs(V q) { return _mm_andnot_ps(sign(), q); }
+QILIN_INLINE V nabs(V q) { return _mm_or_ps(q, sign()); }
+QILIN_INLINE V neg_unless_nan(V q) { return _mm_xor_ps(q, _mm_and_ps(_mm_cmpord_ps(q, q), sign())); }
+// a >= -0.0f ? c : b, per lane (false for a NaN, as the scalar comparison).
+QILIN_INLINE V sel(V a, V c, V b) {
+    const V m = _mm_cmple_ps(sign(), a);
+#if defined(QILIN_PS_SSE41)
+    return _mm_blendv_ps(b, c, m);
+#else
+    return _mm_or_ps(_mm_and_ps(m, c), _mm_andnot_ps(m, b));
+#endif
+}
+QILIN_INLINE V merge00(V a, V b) { return _mm_unpacklo_ps(a, b); }
+QILIN_INLINE V merge01(V a, V b) { return _mm_move_ss(b, a); }
+QILIN_INLINE V merge10(V a, V b) { return _mm_unpacklo_ps(_mm_shuffle_ps(a, a, 0x55), b); }
+QILIN_INLINE V merge11(V a, V b) {
+    const V t = _mm_unpacklo_ps(a, b);
+    return _mm_movehl_ps(t, t);
+}
+QILIN_INLINE V dup_lo(V q) { return _mm_shuffle_ps(q, q, 0x00); }
+QILIN_INLINE V dup_hi(V q) { return _mm_shuffle_ps(q, q, 0x55); }
+// Two big-endian words as read (ps0 the high one), and back: the low 64 bits hold ps1:ps0.
+QILIN_INLINE V from_pair(uint64_t v) { return fbits(_mm_cvtsi64_si128(static_cast<long long>((v >> 32) | (v << 32)))); }
+QILIN_INLINE uint64_t to_pair(V q) {
+    const uint64_t v = static_cast<uint64_t>(_mm_cvtsi128_si64(ibits(q)));
+    return (v >> 32) | (v << 32);
+}
+// psq_bits_s per lane: a value in the single-subnormal range keeps only its sign.
+QILIN_INLINE V flush_subnormal(V q) {
+    const __m128i b = ibits(q);
+    const __m128i z = _mm_cmpeq_epi32(_mm_and_si128(b, _mm_set1_epi32(0x7F800000)), _mm_setzero_si128());
+    return fbits(_mm_andnot_si128(_mm_and_si128(z, _mm_set1_epi32(0x7FFFFFFF)), b));
+}
+// a * c + b with one rounding, both lanes, where the host has the instruction.
+#if defined(__FMA__) || (defined(_MSC_VER) && !defined(__clang__) && defined(__AVX2__))
+#define QILIN_PS_FUSED 1
+QILIN_INLINE V fma_fast(V a, V c, V b) { return _mm_fmadd_ps(a, c, b); }
+#elif defined(QILIN_FMA_AT_RUN_TIME)
+#define QILIN_PS_FUSED_AT_RUN_TIME 1
+#if defined(_MSC_VER) && !defined(__clang__)
+QILIN_INLINE V fma_fast(V a, V c, V b) { return _mm_fmadd_ps(a, c, b); }
+#else
+QILIN_INLINE V fma_fast(V a, V c, V b) {
+    __asm__("vfmadd213ps %2, %1, %0" : "+x"(a) : "x"(c), "x"(b));  // a = c * a + b
+    return a;
+}
+#endif
+#endif
+
+#elif QILIN_PS_IMPL == 2
+using V = float32x2_t;
+QILIN_INLINE V zero() { return vdup_n_f32(0.0f); }
+QILIN_INLINE float lo(V q) { return vget_lane_f32(q, 0); }
+QILIN_INLINE float hi(V q) { return vget_lane_f32(q, 1); }
+QILIN_INLINE V make(float a, float b) { return vset_lane_f32(b, vdup_n_f32(a), 1); }
+QILIN_INLINE V splat(float a) { return vdup_n_f32(a); }
+QILIN_INLINE V set_lo(V q, float a) { return vset_lane_f32(a, q, 0); }
+QILIN_INLINE V set_hi(V q, float a) { return vset_lane_f32(a, q, 1); }
+QILIN_INLINE uint32x2_t ibits(V q) { return vreinterpret_u32_f32(q); }
+QILIN_INLINE V fbits(uint32x2_t q) { return vreinterpret_f32_u32(q); }
+QILIN_INLINE bool any(uint32x2_t m) { return vget_lane_u64(vreinterpret_u64_u32(m), 0) != 0; }
+// The lanes that aren't fp::ordinary_normal, (b << 1) - 0x01000002 <= 0xFDFFFFFC (unsigned); and
+// of those, the ones that aren't zero either: not ordinary.
+QILIN_INLINE uint32x2_t normal(uint32x2_t u) { return vcle_u32(vsub_u32(u, vdup_n_u32(0x01000002u)), vdup_n_u32(0xFDFFFFFCu)); }
+QILIN_INLINE int not_normal(V r) { return any(vmvn_u32(normal(vshl_n_u32(ibits(r), 1)))); }
+QILIN_INLINE int not_ordinary(V r) {
+    const uint32x2_t u = vshl_n_u32(ibits(r), 1);
+    return any(vbic_u32(vmvn_u32(normal(u)), vceq_u32(u, vdup_n_u32(0))));
+}
+QILIN_INLINE V add_fast(V a, V b) { return vadd_f32(a, b); }
+QILIN_INLINE V sub_fast(V a, V b) { return vsub_f32(a, b); }
+QILIN_INLINE V mul_fast(V a, V b) { return vmul_f32(a, b); }
+QILIN_INLINE V div_fast(V a, V b) { return vdiv_f32(a, b); }
+// Signs as integer operations: bits only, whatever the lane holds.
+QILIN_INLINE uint32x2_t sign() { return vdup_n_u32(0x80000000u); }
+QILIN_INLINE V neg(V q) { return fbits(veor_u32(ibits(q), sign())); }
+QILIN_INLINE V abs(V q) { return fbits(vbic_u32(ibits(q), sign())); }
+QILIN_INLINE V nabs(V q) { return fbits(vorr_u32(ibits(q), sign())); }
+QILIN_INLINE V neg_unless_nan(V q) { return fbits(veor_u32(ibits(q), vand_u32(vceq_f32(q, q), sign()))); }
+QILIN_INLINE V sel(V a, V c, V b) { return vbsl_f32(vcge_f32(a, vdup_n_f32(-0.0f)), c, b); }
+QILIN_INLINE V merge00(V a, V b) { return vzip1_f32(a, b); }
+QILIN_INLINE V merge01(V a, V b) { return vset_lane_f32(vget_lane_f32(a, 0), b, 0); }
+QILIN_INLINE V merge10(V a, V b) { return vext_f32(a, b, 1); }
+QILIN_INLINE V merge11(V a, V b) { return vzip2_f32(a, b); }
+QILIN_INLINE V dup_lo(V q) { return vdup_lane_f32(q, 0); }
+QILIN_INLINE V dup_hi(V q) { return vdup_lane_f32(q, 1); }
+QILIN_INLINE V from_pair(uint64_t v) { return vreinterpret_f32_u64(vcreate_u64((v >> 32) | (v << 32))); }
+QILIN_INLINE uint64_t to_pair(V q) {
+    const uint64_t v = vget_lane_u64(vreinterpret_u64_f32(q), 0);
+    return (v >> 32) | (v << 32);
+}
+QILIN_INLINE V flush_subnormal(V q) {
+    const uint32x2_t b = ibits(q);
+    const uint32x2_t z = vceq_u32(vand_u32(b, vdup_n_u32(0x7F800000u)), vdup_n_u32(0));
+    return fbits(vbic_u32(b, vand_u32(z, vdup_n_u32(0x7FFFFFFFu))));
+}
+#define QILIN_PS_FUSED 1
+QILIN_INLINE V fma_fast(V a, V c, V b) { return vfma_f32(b, a, c); }  // b + a * c, one rounding
+
+#else
+struct V {
+    float a, b;
+};
+QILIN_INLINE V zero() { return {0.0f, 0.0f}; }
+QILIN_INLINE float lo(V q) { return q.a; }
+QILIN_INLINE float hi(V q) { return q.b; }
+QILIN_INLINE V make(float a, float b) { return {a, b}; }
+QILIN_INLINE V splat(float a) { return {a, a}; }
+QILIN_INLINE V set_lo(V q, float a) { return {a, q.b}; }
+QILIN_INLINE V set_hi(V q, float a) { return {q.a, a}; }
+QILIN_INLINE V neg(V q) { return {fp::neg_s(q.a), fp::neg_s(q.b)}; }
+QILIN_INLINE V abs(V q) { return {fp::abs_s(q.a), fp::abs_s(q.b)}; }
+QILIN_INLINE V nabs(V q) { return {fp::nabs_s(q.a), fp::nabs_s(q.b)}; }
+QILIN_INLINE V neg_unless_nan(V q) { return {fp::neg_unless_nan_s(q.a), fp::neg_unless_nan_s(q.b)}; }
+QILIN_INLINE V sel(V a, V c, V b) { return {a.a >= -0.0f ? c.a : b.a, a.b >= -0.0f ? c.b : b.b}; }
+QILIN_INLINE V merge00(V a, V b) { return {a.a, b.a}; }
+QILIN_INLINE V merge01(V a, V b) { return {a.a, b.b}; }
+QILIN_INLINE V merge10(V a, V b) { return {a.b, b.a}; }
+QILIN_INLINE V merge11(V a, V b) { return {a.b, b.b}; }
+QILIN_INLINE V dup_lo(V q) { return {q.a, q.a}; }
+QILIN_INLINE V dup_hi(V q) { return {q.b, q.b}; }
+QILIN_INLINE V from_pair(uint64_t v) { return {fp::ffrom(static_cast<uint32_t>(v >> 32)), fp::ffrom(static_cast<uint32_t>(v))}; }
+QILIN_INLINE uint64_t to_pair(V q) { return uint64_t{fp::fbits(q.a)} << 32 | fp::fbits(q.b); }
+QILIN_INLINE V flush_subnormal(V q) { return {fp::ffrom(psq_bits_s(q.a)), fp::ffrom(psq_bits_s(q.b))}; }
+#endif
+
+// Both lanes by the scalar helpers: the rare paths, and the operations kept scalar.
+QILIN_RARE V QILIN_VCALL add_rare(V a, V b) { return make(fp::add_s(lo(a), lo(b)), fp::add_s(hi(a), hi(b))); }
+QILIN_RARE V QILIN_VCALL sub_rare(V a, V b) { return make(fp::sub_s(lo(a), lo(b)), fp::sub_s(hi(a), hi(b))); }
+QILIN_RARE V QILIN_VCALL mul_rare(V a, V c) { return make(fp::mul_s(lo(a), lo(c)), fp::mul_s(hi(a), hi(c))); }
+QILIN_RARE V QILIN_VCALL div_rare(V a, V b) { return make(fp::div_s(lo(a), lo(b)), fp::div_s(hi(a), hi(b))); }
+QILIN_INLINE V madd_lanes(V a, V c, V b, bool subtract) {
+    return make(fp::madd_s(lo(a), lo(c), lo(b), subtract), fp::madd_s(hi(a), hi(c), hi(b), subtract));
+}
+QILIN_RARE V QILIN_VCALL madd_rare(V a, V c, V b, bool subtract) { return madd_lanes(a, c, b, subtract); }
+
+#if QILIN_PS_IMPL == 0
+QILIN_INLINE V add(V a, V b) { return {fp::add_s(a.a, b.a), fp::add_s(a.b, b.b)}; }
+QILIN_INLINE V sub(V a, V b) { return {fp::sub_s(a.a, b.a), fp::sub_s(a.b, b.b)}; }
+QILIN_INLINE V mul(V a, V c) { return {fp::mul_s(a.a, c.a), fp::mul_s(a.b, c.b)}; }
+QILIN_INLINE V div(V a, V b) { return {fp::div_s(a.a, b.a), fp::div_s(a.b, b.b)}; }
+QILIN_INLINE V madd(V a, V c, V b, bool subtract) { return madd_lanes(a, c, b, subtract); }
+#else
+// The host's result where both lanes are ordinary (one test of both, a second for zeros only
+// where the first fails, as the scalar helpers), else both lanes the scalar way.
+QILIN_INLINE V add(V a, V b) {
+    const V r = add_fast(a, b);
+    if (not_normal(r)) [[unlikely]] {
+        if (not_ordinary(r)) return add_rare(a, b);
+    }
+    return r;
+}
+QILIN_INLINE V sub(V a, V b) {
+    const V r = sub_fast(a, b);
+    if (not_normal(r)) [[unlikely]] {
+        if (not_ordinary(r)) return sub_rare(a, b);
+    }
+    return r;
+}
+QILIN_INLINE V mul(V a, V c) {  // (a single frC is its own 25-bit rounding, as fp::mul_s)
+    const V r = mul_fast(a, c);
+    if (not_normal(r)) [[unlikely]] {
+        if (not_ordinary(r)) return mul_rare(a, c);
+    }
+    return r;
+}
+QILIN_INLINE V div(V a, V b) {
+    const V r = div_fast(a, b);
+    if (not_normal(r)) [[unlikely]] {
+        if (not_ordinary(r)) return div_rare(a, b);
+    }
+    return r;
+}
+// a * c + b (or - b), rounded once: the fused instruction where fp::madd_s uses it, with its
+// check; else (no FMA on this CPU) fp::madd_s per lane.
+QILIN_INLINE V madd(V a, V c, V b, bool subtract) {
+#if defined(QILIN_PS_FUSED) || defined(QILIN_PS_FUSED_AT_RUN_TIME)
+#if defined(QILIN_PS_FUSED_AT_RUN_TIME)
+    if (!fp::g_fma) return madd_lanes(a, c, b, subtract);
+#endif
+    const V r = fma_fast(a, c, subtract ? neg(b) : b);
+    if (not_normal(r)) [[unlikely]] {
+        if (not_ordinary(r)) return madd_rare(a, c, b, subtract);
+    }
+    return r;
+#else
+    return madd_lanes(a, c, b, subtract);
+#endif
+}
+#endif
+
+// ps_sum0, ps_sum1, ps_res, ps_rsqrte: the scalar helpers per lane (rare in hot code).
+QILIN_INLINE V sum0(V a, V b, V c) { return make(fp::add_s(lo(a), hi(b)), fp::single_s(hi(c))); }
+QILIN_INLINE V sum1(V a, V b, V c) { return make(fp::single_s(lo(c)), fp::add_s(lo(a), hi(b))); }
+QILIN_INLINE V res(V b) { return make(fp::res_s(lo(b)), fp::res_s(hi(b))); }
+QILIN_INLINE V rsqrte(V b) { return make(fp::rsqrte_s(lo(b)), fp::rsqrte_s(hi(b))); }
+
+// A register's double into a lane, and whether that loses nothing (fp::to_f_exact).
+QILIN_INLINE bool fetch_lo(double d, V& q) {
+    float f;
+    const bool exact = fp::to_f_exact(d, f);
+    q = set_lo(q, f);
+    return exact;
+}
+QILIN_INLINE bool fetch_hi(double d, V& q) {
+    float f;
+    const bool exact = fp::to_f_exact(d, f);
+    q = set_hi(q, f);
+    return exact;
+}
+
+}  // inline namespace
+}  // namespace ps
+
+// psq_l and psq_st of a vector: psq_load_s and psq_store_s, with the float pairs as one move.
+QILIN_INLINE void psq_load_v(Mem m, uint32_t ea, unsigned i, uint32_t g, bool w, ps::V& q) {
+    if (((g >> 16) & 7) == 0 && !w) [[likely]] {
+        q = ps::from_pair(read64(m, ea));
+        return;
+    }
+    float a, b;
+    psq_load_s(m, ea, i, g, w, a, b);
+    q = ps::make(a, b);
+}
+QILIN_INLINE void psq_store_v(Mem m, uint32_t ea, unsigned i, uint32_t g, bool w, ps::V q) {
+    if ((g & 7) == 0 && !w) [[likely]] return write64(m, ea, ps::to_pair(ps::flush_subnormal(q)));
+    psq_store_s(m, ea, i, g, w, ps::lo(q), w ? 0.0f : ps::hi(q));
+}
+QILIN_INLINE void psq_load_v_stack(Mem m, uint32_t ea, unsigned i, uint32_t g, bool w, ps::V& q) {
+    if (((g >> 16) & 7) == 0 && !w) [[likely]] {
+        q = ps::from_pair(read64_stack(m, ea));
+        return;
+    }
+    psq_load_v(m, ea, i, g, w, q);
+}
+QILIN_INLINE void psq_store_v_stack(Mem m, uint32_t ea, unsigned i, uint32_t g, bool w, ps::V q) {
+    if ((g & 7) == 0 && !w) [[likely]] return write64_stack(m, ea, ps::to_pair(ps::flush_subnormal(q)));
+    psq_store_v(m, ea, i, g, w, q);
 }
 
 }  // namespace qilin::rt

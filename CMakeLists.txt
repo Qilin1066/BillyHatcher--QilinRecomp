@@ -259,6 +259,22 @@ if(BUILD_TESTING)
     add_executable(qilin_tests recomp/tests/tests.cpp)
     target_link_libraries(qilin_tests PRIVATE qilin_core qilin_rt qilin_warnings)
     add_test(NAME qilin_tests COMMAND qilin_tests)
+    # Paired singles as vectors (cpu.hpp, ps::V) against the scalar single-mode helpers: the
+    # implementation this build uses, the plain pairs every other host gets, and on x86 the NEON
+    # one's logic over x86 stand-ins for its intrinsics.
+    add_executable(qilin_ps_test recomp/tests/ps_test.cpp)
+    target_link_libraries(qilin_ps_test PRIVATE qilin_rt qilin_warnings)
+    add_test(NAME qilin_ps_test COMMAND qilin_ps_test)
+    add_executable(qilin_ps_test_pairs recomp/tests/ps_test.cpp)
+    target_compile_definitions(qilin_ps_test_pairs PRIVATE QILIN_PS_SCALAR)
+    target_link_libraries(qilin_ps_test_pairs PRIVATE qilin_rt qilin_warnings)
+    add_test(NAME qilin_ps_test_pairs COMMAND qilin_ps_test_pairs)
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+        add_executable(qilin_ps_test_neon_shim recomp/tests/ps_test.cpp)
+        target_compile_definitions(qilin_ps_test_neon_shim PRIVATE QILIN_PS_NEON_SHIM)
+        target_link_libraries(qilin_ps_test_neon_shim PRIVATE qilin_rt qilin_warnings)
+        add_test(NAME qilin_ps_test_neon_shim COMMAND qilin_ps_test_neon_shim)
+    endif()
     add_executable(qilin_rel_test recomp/tests/rel_test.cpp)  # the movie module lifted at one placement, run at another
     target_link_libraries(qilin_rel_test PRIVATE qilin_core qilin_rt qilin_warnings)
     add_test(NAME qilin_rel_test COMMAND qilin_rel_test)

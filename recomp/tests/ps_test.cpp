@@ -1,0 +1,224 @@
+// Single mode's paired singles as vectors (cpu.hpp, ps::V) against the scalar single-mode
+// helpers they stand for, lane by lane, bit for bit: every operation lifted code uses, on both
+// lanes chosen independently (random bit patterns, NaN payloads, infinities, denormals, the
+// bottom of the single range, sums built to sit halfway between two singles), so one lane can
+// take the fast way while the other takes the rare one; and psq_l/psq_st of vectors against
+// psq_load_s/psq_store_s for every GQR type and scale, both widths, plain and mirrored memory.
+//
+// Built three times: the implementation the build would use (SSE or NEON), the plain pairs
+// (QILIN_PS_SCALAR), and on x86 the NEON implementation over x86 stand-ins for its
+// intrinsics (QILIN_PS_NEON_SHIM, neon_shim.hpp).
+#if defined(QILIN_PS_NEON_SHIM)
+#include "neon_shim.hpp"
+#endif
+#include <cstring>
+#include <iterator>
+#include <limits>
+#include <print>
+
+#include "qilin/rt/cpu.hpp"
+#include "qilin/rt/memory.hpp"
+
+namespace {
+
+namespace fp = qilin::rt::fp;
+namespace ps = qilin::rt::ps;
+using ps::V;
+
+int failures = 0;
+#define CHECK(cond)                                                                     \
+    do {                                                                                \
+        if (!(cond)) {                                                                  \
+            std::println(stderr, "{}:{}: CHECK failed: {}", __FILE__, __LINE__, #cond); \
+            ++failures;                                                                 \
+        }                                                                               \
+    } while (0)
+
+uint64_t g_state = 0x9E3779B97F4A7C15ull;
+uint32_t rnd() {  // xorshift64*
+    g_state ^= g_state >> 12, g_state ^= g_state << 25, g_state ^= g_state >> 27;
+    return static_cast<uint32_t>((g_state * 0x2545F4914F6CDD1Dull) >> 32);
+}
+
+const uint32_t kSpecial[] = {0, 0x80000000u, 0x3F800000u, 0xBF800000u, 0x7F800000u, 0xFF800000u, 0x7FC00000u, 0xFFC00001u,
+                             0x7F800001u, 0xFFBFFFFFu, 1, 0x807FFFFFu, 0x00800000u, 0x80800000u, 0x00800001u, 0x7F7FFFFFu,
+                             0xFF7FFFFFu, 0x00FFFFFFu, 0x3F7FFFFFu, 0x3F800001u, 0x33800000u, 0x4B800000u, 0x7FFFFFFFu,
+                             0xFFFFFFFFu, 0x7FA00005u, 0x00000002u, 0x80000001u, 0x01000000u};
+
+float operand() {  // (tests.cpp's single-mode operands)
+    const uint32_t r = rnd();
+    switch (r % 8) {
+    case 0: return fp::ffrom(kSpecial[rnd() % std::size(kSpecial)]);
+    case 1: return fp::ffrom(rnd());                                                            // any bits
+    case 2: return fp::ffrom((rnd() & 0x807FFFFFu) | ((rnd() % 4) << 23));                       // the bottom: denormals to 2^-124
+    case 3: return fp::ffrom((rnd() & 0x807FFFFFu) | ((60 + rnd() % 10) << 23));                 // squares land at the bottom
+    case 4: return fp::ffrom((rnd() & 0x80000000u) | ((120 + rnd() % 16) << 23) | (rnd() & 0x7FF000u));  // short mantissas: exact sums and ties
+    default: return fp::ffrom((rnd() & 0x807FFFFFu) | ((117 + rnd() % 20) << 23));               // ordinary: 2^-10 to 2^9
+    }
+}
+
+bool same(V v, float l0, float l1) { return fp::fbits(ps::lo(v)) == fp::fbits(l0) && fp::fbits(ps::hi(v)) == fp::fbits(l1); }
+
+unsigned g_bad = 0;
+// Every operation on one set of lanes: a = (a0, a1) and so on.
+void check_all(float a0, float a1, float b0, float b1, float c0, float c1) {
+    const V a = ps::make(a0, a1), b = ps::make(b0, b1), c = ps::make(c0, c1);
+    unsigned bad = 0;
+    bad += !same(a, a0, a1);
+    bad += !same(ps::add(a, b), fp::add_s(a0, b0), fp::add_s(a1, b1));
+    bad += !same(ps::sub(a, b), fp::sub_s(a0, b0), fp::sub_s(a1, b1));
+    bad += !same(ps::mul(a, c), fp::mul_s(a0, c0), fp::mul_s(a1, c1));
+    bad += !same(ps::div(a, b), fp::div_s(a0, b0), fp::div_s(a1, b1));
+    bad += !same(ps::mul(a, ps::dup_lo(c)), fp::mul_s(a0, c0), fp::mul_s(a1, c0));  // ps_muls0
+    bad += !same(ps::mul(a, ps::dup_hi(c)), fp::mul_s(a0, c1), fp::mul_s(a1, c1));  // ps_muls1
+    for (const bool sub : {false, true}) {
+        const float m0 = fp::madd_s(a0, c0, b0, sub), m1 = fp::madd_s(a1, c1, b1, sub);
+        bad += !same(ps::madd(a, c, b, sub), m0, m1);
+        bad += !same(ps::neg_unless_nan(ps::madd(a, c, b, sub)), fp::neg_unless_nan_s(m0), fp::neg_unless_nan_s(m1));
+        bad += !same(ps::madd(a, ps::dup_lo(c), b, sub), fp::madd_s(a0, c0, b0, sub), fp::madd_s(a1, c0, b1, sub));  // ps_madds0
+        bad += !same(ps::madd(a, ps::dup_hi(c), b, sub), fp::madd_s(a0, c1, b0, sub), fp::madd_s(a1, c1, b1, sub));  // ps_madds1
+    }
+    bad += !same(ps::sel(a, c, b), a0 >= -0.0f ? c0 : b0, a1 >= -0.0f ? c1 : b1);
+    bad += !same(ps::neg(a), fp::neg_s(a0), fp::neg_s(a1));
+    bad += !same(ps::abs(a), fp::abs_s(a0), fp::abs_s(a1));
+    bad += !same(ps::nabs(a), fp::nabs_s(a0), fp::nabs_s(a1));
+    bad += !same(ps::merge00(a, b), a0, b0) || !same(ps::merge01(a, b), a0, b1);
+    bad += !same(ps::merge10(a, b), a1, b0) || !same(ps::merge11(a, b), a1, b1);
+    bad += !same(ps::merge10(a, a), a1, a0);  // (the swap of one register's halves)
+    bad += !same(ps::sum0(a, b, c), fp::add_s(a0, b1), fp::single_s(c1));
+    bad += !same(ps::sum1(a, b, c), fp::single_s(c0), fp::add_s(a0, b1));
+    bad += !same(ps::res(a), fp::res_s(a0), fp::res_s(a1));
+    bad += !same(ps::rsqrte(a), fp::rsqrte_s(a0), fp::rsqrte_s(a1));
+    bad += !same(ps::splat(a0), a0, a0) || !same(ps::set_lo(a, b0), b0, a1) || !same(ps::set_hi(a, b1), a0, b1);
+    const uint64_t pair = uint64_t{fp::fbits(a0)} << 32 | fp::fbits(a1);
+    bad += ps::to_pair(a) != pair || !same(ps::from_pair(pair), a0, a1);
+    bad += ps::to_pair(ps::flush_subnormal(a)) != (uint64_t{qilin::rt::psq_bits_s(a0)} << 32 | qilin::rt::psq_bits_s(a1));
+    if (bad) {
+        if (g_bad < 8)
+            std::println(stderr, "ps: lanes a {:08X} {:08X} b {:08X} {:08X} c {:08X} {:08X}: {} wrong", fp::fbits(a0), fp::fbits(a1), fp::fbits(b0),
+                         fp::fbits(b1), fp::fbits(c0), fp::fbits(c1), bad);
+        g_bad += bad;
+    }
+}
+
+// b such that a*c + b is halfway between two singles, or a hair off it (tests.cpp's ties).
+float tie_addend(float a, float c, bool sub) {
+    const double prod = static_cast<double>(a) * static_cast<double>(c);
+    const float near = static_cast<float>(prod);
+    if (!std::isfinite(near) || near == 0.0f || !fp::ordinary(near)) return operand();
+    const float b = fp::ffrom(fp::fbits(near) ^ 0x80000000u ^ (rnd() % 3));
+    return sub ? -b : b;
+}
+
+void test_operations() {
+    g_bad = 0;
+    unsigned mixed = 0;
+    for (unsigned n = 0; n < 1500000; ++n) {
+        const float a0 = operand(), a1 = operand(), c0 = operand(), c1 = operand();
+        float b0 = operand(), b1 = operand();
+        if (n % 4 == 0) b0 = tie_addend(a0, c0, false), b1 = tie_addend(a1, c1, n % 8 == 0);
+        // One lane ordinary, the other not: the rare way must redo the ordinary one too.
+        mixed += fp::ordinary(a0 + b0) != fp::ordinary(a1 + b1);
+        check_all(a0, a1, b0, b1, c0, c1);
+    }
+    CHECK(g_bad == 0 && mixed > 200000);
+    // Every pair of the special values in each lane, against an ordinary or special other lane.
+    g_bad = 0;
+    for (const uint32_t x : kSpecial)
+        for (const uint32_t y : kSpecial) {
+            const float ord = fp::ffrom(0x3FC00000u), sp = fp::ffrom(kSpecial[rnd() % std::size(kSpecial)]);
+            check_all(fp::ffrom(x), ord, fp::ffrom(y), ord, fp::ffrom(y), sp);
+            check_all(ord, fp::ffrom(x), sp, fp::ffrom(y), ord, fp::ffrom(x));
+            check_all(fp::ffrom(x), fp::ffrom(y), fp::ffrom(y), fp::ffrom(x), sp, ord);
+        }
+    CHECK(g_bad == 0);
+}
+
+// A register's double into a lane (entry, and after a call): fp::to_f_exact's float and answer.
+void test_fetch() {
+    unsigned bad = 0, inexact = 0;
+    for (unsigned n = 0; n < 400000; ++n) {
+        uint64_t x;
+        switch (n % 4) {
+        case 0: x = fp::bits(fp::load_single(rnd())); break;  // a single
+        case 1: x = uint64_t{rnd()} << 32 | rnd(); break;     // any bits
+        case 2: x = fp::bits(fp::load_single(kSpecial[rnd() % std::size(kSpecial)])) | (rnd() % 4 == 0 ? rnd() % 8 : 0); break;
+        default: x = fp::bits(static_cast<double>(operand()) * (1.0 + 0x1p-40 * (rnd() % 3))); break;  // just off a single
+        }
+        float f;
+        const bool exact = fp::to_f_exact(fp::from_bits(x), f);
+        inexact += !exact;
+        const float other = operand();
+        V q = ps::make(other, other);
+        bad += ps::fetch_lo(fp::from_bits(x), q) != exact || !same(q, f, other);
+        q = ps::make(other, other);
+        bad += ps::fetch_hi(fp::from_bits(x), q) != exact || !same(q, other, f);
+    }
+    CHECK(bad == 0 && inexact > 50000);
+}
+
+// psq_l and psq_st of a vector against psq_load_s and psq_store_s: GQR0 and GQR3 (the inline
+// integer forms are for GQRs other than 0), each type (float, u8, u16, s8, s16) and scale, w,
+// plain memory, the uncached mirror (the slow way), and the stack's forms.
+void test_psq() {
+    qilin::rt::GuestMemory memory;
+    if (!memory.reserve() || !memory.commit(0x80000000u, 0x01800000u)) {
+        CHECK(!"guest memory for the psq test");
+        return;
+    }
+    qilin::rt::Cpu c;
+    c.mem = memory.base();
+    const qilin::rt::Mem m{c.mem, c};
+    unsigned bad = 0, runs = 0;
+    for (const unsigned i : {0u, 3u})
+        for (const unsigned type : {0u, 4u, 5u, 6u, 7u})
+            for (unsigned scale = 0; scale < 64; ++scale) {
+                const uint32_t g = type << 16 | scale << 24 | type | scale << 8;
+                c.gqr[i] = g;
+                for (unsigned n = 0; n < 120; ++n, ++runs) {
+                    const bool w = n % 4 == 3, mirror = n % 8 == 5, stack = n % 8 == 2;
+                    const uint32_t at = 0x80100000u + rnd() % 4096, ea = mirror ? at + 0x40000000u : at;
+                    uint8_t bytes[8];
+                    for (uint8_t& k : bytes) k = static_cast<uint8_t>(rnd() >> 13);
+                    if (n % 3 == 0) {  // float pairs of every kind
+                        const uint32_t f0 = fp::fbits(operand()), f1 = fp::fbits(operand());
+                        for (int k = 0; k < 4; ++k) bytes[k] = static_cast<uint8_t>(f0 >> (24 - 8 * k)), bytes[4 + k] = static_cast<uint8_t>(f1 >> (24 - 8 * k));
+                    }
+                    std::memcpy(c.mem + at, bytes, 8);
+                    float s0 = -7.0f, s1 = -7.0f;
+                    qilin::rt::psq_load_s(m, ea, i, g, w, s0, s1);
+                    V q = ps::make(-9.0f, -9.0f);
+                    if (stack) qilin::rt::psq_load_v_stack(m, at, i, g, w, q);
+                    else qilin::rt::psq_load_v(m, ea, i, g, w, q);
+                    bad += !same(q, s0, s1);
+                    // Stores: any floats, values in and around the integer types' ranges, NaNs,
+                    // infinities, zeros, denormals.
+                    const float sv[] = {operand(), static_cast<float>(static_cast<int32_t>(rnd()) >> (rnd() % 31)) / 4.0f,
+                                        std::numeric_limits<float>::quiet_NaN(), -std::numeric_limits<float>::infinity(), -0.0f, fp::ffrom(rnd() & 0x807FFFFFu)};
+                    const float v0 = sv[rnd() % std::size(sv)], v1 = sv[rnd() % std::size(sv)];
+                    std::memcpy(c.mem + at, bytes, 8);
+                    qilin::rt::psq_store_s(m, ea, i, g, w, v0, w ? 0.0f : v1);
+                    uint8_t want[8];
+                    std::memcpy(want, c.mem + at, 8);
+                    std::memcpy(c.mem + at, bytes, 8);
+                    if (stack) qilin::rt::psq_store_v_stack(m, at, i, g, w, ps::make(v0, v1));
+                    else qilin::rt::psq_store_v(m, ea, i, g, w, ps::make(v0, v1));
+                    bad += std::memcmp(want, c.mem + at, 8) != 0;
+                }
+            }
+    CHECK(bad == 0 && runs == 2 * 5 * 64 * 120);
+}
+
+}  // namespace
+
+int main() {
+    test_operations();
+    test_fetch();
+    test_psq();
+    if (failures) {
+        std::println(stderr, "{} check(s) failed", failures);
+        return 1;
+    }
+    std::println("ps: all tests passed ({})", QILIN_PS_IMPL == 1 ? "SSE" : QILIN_PS_IMPL == 2 ? "NEON" : "pairs");
+    return 0;
+}
