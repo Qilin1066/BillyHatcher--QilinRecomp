@@ -1063,6 +1063,26 @@ void z_on_time(Target& t, Stream& st) {
     check(gx::await_cpu_copy(kZTile), "... and a read with nothing on its way doesn't wait");
 }
 
+// A copy for the CPU that half scale leaves without a pixel (1x1 halved): nothing to copy back
+// (Vulkan takes no copy of no regions), nothing written, and a read of it doesn't wait.
+void empty_cpu_copy(Target& t, Stream& st) {
+    constexpr uint32_t kZTile = 0x00992000u;
+    std::memset(guest(kZTile), 0xAB, 64);
+    stream_begin(st);
+    stream_quad(st, 0, 0, 640, 528, -0.3f, 0x000000FFu);
+    st.bp(0x43, 3);
+    st.bp(0x49, 100u | (200u << 10)), st.bp(0x4A, 0), st.bp(0x4B, kZTile >> 5), st.bp(0x4D, 1);
+    st.bp(0x52, (12u << 3) | (1u << 9));  // Z24X8, 1x1 at half scale
+    st.bp(0x43, 0);
+    st.end_frame();
+    st.send();
+    t.shown();
+    t.renderer.finish_copies();
+    const uint8_t* m = guest(kZTile);
+    check(gx::await_cpu_copy(kZTile) && m[0] == 0xAB && m[1] == 0xAB && m[63] == 0xAB,
+          "a 1x1 copy for the CPU at half scale writes nothing and isn't waited for");
+}
+
 // The EFB's depth as the CPU peeks it (GXPeekZ, texture.hpp's peek_z): once the game has peeked,
 // a frame keeps its depth at its draw sync token (what was drawn after it isn't in it), and the
 // CPU reads it at console pixels whatever the scale and widening, in GX's 24 bits.
@@ -3287,6 +3307,7 @@ int main(int argc, char** argv) {
         clear_by_z_texture(t, st);
         depth_copies(t, st);
         z_on_time(t, st);
+        empty_cpu_copy(t, st);
         z_peeks(t, st);
         cpu_frame_buffer(t, st);
         if (gpu.dual_src_blend) constant_alpha(t, st, "dual-source blending");

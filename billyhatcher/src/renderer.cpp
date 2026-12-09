@@ -2253,6 +2253,11 @@ struct Renderer::Impl {
     // one, above the console's resolution) into the slot's buffer.
     void read_back(VkCommandBuffer cmd, Slot& s, const gx::Copy& c, const Image& target) {
         constexpr VkDeviceSize kRoom = 4096;  // 64 copies a frame
+        if (c.dest_width == 0 || c.dest_height == 0) {  // (half scale of a line or a column: no pixel)
+            gx::cpu_copy_submitted(c.dest, 0, nullptr, 0, 0);
+            gx::cpu_copies_reached(0);
+            return;
+        }
         if (!s.readback.buffer) s.readback = Buffer::host_visible(gpu, kRoom, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
         const VkDeviceSize at = s.readbacks.empty() ? 0 : s.readbacks.back().at + 64;
         if (at + 64 > kRoom) {
