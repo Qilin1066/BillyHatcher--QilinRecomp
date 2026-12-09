@@ -39,6 +39,14 @@ int main() {
               "and goes at the next save");
     }
 #endif
+    {
+        // A read-only save is kept (its copy made writable to flush it), not refused, so the game can
+        // still delete it and a backup of it can be restored.
+        write("read-only save");
+        fs::permissions(save, fs::perms::owner_write | fs::perms::group_write | fs::perms::others_write, fs::perm_options::remove);
+        check(billy::backup_save(folder, save, error), "a read-only save is kept");
+        fs::permissions(save, fs::perms::owner_write, fs::perm_options::add);
+    }
     auto backups = billy::save_backups(folder);
     check(backups.size() == 5, "history bounded to five per save");
     const auto selected = backups.back().file; // oldest retained: exercises pruning during restore

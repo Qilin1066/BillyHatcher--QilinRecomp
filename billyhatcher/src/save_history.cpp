@@ -49,6 +49,10 @@ bool copy_flushed(const fs::path& from, const fs::path& to, std::string& error) 
     std::error_code ec;
     fs::copy_file(from, to, fs::copy_options::none, ec);
     if (ec) { const auto reason = ec; fs::remove(to, ec); return fail(error, "cannot copy save", reason); }
+    // The copy is this program's to flush, whatever the save's own permissions: a read-only save (or
+    // backup) was copied read-only and couldn't be opened to flush, so it could be neither kept (nor
+    // then deleted by the game) nor restored.
+    fs::permissions(to, fs::perms::owner_write, fs::perm_options::add, ec);
     FILE* f = qilin::rt::open_file(to, "r+b");
     if (!f) { fs::remove(to, ec); return fail(error, "cannot flush save copy"); }
     bool ok = qilin::rt::sync_file(f);
