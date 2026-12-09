@@ -267,7 +267,7 @@ if(BUILD_TESTING)
     # The display's own test: a device, an offscreen picture (letterboxed, whole multiples, the CRT,
     # SMAA, FSR, a capture), read back. Skips (exit 77) where there's no Vulkan 1.3 device.
     add_executable(qilin_vktest host/tests/vktest.cpp)
-    target_link_libraries(qilin_vktest PRIVATE qilin_host qilin_warnings)
+    target_link_libraries(qilin_vktest PRIVATE qilin_host SDL3::SDL3-static qilin_warnings)
     add_test(NAME qilin_vktest COMMAND qilin_vktest)
     set_tests_properties(qilin_vktest PROPERTIES SKIP_RETURN_CODE 77)
     # A controller reaches the game (SDL's virtual gamepad), at its player's place. Opens a window:

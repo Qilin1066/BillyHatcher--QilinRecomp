@@ -98,7 +98,8 @@ void list_controllers() {
         const char* name = SDL_GetJoystickNameForID(ids[i]);
         say("controllers: \"%s\" (vendor %04x, product %04x)%s", name ? name : "?", SDL_GetJoystickVendorForID(ids[i]),
             SDL_GetJoystickProductForID(ids[i]),
-            SDL_IsGamepad(ids[i]) ? "" : ": SDL doesn't know its button layout, so it can't be used as a pad");
+            SDL_IsGamepad(ids[i]) ? "" : ": SDL doesn't know its button layout, so it can't be used as a pad (its line in a "
+                                         "gamecontrollerdb.txt next to the program gives it one)");
     }
     SDL_free(ids);
 }
@@ -172,6 +173,7 @@ struct Display::Impl {
     unsigned suboptimal_rebuilds = 0;
     unsigned surfaces_lost = 0;  // in a row, without a present between
     std::chrono::steady_clock::time_point hidden_next{};  // minimised: the next present's time
+    bool acquire_stuck = false;  // the last acquire got no image in time (show)
     // With vsync and VK_KHR_present_wait: each present has an id, and the next
     // frame waits until the one before is on screen, so at most one waits in
     // the queue (a frame less latency than a full FIFO queue). 0: none yet on
@@ -638,6 +640,16 @@ struct Display::Impl {
     }
 };
 
+bool use_controller_db(const char* folder) {
+    if (!folder) return false;
+    const std::string path = std::string(folder) + "gamecontrollerdb.txt";
+    if (!SDL_GetPathInfo(path.c_str(), nullptr)) return false;
+    if (SDL_getenv("SDL_GAMECONTROLLERCONFIG_FILE")) return true;  // (the environment's, which SDL reads itself)
+    SDL_SetHint(SDL_HINT_GAMECONTROLLERCONFIG_FILE, path.c_str());
+    say("controllers: layouts from %s too", path.c_str());
+    return true;
+}
+
 Display::Display(const Options& options) : impl_(std::make_unique<Impl>()) {
     Impl& d = *impl_;
     d.options = options;
@@ -650,6 +662,7 @@ Display::Display(const Options& options) : impl_(std::make_unique<Impl>()) {
         // Controllers work whichever window has the focus (the game is often
         // started from a console, which may keep it).
         SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+        use_controller_db(SDL_GetBasePath());
         if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) die("SDL can't start: %s", SDL_GetError());
         d.log_input = std::getenv("BILLY_INPUT_LOG") != nullptr;
         list_controllers();
@@ -940,7 +953,7 @@ void Display::Impl::show(VkImage src, VkImageView view, uint32_t sw, uint32_t sh
             return;
         }
         const auto waited_from = std::chrono::steady_clock::now();
-        if (d.gpu.present_wait && d.vsync_built && d.picture.low_latency && d.waitable_id) {
+        if (d.gpu.present_wait && d.vsync_built && d.picture.low_latency && d.waitable_id && !d.acquire_stuck) {
             // Bounded: a display that stops refreshing (asleep, covered) only costs 50 ms.
             const VkResult w = vkWaitForPresentKHR(d.gpu.device, d.swapchain, d.waitable_id, 50'000'000);
             if (w == VK_ERROR_OUT_OF_DATE_KHR) {
@@ -951,14 +964,22 @@ void Display::Impl::show(VkImage src, VkImageView view, uint32_t sw, uint32_t sh
             if (w != VK_TIMEOUT && w != VK_SUBOPTIMAL_KHR) check(w, "vkWaitForPresentKHR");
         }
         // Bounded too: a compositor that stops releasing images (a covered window on some
-        // Wayland ones, a display asleep) drops this picture instead of stopping the game.
-        const VkResult r = vkAcquireNextImageKHR(d.gpu.device, d.swapchain, 250'000'000, d.acquired, VK_NULL_HANDLE, &index);
+        // Wayland ones, a display asleep) drops this picture instead of stopping the game. Once
+        // one has timed out, the next ones only ask (no wait, and no wait for the last present,
+        // which isn't shown either) until an image comes again, paced as a minimised window is:
+        // the quarter second is paid once, not by every picture (4 a second, the game crawling).
+        const VkResult r =
+            vkAcquireNextImageKHR(d.gpu.device, d.swapchain, d.acquire_stuck ? 0 : 250'000'000, d.acquired, VK_NULL_HANDLE, &index);
+        const bool was_stuck = std::exchange(d.acquire_stuck, r == VK_TIMEOUT || r == VK_NOT_READY);
         if (r == VK_ERROR_OUT_OF_DATE_KHR) {
             d.need_rebuild = true;
             return;
         }
         if (r == VK_ERROR_SURFACE_LOST_KHR) return d.recreate_surface();
-        if (r == VK_TIMEOUT || r == VK_NOT_READY) return;  // (the semaphore wasn't signalled: nothing to undo)
+        if (d.acquire_stuck) {  // (the semaphore wasn't signalled: nothing to undo)
+            if (was_stuck) d.wait_hidden();
+            return;
+        }
         if (r != VK_SUBOPTIMAL_KHR) check(r, "vkAcquireNextImageKHR");
         // This image's last present done with its semaphore, before it is signalled again (at once:
         // the image came back), and its fence ready for this one.
