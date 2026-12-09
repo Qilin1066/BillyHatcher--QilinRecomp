@@ -45,6 +45,9 @@ struct Gpu {
     // VK_KHR_present_id + VK_KHR_present_wait: the display can wait until a
     // frame is on screen, to keep at most one queued behind it (latency).
     bool present_wait = false;
+    // VK_EXT_swapchain_maintenance1: a fence for each present, signalled once the presentation
+    // engine is done with what it waits on (the display destroys those only then).
+    bool present_fences = false;
     // VK_EXT_extended_dynamic_state3's blend enable, equation and write mask:
     // one pipeline serves every blend state, set per draw instead of compiled
     // in (no pipeline to build when the game uses a new one). dynamic_logic:
