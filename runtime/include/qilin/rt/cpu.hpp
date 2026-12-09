@@ -468,6 +468,7 @@ QILIN_RARE double round25_subnormal(uint64_t i) {  // rounds as if normalised: a
 QILIN_INLINE double round25(double d) {
     const uint64_t i = bits(d);
     if ((i & kExp) == 0 && (i & kFrac) != 0) [[unlikely]] return round25_subnormal(i);
+    if ((i & kExp) == kExp) [[unlikely]] return d;  // a NaN's carry would run into the exponent
     return from_bits((i & 0xFFFFFFFFF8000000ull) + (i & 0x8000000ull));
 }
 

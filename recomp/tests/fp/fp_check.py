@@ -160,8 +160,8 @@ def div_exact(a, b):
 
 def round25(x):
     """frC of single multiplies: 25 significant bits, ties away from zero."""
-    if is_nan(x) or is_inf(x):  # payload bits round as the integer they are (Dolphin's Force25Bit)
-        return (x & 0xFFFFFFFFF8000000) + (x & 0x8000000)
+    if is_nan(x) or is_inf(x):  # as it is: rounding a NaN's payload would carry into the exponent
+        return x
     v = value(x)
     if v == 0: return x
     quantum = Q(2) ** (ilog2(abs(v)) - 24)  # 25 significant bits: 24 fraction bits and the implicit one
