@@ -773,6 +773,7 @@ struct Renderer::Impl {
                 }
             }
         }
+        gx::set_largest_texture(gpu.properties.limits.maxImageDimension2D);  // (texture packs' replacements)
         {  // the samples the EFB's colour, depth and stencil can all have
             const VkPhysicalDeviceLimits& l = gpu.properties.limits;
             VkSampleCountFlags counts = l.framebufferColorSampleCounts & l.framebufferDepthSampleCounts;

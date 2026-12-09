@@ -737,6 +737,8 @@ struct Replacement {
     std::vector<uint8_t> rgba;
 };
 
+std::atomic<uint32_t> g_largest_texture{0};  // (set_largest_texture)
+
 // Each level from the one before: 2x2 averages (an odd side's last row or column with itself).
 void make_levels(Replacement& r) {
     size_t total = 0;
@@ -921,6 +923,13 @@ private:
             // (No pixels: the game's own texture is drawn; see replace.)
             rt::log("texture packs: cannot read %s: %s; the game's own texture is drawn", utf8(job.file).c_str(), error.c_str());
             return {};
+        }
+        // Larger than the GPU's textures may be: halved (as its next level would be) until it fits.
+        for (const uint32_t most = g_largest_texture.load(std::memory_order_relaxed); most && (r.width > most || r.height > most);) {
+            r.levels = 2;
+            make_levels(r);
+            r.rgba.erase(r.rgba.begin(), r.rgba.begin() + std::ptrdiff_t(size_t(r.width) * r.height * 4));
+            r.width = std::max(1u, r.width / 2), r.height = std::max(1u, r.height / 2), r.levels = 1;
         }
         // Its size against the original's in powers of 2 (by area: a replacement of another shape too).
         const double ratio = (double(r.width) * r.height) / (double(job.width) * job.height);
@@ -1115,6 +1124,8 @@ void set_texture_packs(const std::filesystem::path& load, const std::filesystem:
     }
     w->configure(load, dump);
 }
+
+void set_largest_texture(uint32_t pixels) { g_largest_texture.store(pixels, std::memory_order_relaxed); }
 
 void wait_texture_packs() {
     if (PackWorker* w = g_worker.load(std::memory_order_acquire)) w->wait_idle();

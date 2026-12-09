@@ -2475,6 +2475,21 @@ int pack_test() {
     map_i8();
     t = texture(gx::texture_for(bp, 0, frame, w, h));
     check(t && t->width == 64 && t->levels == 7 && t->lod_shift == 2 && t->rgba[2] == 240, "packs: read again, a file edited drawn as it now is");
+    // A replacement larger than the GPU's textures may be (here 32 each way): halved until it fits.
+    gx::set_largest_texture(32);
+    std::vector<uint8_t> wide(128 * 64 * 4);
+    for (size_t i = 0; i < wide.size(); i += 4) wide[i] = 5, wide[i + 1] = 180, wide[i + 2] = 60, wide[i + 3] = 255;
+    check(host::save_png(i8_load, 128, 64, wide.data(), error), "packs: a replacement too large for the GPU written");
+    gx::set_texture_packs(root / "load", {});
+    end_frame();
+    map_i8();
+    gx::texture_for(bp, 0, frame, w, h);
+    end_frame();
+    map_i8();
+    t = texture(gx::texture_for(bp, 0, frame, w, h));
+    check(t && t->width == 32 && t->height == 16 && t->rgba.size() >= 4 && t->rgba[1] == 180,
+          "packs: a replacement too large for the GPU halved to fit (" + std::to_string(t ? t->width : 0) + "x" + std::to_string(t ? t->height : 0) + ")");
+    gx::set_largest_texture(0);
 
     // A place whose texture changes every frame: dumped a few times, then not while it does.
     gx::set_texture_packs({}, root / "dump2");
