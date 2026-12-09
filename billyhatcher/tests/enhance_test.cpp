@@ -1,3 +1,4 @@
+#include <array>
 // The widened picture without the game (enhance.cpp, hud.cpp): the aspect the
 // perspective setter's wrapper passes on, which frames are shown wide, cameras
 // narrowed back in the others, and the HUD's placing on frames recorded through
@@ -19,6 +20,7 @@
 #include "hud.hpp"
 #include "qilin/rt/system.hpp"
 #include "recorder.hpp"
+#include "texture.hpp"
 
 namespace {
 
@@ -750,9 +752,168 @@ const rt::FunctionEntry kNoFunctions[] = {{0x80004000u, [](rt::Cpu&) {}}};
 const rt::FunctionEntry kWrapped[] = {
     {0x800070E0u, visibility_original}, {0x8004C128u, life_bar_original}, {0x8004FEA8u, doorways_original}, {0x801DA638u, texgen_original}};
 
+void test_texture_expiry() {
+    gx::Frame frame;
+    uint32_t bp[256]{};
+    bp[0x88] = (6u << 20) | (3u << 10) | 3u;  // a 4x4 RGBA8 texture
+    const auto use = [&](uint32_t address) {
+        bp[0x94] = address >> 5;
+        uint32_t width = 0, height = 0;
+        return gx::texture_for(bp, 0, frame, width, height);
+    };
+    const auto released = [&](int32_t id) {
+        return std::find(frame.released.begin(), frame.released.end(), id) != frame.released.end();
+    };
+    constexpr uint32_t kBase = 0x54000;
+    const int32_t idle = use(kBase), active = use(kBase + 64);
+    const int32_t idle_copy = gx::texture_from_copy(kBase + 128, 4, 4, 6, frame);
+    const int32_t active_copy = gx::texture_from_copy(kBase + 192, 4, 4, 6, frame);
+    for (unsigned i = 0; i < 300; ++i) gx::textures_end_frame(frame);
+    check(use(kBase + 64) == active && use(kBase + 192) == active_copy, "a later cache hit refreshes both kinds of texture");
+    for (unsigned i = 0; i < 300; ++i) gx::textures_end_frame(frame);
+    check(!released(idle) && !released(idle_copy), "unused texture entries are retained for 600 frames");
+    gx::textures_end_frame(frame);
+    check(released(idle) && released(idle_copy), "unused texture entries are released on frame 601");
+    check(!released(active) && !released(active_copy), "refreshed texture entries keep their own deadline");
+    for (unsigned i = 0; i < 299; ++i) gx::textures_end_frame(frame);
+    check(!released(active) && !released(active_copy), "refreshed entries remain until 600 frames after their hit");
+    gx::textures_end_frame(frame);
+    check(released(active) && released(active_copy), "refreshed entries expire on their new deadline");
+}
+
+void test_indexed_tiles() {
+    // Exercise the expanded palette with right and bottom clipped tiles,
+    // including a C4 row whose last pixel uses only the high nibble.
+    for (unsigned format : {8u, 9u}) {
+        const bool four_bit = format == 8;
+        const unsigned tile_height = four_bit ? 8 : 4;
+        const unsigned row_bytes = four_bit ? 4 : 8;
+        const unsigned width = four_bit ? 11 : 35;
+        const unsigned height = four_bit ? 9 : 31;
+        const unsigned tile_columns = (width + 7) / 8;
+        std::vector<uint8_t> src(gx::texture_bytes(format, width, height));
+        for (unsigned i = 0; i < src.size(); ++i) src[i] = uint8_t(i * 47 + 17);
+        std::array<uint8_t, 512> palette{};
+        for (unsigned i = 0; i < 256; ++i) {
+            palette[2 * i] = uint8_t(255 - i);
+            palette[2 * i + 1] = uint8_t(i);
+        }
+        std::vector<uint8_t> image(width * height * 4 + 8, 0xCB);
+        gx::decode_texture(format, src.data(), width, height, palette.data(), 0, image.data() + 4);
+        bool match = true;
+        for (unsigned y = 0; y < height; ++y) {
+            for (unsigned x = 0; x < width; ++x) {
+                const unsigned tile = (y / tile_height) * tile_columns + x / 8;
+                const unsigned row = tile * 32 + (y % tile_height) * row_bytes;
+                const unsigned value = four_bit ? (src[row + (x % 8) / 2] >> ((x & 1) ? 0 : 4)) & 15
+                                                : src[row + x % 8];
+                const uint8_t index = uint8_t(value);
+                const uint8_t expected[] = {index, index, index, uint8_t(255 - index)};
+                match &= std::memcmp(expected, image.data() + 4 + (y * width + x) * 4, sizeof expected) == 0;
+            }
+        }
+        check(match, four_bit ? "GX C4 clipped tile palette lookup" : "GX C8 clipped tile palette lookup");
+        for (unsigned i = 0; i < 4; ++i)
+            check(image[i] == 0xCB && image[image.size() - i - 1] == 0xCB,
+                  "GX indexed decode stays inside the output rectangle");
+    }
+}
+
+void test_cmpr_palette_modes() {
+    // A 7x5 tile clips the right and bottom blocks. The selector row visits
+    // all four palette entries, including the transparent averaged colour.
+    const std::array<uint8_t, 32> src{
+        0xf8, 0x00, 0x00, 0x1f, 0x1b, 0x1b, 0x1b, 0x1b,
+        0x00, 0x1f, 0xf8, 0x00, 0x1b, 0x1b, 0x1b, 0x1b,
+        0x07, 0xe0, 0x07, 0xe0, 0x1b, 0x1b, 0x1b, 0x1b,
+        0x00, 0x1f, 0xf8, 0x00, 0xff, 0xff, 0xff, 0xff,
+    };
+    constexpr uint8_t colors[4][4][4] = {
+        {{255, 0, 0, 255}, {0, 0, 255, 255}, {159, 0, 95, 255}, {95, 0, 159, 255}},
+        {{0, 0, 255, 255}, {255, 0, 0, 255}, {127, 0, 127, 255}, {127, 0, 127, 0}},
+        {{0, 255, 0, 255}, {0, 255, 0, 255}, {0, 255, 0, 255}, {0, 255, 0, 0}},
+        {{127, 0, 127, 0}, {127, 0, 127, 0}, {127, 0, 127, 0}, {127, 0, 127, 0}},
+    };
+    std::array<uint8_t, 7 * 5 * 4 + 2> image{};
+    image.front() = 0xa5;
+    image.back() = 0x5a;
+    gx::decode_texture(14, src.data(), 7, 5, nullptr, 0, image.data() + 1);
+    bool match = true;
+    for (unsigned y = 0; y < 5; ++y) {
+        for (unsigned x = 0; x < 7; ++x) {
+            const unsigned block = (y / 4) * 2 + x / 4;
+            match &= std::memcmp(image.data() + 1 + (y * 7 + x) * 4, colors[block][x % 4], 4) == 0;
+        }
+    }
+    check(match, "CMPR opaque and transparent palette modes in clipped blocks");
+    check(image.front() == 0xa5 && image.back() == 0x5a, "CMPR decode stays inside the output rectangle");
+}
+
+void test_rgb16_tiles() {
+    // Each 4x4 block has the same four source words, shifted by one entry
+    // between blocks. Compare the whole 7x5 image, including clipped edges.
+    constexpr std::array<uint16_t, 4> words{0xf800, 0x07e0, 0x481f, 0x8000};
+    constexpr uint8_t expected[2][4][4] = {
+        {{255, 0, 0, 255}, {0, 255, 0, 255}, {74, 0, 255, 255}, {132, 0, 0, 255}},
+        {{247, 0, 0, 255}, {119, 238, 0, 0}, {136, 17, 255, 146}, {0, 0, 0, 255}},
+    };
+    std::array<uint8_t, 128> src{};
+    for (unsigned block = 0; block < 4; ++block) {
+        for (unsigned i = 0; i < 16; ++i) {
+            const uint16_t word = words[(block + i) % words.size()];
+            src[block * 32 + i * 2] = uint8_t(word >> 8);
+            src[block * 32 + i * 2 + 1] = uint8_t(word);
+        }
+    }
+    for (unsigned format = 4; format <= 5; ++format) {
+        std::array<uint8_t, 7 * 5 * 4 + 2> image{};
+        image.front() = 0xa5;
+        image.back() = 0x5a;
+        gx::decode_texture(format, src.data(), 7, 5, nullptr, 0, image.data() + 1);
+        bool match = true;
+        for (unsigned y = 0; y < 5; ++y) {
+            for (unsigned x = 0; x < 7; ++x) {
+                const unsigned block = (y / 4) * 2 + x / 4;
+                const unsigned index = (block + x) % 4;
+                match &= std::memcmp(image.data() + 1 + (y * 7 + x) * 4, expected[format - 4][index], 4) == 0;
+            }
+        }
+        check(match, format == 4 ? "RGB565 full and clipped tiles" : "RGB5A3 full and clipped tiles");
+        check(image.front() == 0xa5 && image.back() == 0x5a, "16-bit texture decode stays inside the output rectangle");
+    }
+}
+
+void test_rgba8_tiles() {
+    // A 7x6 image has one full tile and three clipped tiles. Fill the AR and
+    // GB planes with different bytes and check every channel and output guard.
+    constexpr unsigned width = 7, height = 6;
+    std::array<uint8_t, 4 * 64> src{};
+    for (unsigned i = 0; i < src.size(); ++i) src[i] = uint8_t(i);
+    std::array<uint8_t, width * height * 4 + 2> image{};
+    image.front() = 0xD1;
+    image.back() = 0xE2;
+    gx::decode_texture(6, src.data(), width, height, nullptr, 0, image.data() + 1);
+
+    bool pixels_match = true;
+    for (unsigned y = 0; y < height; ++y) {
+        for (unsigned x = 0; x < width; ++x) {
+            const unsigned tile = (y / 4) * 2 + x / 4;
+            const unsigned ar = tile * 64 + ((y % 4) * 4 + x % 4) * 2;
+            const uint8_t expected[] = {src[ar + 1], src[ar + 32], src[ar + 33], src[ar]};
+            pixels_match &= std::memcmp(expected, image.data() + 1 + (y * width + x) * 4, sizeof expected) == 0;
+        }
+    }
+    check(pixels_match, "full and clipped GX RGBA8 tiles produce the same channel order");
+    check(image.front() == 0xD1 && image.back() == 0xE2, "GX RGBA8 decode stays inside the output rectangle");
+}
+
 }  // namespace
 
 int main() {
+    test_rgba8_tiles();
+    test_rgb16_tiles();
+    test_cmpr_palette_modes();
+    test_indexed_tiles();
     rt::init({kNoFunctions, {}, kWrapped});  // guest memory; the wrapped functions' stand-ins
     gx::set_rendering(true);       // (frames are kept for whoever takes them: here, the test)
     test_hud();
@@ -763,6 +924,7 @@ int main() {
     test_life_bar();
     test_aspects();
     test_partial_matrix();
+    test_texture_expiry();
     if (g_failures) {
         std::printf("enhance_test: %d check(s) failed\n", g_failures);
         return 1;

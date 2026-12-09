@@ -21,6 +21,15 @@
 - Launcher 16 (`tools/player-kit/launcher/`): the same launcher folder as every sister project, the union of their copies (Toy Commander's several games per download, Wii Play's Dolphin disc images, Road Rage's image extraction, shader preparation, disc library scan and crash report, Metropolis Street Racer's bounded file reads and safer program swaps, and the shared JSON, version and command parser tests). Each game-specific feature is a `game.txt` key, off by default, so nothing changes for this game's players beyond the shared fixes; ADOPTING.md lists the keys.
 - docs/design.md no longer says the picture is 4:3 and the frame rate the game's own: both enhancements work in play.
 
+### Performance
+
+- **Performance**: GX RGB565 and RGB5A3 texture decoding uses vector rows for full tiles on x86-64.
+- **Performance**: GX CMPR decompression blends packed colours and writes pixel rows in blocks.
+- **Performance**: skip GX texture-cache sweeps until an idle entry can expire.
+- **Performance**: GX C4 and C8 textures expand the palette once before decoding large mip levels.
+- **Performance**: full GX RGBA8 texture tiles interleave their colour planes in vector rows on x86-64 and AArch64.
+- **Performance**: verified SDK routines now use native host memory operations in cached guest RAM (`memcpy`, `__fill_mem`, `strlen`, `strncmp`). Transfers that need the original interrupt or hardware behaviour use the lifted routines.
+
 ## [0.3.4] - 2026-12-08
 
 ### Fixed
