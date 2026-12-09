@@ -66,6 +66,17 @@ int main() {
     check(!billy::request_save_restore(folder, folder / "save-backups/elsewhere/file.history/00000000000000000001-000000.bak", error),
           "nor accepted");
     check(billy::save_backups(folder).front().label.starts_with("Card A: GEZE8P-save / "), "labels name the card and the file");
+    {
+        // The clock set back: a new copy is named after the newest kept, so the pruning doesn't take it at once.
+        for (int i = 0; i < 5; ++i)
+            std::ofstream(folder / "save-backups" / "card-a/GEZE8P-save.gci.history" /
+                          ("00007258118400000000-00000" + std::to_string(i) + ".bak"), std::ios::binary) << "from 2200";
+        write("after the clock went back");
+        check(billy::backup_save(folder, save, error), "a backup with the clock set back");
+        bool kept = false;
+        for (const auto& item : billy::save_backups(folder)) kept |= read(item.file) == "after the clock went back";
+        check(kept, "is kept, not pruned at once as the oldest");
+    }
     fs::remove_all(folder);
     return failures ? 1 : 0;
 }
