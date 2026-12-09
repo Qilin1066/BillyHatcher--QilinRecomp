@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <random>
 #include <string>
 #include <thread>
 
@@ -41,7 +42,9 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (std::strcmp(argv[1], "log") == 0) {
-        const std::filesystem::path path = std::filesystem::temp_directory_path() / "qilin_log_size_test.log";
+        // Named for this run: the sister projects' tests, run at once, wrote one file of that name.
+        const std::filesystem::path path =
+            std::filesystem::temp_directory_path() / ("qilin_log_size_test-" + std::to_string(std::random_device{}()) + ".log");
         std::FILE* log = rt::open_file(path, "wb");
         if (!log) return std::printf("FAIL the log can't be made\n"), 1;
         std::fflush(stderr);
@@ -61,7 +64,8 @@ int main(int argc, char** argv) {
             std::ifstream in(path, std::ios::binary);
             text.assign(std::istreambuf_iterator<char>(in), {});
         }
-        std::filesystem::remove(path);
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
         const size_t full = text.find("the log has reached 64 MiB");
         const bool ok = text.size() <= (size_t{64} << 20) + 4096 && full != std::string::npos &&
                         text.find("the log has reached", full + 1) == std::string::npos &&

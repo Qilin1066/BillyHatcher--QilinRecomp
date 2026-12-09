@@ -1,6 +1,7 @@
 // Windows: with the game's manifest (billyhatcher/res), the narrow APIs are UTF-8, so a
 // folder named in any script works through fopen, std::filesystem's string()
 // (which otherwise throws for a character outside the code page) and getenv.
+#include <random>
 #include <windows.h>
 
 #include <cstdio>
@@ -17,7 +18,8 @@ int main() {
     };
     check(GetACP() == CP_UTF8, "the process's code page is UTF-8");
     // Cyrillic, CJK and an emoji: outside every legacy code page at once.
-    const fs::path folder = fs::temp_directory_path() / fs::path(u8"billy-Дмитрий-測試-\U0001F3CE");
+    fs::path folder = fs::temp_directory_path() / fs::path(u8"billy-Дмитрий-測試-\U0001F3CE");
+    folder += "-" + std::to_string(std::random_device{}());  // this run's own: runs at once can't share it
     std::error_code ec;
     fs::create_directories(folder, ec);
     check(!ec, "a folder with such a name is made");

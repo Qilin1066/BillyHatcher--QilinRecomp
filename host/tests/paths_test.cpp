@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <random>
 #include <string>
 
 #include "qilin/path.hpp"
@@ -19,7 +20,7 @@
 int main() {
     namespace fs = std::filesystem;
     fs::path want = fs::temp_directory_path() / u8"qilin-paths-データ-Ærøskøbing-";
-    want += std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    want += std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + "-" + std::to_string(std::random_device{}());
 #if defined(_WIN32)
     if (_wputenv_s(L"BILLY_SAVE_DIR", want.c_str()) != 0) return 2;
 #else

@@ -9,6 +9,7 @@
 #include <iterator>
 #include <map>
 #include <memory>
+#include <random>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -518,7 +519,8 @@ int main() {
         // The data folder's file: written with the defaults, then kept.
         // (Named outside the code page, as a Japanese or accented user name makes
         // %LOCALAPPDATA%; this test has no UTF-8 manifest.)
-        const std::filesystem::path dir = std::filesystem::temp_directory_path() / u8"billy_settings_test_設定_Ærø";
+        std::filesystem::path dir = std::filesystem::temp_directory_path() / u8"billy_settings_test_設定_Ærø";
+        dir += "-" + std::to_string(std::random_device{}());  // this run's own: runs at once can't share it
         std::filesystem::remove_all(dir);
         std::filesystem::create_directories(dir);
         const billy::Settings s = billy::load_settings(dir);

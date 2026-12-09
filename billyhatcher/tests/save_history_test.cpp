@@ -4,10 +4,12 @@
 #include <fstream>
 #include <iterator>
 #include <cstdio>
+#include <random>
+
 namespace fs = std::filesystem;
 int main() {
     fs::path folder = fs::temp_directory_path() / u8"billy-history-セーブ-é-";  // a name outside the code page
-    folder += std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    folder += std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + "-" + std::to_string(std::random_device{}());
     const fs::path save = folder / "card-a" / "GEZE8P-save.gci";
     fs::create_directories(save.parent_path());
     int failures = 0;

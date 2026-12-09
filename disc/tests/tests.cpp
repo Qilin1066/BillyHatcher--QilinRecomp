@@ -30,6 +30,13 @@ int failures = 0;
         }                                                                               \
     } while (0)
 
+// The test's folder, removed however the test ends (an early return or exit included).
+fs::path scratch;
+void remove_scratch() {
+    std::error_code ec;
+    fs::remove_all(scratch, ec);
+}
+
 using Bytes = std::vector<uint8_t>;
 
 void put32(Bytes& d, size_t at, uint32_t v) {
@@ -552,10 +559,13 @@ void test_malformed(const fs::path& dir, const Bytes& good, const Node& root, co
 }  // namespace
 
 int main() {
-    // A name with a space and letters outside ASCII: paths must survive both.
-    const fs::path dir = fs::temp_directory_path() /
-                         fs::path(u8"qilin disc tést 測 " + std::u8string(1, static_cast<char8_t>('a' + std::random_device{}() % 26)) +
-                                  std::u8string(1, static_cast<char8_t>('a' + std::random_device{}() % 26)));
+    // A name with a space and letters outside ASCII: paths must survive both. Its own to this run:
+    // two letters (676 names) let runs at once, as parallel test runs of the sister projects are,
+    // share it and remove each other's files.
+    const std::string own = std::to_string(std::random_device{}());
+    const fs::path dir = fs::temp_directory_path() / fs::path(u8"qilin disc tést 測 " + std::u8string(own.begin(), own.end()));
+    scratch = dir;
+    std::atexit(remove_scratch);
     fs::remove_all(dir);
     fs::create_directories(dir);
 
