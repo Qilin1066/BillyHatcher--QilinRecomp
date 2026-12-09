@@ -15,6 +15,8 @@
 // game's next try. One that goes away is disabled by the read that misses it.
 #include <algorithm>
 #include <cstring>
+#include <iterator>
+#include <utility>
 
 #include "boot.hpp"
 #include "input.hpp"
@@ -42,6 +44,15 @@ constexpr uint32_t bit(uint32_t port) { return 0x80000000u >> port; }  // PAD_CH
 uint32_t g_enabled = 0, g_resetting = 0;
 uint64_t g_reset_free = 0;  // when the reset in flight ends: the next one starts then
 
+// The SDK's type cache for SIGetTypeAsync (si.c's Type, TypeTime and TypeCallback).
+constexpr uint32_t kTypeBusy = 0x80;  // SI_ERROR_BUSY: a type command is in flight
+struct TypeCache {
+    uint32_t type = kTypeNoResponse;  // what the last command found (SIInit's at boot: nothing)
+    uint64_t time = 0;                // when it was last asked
+    uint32_t callbacks[4] = {};       // waiting for the command in flight
+};
+TypeCache g_types[kPorts];
+
 // A reset asks the port what is there and, of a controller, its origin: two
 // short transfers, about a millisecond together (an estimate, not measured).
 uint64_t reset_ticks() { return ticks_from_us(1000); }
@@ -65,6 +76,8 @@ void reset(uint32_t mask) {
             if (gc_pad(static_cast<int>(port)).connected) {
                 if (devices_log()) rt::log("pad: port %u has a controller", port);
                 g_enabled |= bit(port);
+                // The SDK's reset asks the type (SIGetTypeAsync) before it enables polling.
+                if (g_types[port].type != kTypeBusy) g_types[port] = {kTypeController, time_base(), {}};
             }
         });
     }
@@ -163,16 +176,41 @@ void SIProbe(Cpu& c) {  // (port) -> its device's type
     const uint32_t port = port_of(c, "SIProbe");
     c.r[3] = gc_pad(static_cast<int>(port)).connected ? kTypeController : kTypeNoResponse;
 }
-// SIGetType(port) answers as SIProbe. SIGetTypeAsync(port, callback(port, type)) answers
-// at once and tells the callback a moment later, as the hardware's type command would.
+// SIGetType(port) answers as SIProbe. SIGetTypeAsync(port, callback(port, type)) follows the
+// game's SDK (SIGetTypeAsync 8023C310 over SIGetType 8023C118) and keeps its type cache: a
+// polled port (one PAD enabled) whose type is known, or another port asked within 50 ms of
+// its last type command if that found a device, answers from the cache and calls the
+// callback at once; otherwise a type command goes out (the answer is BUSY, or the old type
+// within 75 ms) and the callback waits for its result, once however often it is registered.
 // Billy Hatcher's GBA library asks this way: no Game Boy Advance is ever fitted, so it
 // sees a controller or nothing and leaves the port alone.
 void SIGetTypeAsync(Cpu& c) {
     const uint32_t port = port_of(c, "SIGetTypeAsync"), callback = c.r[4];
-    const uint32_t type = gc_pad(static_cast<int>(port)).connected ? kTypeController : kTypeNoResponse;
-    if (callback)
-        run_after(kTimerHz / 15625, [port, callback, type](Cpu& cc) { guest_callback(cc, callback, port, type); });  // 64 us
-    c.r[3] = type;
+    TypeCache& t = g_types[port];
+    const bool polled = g_enabled & bit(port);
+    const uint64_t now = time_base(), since = now - t.time;
+    uint32_t answer = t.type;
+    if (t.type == kTypeBusy || (polled && t.type != kTypeNoResponse)) {
+        if (polled) t.time = now;
+    } else if (polled || since > ticks_from_us(50000) || t.type == kTypeNoResponse) {
+        if (polled || since > ticks_from_us(75000)) answer = kTypeBusy;
+        t.type = kTypeBusy;
+        t.time = now;
+        run_after(ticks_from_us(65), [port](Cpu& cc) {  // SITransfer's delay as the SDK asks it
+            TypeCache& done = g_types[port];
+            done.type = gc_pad(static_cast<int>(port)).connected ? kTypeController : kTypeNoResponse;
+            for (uint32_t& fn : done.callbacks)
+                if (const uint32_t each = std::exchange(fn, 0)) guest_callback(cc, each, port, done.type);
+        });
+    }
+    if (t.type != kTypeBusy) {
+        if (callback) guest_callback(c, callback, port, t.type);
+    } else if (std::find(std::begin(t.callbacks), std::end(t.callbacks), callback) == std::end(t.callbacks)) {
+        uint32_t* const free = std::find(std::begin(t.callbacks), std::end(t.callbacks), 0u);
+        if (free == std::end(t.callbacks)) rt::fatal(&c, "SIGetTypeAsync(%u): a fifth callback waits for the type", port);
+        *free = callback;
+    }
+    c.r[3] = answer;
 }
 // How often the hardware samples the controllers, in milliseconds (0: once a
 // field). The host's input is sampled when PADRead asks, so it changes nothing.

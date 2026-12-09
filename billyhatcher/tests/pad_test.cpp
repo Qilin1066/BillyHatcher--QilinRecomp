@@ -93,15 +93,40 @@ int main() {
     // The serial interface's type queries (Billy Hatcher's GBA library asks them): a controller or nothing.
     check(call("SIProbe", 0) == 0x09000000u && call("SIProbe", 2) == 0x00000008u, "SIProbe: a standard controller, or no response");
     check(call("SIGetType", 1) == 0x09000000u && call("SIGetType", 3) == 0x00000008u, "SIGetType answers as SIProbe");
+    // SIGetTypeAsync as the game's SDK (8023C310 over SIGetType 8023C118): from the type cache at once, or after a type command.
+    advance(cpu, ms(100));
     callbacks.clear();
-    check(call("SIGetTypeAsync", 0, 0x80200000u) == 0x09000000u && call("SIGetTypeAsync", 2, 0x80200040u) == 0x00000008u &&
-              callbacks.empty(),
-          "SIGetTypeAsync answers at once");
-    const uint64_t asked = now;
+    check(call("SIGetTypeAsync", 0, 0x80200000u) == 0x09000000u && callbacks.size() == 1 &&
+              callbacks[0] == Callback{0x80200000u, 0, 0x09000000u, now},
+          "SIGetTypeAsync on a polled controller: its known type, and the callback (port, type) at once");
+    callbacks.clear();
+    const uint64_t asked = now, answered = asked + 65 * billy::kTimerHz / 1000000;
+    check(call("SIGetTypeAsync", 2, 0x80200040u) == 0x80u && call("SIGetTypeAsync", 2, 0x80200040u) == 0x80u &&
+              call("SIGetTypeAsync", 2, 0x80200080u) == 0x80u && callbacks.empty(),
+          "an unpolled port asked 75 ms after its last type command is BUSY: a new command goes out");
     advance(cpu, ms(1));
-    check(callbacks.size() == 2 && callbacks[0] == Callback{0x80200000u, 0, 0x09000000u, asked + billy::kTimerHz / 15625} &&
-              callbacks[1] == Callback{0x80200040u, 2, 0x00000008u, asked + billy::kTimerHz / 15625},
-          "and tells its callback (port, type) 64 microseconds later, in the order asked");
-    check(call("SIGetTypeAsync", 1, 0) == 0x09000000u && (advance(cpu, ms(1)), callbacks.size()) == 2, "without a callback it only answers");
+    check(callbacks.size() == 2 && callbacks[0] == Callback{0x80200040u, 2, 0x00000008u, answered} &&
+              callbacks[1] == Callback{0x80200080u, 2, 0x00000008u, answered},
+          "its callbacks hear the result 65 microseconds later, each once however often it was registered");
+    callbacks.clear();
+    check(call("SIGetTypeAsync", 2, 0x80200040u) == 0x00000008u && callbacks.empty() && (advance(cpu, ms(1)), callbacks.size()) == 1,
+          "no response isn't cached: within 75 ms the old type comes back and the callback waits for another command");
+
+    // A controller in a port PAD doesn't poll: cached for 50 ms after a command finds it.
+    pads[3].connected = true;
+    callbacks.clear();
+    check(call("SIGetTypeAsync", 3, 0x802000C0u) == 0x80u && (advance(cpu, ms(1)), callbacks.size()) == 1 &&
+              callbacks[0].a1 == 0x09000000u,
+          "an unpolled controller is found by a type command");
+    callbacks.clear();
+    advance(cpu, ms(48));
+    check(call("SIGetTypeAsync", 3, 0x802000C0u) == 0x09000000u && callbacks.size() == 1, "and answered from the cache within 50 ms");
+    callbacks.clear();
+    advance(cpu, ms(2));
+    check(call("SIGetTypeAsync", 3, 0x802000C0u) == 0x09000000u && callbacks.empty() && (advance(cpu, ms(1)), callbacks.size()) == 1,
+          "after 50 ms it is asked again: the old type within 75 ms, the callback when the command ends");
+    pads[3].connected = false;
+    callbacks.clear();
+    check(call("SIGetTypeAsync", 1, 0) == 0x09000000u && (advance(cpu, ms(1)), callbacks.empty()), "without a callback it only answers");
     return failures ? 1 : 0;
 }
