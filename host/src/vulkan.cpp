@@ -388,6 +388,20 @@ uint32_t Gpu::memory_type(uint32_t bits, VkMemoryPropertyFlags want) const {
     die("Vulkan: no memory type with properties %#x", static_cast<unsigned>(want));
 }
 
+bool Gpu::pipeline_cache_fits(const void* data, size_t size) const {
+    // VkPipelineCacheHeaderVersionOne: its length and version, then the device and driver that made it.
+    struct {
+        uint32_t length, version, vendor, device;
+        uint8_t uuid[VK_UUID_SIZE];
+    } h;
+    static_assert(sizeof h == 32);
+    if (!data || size < sizeof h) return false;
+    std::memcpy(&h, data, sizeof h);
+    return h.length >= sizeof h && h.length <= size && h.version == VK_PIPELINE_CACHE_HEADER_VERSION_ONE &&
+           h.vendor == properties.vendorID && h.device == properties.deviceID &&
+           std::memcmp(h.uuid, properties.pipelineCacheUUID, VK_UUID_SIZE) == 0;
+}
+
 Buffer Buffer::host_visible(const Gpu& gpu, VkDeviceSize size, VkBufferUsageFlags usage) {
     Buffer b;
     b.size = size;

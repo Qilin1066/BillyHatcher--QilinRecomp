@@ -70,6 +70,9 @@ struct Gpu {
     static void prefer(const std::string& name);
 
     uint32_t memory_type(uint32_t bits, VkMemoryPropertyFlags want) const;
+    // Whether saved pipeline cache data (vkGetPipelineCacheData's) is this device's and driver's, by its
+    // header: Vulkan takes only such data, and some drivers fail badly on another's or a damaged one.
+    bool pipeline_cache_fits(const void* data, size_t size) const;
 };
 
 // A buffer or image with its own memory (the renderer will pool these).

@@ -1542,6 +1542,10 @@ struct Renderer::Impl {
                 std::fclose(f);
             }
         }
+        if (!data.empty() && !gpu.pipeline_cache_fits(data.data(), data.size())) {
+            rt::log("render: the saved pipelines are another GPU's or driver's, or damaged: starting without them");
+            data.clear();
+        }
         VkPipelineCacheCreateInfo ci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
         ci.initialDataSize = data.size();
         ci.pInitialData = data.empty() ? nullptr : data.data();
