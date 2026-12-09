@@ -147,7 +147,8 @@ unsigned vertex_size_of(unsigned vat) {
         if (how == 1) size += (nbt ? 9 : 3) * component_size((a >> 10) & 7);
         else if (how) size += index_size(how) * (nbt && index3 ? 3 : 1);
     }
-    static constexpr unsigned kColor[8] = {2, 3, 4, 2, 3, 4, 0, 0};  // 565, 888, 888x, 4444, 6666, 8888
+    // 565, 888, 888x, 4444, 6666, 8888; 6 and 7, undefined, as the recorder reads them (color_size: as 8888).
+    static constexpr unsigned kColor[8] = {2, 3, 4, 2, 3, 4, 4, 4};
     size += part((lo >> 13) & 3, kColor[(a >> 14) & 7]);
     size += part((lo >> 15) & 3, kColor[(a >> 18) & 7]);
     // Texture coordinates: count bit and format for each of the eight.

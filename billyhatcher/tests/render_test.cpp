@@ -2691,6 +2691,9 @@ const std::vector<Layout>& layouts() {
         {"texture matrix indices", {PM, TM(0), TM(2), TM(7), P(kD, kF32), U(0, kD, kF32), U(1, kD, kF32)}},
         {"eight coordinates (full)", {P(kD, kF32), U(0, kD, kF32), U(1, kD, kS16, 2, 1), U(2, kD, kU8, 2, 0), U(3, kI8, kU16, 2, 2),
                                       U(4, kD, kS16, 2, 3), U(5, kI16, kF32, 1), U(6, kD, kS8, 2, 5), U(7, kD, kS16, 2, 15)}},
+        // Colour formats 6 and 7, which GX doesn't define: four bytes each, read as RGBA8, by the command
+        // decoder as by the recorder (the decoder took none, and lost its place after the primitive).
+        {"colour formats 6 and 7", {P(kD, kF32), C(0, kD, 6), C(1, kD, 7)}},
         // NBT last: tangents sent once are read by later draws (emboss), so from then on every draw is full.
         {"NBT, inline s16", {P(kD, kF32), N(kD, kS16, 3), U(0, kD, kF32)}},
         {"NBT, three indices (the general decoder only)", {P(kI16, kF32), N(kI16, kS8, 3), C(0, kD, 5)}, false, false, true},
