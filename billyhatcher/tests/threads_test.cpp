@@ -410,6 +410,47 @@ void test_scheduler_off(Cpu& c) {
            {"0", "still-main", "1", "enabled", "high 6", "after"});
 }
 
+// With the scheduler off, SelectThread (801D8A7C) returns at once: a thread that sleeps or
+// suspends itself runs on, in that state, and leaves the CPU at the first switch after the
+// scheduler is on again; woken or resumed before then, it never leaves.
+void test_scheduler_off_self(Cpu& c) {
+    const uint32_t me = os(c, kGetCurrentThread);
+    const auto state = [me] { return std::to_string(rt::peek16(me + 0x2C8)) + "/" + std::to_string(rt::peek32(me + 0x2CC)); };
+    create(c, kThreadA, kFnWake, 0, kStackA, 20);  // below main: waits
+    os(c, kResumeThread, kThreadA);
+    os(c, kDisableScheduler);
+    os(c, kSleepThread, kSleepQueue);
+    note("slept " + state());
+    os(c, kEnableScheduler);
+    note("enabled");
+    os(c, kReschedule);  // A runs, and its wake-up gives main the CPU back
+    note("back " + state());
+    join(c, kThreadA);
+    expect("with the scheduler off, a sleeping thread runs on until the scheduler next switches",
+           {"slept 4/0", "enabled", "alarm-wakes", "back 2/0"});
+
+    create(c, kThreadA, kFnWake, 0, kStackA, 20);
+    os(c, kResumeThread, kThreadA);
+    os(c, kDisableScheduler);
+    os(c, kSleepThread, kSleepQueue);
+    os(c, kWakeupThread, kSleepQueue);  // woken before it left
+    note("woken " + state());
+    os(c, kEnableScheduler);
+    os(c, kReschedule);  // main is still the best: it stays
+    note("stayed " + state());
+    os(c, kDisableScheduler);
+    const uint32_t suspended = os(c, kSuspendThread, me);  // no switch
+    note(std::to_string(suspended) + " " + state());
+    const uint32_t resumed = os(c, kResumeThread, me);
+    note(std::to_string(resumed) + " " + state());
+    os(c, kEnableScheduler);
+    os(c, kReschedule);
+    note("resumed " + state());
+    join(c, kThreadA);  // A runs only now, and wakes no one
+    expect("woken or resumed while the scheduler is off, it keeps the CPU",
+           {"woken 1/0", "stayed 2/0", "0 1/1", "1 1/0", "resumed 2/0", "alarm-wakes"});
+}
+
 // __OSReschedule: outside an interrupt it switches to a higher thread readied while the
 // scheduler was off; inside one (the GBA library's SI callback) it leaves the switch to the
 // interrupt's end.
@@ -677,6 +718,7 @@ int main(int argc, char** argv) {
     test_exit(c);
     test_cancel_ended(c);
     test_scheduler_off(c);
+    test_scheduler_off_self(c);
     test_reschedule(c);
     test_cancellation(c);
     test_alarm_and_sleep(c);
