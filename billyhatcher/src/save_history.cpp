@@ -49,6 +49,10 @@ bool copy_flushed(const fs::path& from, const fs::path& to, std::string& error) 
     std::error_code ec;
     fs::copy_file(from, to, fs::copy_options::none, ec);
     if (ec) { const auto reason = ec; fs::remove(to, ec); return fail(error, "cannot copy save", reason); }
+    // The copy is this program's to flush, whatever the save's own permissions: a read-only save (or
+    // backup) was copied read-only and couldn't be opened to flush, so it could be neither kept (nor
+    // then deleted by the game) nor restored.
+    fs::permissions(to, fs::perms::owner_write, fs::perm_options::add, ec);
     FILE* f = qilin::rt::open_file(to, "r+b");
     if (!f) { fs::remove(to, ec); return fail(error, "cannot flush save copy"); }
     bool ok = qilin::rt::sync_file(f);
@@ -116,15 +120,14 @@ bool backup_save(const fs::path& folder, const fs::path& file, std::string& erro
     if (!copy_flushed(file, temporary, error)) return false;
     qilin::rt::rename_file(temporary, destination, ec);
     if (ec) { const auto reason = ec; fs::remove(temporary, ec); return fail(error, "cannot commit save backup", reason); }
+    // The copies past the newest five go, as far as they can: the new copy is kept already, and an
+    // old one that can't be removed (held open by another program, say) mustn't refuse the save it
+    // was made for (and every later one); it is tried again at the next.
     std::vector<fs::path> backups;
     for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec))
         if (it->is_regular_file(ec) && it->path().extension() == ".bak") backups.push_back(it->path());
-    if (ec) return fail(error, "cannot list the save's backups to prune them", ec);
     std::sort(backups.begin(), backups.end());
-    for (size_t i = 0; i + kKeep < backups.size(); ++i) {
-        fs::remove(backups[i], ec);
-        if (ec) return fail(error, "cannot remove an expired backup", ec);
-    }
+    for (size_t i = 0; i + kKeep < backups.size(); ++i) fs::remove(backups[i], ec);
     error.clear(); return true;
 }
 
