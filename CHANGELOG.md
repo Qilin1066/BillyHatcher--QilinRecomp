@@ -8,6 +8,7 @@
 
 ### Fixed
 
+- `Play Billy Hatcher.bat`'s launcher (the one built from the source) links again with launcher 16: it checks the disc through the launcher's own check, with this build's `qilin` copied into its `kit` folder as a download has it, instead of its own copy of that check.
 - With MSAA on, dots of the wrong colour along texture seams: multisampled draws interpolate their colours and texture coordinates at the centroid (a SPIR-V decoration added as the shader modules are made), so a pixel whose centre is just past a triangle's edge is no longer shaded from values carried past it (as Mario Kart: Double Dash QilinRecomp does). With MSAA off the shaders are exactly as before. `billyhatcher_render_test` checks a texture seam (196 wrong pixels at 4x without the fix, none with).
 - At a render resolution above 1x the frame buffer copy's deflicker filter keeps to the line itself instead of blurring across several rows of the sharper picture (as Wii Sports QilinRecomp does); effect copies with other weights and texture copies keep theirs.
 - Function discovery: a pointer to a function built from a register set before a loop (CodeWarrior hoists the `lis` out of the loop that uses it) is followed, as in Wii Sports QilinRecomp. Billy Hatcher's own disc finds the same functions as before.

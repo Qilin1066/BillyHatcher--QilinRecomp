@@ -3,10 +3,12 @@
 // builds it (billyhatcher_launcher, billyhatcher.cmake) and opens it. What a
 // download does with its kit is done here with the checkout instead: the
 // build is tools/build-billy.ps1 (Clang in build-clang, or Visual Studio's
-// compiler in build-game), the disc is checked by that build's qilin, and an
-// update is a fast-forward of the checkout's branch. This file defines what
-// launcher/build.cpp, input.cpp and update.cpp do for a download, so those
-// stay out of the link (nothing else in the program needs them).
+// compiler in build-game), the disc is checked by that build's qilin (the
+// launcher's own check, input.cpp, through game.txt's identify, which
+// billyhatcher.cmake points at it), and an update is a fast-forward of the
+// checkout's branch. This file defines what launcher/build.cpp and update.cpp
+// do for a download, so those stay out of the link (nothing else in the
+// program needs them).
 #include "build.hpp"
 #include "input.hpp"
 #include "json.hpp"
@@ -93,44 +95,6 @@ std::expected<std::string, std::string> git(const Kit& kit, std::vector<std::str
 }
 
 }  // namespace
-
-bool input_name_ok(const Kit& kit, const fs::path& input) {
-    std::string extension = show(input.extension());
-    if (!extension.empty()) extension.erase(0, 1);
-    for (const std::string& wanted : kit.input_extensions)
-        if (_stricmp(extension.c_str(), wanted.c_str()) == 0) return true;
-    return false;
-}
-
-// qilin identify, from the build next to this launcher (the identify contract, ADOPTING.md).
-InputCheck check_input(const Kit& kit, const fs::path& input) {
-    InputCheck result;
-    std::error_code ec;
-    if (!fs::is_regular_file(input, ec) || !input_name_ok(kit, input)) {
-        result.message = "That's not your " + kit.input_noun + ". " + kit.input_hint;
-        return result;
-    }
-    fs::create_directories(kit.work, ec);
-    if (ec) {
-        result.message = "Can't create " + show(kit.work) + ".";
-        return result;
-    }
-    auto command = tool(from_utf8(BILLY_LAUNCHER_QILIN), {"identify", show(input), "--json", "--build", kit.build}, source,
-                        kit.work / "identify.json");
-    command.err = kit.work / "identify.log";
-    const auto status = run(command);
-    const auto parsed = json::parse(read_file(command.out).value_or(""));
-    if (!status || !parsed || (*status != 0 && *status != 2 && *status != 3) || parsed->bool_or("ok", *status != 0) != (*status == 0)) {
-        result.message = "The disc check failed. See identify.log in " + show(kit.work) + ".";
-        return result;
-    }
-    result.ok = *status == 0;
-    result.message = std::string(parsed->string_or("message", kit.title));
-    result.title = std::string(parsed->string_or("title", ""));
-    result.id = std::string(parsed->string_or("id", ""));
-    result.version = std::string(parsed->string_or("version", ""));
-    return result;
-}
 
 // The checkout's commit: a new one means a new build.
 std::expected<std::string, std::string> build_identity(const Kit& kit) {

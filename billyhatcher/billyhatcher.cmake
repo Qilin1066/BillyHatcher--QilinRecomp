@@ -53,8 +53,7 @@ if(WIN32 AND NOT QILIN_PLAYER_KIT AND NOT CMAKE_CROSSCOMPILING)
     target_link_libraries(billyhatcher_launcher PRIVATE qilin_launcher_core qilin_imgui_sdlrenderer qilin_imgui qilin_volk
                           SDL3::SDL3-static Threads::Threads)
     qilin_launcher_target(billyhatcher_launcher)
-    target_compile_definitions(billyhatcher_launcher PRIVATE BILLY_LAUNCHER_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
-                               BILLY_LAUNCHER_QILIN="$<TARGET_FILE:qilin>")
+    target_compile_definitions(billyhatcher_launcher PRIVATE BILLY_LAUNCHER_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
     if(QILIN_WINDOWS_RESOURCES)
         target_sources(billyhatcher_launcher PRIVATE ${QILIN_LAUNCHER_DIR}/launcher.rc)
         if(MSVC)
@@ -64,11 +63,17 @@ if(WIN32 AND NOT QILIN_PLAYER_KIT AND NOT CMAKE_CROSSCOMPILING)
     add_dependencies(billyhatcher_launcher qilin)
     set_target_properties(billyhatcher_launcher PROPERTIES OUTPUT_NAME "Play Billy Hatcher"
                           RUNTIME_OUTPUT_DIRECTORY "$<1:${CMAKE_BINARY_DIR}/launcher>")
+    # The disc check is the launcher's own (input.cpp): game.txt's identify runs kit/qilin,
+    # this build's, copied there after each build as a download has it.
+    add_custom_command(TARGET billyhatcher_launcher POST_BUILD
+                       COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:qilin>" "${CMAKE_BINARY_DIR}/launcher/kit/"
+                       VERBATIM)
     file(WRITE "${CMAKE_BINARY_DIR}/launcher/kit/game.txt"
          "# Written by CMake for the source launcher (billyhatcher.cmake): tools/player-kit/launcher/ADOPTING.md.\n"
          "game=billy\ntitle=Billy Hatcher\nexe=billyhatcher.exe\nbuild=Billy Hatcher and the Giant Egg (USA)\n"
          "product=disc GEZE8P revision 0\ninput=file\ninput_extensions=iso;gcm;ciso\ninput_noun=disc\n"
-         "input_hint=Choose your disc's .iso, .gcm or .ciso file.\n")
+         "input_hint=Choose your disc's .iso, .gcm or .ciso file.\n"
+         "identify={qilin} identify {input} --json --build {game:build}\n")
     file(WRITE "${CMAKE_BINARY_DIR}/launcher/kit/VERSION" "${PROJECT_VERSION}\n")
 endif()
 
