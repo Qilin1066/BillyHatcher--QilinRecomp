@@ -372,6 +372,33 @@ void multisampling(Target& t, Gx& g) {
     if (four > 1)
         check(cut4 >= 200 && cut4 <= 1000 && near(at(soft, 300, 203), 0, 0, 0) && near(at(soft, 300, 217), 255, 255, 255),
               "multisampling: the alpha test's edge is smoothed, one pixel deep (" + std::to_string(cut4) + " pixels mixed)");
+    // Centroid inputs (renderer.cpp's with_centroid): two triangles sharing a diagonal edge, both white,
+    // the first from a texture whose texture coordinate reaches the black half's border at the edge, steeply,
+    // and would cross it a little way past. A pixel whose centre is past the edge but some of whose
+    // samples are inside is shaded from inside: no grey along the edge, at 1x or at 4x.
+    const auto seam = [&](unsigned n) {
+        t.renderer.set_msaa(n);
+        constexpr uint32_t kSeamTex = 0x009B0000u;
+        uint8_t* tile = rt::guest_ptr(0x80000000u | kSeamTex);  // I8, one 8x4 tile: white left of u 0.5, black right
+        for (int y = 0; y < 4; ++y)
+            for (int x = 0; x < 8; ++x) tile[y * 8 + x] = x < 4 ? 255 : 0;
+        g.texture(kSeamTex, 8, 4, 1);
+        g.color_from(8, 4);  // texture colour
+        draw(g, 0x90, {{100, 100, -0.5f, 255, 255, 255, 255, -60.0f, 0.5f}, {300, 100, -0.5f, 255, 255, 255, 255, 0.49f, 0.5f},
+                       {100, 300, -0.5f, 255, 255, 255, 255, 0.49f, 0.5f}}, true);
+        draw(g, 0x90, {{300, 100, -0.5f, 255, 255, 255, 255, 0.25f, 0.5f}, {300, 300, -0.5f, 255, 255, 255, 255, 0.25f, 0.5f},
+                       {100, 300, -0.5f, 255, 255, 255, 255, 0.25f, 0.5f}}, true);
+        g.no_texture();
+        g.color_from(10, 5);
+        const auto px = t.finish(g);
+        int grey = 0;
+        for (int y = 102; y < 298; ++y)
+            for (int x = 102; x < 298; ++x) grey += at(px, x, y)[0] < 250;
+        return grey;
+    };
+    const int seam1 = seam(1), seam4 = four > 1 ? seam(4) : 0;
+    check(seam1 == 0 && seam4 == 0, "multisampling: no colour from past a triangle's edge along a shared edge (" + std::to_string(seam1) + " at 1x, " +
+                                         std::to_string(seam4) + " at 4x)");
     // Carried over: a frame left in the EFB (not cleared), the samples changed, half of it drawn over.
     const auto carried = [&](unsigned to, const char* how) {
         quad(g, 0, 0, 640, 528, -0.5f, 200, 40, 90);

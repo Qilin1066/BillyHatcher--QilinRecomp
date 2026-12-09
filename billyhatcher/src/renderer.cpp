@@ -268,6 +268,33 @@ std::vector<uint32_t> with_early_tests(const uint32_t* code, size_t bytes) {
     rt::fatal(nullptr, "render: a pixel shader with no execution mode to put early tests beside");
 }
 
+// gx.frag's inputs (the colours and texture coordinates: every Input variable with a Location and
+// not Flat) interpolated at the centroid, for multisampled draws: a pixel whose centre is outside
+// the triangle but some of whose samples are inside is shaded from inside it, not from values
+// carried past the edge (which, where a mesh's texture coordinates or colours jump at an edge,
+// left dots of the wrong colour along it). One Centroid decoration a variable, beside its
+// Location, rather than a second copy of every module in shaders.inc.
+std::vector<uint32_t> with_centroid(std::vector<uint32_t> spv) {
+    std::set<uint32_t> inputs, located, skip;
+    size_t first_decorate = 0;
+    for (size_t i = 5; i < spv.size() && (spv[i] >> 16);) {
+        const uint32_t op = spv[i] & 0xFFFFu, words = spv[i] >> 16;
+        if (op == 59 && i + 3 < spv.size() && spv[i + 3] == 1) inputs.insert(spv[i + 2]);  // OpVariable, Input
+        if (op == 71 && words >= 3) {                                                     // OpDecorate
+            if (!first_decorate) first_decorate = i;
+            if (spv[i + 2] == 30) located.insert(spv[i + 1]);                              // Location
+            if (spv[i + 2] == 14 || spv[i + 2] == 11 || spv[i + 2] == 16) skip.insert(spv[i + 1]);  // Flat, BuiltIn, Centroid already
+        }
+        i += words;
+    }
+    if (!first_decorate) rt::fatal(nullptr, "render: a pixel shader with no decorations to put centroid inputs beside");
+    std::vector<uint32_t> add;
+    for (uint32_t id : inputs)
+        if (located.contains(id) && !skip.contains(id)) add.insert(add.end(), {(3u << 16) | 71u, id, 16u});  // OpDecorate Centroid
+    spv.insert(spv.begin() + long(first_decorate), add.begin(), add.end());
+    return spv;
+}
+
 // gx.frag's second output (ocol1, an output at location 1) moved to location 0, index 1: the
 // blend's second source, with dual-source blending. (Its decoration is rewritten and an Index
 // one added beside it, rather than a second copy of every module in shaders.inc.)
@@ -456,6 +483,8 @@ struct Renderer::Impl {
     // to 1-4 TEV stages (more: the ubershader's, specialised by its constants).
     static constexpr unsigned kCoverStages = 4;
     VkShaderModule gx_frag_cover, gx_frag_cover_early, gx_frag_cover_stages[kCoverStages], gx_frag_cover_stages_early[kCoverStages];
+    // The plain modules with centroid inputs (with_centroid), for multisampled draws: the same four kinds.
+    VkShaderModule gx_frag_ms, gx_frag_depth_ms, gx_frag_stages_ms[16], gx_frag_early_ms, gx_frag_stages_early_ms[16];
     VkDescriptorSetLayout states_layout, textures_layout, copy_set_layout;
     VkPipelineLayout gx_layout, clear_layout, copy_layout;
     std::map<PipelineKey, VkPipeline> pipelines;  // the ubershader's (main thread)
@@ -802,9 +831,11 @@ struct Renderer::Impl {
         }
         gx_vert = module(gpu.device, kGxVert, sizeof kGxVert);
         // The TEV's modules: with dual-source blending, their second output is the blend's second source.
-        const auto tev = [&](const uint32_t* code, size_t bytes, bool early_tests) {
+        // `centroid`: for multisampled draws (with_centroid); the cover modules are only ever that.
+        const auto tev = [&](const uint32_t* code, size_t bytes, bool early_tests, bool centroid = false) {
             std::vector<uint32_t> spv = early_tests ? with_early_tests(code, bytes) : std::vector<uint32_t>(code, code + bytes / 4);
             if (dual) spv = with_second_output(std::move(spv));
+            if (centroid) spv = with_centroid(std::move(spv));
             return module(gpu.device, spv.data(), spv.size() * 4);
         };
         gx_frag = tev(kGxFrag, sizeof kGxFrag, false);
@@ -815,16 +846,23 @@ struct Renderer::Impl {
         } kStages[16] = {{kGxFragStages1, sizeof kGxFragStages1}, {kGxFragStages2, sizeof kGxFragStages2}, {kGxFragStages3, sizeof kGxFragStages3}, {kGxFragStages4, sizeof kGxFragStages4}, {kGxFragStages5, sizeof kGxFragStages5}, {kGxFragStages6, sizeof kGxFragStages6}, {kGxFragStages7, sizeof kGxFragStages7}, {kGxFragStages8, sizeof kGxFragStages8}, {kGxFragStages9, sizeof kGxFragStages9}, {kGxFragStages10, sizeof kGxFragStages10}, {kGxFragStages11, sizeof kGxFragStages11}, {kGxFragStages12, sizeof kGxFragStages12}, {kGxFragStages13, sizeof kGxFragStages13}, {kGxFragStages14, sizeof kGxFragStages14}, {kGxFragStages15, sizeof kGxFragStages15}, {kGxFragStages16, sizeof kGxFragStages16}};
         for (unsigned i = 0; i < 16; ++i) gx_frag_stages[i] = tev(kStages[i].code, kStages[i].bytes, false);
         gx_frag_early = tev(kGxFrag, sizeof kGxFrag, true);
-        gx_frag_cover = tev(kGxFragCoverage, sizeof kGxFragCoverage, false);
-        gx_frag_cover_early = tev(kGxFragCoverage, sizeof kGxFragCoverage, true);
+        gx_frag_ms = tev(kGxFrag, sizeof kGxFrag, false, true);
+        gx_frag_depth_ms = tev(kGxFragDepth, sizeof kGxFragDepth, false, true);
+        gx_frag_early_ms = tev(kGxFrag, sizeof kGxFrag, true, true);
+        for (unsigned i = 0; i < 16; ++i) {
+            gx_frag_stages_ms[i] = tev(kStages[i].code, kStages[i].bytes, false, true);
+            gx_frag_stages_early_ms[i] = tev(kStages[i].code, kStages[i].bytes, true, true);
+        }
+        gx_frag_cover = tev(kGxFragCoverage, sizeof kGxFragCoverage, false, true);
+        gx_frag_cover_early = tev(kGxFragCoverage, sizeof kGxFragCoverage, true, true);
         static constexpr struct {
             const uint32_t* code;
             size_t bytes;
         } kCover[kCoverStages] = {{kGxFragCoverStages1, sizeof kGxFragCoverStages1}, {kGxFragCoverStages2, sizeof kGxFragCoverStages2},
                                   {kGxFragCoverStages3, sizeof kGxFragCoverStages3}, {kGxFragCoverStages4, sizeof kGxFragCoverStages4}};
         for (unsigned i = 0; i < kCoverStages; ++i) {
-            gx_frag_cover_stages[i] = tev(kCover[i].code, kCover[i].bytes, false);
-            gx_frag_cover_stages_early[i] = tev(kCover[i].code, kCover[i].bytes, true);
+            gx_frag_cover_stages[i] = tev(kCover[i].code, kCover[i].bytes, false, true);
+            gx_frag_cover_stages_early[i] = tev(kCover[i].code, kCover[i].bytes, true, true);
         }
         for (unsigned i = 0; i < 16; ++i) gx_frag_stages_early[i] = tev(kStages[i].code, kStages[i].bytes, true);
         fs_vert = module(gpu.device, kFullscreenVert, sizeof kFullscreenVert);
@@ -1163,6 +1201,8 @@ struct Renderer::Impl {
         const unsigned stages = shape ? (((*shape)[0] >> 10) & 15) : 0;  // (less one)
         const VkShaderModule fs = cover ? shape && stages < kCoverStages ? (early ? gx_frag_cover_stages_early : gx_frag_cover_stages)[stages]
                                                                          : early ? gx_frag_cover_early : gx_frag_cover
+                                  : n > 1 ? shape ? (early ? gx_frag_stages_early_ms : gx_frag_stages_ms)[stages]
+                                            : k.depth_out == 1 ? gx_frag_depth_ms : early ? gx_frag_early_ms : gx_frag_ms
                                   : shape ? (early ? gx_frag_stages_early : gx_frag_stages)[stages]
                                   : k.depth_out == 1 ? gx_frag_depth : early ? gx_frag_early : gx_frag;
         return make_pipeline(gx_vert, fs, gx_layout, true, kTopology[k.topology], b, true, true, logic,
@@ -3183,6 +3223,9 @@ struct Renderer::Impl {
         vkDestroyShaderModule(gpu.device, gx_frag_cover_early, nullptr);
         for (VkShaderModule m : gx_frag_cover_stages) vkDestroyShaderModule(gpu.device, m, nullptr);
         for (VkShaderModule m : gx_frag_cover_stages_early) vkDestroyShaderModule(gpu.device, m, nullptr);
+        for (VkShaderModule m : {gx_frag_ms, gx_frag_depth_ms, gx_frag_early_ms}) vkDestroyShaderModule(gpu.device, m, nullptr);
+        for (VkShaderModule m : gx_frag_stages_ms) vkDestroyShaderModule(gpu.device, m, nullptr);
+        for (VkShaderModule m : gx_frag_stages_early_ms) vkDestroyShaderModule(gpu.device, m, nullptr);
         for (VkShaderModule m : gx_frag_stages_early) vkDestroyShaderModule(gpu.device, m, nullptr);
         if (timestamps) vkDestroyQueryPool(gpu.device, timestamps, nullptr);
         efb.destroy(gpu);
