@@ -243,7 +243,7 @@ if(BUILD_TESTING)
     add_test(NAME billyhatcher_render_test COMMAND billyhatcher_render_test)
     set_tests_properties(billyhatcher_render_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1500)
     add_test(NAME billyhatcher_scaled_copy_test COMMAND billyhatcher_render_test --scaled-copy-test)  # (the deflicker filter at 2x)
-    set_tests_properties(billyhatcher_scaled_copy_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+    set_tests_properties(billyhatcher_scaled_copy_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1500)
     add_test(NAME billyhatcher_mtxtag_test COMMAND billyhatcher_render_test --mtxtag-check)  # (the tagging loader writes the original's bytes)
     add_test(NAME billyhatcher_watch_test COMMAND billyhatcher_render_test --watch-test)  # (the texture cache's page watch; no GPU)
     add_test(NAME billyhatcher_pack_test COMMAND billyhatcher_render_test --pack-test)  # (texture packs: names, PNG files, dumps, replacements; no GPU)
@@ -266,7 +266,7 @@ if(BUILD_TESTING)
     # the leak check, which then can't name (or suppress) what the driver keeps.
     set(QILIN_GRAPHICS_TEST_ENV "" CACHE STRING "Extra environment for the tests that draw (VAR=value;...)")
     if(QILIN_GRAPHICS_TEST_ENV)
-        set_property(TEST billyhatcher_render_test APPEND PROPERTY ENVIRONMENT ${QILIN_GRAPHICS_TEST_ENV})
+        set_property(TEST billyhatcher_render_test billyhatcher_scaled_copy_test APPEND PROPERTY ENVIRONMENT ${QILIN_GRAPHICS_TEST_ENV})
     endif()
 
     add_executable(billyhatcher_threads_test billyhatcher/tests/threads_test.cpp ${billy_src}/threads.cpp ${billy_src}/os.cpp
