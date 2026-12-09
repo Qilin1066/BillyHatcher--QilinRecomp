@@ -6,6 +6,11 @@
 #include <chrono>
 #include <iterator>
 #include <thread>
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace {
 int failures = 0;
@@ -21,8 +26,15 @@ std::string read(const std::filesystem::path& path) {
 int main() {
     namespace fs = std::filesystem;
     namespace cache = qilin::host::cache_file;
-    const auto root = fs::temp_directory_path() /
-        ("qilin-cache-file-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    // Named by the process too: the clock alone (100 ns steps on Windows, one clock for every process)
+    // gave two copies started together, as parallel CTest runs do, the same folder.
+#ifdef _WIN32
+    const int pid = _getpid();
+#else
+    const int pid = static_cast<int>(getpid());
+#endif
+    const auto root = fs::temp_directory_path() / ("qilin-cache-file-" + std::to_string(pid) + "-" +
+                                                   std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     std::error_code ec;
     if (!fs::create_directory(root, ec)) return 1;
     const auto path = root / fs::path(u8"cache-\u00e9-\u4fdd\u5b58.bin"), blocked = root / "blocked";
