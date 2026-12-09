@@ -16,6 +16,7 @@
 #include <cstring>
 #include <ctime>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "audio.hpp"
@@ -124,7 +125,7 @@ constexpr uint32_t kFnHigh = 0x80004000u, kFnLowWaker = 0x80004010u, kFnCounter 
                    kFnSelf = 0x80004060u, kFnCancelled = 0x800040A0u, kFnWake = 0x800040B0u, kFnInterrupt = 0x800040C0u,
                    kFnNothing = 0x800040F0u, kFnResumeA = 0x80004100u, kFnLoopingHandler = 0x80004110u,
                    kFnReset = 0x80004120u, kFnRanInReset = 0x80004130u, kFnCancelledAlarm = 0x80004140u,
-                   kFnRaiser = 0x80004150u, kFnRescheduler = 0x80004160u;
+                   kFnRaiser = 0x80004150u, kFnRescheduler = 0x80004160u, kFnWhichAlarm = 0x80004170u;
 
 // A lifted loop as qilin lift emits it: each time round its back edge tests
 // the poll flag and, when it's set, calls the poll hook (a safe point).
@@ -185,6 +186,9 @@ void fn_rescheduler(Cpu& c) {  // an interrupt's callback as the GBA library's: 
 void fn_interrupt(Cpu& c) {  // an interrupt handler: (interrupt, context)
     note("interrupt " + std::to_string(c.r[3]) + (billy::interrupts_enabled() ? " on" : " off"));
 }
+void fn_which_alarm(Cpu& c) {  // an alarm handler that says which alarm fired
+    note(c.r[3] == kAlarm ? "alarm A" : "alarm B");
+}
 void fn_nothing(Cpu&) {}
 void fn_resume_a(Cpu& c) {  // an alarm handler that readies thread A
     os(c, kResumeThread, kThreadA);
@@ -234,6 +238,7 @@ const rt::FunctionEntry kFunctions[] = {  // sorted at start-up
     {kFnCancelledAlarm, fn_cancelled_alarm},
     {kFnRaiser, fn_raiser},
     {kFnRescheduler, fn_rescheduler},
+    {kFnWhichAlarm, fn_which_alarm},
     {kDVDInit, fn_nothing},  // OSInit calls these four: other libraries', or lifted
     {kInitAudioSystem, fn_nothing},
     {kEXIInit, fn_nothing},
@@ -492,6 +497,24 @@ void test_cancellation(Cpu& c) {
     expect("cancelled threads' addresses can be reused immediately", expected);
 }
 
+// Alarms due together (no safe point came between their times) fire in the order of their times,
+// as the OS's alarm queue has them, whatever their addresses.
+void test_alarm_order(Cpu& c) {
+    const uint64_t ms = billy::kTimerHz / 1000;
+    constexpr uint32_t kAlarmB = kAlarm + 0x40;
+    const auto set = [&](uint32_t alarm, uint64_t ticks) {
+        os(c, kCreateAlarm, alarm);
+        c.r[3] = alarm, c.r[4] = 0, c.r[5] = 0, c.r[6] = static_cast<uint32_t>(ticks), c.r[7] = kFnWhichAlarm;
+        rt::call(c, kSetAlarm);
+    };
+    const uint32_t was = os(c, kDisableInterrupts);
+    set(kAlarm, 3 * ms);
+    set(kAlarmB, 2 * ms);  // the later address, the earlier time
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    os(c, kRestoreInterrupts, was);  // both arrive here
+    expect("alarms due together fire in their times' order", {"alarm B", "alarm A"});
+}
+
 void test_alarm_and_sleep(Cpu& c) {
     // OSInitAlarm (Billy Hatcher's EXI code calls it again) leaves the alarms working. An
     // alarm in 5 ms wakes main, asleep on a thread queue with nothing else to run: its
@@ -722,6 +745,7 @@ int main(int argc, char** argv) {
     test_reschedule(c);
     test_cancellation(c);
     test_alarm_and_sleep(c);
+    test_alarm_order(c);
     test_interrupts(c);
     test_safe_points(c);
     test_sram(c);

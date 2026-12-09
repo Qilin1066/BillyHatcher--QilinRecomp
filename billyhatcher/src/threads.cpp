@@ -22,6 +22,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <cstdio>
 #include <map>
 #include <string>
@@ -314,24 +315,36 @@ struct Alarm {
     uint64_t fire = 0;
     uint32_t handler = 0;
     uint64_t generation = 0;
+    uint64_t order = 0;  // when it went into the OS's alarm queue (g_order)
 };
 std::map<uint32_t, Alarm> g_alarms;
-uint64_t g_generation = 0;
+uint64_t g_generation = 0, g_order = 0;
 
 void poll_alarms() {
     const uint64_t now = time_base();
+    // What is due goes to the interrupts in the order the OS's alarm queue fires it: by time, and
+    // among equal times in the order set (InsertAlarm puts an alarm after those of its time), not
+    // by the alarms' addresses. (Several are due at once after a stretch with no safe point.)
+    struct Due {
+        uint64_t fire, order;
+        std::function<void(Cpu&)> work;
+    };
+    std::vector<Due> due;
     for (auto& [a, al] : g_alarms) {
         if (al.handler == 0 || al.fire > now) continue;
         const uint64_t gen = al.generation;
         const uint32_t handler = al.handler, alarm = a;
+        due.push_back({al.fire, al.order, {}});
         al.handler = 0;  // disarmed before its handler runs
-        post_interrupt([alarm, handler, gen](Cpu& c) {
+        due.back().work = [alarm, handler, gen](Cpu& c) {
             const auto it = g_alarms.find(alarm);
             if (it == g_alarms.end() || it->second.generation != gen) return;  // cancelled or set again since
             rt::poke32(alarm, 0);
             guest_callback(c, handler, alarm, g_current ? g_current->guest : 0);
-        });
+        };
     }
+    std::ranges::sort(due, [](const Due& x, const Due& y) { return x.fire != y.fire ? x.fire < y.fire : x.order < y.order; });
+    for (Due& d : due) post_interrupt(std::move(d.work));
 }
 uint64_t alarm_deadline() {
     uint64_t t = UINT64_MAX;
@@ -342,7 +355,7 @@ uint64_t alarm_deadline() {
 
 void arm(uint32_t a, uint64_t fire, uint32_t handler) {
     Alarm& al = g_alarms[a];
-    al = {fire, handler, ++g_generation};
+    al = {fire, handler, ++g_generation, ++g_order};
     note_deadline(fire);  // for a lifted loop running when it comes (the poll clock)
     rt::poke32(a, handler);
     rt::poke32(a + 8, static_cast<uint32_t>(fire >> 32));
