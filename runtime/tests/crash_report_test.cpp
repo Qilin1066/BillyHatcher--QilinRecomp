@@ -49,10 +49,15 @@ int main(int argc, char** argv) {
         if (!log) return std::printf("FAIL the log can't be made\n"), 1;
         std::fflush(stderr);
 #if defined(_WIN32)
-        (void)std::freopen("NUL", "w", stderr);  // (the lines go there too: 70 MiB of them)
+        const char* nowhere = "NUL";
 #else
-        (void)std::freopen("/dev/null", "w", stderr);
+        const char* nowhere = "/dev/null";
 #endif
+        // The console gets the lines too, 70 MiB of them: it goes nowhere.
+        if (!std::freopen(nowhere, "w", stderr)) {
+            std::fclose(log);
+            return std::printf("FAIL stderr can't be sent nowhere\n"), 1;
+        }
         rt::set_log_file(log);
         const std::string line(64 << 10, 'x');
         for (int i = 0; i < 1120; ++i) rt::log("%s", line.c_str());  // 70 MiB

@@ -242,9 +242,15 @@ if(BUILD_TESTING)
     target_link_libraries(billyhatcher_render_test PRIVATE qilin_host qilin_rt qilin_warnings)
     add_test(NAME billyhatcher_render_test COMMAND billyhatcher_render_test)
     set_tests_properties(billyhatcher_render_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1500)
-    # The same with every renderer multisampled 4x (the menu's setting), as players may have it.
-    add_test(NAME billyhatcher_render_test_msaa COMMAND billyhatcher_render_test)
-    set_tests_properties(billyhatcher_render_test_msaa PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1500 ENVIRONMENT "BILLY_MSAA=4")
+    set(billy_drawing_tests qilin_vktest qilin_padtest billyhatcher_render_test billyhatcher_scaled_copy_test)
+    # The same with every renderer multisampled 4x (the menu's setting), as players may have it. Not
+    # under the sanitizers: with ASan's leak check, lavapipe compiling every pipeline again took it
+    # past 25 minutes in CI's job, and the render test's own multisampling checks run there still.
+    if(NOT QILIN_SANITIZE)
+        add_test(NAME billyhatcher_render_test_msaa COMMAND billyhatcher_render_test)
+        set_tests_properties(billyhatcher_render_test_msaa PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1500 ENVIRONMENT "BILLY_MSAA=4")
+        list(APPEND billy_drawing_tests billyhatcher_render_test_msaa)
+    endif()
     add_test(NAME billyhatcher_scaled_copy_test COMMAND billyhatcher_render_test --scaled-copy-test)  # (the deflicker filter at 2x)
     set_tests_properties(billyhatcher_scaled_copy_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1500)
     add_test(NAME billyhatcher_mtxtag_test COMMAND billyhatcher_render_test --mtxtag-check)  # (the tagging loader writes the original's bytes)
@@ -291,8 +297,7 @@ if(BUILD_TESTING)
     # the leak check, which then can't name (or suppress) what the driver keeps.
     set(QILIN_GRAPHICS_TEST_ENV "" CACHE STRING "Extra environment for the tests that draw (VAR=value;...)")
     if(QILIN_GRAPHICS_TEST_ENV)
-        set_property(TEST qilin_vktest qilin_padtest billyhatcher_render_test billyhatcher_render_test_msaa billyhatcher_scaled_copy_test APPEND PROPERTY ENVIRONMENT
-                     ${QILIN_GRAPHICS_TEST_ENV})
+        set_property(TEST ${billy_drawing_tests} APPEND PROPERTY ENVIRONMENT ${QILIN_GRAPHICS_TEST_ENV})
     endif()
 
     add_executable(billyhatcher_threads_test billyhatcher/tests/threads_test.cpp ${billy_src}/threads.cpp ${billy_src}/os.cpp
