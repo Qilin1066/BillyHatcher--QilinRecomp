@@ -82,6 +82,7 @@ private:
     std::filesystem::path folder_;
     bool ok_ = false, opening_ = false, open_ = false, quit_ = false, close_asked_ = false;
     bool sdl_backend_ = false, vulkan_backend_ = false;
+    float dpi_ = 1.0f;  // the display's scale the menu is drawn at
     bool drawn_ = false, peek_ = false, controls_changed_ = false, reload_textures_ = false;
     std::vector<std::string> frame_details_;
     uint64_t hint_until_ = 0;    // SDL ticks (ms)

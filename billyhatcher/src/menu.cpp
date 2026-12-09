@@ -65,6 +65,33 @@ void usable_area(SDL_Window* window, ImVec2& pos, ImVec2& size) {
     if (x1 > x0 && y1 > y0) pos = ImVec2(x0, y0), size = ImVec2(x1 - x0, y1 - y0);
 }
 
+// The menu's scale: 1.25x, as the other recomps have it, times the display's own.
+float menu_scale(SDL_Window* window) {
+    float dpi = SDL_GetWindowDisplayScale(window);
+#if defined(QILIN_IOS)
+    // UIKit's window is in points already: the display's scale is mostly
+    // its pixel density, which ImGui's framebuffer scale covers.
+    if (const float density = SDL_GetWindowPixelDensity(window); density > 0.0f) dpi /= density;
+    if (dpi < 1.0f) dpi = 1.0f;
+#endif
+    if (!(dpi > 0.0f)) dpi = 1.0f;
+    return dpi;
+}
+// The style at that scale, made again from the start (ScaleAllSizes multiplies what is there).
+void scale_style(float dpi) {
+    ImGuiStyle style;
+    ImGui::StyleColorsDark(&style);
+    style.ScaleAllSizes(1.25f * dpi);
+    style.FontScaleMain = 1.25f;
+    style.FontScaleDpi = dpi;
+    ImGui::GetStyle() = style;
+}
+// Again when the window has moved to a display with another scale (the menu's own Display
+// choice, a drag), or its display's scale was changed: the menu was left at the first one's.
+void follow_scale(SDL_Window* window, float& dpi) {
+    if (const float now = menu_scale(window); now != dpi) dpi = now, scale_style(now);
+}
+
 }  // namespace
 
 Menu::Menu(host::Display& display, Settings& settings, std::filesystem::path folder)
@@ -77,19 +104,8 @@ Menu::Menu(host::Display& display, Settings& settings, std::filesystem::path fol
     io.IniFilename = nullptr;  // the settings file is the only file
     io.LogFilename = nullptr;
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
-    ImGui::StyleColorsDark();
-    // 1.25x, as the other recomps have it, times the display's own scale.
-    float dpi = SDL_GetWindowDisplayScale(window);
-#if defined(QILIN_IOS)
-    // UIKit's window is in points already: the display's scale is mostly
-    // its pixel density, which ImGui's framebuffer scale covers.
-    if (const float density = SDL_GetWindowPixelDensity(window); density > 0.0f) dpi /= density;
-    if (dpi < 1.0f) dpi = 1.0f;
-#endif
-    if (!(dpi > 0.0f)) dpi = 1.0f;
-    ImGui::GetStyle().ScaleAllSizes(1.25f * dpi);
-    ImGui::GetStyle().FontScaleMain = 1.25f;
-    ImGui::GetStyle().FontScaleDpi = dpi;
+    dpi_ = menu_scale(window);
+    scale_style(dpi_);
 
     sdl_backend_ = ImGui_ImplSDL3_InitForVulkan(window);
     // Every controller works the menu, not only the first one SDL lists
@@ -339,6 +355,7 @@ void Menu::tick() {
         capture_stuck_ = false;
     }
     if (open_) {
+        follow_scale(static_cast<SDL_Window*>(display_.sdl_window()), dpi_);
         ImGui_ImplVulkan_NewFrame();
         ImGui_ImplSDL3_NewFrame();
         ImGui::NewFrame();
@@ -355,6 +372,7 @@ void Menu::tick() {
     }
     const bool hint = SDL_GetTicks() < hint_until_ || SDL_GetTicks() < banner_until_;
     if (hint || s_.performance_overlay) {
+        follow_scale(static_cast<SDL_Window*>(display_.sdl_window()), dpi_);
         ImGui_ImplVulkan_NewFrame();
         ImGui_ImplSDL3_NewFrame();
         ImGui::NewFrame();
