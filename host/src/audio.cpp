@@ -99,6 +99,8 @@ bool AudioOut::open(bool fallback) {
     const SDL_AudioSpec spec{SDL_AUDIO_S16, static_cast<int>(channels_), static_cast<int>(rate_)};
     surround_.set_rate(rate_);
     transitions_.set_rate(rate_);
+    gain_ramp_.set_rate(rate_);
+    gain_ramp_.jump(gain_);  // (no callback yet: nothing sounding)
     discontinuity_ = false;
     // The device asks for sound as it needs it (feed): nothing waits inside SDL.
     const SDL_AudioStreamCallback feed_it = [](void* self, SDL_AudioStream* stream, int additional, int) {
@@ -120,7 +122,6 @@ bool AudioOut::open(bool fallback) {
             // The queue set up before feed is installed: the device's thread is already running and
             // calls feed (which reads the queue under the stream's lock) from the moment it is.
             set_target();
-            exclusive_->set_gain(gain_);
             exclusive_->set_paused(paused_);
             if (SDL_SetAudioStreamGetCallback(stream_, feed_it, this)) return true;
             // Not a reason to stop the game: the device is shared through SDL instead, as for any
@@ -155,7 +156,6 @@ bool AudioOut::open(bool fallback) {
     if (SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(stream_), &device, &piece) && device.freq > 0 && piece > 0)
         device_period_ms_ = double(piece) * 1000.0 / double(device.freq);
     set_target();
-    if (gain_ != 1.0f) SDL_SetAudioStreamGain(stream_, gain_);
     if (!SDL_ResumeAudioStreamDevice(stream_)) {
         SDL_DestroyAudioStream(stream_);
         stream_ = nullptr;
@@ -303,6 +303,7 @@ void AudioOut::feed(SDL_AudioStream* stream, int bytes) {
     // (AudioTransitions), and the surround decoder and SDL's resampler run on through it.
     transitions_.process(feeding_.data(), n, frames, discontinuity_);
     discontinuity_ = false;
+    gain_ramp_.process(feeding_.data(), frames);  // (the volume)
     const int16_t* data = feeding_.data();
     if (channels_ == 6) {
         decoded_.resize(frames * 6);
@@ -330,6 +331,7 @@ void AudioOut::push(const int16_t* lr, size_t frames, unsigned rate) {
             rate_ = rate;
             surround_.set_rate(rate_);
             transitions_.set_rate(rate_);
+            gain_ramp_.set_rate(rate_);
             discontinuity_ = false;
             queue_.clear();
             queue_.set_limits(frames_of(target_ms_, rate_), frames_of(cap_ms_, rate_));
@@ -367,11 +369,10 @@ void AudioOut::set_volume(unsigned percent, bool muted) {
         return;
     }
     gain_ = gain;
-#if defined(_WIN32)
-    if (exclusive_) return exclusive_->set_gain(gain);  // (with Windows' own volume where the device doesn't apply it)
-#endif
+    // On the samples, over 10 ms (feed), exclusive or not: the stream's gain is left to Windows'
+    // own volume (wasapi.cpp).
     const StreamLock stream_lock(stream_);
-    if (!SDL_SetAudioStreamGain(stream_, gain)) lose(lost_, "the sound volume can't change");
+    gain_ramp_.set(gain);
 }
 
 void AudioOut::set_paused(bool paused) {
