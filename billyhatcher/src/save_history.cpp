@@ -231,9 +231,31 @@ bool apply_request(const fs::path& folder, std::string& error) {
     if (ec) return fail(error, "save restored but restore request cannot be removed", ec);
     error.clear(); return true;
 }
+// A backup cut short (a crash, a power cut) leaves its <name>.bak.tmp. backup_save removes one only
+// when its name comes round again, which with a clock running forwards it never does: they stayed in
+// the history for good. Removed at the start, before any save is written (the folder is this copy's,
+// locked): only ones untouched for ten minutes, as a copy takes seconds and a scripted run (which
+// takes no lock) may be making one, and not one another program holds open (Windows refuses it; it
+// goes at a later start).
+void remove_cut_short_backups(const fs::path& folder) {
+    std::error_code ec;
+    const fs::path root = folder / "save-backups";
+    if (!fs::is_directory(root, ec)) return;
+    const auto now = fs::file_time_type::clock::now();
+    std::vector<fs::path> leftovers;
+    for (fs::recursive_directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
+        const fs::path& path = it->path();
+        std::error_code entry_ec;
+        if (path.extension() != ".tmp" || path.stem().extension() != ".bak" || !fs::is_regular_file(it->symlink_status(entry_ec))) continue;
+        const auto written = fs::last_write_time(path, entry_ec);
+        if (!entry_ec && now - written > std::chrono::minutes(10)) leftovers.push_back(path);
+    }
+    for (const fs::path& path : leftovers) fs::remove(path, ec);
+}
 }  // namespace
 
 bool apply_save_restore(const fs::path& folder, std::string& error) {
+    remove_cut_short_backups(folder);
     if (apply_request(folder, error)) return true;
     // A request that can't be carried out is set aside, so the next start plays the current save
     // rather than stopping at the same request every time.

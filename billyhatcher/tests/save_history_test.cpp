@@ -113,6 +113,21 @@ int main() {
         check(billy::backup_save(folder, save, error), "a backup where a crash left a copy under its name");
         check(!fs::exists(folder / "save-backups" / "card-a/GEZE8P-save.gci.history" / "00007258118400000002-000000.bak.tmp"), "the leftover is gone");
     }
+    {
+        // Copies cut short under names that never come round again go at the next start, unless recent.
+        const fs::path history = folder / "save-backups" / "card-a/GEZE8P-save.gci.history";
+        const fs::path stale = history / "00000000000000000001-000000.bak.tmp", recent = history / "00000000000000000002-000000.bak.tmp";
+        const fs::path other = history / "notes.tmp";
+        for (const fs::path& path : {stale, recent, other}) std::ofstream(path, std::ios::binary) << "cut short";
+        fs::last_write_time(stale, fs::file_time_type::clock::now() - std::chrono::hours(1));
+        fs::last_write_time(other, fs::file_time_type::clock::now() - std::chrono::hours(1));
+        const size_t before = billy::save_backups(folder).size();
+        check(billy::apply_save_restore(folder, error), "a start with no restore request");
+        check(!fs::exists(stale), "an old copy cut short is removed at the start");
+        check(fs::exists(recent), "a recent one stays (it may be being written)");
+        check(fs::exists(other), "a file that isn't a backup copy stays");
+        check(billy::save_backups(folder).size() == before, "the backups themselves stay");
+    }
     fs::remove_all(folder);
     return failures ? 1 : 0;
 }
