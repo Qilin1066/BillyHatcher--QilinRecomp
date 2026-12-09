@@ -261,12 +261,35 @@ if(BUILD_TESTING)
     if(NOT MSVC)  # (Vulkan structures written {sType}, the rest zeroed, as the renderer's)
         set_source_files_properties(billyhatcher/tests/render_test.cpp PROPERTIES COMPILE_OPTIONS -Wno-missing-field-initializers)
     endif()
+    # The display's own test: a device, an offscreen picture (letterboxed, whole multiples, the CRT,
+    # SMAA, FSR, a capture), read back. Skips (exit 77) where there's no Vulkan 1.3 device.
+    add_executable(qilin_vktest host/tests/vktest.cpp)
+    target_link_libraries(qilin_vktest PRIVATE qilin_host qilin_warnings)
+    add_test(NAME qilin_vktest COMMAND qilin_vktest)
+    set_tests_properties(qilin_vktest PROPERTIES SKIP_RETURN_CODE 77)
+    # A controller reaches the game (SDL's virtual gamepad), at its player's place. Opens a window:
+    # skips unless QILIN_WINDOW_TESTS or QILIN_REQUIRE_GRAPHICS is set.
+    add_executable(qilin_padtest host/tests/padtest.cpp)
+    target_link_libraries(qilin_padtest PRIVATE qilin_host SDL3::SDL3-static qilin_warnings)
+    add_test(NAME qilin_padtest COMMAND qilin_padtest)
+    set_tests_properties(qilin_padtest PROPERTIES SKIP_RETURN_CODE 77)
+    # Frame times, the retrace rate a display is followed at, the next vblank, the surround decoder;
+    # and a stick's dead zone and the press thresholds (no window, no GPU).
+    add_executable(qilin_frame_times_test host/tests/frame_times_test.cpp)
+    target_include_directories(qilin_frame_times_test PRIVATE host/include)
+    target_link_libraries(qilin_frame_times_test PRIVATE qilin_warnings)
+    add_test(NAME qilin_frame_times_test COMMAND qilin_frame_times_test)
+    add_executable(qilin_analog_test host/tests/analog_test.cpp)
+    target_include_directories(qilin_analog_test PRIVATE host/include)
+    target_link_libraries(qilin_analog_test PRIVATE qilin_warnings)
+    add_test(NAME qilin_analog_test COMMAND qilin_analog_test)
     # More environment for the tests that open a Vulkan device (VAR=value;...): CI's LeakSanitizer
     # run preloads the driver, so the loader's dlclose at vkDestroyInstance doesn't unmap it before
     # the leak check, which then can't name (or suppress) what the driver keeps.
     set(QILIN_GRAPHICS_TEST_ENV "" CACHE STRING "Extra environment for the tests that draw (VAR=value;...)")
     if(QILIN_GRAPHICS_TEST_ENV)
-        set_property(TEST billyhatcher_render_test billyhatcher_scaled_copy_test APPEND PROPERTY ENVIRONMENT ${QILIN_GRAPHICS_TEST_ENV})
+        set_property(TEST qilin_vktest qilin_padtest billyhatcher_render_test billyhatcher_scaled_copy_test APPEND PROPERTY ENVIRONMENT
+                     ${QILIN_GRAPHICS_TEST_ENV})
     endif()
 
     add_executable(billyhatcher_threads_test billyhatcher/tests/threads_test.cpp ${billy_src}/threads.cpp ${billy_src}/os.cpp
