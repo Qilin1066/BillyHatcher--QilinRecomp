@@ -25,6 +25,7 @@ std::atomic<void (*)(const char*)> g_show_fatal{nullptr};  // on_fatal
 thread_local Cpu* tl_cpu = nullptr;
 thread_local const char* tl_role = nullptr;  // set_thread_role
 std::string g_log_path;
+std::atomic<const char*> g_build{nullptr};  // set_build
 // The log file stops taking ordinary lines at 64 MiB (said there once), so that a message repeated
 // without end can't fill the disk; a fatal error or a crash is still written (tl_last_words).
 constexpr uint64_t kLogMost = uint64_t{64} << 20;
@@ -316,6 +317,7 @@ void set_log_file(std::FILE* file) {
 void set_thread_cpu(Cpu* c) { tl_cpu = c; }
 Cpu* thread_cpu() { return tl_cpu; }
 void set_log_path(const char* path) { g_log_path = path ? path : ""; }
+void set_build(const char* text) { g_build.store(text, std::memory_order_release); }
 
 void set_thread_role(const char* role) { tl_role = role; }
 
@@ -328,6 +330,7 @@ void report_crash(const char* what) {
     } else {
         emit("  (not on a guest thread: on %s)\n", tl_role ? tl_role : "a host thread of its own");
     }
+    if (const char* build = g_build.load(std::memory_order_acquire)) emit("  build: %s\n", build);
     if (!g_log_path.empty()) emit("  this is in the log: %s\n", g_log_path.c_str());
     flush_all();
 }
@@ -349,6 +352,7 @@ void fatal(Cpu* c, const char* format, ...) {
     vreport(c, format, args);
     va_end(args);
     if (!c && tl_role) emit("  (on %s)\n", tl_role);
+    if (const char* build = g_build.load(std::memory_order_acquire)) emit("  build: %s\n", build);
     if (!g_log_path.empty()) emit("  this is in the log: %s\n", g_log_path.c_str());
     std::fflush(nullptr);
     if (show) show(text);

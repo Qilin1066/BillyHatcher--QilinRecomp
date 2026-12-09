@@ -3,6 +3,7 @@
 // across short callbacks, and silence carrying the surround decoder's delay line on. No device.
 // (From Mario Kart: Double Dash!! QilinRecomp.)
 #include "qilin/host/audio.hpp"
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <vector>
@@ -58,6 +59,34 @@ int main() {
         t.process(lr.data(), 0, lr.size() / 2);
         surround.decode(lr.data(), lr.size() / 2, six.data());
         check(six[six.size() - 2] == 0 && six[six.size() - 1] == 0, "a silent callback drains old surround history");
+    }
+    // The volume: a change (the mute when another window takes the focus) reaches the samples over
+    // 10 ms, not in one step; full volume leaves them bit for bit.
+    for (unsigned rate : {32000u, 48000u}) {
+        AudioGain g;
+        g.set_rate(rate);
+        const size_t ramp = rate / 100;
+        std::vector<int16_t> data(2 * (ramp + 8), 20000);
+        for (size_t i = 0; i < ramp + 8; ++i) data[2 * i + 1] = -20000;
+        auto copy = data;
+        g.process(copy.data(), ramp + 8);
+        check(copy == data, "full volume passes the samples as they are");
+        g.set(0.0f);
+        copy = data;
+        for (size_t at = 0; at < ramp + 8; at += 7) g.process(copy.data() + 2 * at, std::min<size_t>(7, ramp + 8 - at));  // short callbacks
+        bool smooth = copy[0] > 19000;
+        for (size_t i = 1; i < ramp + 8; ++i)
+            smooth &= copy[2 * i] <= copy[2 * (i - 1)] && copy[2 * (i - 1)] - copy[2 * i] <= 20000 / int(ramp) + 2 && copy[2 * i + 1] == -copy[2 * i];
+        check(smooth, "muting fades over 10 ms, both channels alike, no step");
+        check(copy[2 * ramp] == 0 && copy[2 * (ramp + 7)] == 0 && g.now() == 0.0f, "and is silent after it");
+        g.set(0.5f);
+        copy = data;
+        g.process(copy.data(), ramp + 8);
+        check(copy[0] > 0 && copy[0] < 200 && copy[2 * (ramp + 7)] == 10000, "unmuting rises to the volume over 5 ms (half way)");
+        g.jump(0.25f);
+        copy = data;
+        g.process(copy.data(), 1);
+        check(copy[0] == 5000 && copy[1] == -5000, "a device opened takes the volume at once");
     }
     std::printf("audio_transition_test: %d failures\n", failures);
     return failures ? 1 : 0;

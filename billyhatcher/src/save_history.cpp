@@ -106,16 +106,22 @@ bool backup_save(const fs::path& folder, const fs::path& file, std::string& erro
             ticks = std::max(ticks, stamp + 1);
     }
     if (ec) return fail(error, "cannot list the save's backups", ec);
-    fs::path destination;
+    fs::path destination, temporary;
     for (unsigned sequence = 0;; ++sequence) {
+        if (sequence > 999999) return fail(error, "no free backup name");
         std::ostringstream name;
         name << std::setw(20) << std::setfill('0') << ticks << '-' << std::setw(6) << sequence << ".bak";
         destination = dir / name.str();
         const bool exists = fs::exists(destination, ec);
         if (ec) return fail(error, "cannot inspect a backup name", ec);
-        if (!exists) break;
+        if (exists) continue;
+        // A copy cut short (a crash, a power cut) leaves its .tmp, which copy_file won't write over:
+        // with the clock set back the same name comes round again. The leftover goes; if it can't
+        // (held open), the next name is taken.
+        temporary = destination; temporary += ".tmp";
+        fs::remove(temporary, ec);
+        if (!ec) break;
     }
-    fs::path temporary = destination; temporary += ".tmp";
     if (!copy_flushed(file, temporary, error)) return false;
     qilin::rt::rename_file(temporary, destination, ec);
     if (ec) { const auto reason = ec; fs::remove(temporary, ec); return fail(error, "cannot commit save backup", reason); }

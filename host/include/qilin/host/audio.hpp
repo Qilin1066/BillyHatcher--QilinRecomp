@@ -134,6 +134,28 @@ private:
     bool sounding_ = false;
 };
 
+// The volume, and the mute while another window has the focus (settings), on the samples
+// themselves, changed over 10 ms: SDL's stream gain jumps at once, and a jump in the middle of a
+// waveform clicks as a gap's edge would (AudioTransitions). At full volume the samples pass as
+// they are.
+class AudioGain {
+public:
+    void set_rate(unsigned rate) { step_ = 1.0f / float(std::max(1u, rate / 100)); }
+    void set(float gain) { target_ = std::clamp(gain, 0.0f, 1.0f); }  // reached over 10 ms
+    void jump(float gain) { now_ = target_ = std::clamp(gain, 0.0f, 1.0f); }  // at once: nothing sounding yet
+    float now() const { return now_; }
+    // `frames` left/right pairs.
+    void process(int16_t* data, size_t frames) {
+        if (now_ == 1.0f && target_ == 1.0f) return;
+        for (size_t i = 0; i < frames; ++i) {
+            if (now_ != target_) now_ = now_ < target_ ? std::min(target_, now_ + step_) : std::max(target_, now_ - step_);
+            for (unsigned c = 0; c < 2; ++c) data[2 * i + c] = static_cast<int16_t>(float(data[2 * i + c]) * now_);
+        }
+    }
+private:
+    float now_ = 1.0f, target_ = 1.0f, step_ = 1.0f / 480;
+};
+
 // What the device is given: the game's two channels as they are; 5.1 decoded
 // from them (SurroundDecoder); or whichever suits the device (surround where
 // it has six channels or more).
@@ -283,6 +305,7 @@ private:
     // SDL stream lock protects the queue, format and resampler state, including callbacks.
     float gain_ = 1.0f;
     AudioQueue queue_{0, 0};
+    AudioGain gain_ramp_;  // gain_ on the samples (feed)
     AudioTransitions transitions_;
     bool discontinuity_ = false;  // under the stream lock: a producer trimmed the queue
     std::vector<int16_t> feeding_;  // the device thread's own
