@@ -500,7 +500,9 @@ struct Display::Impl {
         float w = W, h = W / aspect;  // fit, and whole multiples where even 1x doesn't fit
         if (h > H) h = H, w = H * aspect;
         const int32_t x = int32_t((W - w) / 2), y = int32_t((H - h) / 2);
-        return {{x, y}, {uint32_t(std::lround(w)), uint32_t(std::lround(h))}};
+        // (At least a pixel each way: a sliver of a window, or a wide picture in a narrow one, would
+        // round to nothing, and a viewport with no width or height isn't allowed.)
+        return {{x, y}, {uint32_t(std::max(1L, std::lround(w))), uint32_t(std::max(1L, std::lround(h)))}};
     }
 
     // Before a frame's commands, with nothing in flight: the passes before the

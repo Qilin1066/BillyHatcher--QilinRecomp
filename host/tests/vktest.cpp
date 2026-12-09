@@ -203,6 +203,21 @@ int main() {
     } else {
         std::puts("vktest: this device's queue has no compute shaders: FSR not tested");
     }
+    // A window a pixel wide and a 4:1 picture: a quarter of a pixel high, it's still drawn (a pixel),
+    // not given a viewport with no height.
+    {
+        qilin::host::Display::Options thin;
+        thin.headless = true;
+        thin.width = 1;
+        thin.height = 36;
+        qilin::host::Display t(thin);
+        t.present(8, 4, frame.data(), 4.0f, 4);
+        const std::vector<uint8_t> s = t.read_back();
+        if (s.size() != 36 * 4 || s[17 * 4] != 255) {
+            std::puts("vktest: a picture under a pixel high isn't shown in a window a pixel wide");
+            ++failures;
+        }
+    }
     std::printf("vktest: %s on %s\n", failures ? "FAILED" : "passed", d.device_name().c_str());
     return failures ? 1 : 0;
 }
