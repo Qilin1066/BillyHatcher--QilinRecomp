@@ -31,7 +31,13 @@ uint64_t textures_epoch();
 // get the copy, until the game writes that memory.
 int32_t texture_from_copy(uint32_t address, uint32_t width, uint32_t height, uint32_t format, Frame& frame);
 
-// Once per frame: forget what hasn't been used for a while.
+// Once per frame: forget what hasn't been used for a while (ten seconds), and past kCacheEntries
+// textures or kCacheBytes of them decoded, what was used least recently. Without that bound a
+// palette changed every frame (a fade) makes a texture a frame, each kept ten seconds: 600 of them,
+// gigabytes for a large one, and an image (one memory allocation) each, where some drivers allow
+// 4096 allocations in all.
+inline constexpr size_t kCacheEntries = 2048;
+inline constexpr size_t kCacheBytes = size_t(512) << 20;
 void textures_end_frame(Frame& frame);
 // BP 0x66: the GPU's texture cache was invalidated (texture data may have changed).
 void textures_invalidated();

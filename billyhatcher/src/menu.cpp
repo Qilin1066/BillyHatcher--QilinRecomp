@@ -65,6 +65,47 @@ void usable_area(SDL_Window* window, ImVec2& pos, ImVec2& size) {
     if (x1 > x0 && y1 > y0) pos = ImVec2(x0, y0), size = ImVec2(x1 - x0, y1 - y0);
 }
 
+// The menu's scale: 1.25x, as the other recomps have it, times the display's own.
+float menu_scale(SDL_Window* window) {
+    float dpi = SDL_GetWindowDisplayScale(window);
+#if defined(QILIN_IOS)
+    // UIKit's window is in points already: the display's scale is mostly
+    // its pixel density, which ImGui's framebuffer scale covers.
+    if (const float density = SDL_GetWindowPixelDensity(window); density > 0.0f) dpi /= density;
+    if (dpi < 1.0f) dpi = 1.0f;
+#endif
+    if (!(dpi > 0.0f)) dpi = 1.0f;
+    return dpi;
+}
+// The style at that scale, made again from the start (ScaleAllSizes multiplies what is there).
+void scale_style(float dpi) {
+    ImGuiStyle style;
+    ImGui::StyleColorsDark(&style);
+    style.ScaleAllSizes(1.25f * dpi);
+    style.FontScaleMain = 1.25f;
+    style.FontScaleDpi = dpi;
+    ImGui::GetStyle() = style;
+}
+// Again when the window has moved to a display with another scale (the menu's own Display
+// choice, a drag), or its display's scale was changed: the menu was left at the first one's.
+void follow_scale(SDL_Window* window, float& dpi) {
+    if (const float now = menu_scale(window); now != dpi) dpi = now, scale_style(now);
+}
+
+// A binding as the menu shows it, a key as the keyboard's layout labels it: the settings keep SDL's
+// name for the key's place, a US keyboard's label for it (the same place on any layout), so the
+// key labelled A on a French keyboard is "Q" and Z on a German one "Y". The layout's label is
+// shown where the menu's font has it (Latin-1), else SDL's name.
+std::string input_label(const Binding& b) {
+    if (b.kind != Binding::kKey) return binding_label(b);
+    const SDL_Scancode place = SDL_GetScancodeFromName(b.key.c_str());
+    const char* label = place == SDL_SCANCODE_UNKNOWN ? nullptr : SDL_GetKeyName(SDL_GetKeyFromScancode(place, SDL_KMOD_NONE, false));
+    if (!label || !*label) return binding_label(b);
+    for (const char* at = label; *at;)
+        if (SDL_StepUTF8(&at, nullptr) > 0xFF) return binding_label(b);
+    return label;
+}
+
 }  // namespace
 
 Menu::Menu(host::Display& display, Settings& settings, std::filesystem::path folder)
@@ -77,19 +118,8 @@ Menu::Menu(host::Display& display, Settings& settings, std::filesystem::path fol
     io.IniFilename = nullptr;  // the settings file is the only file
     io.LogFilename = nullptr;
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
-    ImGui::StyleColorsDark();
-    // 1.25x, as the other recomps have it, times the display's own scale.
-    float dpi = SDL_GetWindowDisplayScale(window);
-#if defined(QILIN_IOS)
-    // UIKit's window is in points already: the display's scale is mostly
-    // its pixel density, which ImGui's framebuffer scale covers.
-    if (const float density = SDL_GetWindowPixelDensity(window); density > 0.0f) dpi /= density;
-    if (dpi < 1.0f) dpi = 1.0f;
-#endif
-    if (!(dpi > 0.0f)) dpi = 1.0f;
-    ImGui::GetStyle().ScaleAllSizes(1.25f * dpi);
-    ImGui::GetStyle().FontScaleMain = 1.25f;
-    ImGui::GetStyle().FontScaleDpi = dpi;
+    dpi_ = menu_scale(window);
+    scale_style(dpi_);
 
     sdl_backend_ = ImGui_ImplSDL3_InitForVulkan(window);
     // Every controller works the menu, not only the first one SDL lists
@@ -226,7 +256,9 @@ bool Menu::handle(const void* event) {
         }
         default: break;
     }
-    if (open_) ImGui_ImplSDL3_ProcessEvent(&e);
+    // ImGui's SDL side opens the controllers it reads at a controller's coming or going only: one
+    // plugged in (or in again) while the menu was closed couldn't work it.
+    if (open_ || e.type == SDL_EVENT_GAMEPAD_ADDED || e.type == SDL_EVENT_GAMEPAD_REMOVED) ImGui_ImplSDL3_ProcessEvent(&e);
     if (!shown) return false;
     switch (e.type) {  // the game doesn't see input while the menu is up
         case SDL_EVENT_KEY_DOWN:
@@ -277,7 +309,7 @@ void Menu::bind(const Binding& b) {
             const auto it = std::find(list.begin(), list.end(), b);
             if (it == list.end()) continue;
             if (p != player_ || int(c) != capture_) {
-                note_ = binding_label(b) + " moved here from " + control_label(Control(c));
+                note_ = input_label(b) + " moved here from " + control_label(Control(c));
                 if (p != player_) note_ += " (player " + std::to_string(p + 1) + ")";
                 note_ += ".";
             }
@@ -285,7 +317,7 @@ void Menu::bind(const Binding& b) {
         }
     }
     if (const auto it = std::find(s_.reset.begin(), s_.reset.end(), b); it != s_.reset.end()) {
-        if (!reset) note_ = binding_label(b) + " moved here from Reset (console button).";
+        if (!reset) note_ = input_label(b) + " moved here from Reset (console button).";
         s_.reset.erase(it);
     }
     (reset ? s_.reset : s_.players[player_].controls[capture_]).push_back(b);
@@ -337,6 +369,7 @@ void Menu::tick() {
         capture_stuck_ = false;
     }
     if (open_) {
+        follow_scale(static_cast<SDL_Window*>(display_.sdl_window()), dpi_);
         ImGui_ImplVulkan_NewFrame();
         ImGui_ImplSDL3_NewFrame();
         ImGui::NewFrame();
@@ -353,6 +386,7 @@ void Menu::tick() {
     }
     const bool hint = SDL_GetTicks() < hint_until_ || SDL_GetTicks() < banner_until_;
     if (hint || s_.performance_overlay) {
+        follow_scale(static_cast<SDL_Window*>(display_.sdl_window()), dpi_);
         ImGui_ImplVulkan_NewFrame();
         ImGui_ImplSDL3_NewFrame();
         ImGui::NewFrame();
@@ -610,7 +644,7 @@ void Menu::controls_page() {
                 for (size_t i = 0; i < list.size(); ++i) {
                     ImGui::PushID(int(i));
                     if (i) ImGui::SameLine();
-                    if (ImGui::SmallButton(binding_label(list[i]).c_str())) {
+                    if (ImGui::SmallButton(input_label(list[i]).c_str())) {
                         list.erase(list.begin() + std::ptrdiff_t(i));
                         controls_changed_ = true;
                         note_.clear();
@@ -653,7 +687,7 @@ void Menu::controls_page() {
             for (size_t i = 0; i < s_.reset.size(); ++i) {
                 ImGui::PushID(int(i) + 1000);
                 if (i) ImGui::SameLine();
-                if (ImGui::SmallButton(binding_label(s_.reset[i]).c_str())) {
+                if (ImGui::SmallButton(input_label(s_.reset[i]).c_str())) {
                     s_.reset.erase(s_.reset.begin() + std::ptrdiff_t(i));
                     controls_changed_ = true;
                     note_.clear();
