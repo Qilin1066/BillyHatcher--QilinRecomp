@@ -192,8 +192,8 @@ int main() {
     advance(cpu, ms(500));
     check(callbacks.size() == 2 && callbacks[1].a0 == 0xFFFFFFFDu, "and nothing more comes of either");
 
-    // ---- DVDCancelAsync: cancelled at once (the read's own callback hears -3); its callback hears 0
-    // at once for a waiting or ended block, as the SDK calls it, and a moment later for the read in flight
+    // ---- DVDCancelAsync: a waiting or ended block at once, the read's own callback hearing -3, then the
+    // cancel's 0; the read in flight when the drive has stopped, the same two in the same order (801DCECC)
     callbacks.clear();
     billy::g_with_interrupts_off = 0;
     std::memset(rt::guest_ptr(buffer), 0, 0x1000);
@@ -206,12 +206,16 @@ int main() {
           "a waiting read cancelled asynchronously: TRUE, state 10, its read's callback hears -3, then the cancel's 0, at once, interrupts off");
     check(dvd("DVDCancelAsync", file2, cb + 16) == 1 && callbacks.size() == 3 && callbacks[2] == Callback{cb + 16, 0, file2, now},
           "a block already cancelled: the callback hears 0 at once");
-    check(dvd("DVDCancelAsync", file1, cb + 20) == 1 && rt::peek32(file1 + 0x0C) == 10 && callbacks.size() == 4 && callbacks[3].fn == cb &&
-              dvd("DVDGetDriveStatus") == 0,
-          "the read in flight too: the drive stops, its read's callback hears -3");
+    check(dvd("DVDCancelAsync", file1, cb + 20) == 1 && rt::peek32(file1 + 0x0C) == 1 && callbacks.size() == 3 &&
+              dvd("DVDGetDriveStatus") == 1,
+          "the read in flight: TRUE, but it stays busy, and nobody hears anything, until the drive stops");
+    check(dvd("DVDCancelAsync", file1, cb + 24) == 0 && dvd("DVDCancel", file1) == 0xFFFFFFFFu && dvd("DVDClose", file1) == 1 &&
+              rt::peek32(file1 + 0x0C) == 1 && callbacks.size() == 3,
+          "while it stops, another DVDCancelAsync is FALSE, DVDCancel -1 (801DEAE8) and DVDClose leaves it be");
     advance(cpu, 1);
-    check(callbacks.size() == 5 && callbacks[4].fn == cb + 20 && callbacks[4].a0 == 0 && callbacks[4].a1 == file1,
-          "the cancel's own callback hears 0 and the block at the next chance");
+    check(callbacks.size() == 5 && callbacks[3] == Callback{cb, 0xFFFFFFFDu, file1, now} && callbacks[4] == Callback{cb + 20, 0, file1, now} &&
+              rt::peek32(file1 + 0x0C) == 10 && dvd("DVDGetDriveStatus") == 0,
+          "then the block reads as cancelled, its read's callback hears -3, then the cancel's own 0, together");
     advance(cpu, ms(500));
     check(callbacks.size() == 5 && *rt::guest_ptr(buffer) == 0 && *rt::guest_ptr(buffer2) == 0, "and neither read delivers anything");
     // ---- the reader thread: the bytes are fetched while the drive's time passes, but reach the

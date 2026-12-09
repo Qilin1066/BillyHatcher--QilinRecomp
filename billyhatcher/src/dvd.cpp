@@ -180,6 +180,11 @@ bool g_busy = false, g_completion_posted = false;
 uint64_t g_serial = 0;   // of the command running: a completion posted for one cancelled since finds another
 uint64_t g_done_at = 0;  // time base
 uint64_t g_head = 0;     // where the last read ended on the disc
+// DVDCancelAsync of the command running (801DE8B8): the SDK's Canceling flag (-23256(r13)) and
+// CancelCallback (-23252(r13)). The drive is told to stop; the command stays busy until its next
+// interrupt, which ends it as cancelled.
+bool g_canceling = false;
+uint32_t g_cancel_callback = 0;
 
 // How long a read takes. The drive turns at a constant rate, so data passes
 // faster towards the outer edge: 2 MiB/s at the start of the disc to 3.125
@@ -232,8 +237,10 @@ void finish(Cpu& c, const Command& cmd, uint32_t state, int32_t result) {
     wake_all(c, kSyncQueue);
 }
 
+void stop_cancelled(Cpu& c);
 void complete(Cpu& c, uint64_t serial) {  // as an interrupt
     if (!g_busy || serial != g_serial) return;  // cancelled since
+    if (g_canceling) return stop_cancelled(c);
     g_completion_posted = false;
     const Command cmd = g_executing;
     const uint32_t b = cmd.block, offset = rt::peek32(b + kOffset), length = rt::peek32(b + kLength), addr = rt::peek32(b + kAddr);
@@ -321,6 +328,21 @@ void DVDOpen(Cpu& c) {  // (path, fileInfo) -> TRUE, or FALSE if there's no such
     c.r[3] = n >= 0 && open_entry(static_cast<uint32_t>(n), c.r[4]);
 }
 
+// The drive's interrupt after DVDCancelAsync stopped the command running, as the SDK's
+// (801DCECC): the block reads as cancelled, its callback hears -3, then the cancel's 0.
+void stop_cancelled(Cpu& c) {
+    const Command cmd = g_executing;
+    const uint32_t cancel_callback = g_cancel_callback;
+    g_busy = false;
+    g_canceling = false;
+    g_cancel_callback = 0;
+    g_fetch->dropped.store(true, std::memory_order_relaxed);  // its bytes never reach the guest
+    g_fetch.reset();
+    start_next();
+    finish(c, cmd, kCancelled, -3);
+    if (cancel_callback) guest_callback(c, cancel_callback, 0, cmd.block);  // an interrupt: off already
+}
+
 // DVDCancel: take a command out of the queue, or stop the one running; its
 // callback hears -3. Done at once, so there's nothing to wait for.
 void cancel(Cpu& c, uint32_t block) {
@@ -333,7 +355,7 @@ void cancel(Cpu& c, uint32_t block) {
                 finish(c, cmd, kCancelled, -3);
                 return;
             }
-    } else if (state == kBusy && g_busy && g_executing.block == block) {
+    } else if (state == kBusy && g_busy && g_executing.block == block && !g_canceling) {  // (else DVDCancelAsync's stop ends it)
         const Command cmd = g_executing;
         g_busy = false;
         g_fetch->dropped.store(true, std::memory_order_relaxed);  // its bytes never reach the guest
@@ -342,21 +364,38 @@ void cancel(Cpu& c, uint32_t block) {
         finish(c, cmd, kCancelled, -3);
     }
 }
-void DVDCancel(Cpu& c) {  // (block) -> 0
+bool running(uint32_t block) { return rt::peek32(block + kState) == kBusy && g_busy && g_executing.block == block; }
+void DVDCancel(Cpu& c) {  // (block) -> 0, or -1 while an asynchronous cancel of it is under way (801DEAE8)
+    if (g_canceling && running(c.r[3])) {
+        c.r[3] = 0xFFFFFFFFu;
+        return;
+    }
     cancel(c, c.r[3]);
     c.r[3] = 0;
 }
-// (block, callback(result, block)) -> TRUE: cancelled at once. The callback hears 0 at the next
-// safe point for the read in flight, which the SDK tells when the drive has stopped; for any
-// other block at once, interrupts off, as the game's DVDCancelAsync calls it (801DE898 for an
-// ended, failed or cancelled block, 801DE928 after taking a waiting one out of the queue).
+// (block, callback(result, block)) -> TRUE. The read in flight is stopped at the drive's next
+// interrupt (a moment later here): only then does its block read as cancelled, its callback hear
+// -3 and the cancel's callback 0, in that order, as the SDK ends it (801DCECC); FALSE if a cancel of
+// it is already under way (801DE8B8). Any other block at once, the callback hearing 0 interrupts
+// off, as the game's DVDCancelAsync calls it (801DE898 for an ended, failed or cancelled block,
+// 801DE928 after taking a waiting one out of the queue).
 void DVDCancelAsync(Cpu& c) {
     const uint32_t block = c.r[3], callback = c.r[4];
-    const bool in_flight = rt::peek32(block + kState) == kBusy && g_busy && g_executing.block == block;
+    if (running(block)) {
+        if (g_canceling) {
+            c.r[3] = 0;
+            return;
+        }
+        g_canceling = true;
+        g_cancel_callback = callback;
+        run_after(1, [serial = g_serial](Cpu& cc) {
+            if (g_busy && g_canceling && serial == g_serial) stop_cancelled(cc);
+        });
+        c.r[3] = 1;
+        return;
+    }
     cancel(c, block);
-    if (callback && in_flight) {
-        run_after(1, [block, callback](Cpu& cc) { guest_callback(cc, callback, 0, block); });
-    } else if (callback) {
+    if (callback) {
         const bool enabled = interrupts_enabled();
         set_interrupts_enabled(false);
         guest_callback(c, callback, 0, block);
