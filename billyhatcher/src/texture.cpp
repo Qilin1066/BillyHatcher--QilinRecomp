@@ -630,6 +630,7 @@ struct Entry {
     uint64_t used;
     PackId pack{};         // its identity, when texture packs are on
     bool waiting = false;  // its replacement is being read: made again when it's ready
+    size_t bytes = 0;      // decoded (RGBA8, every level)
 };
 std::map<Key, Entry> g_cache;
 struct CopyEntry {
@@ -1329,7 +1330,7 @@ static int32_t texture_lookup(const uint32_t*, unsigned map, Frame& frame, uint3
     bool waiting = false;
     if (g_packs.active) [[unlikely]] waiting = pack_texture(t, pack, format, address, data, bytes, palette, palette_bytes, tf);
     if (it != g_cache.end()) frame.released.push_back(it->second.id);
-    g_cache[key] = {t.id, hash, g_frame, pack, waiting};
+    g_cache[key] = {t.id, hash, g_frame, pack, waiting, total};
     frame.textures.push_back(std::move(t));
     return g_cache[key].id;
 }
@@ -1485,6 +1486,26 @@ void z_kept(const uint8_t* rgba) {
     g_z = rgba;
 }
 
+// The cache's bound besides time (kCacheEntries, kCacheBytes): past either, the textures least
+// recently drawn go until a quarter of the room is free again, never one the frame just ended drew
+// (a scene that draws more than that keeps them all, as before).
+void bound_cache(Frame& frame) {
+    if (g_cache.size() <= 64) return;  // (64 of GX's largest are under kCacheBytes)
+    size_t bytes = 0;
+    for (const auto& [key, e] : g_cache) bytes += e.bytes;
+    if (g_cache.size() <= kCacheEntries && bytes <= kCacheBytes) return;
+    std::vector<std::map<Key, Entry>::iterator> old;
+    for (auto it = g_cache.begin(); it != g_cache.end(); ++it)
+        if (it->second.used + 1 < g_frame) old.push_back(it);
+    std::sort(old.begin(), old.end(), [](const auto& a, const auto& b) { return a->second.used < b->second.used; });
+    for (const auto& it : old) {
+        if (g_cache.size() <= kCacheEntries / 4 * 3 && bytes <= kCacheBytes / 4 * 3) break;
+        bytes -= it->second.bytes;
+        frame.released.push_back(it->second.id);
+        g_cache.erase(it);
+    }
+}
+
 void textures_end_frame(Frame& frame) {
     packs_end_frame(frame);
     ++g_frame;
@@ -1492,6 +1513,7 @@ void textures_end_frame(Frame& frame) {
     else std::erase_if(g_hashed, [](const auto& e) { return g_hash_frame - e.second.frame > 600; });
     ++g_hash_frame;
     forget_memo();
+    bound_cache(frame);
     constexpr uint64_t kKeep = 600;  // ten seconds unused
     static uint64_t until_sweep = kKeep + 1;
     if (--until_sweep != 0) return;

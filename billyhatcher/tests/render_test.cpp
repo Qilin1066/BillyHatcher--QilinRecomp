@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <map>
 #include <memory>
 #include <set>
 #include <string>
@@ -2499,6 +2500,45 @@ int pack_test() {
     map_i8();
     t = texture(gx::texture_for(bp, 0, frame, w, h));
     check(t && t->width == 16 && t->levels == 5 && std::equal(original.begin(), original.end(), t->rgba.begin()), "packs: off, the original again");
+
+    // The cache's bound (texture.hpp): a palette changed every frame (a fade) makes a texture each
+    // time. Small ones, six a frame: no more than kCacheEntries kept; large ones, one a frame: no
+    // more than kCacheBytes; the one just drawn is still cached.
+    {
+        constexpr uint32_t kTex = 0x00400000, kPal = 0x00500000, kTmem = 0x60000;
+        std::map<int32_t, size_t> live;  // made and not released: id -> bytes
+        const auto churn = [&](uint32_t size, unsigned frames, unsigned per_frame) {
+            for (uint32_t i = 0; i < size * size; ++i) rt::guest_ptr(0x80000000u | kTex)[i] = uint8_t(i * 7);
+            bp[0x80] = 0, bp[0x84] = 0;
+            bp[0x88] = (size - 1) | (size - 1) << 10 | 9u << 20, bp[0x94] = kTex >> 5, bp[0x98] = (kTmem >> 9) | 2u << 10;  // C8
+            int32_t last = -1;
+            for (unsigned f = 0, n = 0; f < frames; ++f) {
+                for (unsigned k = 0; k < per_frame; ++k, ++n) {
+                    uint8_t* pal = rt::guest_ptr(0x80000000u | kPal);
+                    for (uint32_t e = 0; e < 512; e += 2) pal[e] = uint8_t(n >> 8), pal[e + 1] = uint8_t(n);
+                    gx::load_tlut(kPal, kTmem, 512);
+                    last = gx::texture_for(bp, 0, frame, w, h);
+                }
+                for (const gx::Texture& x : frame.textures) live[x.id] = x.rgba.size();
+                for (int32_t id : frame.released) live.erase(id);
+                frame.clear();
+                gx::textures_end_frame(frame);
+                for (int32_t id : frame.released) live.erase(id);
+                frame.clear();
+            }
+            const int32_t again = gx::texture_for(bp, 0, frame, w, h);
+            check(again == last && frame.textures.empty(), "cache: the texture drawn last is still cached");
+            return live.size();
+        };
+        const size_t small = churn(8, 500, 6);
+        check(small <= gx::kCacheEntries, "cache: 3000 palettes in 500 frames keep " + std::to_string(small) + " textures");
+        live.clear();
+        churn(1024, 200, 1);
+        size_t kept = 0;
+        for (const auto& [id, size] : live) kept += size;
+        check(kept <= gx::kCacheBytes, "cache: 200 large textures in 200 frames keep " + std::to_string(kept >> 20) + " MB");
+        frame.clear();
+    }
     fs::remove_all(root, ec);
     std::puts(g_failures ? "FAILED" : "all passed");
     return g_failures ? 1 : 0;
