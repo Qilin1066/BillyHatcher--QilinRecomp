@@ -183,7 +183,10 @@ int main() {
             } else {
                 c.reserved = kWin + (rng() % kWinSize);
             }
-            for (uint8_t& b : init) b = static_cast<uint8_t>(rng());
+            for (size_t i = 0; i < kWinSize; i += 4) {  // four bytes a draw: byte by byte, the fill was most of the run
+                const uint32_t v = static_cast<uint32_t>(rng());
+                std::memcpy(&init[i], &v, 4);
+            }
 
             ref::State s;
             std::memcpy(s.gpr, c.r, sizeof s.gpr);

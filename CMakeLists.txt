@@ -258,13 +258,13 @@ if(BUILD_TESTING)
     target_link_libraries(qilin_difftest_gen PRIVATE qilin_core qilin_warnings)
     set(test_cases "${CMAKE_CURRENT_BINARY_DIR}/difftest_cases.cpp")
     add_custom_command(OUTPUT "${test_cases}"
-        COMMAND qilin_difftest_gen "${test_cases}"
+        COMMAND qilin_difftest_gen "${test_cases}" 96
         DEPENDS qilin_difftest_gen VERBATIM)
     add_executable(qilin_difftest recomp/tests/difftest/run.cpp recomp/tests/difftest/ref.cpp "${test_cases}")
     target_include_directories(qilin_difftest PRIVATE recomp/tests/difftest)
     target_link_libraries(qilin_difftest PRIVATE qilin_core qilin_rt qilin_warnings)
     if(MSVC)
-        set_source_files_properties("${test_cases}" PROPERTIES COMPILE_OPTIONS "/w")
+        set_source_files_properties("${test_cases}" PROPERTIES COMPILE_OPTIONS "/w;/bigobj")
     else()
         set_source_files_properties("${test_cases}" PROPERTIES COMPILE_OPTIONS "-w")
     endif()
