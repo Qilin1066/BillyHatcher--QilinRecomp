@@ -117,10 +117,12 @@ bool AudioOut::open(bool fallback) {
             stream_ = exclusive_->stream();
             device_name_ = exclusive_->description();
             device_period_ms_ = exclusive_->period_ms();
-            if (!SDL_SetAudioStreamGetCallback(stream_, feed_it, this)) fail("the exclusive sound stream can't be fed");
+            // The queue set up before feed is installed: the device's thread is already running and
+            // calls feed (which reads the queue under the stream's lock) from the moment it is.
             set_target();
             exclusive_->set_gain(gain_);
             exclusive_->set_paused(paused_);
+            if (!SDL_SetAudioStreamGetCallback(stream_, feed_it, this)) fail("the exclusive sound stream can't be fed");
             return true;
         }
         if (why != exclusive_refused_)  // (said once, not at every retry for a lost device)
