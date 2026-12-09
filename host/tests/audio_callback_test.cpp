@@ -71,6 +71,19 @@ int main() {
             std::printf("FAIL exclusive mode's reasons\n");
             return 1;
         }
+        // Windows' volume and mute, which exclusive mode bypasses: applied here where the device
+        // doesn't (its hardware bits: 1 the volume, 2 the mute), the volume by its decibels; the
+        // game's own volume isn't in it (it is on the samples, AudioOut's feed), so never twice.
+        using qilin::host::wasapi::windows_gain;
+        const auto near = [](float a, float b) { return std::fabs(a - b) < 1e-5f; };
+        if (!near(windows_gain(0, false, 0.0f), 1.0f) || !near(windows_gain(0, false, -20.0f), 0.1f) || windows_gain(0, true, 0.0f) != 0.0f ||
+            windows_gain(1, true, -20.0f) != 0.0f ||          // the device's volume but not its mute: muted here (it was let through)
+            !near(windows_gain(1, false, -20.0f), 1.0f) ||    // the device's volume: not applied again
+            !near(windows_gain(2, true, -20.0f), 0.1f) ||     // the device's mute: only the volume here
+            !near(windows_gain(3, true, -20.0f), 1.0f)) {     // both the device's
+            std::printf("FAIL Windows' volume and mute in exclusive mode\n");
+            return 1;
+        }
         std::puts("exclusive mode's format choice and reasons: passed");
     }
     // Exclusive asked for on another driver than WASAPI (here the dummy): shared through SDL, playing.
