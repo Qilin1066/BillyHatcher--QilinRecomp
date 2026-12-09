@@ -785,6 +785,11 @@ void test_fp() {
     // frC's 25-bit rounding.
     CHECK(b(fp::round25(d(0x3FF0000004000000ull))) == 0x3FF0000000000000ull);
     CHECK(b(fp::round25(d(0x3FF0000008000000ull))) == 0x3FF0000010000000ull);
+    CHECK(b(fp::round25(d(0xFFFFFFFFFFFFFFFFull))) == 0xFFFFFFFFFFFFFFFFull);  // a NaN's fraction doesn't carry into its exponent
+    CHECK(b(fp::round25(d(0x7FF7FFFFFFFFFFFFull))) == 0x7FF7FFFFFFFFFFFFull);
+    CHECK(b(fp::round25(std::numeric_limits<double>::infinity())) == 0x7FF0000000000000ull);
+    CHECK(b(fp::single(fp::mul(2.0, fp::round25(d(0xFFFFFFFFFFFFFFFFull))))) == 0xFFFFFFFFE0000000ull);  // fmuls keeps frC's NaN
+    CHECK(b(fp::madd_single(2.0, d(0xFFFFFFFFFFFFFFFFull), 1.0, false)) == 0xFFFFFFFFFFFFFFFFull);  // and fmadds
     // fctiw / fctiwz.
     CHECK(b(fp::to_int(3.7, true)) == 0xFFF8000000000003ull);
     CHECK(b(fp::to_int(2.5, false)) == 0xFFF8000000000002ull);  // ties to even
