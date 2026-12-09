@@ -7,6 +7,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <random>
 #include <string>
 #include <system_error>
 #include <vector>
@@ -45,7 +46,8 @@ bool vulkan_13_device() {
 int controller_db_test() {
     namespace fs = std::filesystem;
     std::error_code ec;
-    const fs::path dir = fs::temp_directory_path(ec) / "qilin-vktest-controller-db";
+    fs::path dir = fs::temp_directory_path(ec) / "qilin-vktest-controller-db";
+    dir += "-" + std::to_string(std::random_device{}());  // this run's own: runs at once can't share it
     fs::remove_all(dir, ec);
     fs::create_directories(dir, ec);
     const std::u8string u8 = (dir / "").u8string();  // (ending in its separator, as SDL_GetBasePath's)

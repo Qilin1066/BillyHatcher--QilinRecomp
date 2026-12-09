@@ -1276,7 +1276,7 @@ static int32_t texture_lookup(const uint32_t*, unsigned map, Frame& frame, uint3
     uint32_t levels = 1;
     if (((mode0 >> 5) & 3) != 0) {
         const uint32_t max_lod = (mode1 >> 8) & 0xFF;
-        levels = std::min<uint32_t>(max_lod / 16 + 1, std::bit_width(std::max(w, h)));
+        levels = std::min<uint32_t>((max_lod + 15) / 16 + 1, std::bit_width(std::max(w, h)));  // (3.5: blends levels 3 and 4)
     }
     uint32_t bytes = 0;
     for (uint32_t l = 0, lw = w, lh = h; l < levels; ++l, lw = std::max(1u, lw / 2), lh = std::max(1u, lh / 2))
