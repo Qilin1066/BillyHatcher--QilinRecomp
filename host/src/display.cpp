@@ -251,20 +251,20 @@ struct Display::Impl {
     // The controller at a place (display.hpp, set_player_controllers).
     Pad* pad_at(int place) {
         if (place < 0 || place >= kPlayerPlaces) return nullptr;
-        std::string key = selected[static_cast<size_t>(place)];
-        if (key == "none") return nullptr;
-        if (key.empty()) {
+        const std::string* key = &selected[static_cast<size_t>(place)];  // (not a copy: a pass asks for each place twice)
+        if (*key == "none") return nullptr;
+        if (key->empty()) {
             // The automatic places before this one take the first to have joined.
             int automatic = 0;
             for (int before = 0; before < place; ++before)
                 if (selected[static_cast<size_t>(before)].empty()) ++automatic;
             for (const std::string& joined_key : joined) {
                 if (std::find(selected.begin(), selected.end(), joined_key) != selected.end()) continue;  // somebody's by name
-                if (automatic-- == 0) { key = joined_key; break; }
+                if (automatic-- == 0) { key = &joined_key; break; }
             }
         }
-        if (key.empty()) return nullptr;
-        for (Pad& pad : pads) if (pad.key == key) return &pad;
+        if (key->empty()) return nullptr;
+        for (Pad& pad : pads) if (pad.key == *key) return &pad;
         return nullptr;
     }
 
@@ -903,10 +903,13 @@ int Display::key_code(const char* name) const {
     return sc == SDL_SCANCODE_UNKNOWN ? -1 : static_cast<int>(sc);
 }
 bool Display::key_down(int code) const {
-    if (!focused() || code < 0) return false;
     int n = 0;
-    const bool* k = SDL_GetKeyboardState(&n);
-    return code < n && k[code];
+    const bool* k = keys_down(n);
+    return k && code >= 0 && code < n && k[code];
+}
+const bool* Display::keys_down(int& count) const {
+    count = 0;
+    return focused() ? SDL_GetKeyboardState(&count) : nullptr;
 }
 int Display::joined_pads() const { return static_cast<int>(std::count_if(impl_->pads.begin(), impl_->pads.end(), [](const Impl::Pad& pad) { return pad.pressed; })); }
 #if defined(QILIN_IOS)

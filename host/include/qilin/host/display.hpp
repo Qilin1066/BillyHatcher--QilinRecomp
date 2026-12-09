@@ -79,6 +79,10 @@ public:
     // (never, headless).
     int key_code(const char* name) const;
     bool key_down(int code) const;
+    // Every key at once, by code: the keyboard as of the last poll, or null without the focus
+    // (or headless), when no key is held. For a caller looking at many keys each pass, as
+    // key_down asks for the window's focus each time.
+    const bool* keys_down(int& count) const;
     // Rumble, on or off: on the controller at a place, or off on every one.
     void rumble_pad(int place, bool on);
     void rumble_off();
