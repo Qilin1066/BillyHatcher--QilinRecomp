@@ -722,11 +722,13 @@ struct Renderer::Impl {
 
     // An EFB depth image, and with a stencil its view of both aspects for drawing into (the
     // image's own view, of the depth alone, is the one copies sample).
-    // `n` samples: a multisampled one's (drawn into, cleared; never sampled).
+    // `n` samples: a multisampled one's (drawn into, cleared; never sampled). Either is cleared
+    // whole with vkCmdClearDepthStencilImage (made, rescaled): a transfer destination.
     Image make_depth(uint32_t w, uint32_t h, VkImageView& both, uint32_t n = 1) {
         Image im = n > 1 ? Image::create(gpu, w, h, depth_format, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, 1,
                                          VkSampleCountFlagBits(n))
-                         : Image::create(gpu, w, h, depth_format, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+                         : Image::create(gpu, w, h, depth_format,
+                                         VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
         both = VK_NULL_HANDLE;
         if (stencil) {
             VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
