@@ -103,15 +103,31 @@ void list_controllers() {
     SDL_free(ids);
 }
 
-SDL_DisplayID display_named(const std::string& name) {
-    if (name.empty()) return SDL_GetPrimaryDisplay();
+// Every display with its name as the settings keep it: SDL's, and where displays share one (two
+// monitors of the same model), " (2)", " (3)" ... after the second's and later ones', so that each
+// can be chosen (by its name alone, the first was always the one taken).
+std::vector<std::pair<SDL_DisplayID, std::string>> named_displays() {
+    std::vector<std::pair<SDL_DisplayID, std::string>> out;
+    std::vector<std::string> plain;  // SDL's names of those so far
     int n = 0;
-    SDL_DisplayID found = 0;
     if (SDL_DisplayID* ids = SDL_GetDisplays(&n)) {
-        for (int i = 0; i < n && !found; ++i)
-            if (const char* d = SDL_GetDisplayName(ids[i]); d && name == d) found = ids[i];
+        for (int i = 0; i < n; ++i) {
+            const char* name = SDL_GetDisplayName(ids[i]);
+            if (!name) continue;
+            const auto same = std::count(plain.begin(), plain.end(), name);
+            plain.push_back(name);
+            out.emplace_back(ids[i], same ? std::string(name) + " (" + std::to_string(same + 1) + ")" : std::string(name));
+        }
         SDL_free(ids);
     }
+    return out;
+}
+
+SDL_DisplayID display_named(const std::string& name) {
+    if (name.empty()) return SDL_GetPrimaryDisplay();
+    SDL_DisplayID found = 0;
+    for (const auto& [id, named] : named_displays())
+        if (!found && named == name) found = id;
     if (!found) {
         SDL_Log("the settings' display \"%s\" isn't connected: using the main one", name.c_str());
         return SDL_GetPrimaryDisplay();
@@ -1192,12 +1208,7 @@ bool Display::take_fullscreen_changed() { return std::exchange(impl_->fullscreen
 std::vector<std::string> Display::monitors() const {
     std::vector<std::string> out;
     if (!impl_->window) return out;
-    int n = 0;
-    if (SDL_DisplayID* ids = SDL_GetDisplays(&n)) {
-        for (int i = 0; i < n; ++i)
-            if (const char* name = SDL_GetDisplayName(ids[i])) out.push_back(name);
-        SDL_free(ids);
-    }
+    for (auto& display : named_displays()) out.push_back(std::move(display.second));
     return out;
 }
 void Display::move_to(const std::string& monitor) {
