@@ -122,8 +122,11 @@ bool AudioOut::open(bool fallback) {
             set_target();
             exclusive_->set_gain(gain_);
             exclusive_->set_paused(paused_);
-            if (!SDL_SetAudioStreamGetCallback(stream_, feed_it, this)) fail("the exclusive sound stream can't be fed");
-            return true;
+            if (SDL_SetAudioStreamGetCallback(stream_, feed_it, this)) return true;
+            // Not a reason to stop the game: the device is shared through SDL instead, as for any
+            // other refusal of exclusive mode (this ended the game before).
+            why = std::string("its stream can't be fed: ") + SDL_GetError();
+            close();
         }
         if (why != exclusive_refused_)  // (said once, not at every retry for a lost device)
             std::fprintf(stderr, "billy: sound: no exclusive mode on %s (%s): sharing it through SDL\n", device_name_.c_str(), why.c_str());
