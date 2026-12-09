@@ -355,6 +355,8 @@ if(BUILD_TESTING)
     add_test(NAME billyhatcher_ar_test COMMAND billyhatcher_ar_test)
     add_test(NAME billyhatcher_ar_free_test COMMAND billyhatcher_ar_test --free-too-many)
     set_tests_properties(billyhatcher_ar_free_test PROPERTIES PASS_REGULAR_EXPRESSION "ARFree with no block allocated" FAIL_REGULAR_EXPRESSION "FAIL")
+    add_test(NAME billyhatcher_exi_unwired_test COMMAND billyhatcher_ar_test --unwired)
+    set_tests_properties(billyhatcher_exi_unwired_test PROPERTIES PASS_REGULAR_EXPRESSION "EXIGetID\\(1, 1\\): there is no such port" FAIL_REGULAR_EXPRESSION "FAIL")
 
     add_executable(billyhatcher_save_history_test billyhatcher/tests/save_history_test.cpp ${billy_src}/save_history.cpp)
     target_include_directories(billyhatcher_save_history_test PRIVATE ${billy_src})

@@ -27,12 +27,15 @@ void EXIInit(Cpu&) {}
 
 // (channel, device, id*) -> BOOL. A memory card slot is channel 0 or 1,
 // device 0: a card answers with its size in megabits, an empty slot fails.
+// Channels 1 and 2 have device 0 only: the game's SDK panics for another in
+// EXILock (8023DD54, OSPanic at exi line 1197), which EXIGetID calls first.
 // Anything else is a bare connector. Its data line reads as zeros here, which
 // names no device; what the console's own line reads with nothing fitted was
 // not measured, and all ones would name none either.
 void EXIGetID(Cpu& c) {
     const uint32_t channel = c.r[3], device = c.r[4], id = c.r[5];
-    if (channel > 2 || device > 2) rt::fatal(&c, "EXIGetID(%u, %u): there is no such port", channel, device);
+    if (channel > 2 || device > 2 || (channel != 0 && device != 0))
+        rt::fatal(&c, "EXIGetID(%u, %u): there is no such port", channel, device);
     if (channel == 0 && device == 1) rt::fatal(&c, "EXIGetID asks for the clock chip, which is answered above EXI (OSRtc)");
     if (channel < 2 && device == 0) {
         if (!card_present(channel)) {

@@ -45,6 +45,12 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    if (argc > 1 && std::strcmp(argv[1], "--unwired") == 0) {  // (billyhatcher_exi_unwired_test: stops, naming it)
+        exi(1, 1);  // channels 1 and 2 have device 0 only
+        std::fprintf(stderr, "FAIL: EXIGetID(1, 1) answered\n");
+        return 1;
+    }
+
     check(ar("ARInit", lengths, 3) == 0x4000 && ar("ARInit", lengths, 3) == 0x4000, "ARInit gives the first free address, each time");
     check(ar("ARAlloc", 0x1000) == 0x4000 && ar("ARAlloc", 0x2000) == 0x5000 && rt::peek32(lengths) == 0x1000 &&
           rt::peek32(lengths + 4) == 0x2000, "blocks are stacked, their lengths noted in the caller's array");
