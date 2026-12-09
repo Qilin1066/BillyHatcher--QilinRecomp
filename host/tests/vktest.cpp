@@ -7,6 +7,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <random>
 #include <string>
 #include <system_error>
@@ -70,10 +71,39 @@ int controller_db_test() {
     fs::remove_all(dir, ec);
     return failures;
 }
+// Two identical controllers without serials (one family), at two USB ports: unplugged and plugged in
+// again in the other order, each takes its own number back. Without a path, or with its number in use,
+// the lowest free one; another family's number at the same path isn't taken.
+int controller_key_test() {
+    using qilin::host::controller_key;
+    std::map<std::string, std::string> last;
+    std::vector<std::string> open;
+    const auto plug = [&](const std::string& family, const char* path) {
+        std::string key = controller_key(family, path, open, last);
+        if (path && *path) last[key] = path;
+        open.push_back(key);
+        return key;
+    };
+    int failures = 0;
+    const auto expect = [&](const std::string& got, const char* want, const char* what) {
+        if (got != want) std::printf("vktest: controller keys: %s is %s, not %s\n", what, got.c_str(), want), ++failures;
+    };
+    expect(plug("pad", "usb1"), "pad:0", "the first");
+    expect(plug("pad", "usb2"), "pad:1", "the second");
+    open.clear();
+    expect(plug("pad", "usb2"), "pad:1", "the second, back first");
+    expect(plug("pad", "usb1"), "pad:0", "the first, back second");
+    open.clear();
+    expect(plug("pad", nullptr), "pad:0", "one without a path");
+    expect(plug("pad", "usb1"), "pad:1", "the first, its number in use");
+    expect(plug("other", "usb2"), "other:0", "another kind at the second's port");
+    expect(plug("pa", "usb2"), "pa:0", "a kind whose name begins the other's");
+    return failures;
+}
 }  // namespace
 
 int main() {
-    if (const int failures = controller_db_test()) return failures;
+    if (const int failures = controller_db_test() + controller_key_test()) return failures;
     if (!vulkan_13_device()) {
         std::puts("vktest: no Vulkan 1.3 device here: skipped");
         return std::getenv("QILIN_REQUIRE_GRAPHICS") ? 1 : 77;

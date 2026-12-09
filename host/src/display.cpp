@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <map>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
@@ -195,6 +196,7 @@ struct Display::Impl {
     unsigned stick_threshold = 50, trigger_threshold = 50, rumble_strength = 100;
     std::array<std::string, kPlayerPlaces> selected;
     std::vector<std::string> joined;   // in the order each first had a button pressed
+    std::map<std::string, std::string> last_paths;  // a controller's key: its SDL path when last opened
     bool log_input = false;    // BILLY_INPUT_LOG: every change of the buttons
     uint32_t logged = 0;
 
@@ -217,11 +219,11 @@ struct Display::Impl {
         if (identity) for (const unsigned char* at = reinterpret_cast<const unsigned char*>(identity); *at; ++at) {
             key += hex[*at >> 4]; key += hex[*at & 15];
         }
-        const std::string family = key;
-        for (unsigned index = 0;; ++index) {
-            key = family + ":" + std::to_string(index);
-            if (std::none_of(pads.begin(), pads.end(), [&](const Pad& existing) { return existing.key == key; })) break;
-        }
+        std::vector<std::string> open;
+        for (const Pad& existing : pads) open.push_back(existing.key);
+        const char* path = SDL_GetGamepadPath(pad);
+        key = controller_key(key, path, open, last_paths);
+        if (path && *path) last_paths[key] = path;
         Pad entry;
         entry.pad = pad; entry.id = id; entry.key = key;
         pads.push_back(std::move(entry));
@@ -648,6 +650,19 @@ bool use_controller_db(const char* folder) {
     SDL_SetHint(SDL_HINT_GAMECONTROLLERCONFIG_FILE, path.c_str());
     say("controllers: layouts from %s too", path.c_str());
     return true;
+}
+
+std::string controller_key(const std::string& family, const char* path, const std::vector<std::string>& open,
+                           const std::map<std::string, std::string>& last_paths) {
+    const auto unused = [&](const std::string& key) { return std::find(open.begin(), open.end(), key) == open.end(); };
+    const std::string numbered = family + ":";
+    if (path && *path)
+        for (const auto& [key, last] : last_paths)
+            if (last == path && key.starts_with(numbered) && unused(key)) return key;
+    for (unsigned index = 0;; ++index) {
+        std::string key = numbered + std::to_string(index);
+        if (unused(key)) return key;
+    }
 }
 
 Display::Display(const Options& options) : impl_(std::make_unique<Impl>()) {

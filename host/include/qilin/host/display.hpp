@@ -13,6 +13,7 @@
 #include <array>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -155,5 +156,13 @@ private:
 // one, so they can play. SDL_GAMECONTROLLERCONFIG_FILE in the environment, if set, wins. True if
 // there is one.
 bool use_controller_db(const char* folder);
+
+// A controller's key (controllers() and the settings' choice), from `family` (its kind and serial,
+// or its name where it has none) and a number telling identical ones apart: the number it had when
+// last opened at the same SDL path (`path`: its USB port, where SDL gives one) if none of those
+// `open` has it, else the lowest free. So two identical controllers without serials, unplugged and
+// plugged in again in the other order, keep their places. `last_paths`: each key's path when last opened.
+std::string controller_key(const std::string& family, const char* path, const std::vector<std::string>& open,
+                           const std::map<std::string, std::string>& last_paths);
 
 }  // namespace qilin::host
