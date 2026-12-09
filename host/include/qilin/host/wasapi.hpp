@@ -12,6 +12,8 @@
 // device itself is Windows' only (wasapi.cpp).
 #pragma once
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -61,6 +63,17 @@ inline const char* refusal(uint32_t hr) {
     case 0x80070057u: return "the driver refused the request";                      // E_INVALIDARG
     default: return "the device refused exclusive mode";
     }
+}
+
+// Windows' volume and mute for the device, as a gain on the samples. Exclusive mode bypasses
+// Windows' mixer: only what the device does itself reaches the sound (`hardware`, the bits of
+// IAudioEndpointVolume::QueryHardwareSupport: 1 the volume, 2 the mute), each of the others is
+// applied here, the volume as the mixer applies it: its level in decibels, not the slider's
+// position squared (Windows' taper is its own). Before, the mute was let go whenever the device
+// had its own volume.
+inline float windows_gain(uint32_t hardware, bool mute, float level_db) {
+    if (mute && !(hardware & 2u)) return 0.0f;
+    return (hardware & 1u) ? 1.0f : std::pow(10.0f, std::min(level_db, 0.0f) / 20.0f);
 }
 
 #if defined(_WIN32)
