@@ -75,6 +75,20 @@ struct Gpu {
     bool pipeline_cache_fits(const void* data, size_t size) const;
 };
 
+// Saving the pipeline cache and its keys: a save that fails is tried again later, but once
+// kTries in a row have failed (a read-only or full folder) not again this session.
+struct SaveFailures {
+    static constexpr int kTries = 3;
+    int in_a_row = 0;
+    bool given_up() const { return in_a_row >= kTries; }
+    // Counts a save; true for the failure that gives up (to be told once).
+    bool record(bool saved) {
+        if (given_up()) return false;
+        in_a_row = saved ? 0 : in_a_row + 1;
+        return given_up();
+    }
+};
+
 // A buffer or image with its own memory (the renderer will pool these).
 struct Buffer {
     VkBuffer buffer = VK_NULL_HANDLE;

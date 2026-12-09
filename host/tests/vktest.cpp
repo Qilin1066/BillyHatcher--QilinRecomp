@@ -125,8 +125,21 @@ int surface_format_test() {
 }
 }  // namespace
 
+// Saving the pipelines into a folder that can't take them: told once, at the third failure in a row,
+// then never tried again; a save that works in between starts the count again.
+int save_failures_test() {
+    qilin::host::SaveFailures s;
+    int failures = 0;
+    const bool told[] = {s.record(false), s.record(true), s.record(false), s.record(false), s.record(false), s.record(false), s.record(true)};
+    const bool want[] = {false, false, false, false, true, false, false};
+    for (size_t i = 0; i < std::size(told); ++i)
+        if (told[i] != want[i]) std::printf("vktest: save %zu: told %d\n", i, int(told[i])), ++failures;
+    if (!s.given_up()) std::puts("vktest: saving goes on after three failures in a row"), ++failures;
+    return failures;
+}
+
 int main() {
-    if (const int failures = controller_db_test() + controller_key_test() + surface_format_test()) return failures;
+    if (const int failures = controller_db_test() + save_failures_test() + controller_key_test() + surface_format_test()) return failures;
     if (!vulkan_13_device()) {
         std::puts("vktest: no Vulkan 1.3 device here: skipped");
         return std::getenv("QILIN_REQUIRE_GRAPHICS") ? 1 : 77;
