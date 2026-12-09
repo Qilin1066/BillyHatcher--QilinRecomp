@@ -2353,7 +2353,7 @@ int pack_test() {
     gx::load_tlut(kPalB, 0x40200, 32);
     uint32_t bp[256] = {};
     const auto map_i8 = [&] {
-        bp[0x80] = 1 << 5, bp[0x84] = (4 * 16) << 8;  // mipmapped, LOD up to 4: five levels
+        bp[0x80] = 1 << 5, bp[0x84] = (3 * 16 + 8) << 8;  // mipmapped, LOD up to 3.5: five levels (the fifth blended in)
         bp[0x88] = 15 | 15 << 10 | 1u << 20, bp[0x94] = kI8 >> 5;
     };
     const auto map_c4 = [&](uint32_t tmem) {
