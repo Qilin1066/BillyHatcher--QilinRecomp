@@ -2228,6 +2228,9 @@ struct Renderer::Impl {
             vkCmdSetDepthTestEnable(cmd, c.clear_depth);
             vkCmdSetDepthWriteEnable(cmd, c.clear_depth);
             vkCmdSetDepthCompareOp(cmd, VK_COMPARE_OP_ALWAYS);
+            // (The topology is dynamic in the clear pipeline too: left alone it was the last draw's,
+            // lines or points, or never set in a frame that starts with a clear: VUID-vkCmdDraw-None-07842.)
+            vkCmdSetPrimitiveTopology(cmd, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
             const VkViewport cv{float(c.src[0] * int(xscale)), float(c.src[1] * int(scale)), float(c.src[2] * int(xscale)),
                                 float(c.src[3] * int(scale)), 0, 1};
             VkRect2D cs{{c.src[0] * int(xscale), c.src[1] * int(scale)}, {uint32_t(c.src[2]) * xscale, uint32_t(c.src[3]) * scale}};
