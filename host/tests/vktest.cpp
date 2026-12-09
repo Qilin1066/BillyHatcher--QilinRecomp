@@ -1,6 +1,7 @@
 // The host Vulkan layer, headless: a frame presented into a 64x36 target at a
 // 2:1 aspect must land letterboxed, with black bars above and below.
 // Exit 77 (skipped) where there's no Vulkan 1.3 device.
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <vector>
@@ -219,5 +220,25 @@ int main() {
         }
     }
     std::printf("vktest: %s on %s\n", failures ? "FAILED" : "passed", d.device_name().c_str());
+    // Saved pipeline cache data: the device's own fits; another device's or driver's (its cache
+    // UUID), a cut-off header or none doesn't.
+    {
+        const qilin::host::Gpu& g = d.gpu();
+        VkPipelineCacheCreateInfo ci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+        VkPipelineCache cache;
+        qilin::host::check(vkCreatePipelineCache(g.device, &ci, nullptr, &cache), "vkCreatePipelineCache");
+        size_t n = 0;
+        vkGetPipelineCacheData(g.device, cache, &n, nullptr);
+        std::vector<uint8_t> own(n);
+        vkGetPipelineCacheData(g.device, cache, &n, own.data());
+        vkDestroyPipelineCache(g.device, cache, nullptr);
+        std::vector<uint8_t> other = own, cut(own.begin(), own.begin() + std::min<size_t>(own.size(), 31));
+        if (other.size() > 16) other[16] ^= 1;
+        if (!g.pipeline_cache_fits(own.data(), own.size()) || g.pipeline_cache_fits(other.data(), other.size()) ||
+            g.pipeline_cache_fits(cut.data(), cut.size()) || g.pipeline_cache_fits(nullptr, 0)) {
+            std::puts("vktest: the pipeline cache's header isn't told apart");
+            ++failures;
+        }
+    }
     return failures ? 1 : 0;
 }

@@ -722,11 +722,13 @@ struct Renderer::Impl {
 
     // An EFB depth image, and with a stencil its view of both aspects for drawing into (the
     // image's own view, of the depth alone, is the one copies sample).
-    // `n` samples: a multisampled one's (drawn into, cleared; never sampled).
+    // `n` samples: a multisampled one's (drawn into, cleared; never sampled). Either is cleared
+    // whole with vkCmdClearDepthStencilImage (made, rescaled): a transfer destination.
     Image make_depth(uint32_t w, uint32_t h, VkImageView& both, uint32_t n = 1) {
         Image im = n > 1 ? Image::create(gpu, w, h, depth_format, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, 1,
                                          VkSampleCountFlagBits(n))
-                         : Image::create(gpu, w, h, depth_format, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+                         : Image::create(gpu, w, h, depth_format,
+                                         VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
         both = VK_NULL_HANDLE;
         if (stencil) {
             VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
@@ -1540,6 +1542,10 @@ struct Renderer::Impl {
                 std::fclose(f);
             }
         }
+        if (!data.empty() && !gpu.pipeline_cache_fits(data.data(), data.size())) {
+            rt::log("render: the saved pipelines are another GPU's or driver's, or damaged: starting without them");
+            data.clear();
+        }
         VkPipelineCacheCreateInfo ci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
         ci.initialDataSize = data.size();
         ci.pInitialData = data.empty() ? nullptr : data.data();
@@ -2220,16 +2226,21 @@ struct Renderer::Impl {
                 }
                 return;
             }
+            VkRect2D cs{{c.src[0] * int(xscale), c.src[1] * int(scale)}, {uint32_t(c.src[2]) * xscale, uint32_t(c.src[3]) * scale}};
+            clamp_rect(cs);
+            if (!cs.extent.width || !cs.extent.height) return;
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, clear_pipeline(mask, c.clear_depth));
             set_stencil(cmd, Stencil::kOff, 0);
             vkCmdSetCullMode(cmd, VK_CULL_MODE_NONE);
             vkCmdSetDepthTestEnable(cmd, c.clear_depth);
             vkCmdSetDepthWriteEnable(cmd, c.clear_depth);
             vkCmdSetDepthCompareOp(cmd, VK_COMPARE_OP_ALWAYS);
-            const VkViewport cv{float(c.src[0] * int(xscale)), float(c.src[1] * int(scale)), float(c.src[2] * int(xscale)),
-                                float(c.src[3] * int(scale)), 0, 1};
-            VkRect2D cs{{c.src[0] * int(xscale), c.src[1] * int(scale)}, {uint32_t(c.src[2]) * xscale, uint32_t(c.src[3]) * scale}};
-            clamp_rect(cs);
+            // (The topology is dynamic in the clear pipeline too: left alone it was the last draw's,
+            // lines or points, or never set in a frame that starts with a clear: VUID-vkCmdDraw-None-07842.)
+            vkCmdSetPrimitiveTopology(cmd, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+            // (The viewport is the clamped rectangle too: the same pixels, as the clear is one value, but
+            // the raw one widened can pass the device's largest viewport, VUID-VkViewport-width-01771.)
+            const VkViewport cv{float(cs.offset.x), float(cs.offset.y), float(cs.extent.width), float(cs.extent.height), 0, 1};
             vkCmdSetViewport(cmd, 0, 1, &cv);
             vkCmdSetScissor(cmd, 0, 1, &cs);
             FullscreenPush q{};
@@ -2244,6 +2255,11 @@ struct Renderer::Impl {
     // one, above the console's resolution) into the slot's buffer.
     void read_back(VkCommandBuffer cmd, Slot& s, const gx::Copy& c, const Image& target) {
         constexpr VkDeviceSize kRoom = 4096;  // 64 copies a frame
+        if (c.dest_width == 0 || c.dest_height == 0) {  // (half scale of a line or a column: no pixel)
+            gx::cpu_copy_submitted(c.dest, 0, nullptr, 0, 0);
+            gx::cpu_copies_reached(0);
+            return;
+        }
         if (!s.readback.buffer) s.readback = Buffer::host_visible(gpu, kRoom, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
         const VkDeviceSize at = s.readbacks.empty() ? 0 : s.readbacks.back().at + 64;
         if (at + 64 > kRoom) {

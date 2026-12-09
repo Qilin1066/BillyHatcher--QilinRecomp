@@ -168,6 +168,23 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
             }
     }
 #endif
+    // What VK_EXT_swapchain_maintenance1 (Gpu::present_fences) needs of the instance, where it's offered.
+    // QILIN_NO_PRESENT_FENCES=1 leaves it off (a driver that misbehaves with it).
+    bool surface_maintenance = false;
+    if (const char* off = std::getenv("QILIN_NO_PRESENT_FENCES"); want_swapchain && !(off && *off && *off != '0')) {
+        uint32_t count = 0;
+        vkEnumerateInstanceExtensionProperties(nullptr, &count, nullptr);
+        std::vector<VkExtensionProperties> offered(count);
+        vkEnumerateInstanceExtensionProperties(nullptr, &count, offered.data());
+        offered.resize(count);
+        const auto offers = [&](const char* name) {
+            return std::any_of(offered.begin(), offered.end(), [&](const VkExtensionProperties& e) { return std::strcmp(e.extensionName, name) == 0; });
+        };
+        surface_maintenance = offers(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME) && offers(VK_EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME);
+        if (surface_maintenance)
+            for (const char* name : {VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME, VK_EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME})
+                if (std::none_of(ext.begin(), ext.end(), [&](const char* e) { return std::strcmp(e, name) == 0; })) ext.push_back(name);
+    }
     ici.pApplicationInfo = &app;
     ici.enabledExtensionCount = static_cast<uint32_t>(ext.size());
     ici.ppEnabledExtensionNames = ext.data();
@@ -332,6 +349,18 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
             }
         }
     }
+    // Optional: a fence for each present (see Gpu::present_fences).
+    VkPhysicalDeviceSwapchainMaintenance1FeaturesEXT fsm1{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_EXT};
+    if (surface_maintenance && has_extension(g.physical, VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME)) {
+        VkPhysicalDeviceFeatures2 q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &fsm1};
+        vkGetPhysicalDeviceFeatures2(g.physical, &q);
+        if (fsm1.swapchainMaintenance1) {
+            g.present_fences = true;
+            dext.push_back(VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME);
+            fsm1.pNext = f13.pNext;
+            f13.pNext = &fsm1;
+        }
+    }
 #if defined(__APPLE__)
     if (has_extension(g.physical, "VK_KHR_portability_subset")) dext.push_back("VK_KHR_portability_subset");
 #endif
@@ -357,6 +386,20 @@ uint32_t Gpu::memory_type(uint32_t bits, VkMemoryPropertyFlags want) const {
     for (uint32_t i = 0; i < memory.memoryTypeCount; ++i)
         if ((bits & (1u << i)) && (memory.memoryTypes[i].propertyFlags & want) == want) return i;
     die("Vulkan: no memory type with properties %#x", static_cast<unsigned>(want));
+}
+
+bool Gpu::pipeline_cache_fits(const void* data, size_t size) const {
+    // VkPipelineCacheHeaderVersionOne: its length and version, then the device and driver that made it.
+    struct {
+        uint32_t length, version, vendor, device;
+        uint8_t uuid[VK_UUID_SIZE];
+    } h;
+    static_assert(sizeof h == 32);
+    if (!data || size < sizeof h) return false;
+    std::memcpy(&h, data, sizeof h);
+    return h.length >= sizeof h && h.length <= size && h.version == VK_PIPELINE_CACHE_HEADER_VERSION_ONE &&
+           h.vendor == properties.vendorID && h.device == properties.deviceID &&
+           std::memcmp(h.uuid, properties.pipelineCacheUUID, VK_UUID_SIZE) == 0;
 }
 
 Buffer Buffer::host_visible(const Gpu& gpu, VkDeviceSize size, VkBufferUsageFlags usage) {

@@ -103,15 +103,31 @@ void list_controllers() {
     SDL_free(ids);
 }
 
-SDL_DisplayID display_named(const std::string& name) {
-    if (name.empty()) return SDL_GetPrimaryDisplay();
+// Every display with its name as the settings keep it: SDL's, and where displays share one (two
+// monitors of the same model), " (2)", " (3)" ... after the second's and later ones', so that each
+// can be chosen (by its name alone, the first was always the one taken).
+std::vector<std::pair<SDL_DisplayID, std::string>> named_displays() {
+    std::vector<std::pair<SDL_DisplayID, std::string>> out;
+    std::vector<std::string> plain;  // SDL's names of those so far
     int n = 0;
-    SDL_DisplayID found = 0;
     if (SDL_DisplayID* ids = SDL_GetDisplays(&n)) {
-        for (int i = 0; i < n && !found; ++i)
-            if (const char* d = SDL_GetDisplayName(ids[i]); d && name == d) found = ids[i];
+        for (int i = 0; i < n; ++i) {
+            const char* name = SDL_GetDisplayName(ids[i]);
+            if (!name) continue;
+            const auto same = std::count(plain.begin(), plain.end(), name);
+            plain.push_back(name);
+            out.emplace_back(ids[i], same ? std::string(name) + " (" + std::to_string(same + 1) + ")" : std::string(name));
+        }
         SDL_free(ids);
     }
+    return out;
+}
+
+SDL_DisplayID display_named(const std::string& name) {
+    if (name.empty()) return SDL_GetPrimaryDisplay();
+    SDL_DisplayID found = 0;
+    for (const auto& [id, named] : named_displays())
+        if (!found && named == name) found = id;
     if (!found) {
         SDL_Log("the settings' display \"%s\" isn't connected: using the main one", name.c_str());
         return SDL_GetPrimaryDisplay();
@@ -132,6 +148,11 @@ struct Display::Impl {
     std::vector<VkImage> swap_images;
     std::vector<VkImageView> swap_views;
     std::vector<VkSemaphore> rendered;  // one per swapchain image
+    // Gpu::present_fences: each image's last present's fence, so that its `rendered` semaphore is
+    // signalled again, or destroyed with the old swapchain, only once that present is done with it.
+    // Without them (or once one doesn't come: bounded, then off) the device's idleness stands in.
+    std::vector<VkFence> presented;
+    bool present_fences = false;
     VkSemaphore acquired = VK_NULL_HANDLE;
     VkFence done = VK_NULL_HANDLE;
     VkCommandPool pool = VK_NULL_HANDLE;
@@ -384,9 +405,32 @@ struct Display::Impl {
     // The window's surface is gone (the display driver restarted, the window
     // moved to a display another adapter drives): a new one, and a swapchain
     // on it at the next present.
+    // Waits for `fences` (some of `presented`) to be signalled: false, and the fences no longer used,
+    // if they aren't within a second (a driver that never signals them).
+    bool wait_presented(const VkFence* fences, uint32_t n) {
+        if (!present_fences || n == 0) return false;
+        const VkResult r = vkWaitForFences(gpu.device, n, fences, VK_TRUE, 1'000'000'000);
+        if (r == VK_SUCCESS) return true;
+        if (r != VK_TIMEOUT) check(r, "vkWaitForFences");
+        present_fences = false;
+        say("display: a present's fence never came: presents are no longer fenced");
+        return false;
+    }
+    // Every present done with its semaphores (before they or the swapchain go).
+    void wait_all_presented() { wait_presented(presented.data(), uint32_t(presented.size())); }
+    // One signalled fence for each of `n` images.
+    void make_present_fences(size_t n) {
+        if (!present_fences) return;
+        VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        fi.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+        for (; presented.size() > n; presented.pop_back()) vkDestroyFence(gpu.device, presented.back(), nullptr);
+        while (presented.size() < n) check(vkCreateFence(gpu.device, &fi, nullptr, &presented.emplace_back()), "vkCreateFence");
+    }
+
     void recreate_surface() {
         if (++surfaces_lost > 5) die("the window's Vulkan surface is lost again and again: the display driver may have stopped");
         vkDeviceWaitIdle(gpu.device);
+        wait_all_presented();
         destroy_views();
         if (swapchain) vkDestroySwapchainKHR(gpu.device, swapchain, nullptr);
         swapchain = VK_NULL_HANDLE;
@@ -481,6 +525,7 @@ struct Display::Impl {
         const VkResult made = vkCreateSwapchainKHR(gpu.device, &sci, nullptr, &next);
         if (made == VK_ERROR_SURFACE_LOST_KHR) return recreate_surface();  // (the old swapchain is retired: it goes there)
         check(made, "vkCreateSwapchainKHR");
+        wait_all_presented();  // (the old swapchain's presents, and the semaphores they wait on)
         destroy_views();
         if (swapchain) vkDestroySwapchainKHR(gpu.device, swapchain, nullptr);
         swapchain = next;
@@ -501,6 +546,7 @@ struct Display::Impl {
         rendered.resize(n);
         VkSemaphoreCreateInfo si{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
         for (auto& s : rendered) check(vkCreateSemaphore(gpu.device, &si, nullptr, &s), "vkCreateSemaphore");
+        make_present_fences(n);
         make_pipelines(swap_format);
         need_rebuild = false;
         waitable_id = 0;  // ids belong to a swapchain
@@ -644,6 +690,7 @@ Display::Display(const Options& options) : impl_(std::make_unique<Impl>()) {
                 "frames");
     d.make_drawing();
     d.post.create(d.gpu);
+    d.present_fences = d.window && d.gpu.present_fences;
     if (d.window) d.build_swapchain();
     else d.make_pipelines(kFrameFormat);
     VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
@@ -682,6 +729,8 @@ Display::~Display() {
         vkDestroyPipelineLayout(d.gpu.device, d.layout, nullptr);
         vkDestroyDescriptorSetLayout(d.gpu.device, d.set_layout, nullptr);
         for (VkShaderModule m : {d.vert, d.plain, d.crt}) vkDestroyShaderModule(d.gpu.device, m, nullptr);
+        d.wait_all_presented();
+        for (VkFence f : d.presented) vkDestroyFence(d.gpu.device, f, nullptr);
         for (VkSemaphore s : d.rendered) vkDestroySemaphore(d.gpu.device, s, nullptr);
         vkDestroySemaphore(d.gpu.device, d.acquired, nullptr);
         vkDestroyFence(d.gpu.device, d.done, nullptr);
@@ -911,6 +960,9 @@ void Display::Impl::show(VkImage src, VkImageView view, uint32_t sw, uint32_t sh
         if (r == VK_ERROR_SURFACE_LOST_KHR) return d.recreate_surface();
         if (r == VK_TIMEOUT || r == VK_NOT_READY) return;  // (the semaphore wasn't signalled: nothing to undo)
         if (r != VK_SUBOPTIMAL_KHR) check(r, "vkAcquireNextImageKHR");
+        // This image's last present done with its semaphore, before it is signalled again (at once:
+        // the image came back), and its fence ready for this one.
+        if (d.wait_presented(&d.presented[index], 1)) check(vkResetFences(d.gpu.device, 1, &d.presented[index]), "vkResetFences");
         ++d.present_stats.presents;
         d.present_stats.wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - waited_from).count();
         dst = d.swap_images[index];
@@ -963,6 +1015,13 @@ void Display::Impl::show(VkImage src, VkImageView view, uint32_t sw, uint32_t sh
         pid.swapchainCount = 1;
         pid.pPresentIds = &id;
         if (d.gpu.present_wait) pi.pNext = &pid;
+        VkSwapchainPresentFenceInfoEXT fenced{VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT};
+        if (d.present_fences) {
+            fenced.swapchainCount = 1;
+            fenced.pFences = &d.presented[index];
+            fenced.pNext = pi.pNext;
+            pi.pNext = &fenced;
+        }
         const VkResult r = vkQueuePresentKHR(d.gpu.queue, &pi);
         if (r == VK_ERROR_OUT_OF_DATE_KHR) d.need_rebuild = true;
         else if (r == VK_SUBOPTIMAL_KHR) d.need_rebuild = d.suboptimal_rebuilds++ < 3;  // (see suboptimal_rebuilds)
@@ -1149,12 +1208,7 @@ bool Display::take_fullscreen_changed() { return std::exchange(impl_->fullscreen
 std::vector<std::string> Display::monitors() const {
     std::vector<std::string> out;
     if (!impl_->window) return out;
-    int n = 0;
-    if (SDL_DisplayID* ids = SDL_GetDisplays(&n)) {
-        for (int i = 0; i < n; ++i)
-            if (const char* name = SDL_GetDisplayName(ids[i])) out.push_back(name);
-        SDL_free(ids);
-    }
+    for (auto& display : named_displays()) out.push_back(std::move(display.second));
     return out;
 }
 void Display::move_to(const std::string& monitor) {
