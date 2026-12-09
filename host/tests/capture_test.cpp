@@ -121,6 +121,12 @@ int main() {
         tar.add(std::string(100, 'n'), "x", 1);
         check(!tar.ok() && !tar.close(), "a name too long for the header is refused, not cut short");
     }
+    check(!std::filesystem::exists(file), "and the archive that failed isn't left behind");
+    {
+        TarWriter tar(file);
+        tar.add("capture/info.txt", "hello\n", 6);
+    }
+    check(!std::filesystem::exists(file), "nor one dropped before it was closed");
     std::error_code ec;
     std::filesystem::remove(file, ec);
     std::printf("%s\n", g_failures ? "FAILED" : "all passed");

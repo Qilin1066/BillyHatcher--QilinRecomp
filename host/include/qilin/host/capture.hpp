@@ -16,7 +16,8 @@ namespace qilin::host {
 std::vector<uint8_t> png_rgb(const uint8_t* rgba, uint32_t width, uint32_t height);
 
 // A tar archive (ustar), written file by file. Any failure makes ok() false
-// from then on, close() included.
+// from then on, close() included, and the archive cut short is removed at
+// close() (or when it is dropped unclosed): no half capture is left to send.
 class TarWriter {
 public:
     explicit TarWriter(const std::filesystem::path& file);
@@ -32,6 +33,7 @@ public:
     bool ok() const { return ok_; }
 
 private:
+    std::filesystem::path file_;
     std::FILE* out_ = nullptr;
     bool ok_ = false;
 };

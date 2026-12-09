@@ -147,11 +147,19 @@ bool request_save_restore(const fs::path& folder, const fs::path& backup, std::s
     fs::path relative, target;
     if (!backup_paths(folder, backup, relative, target, error)) return false;
     const fs::path temporary = folder / "restore-save.txt.tmp";
-    std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
     const std::u8string line = relative.generic_u8string();  // (UTF-8 whatever the code page: apply_save_restore reads it so)
-    out << std::string(line.begin(), line.end()) << '\n';
-    out.close();
-    if (!out) return fail(error, "cannot request save restore");
+    const std::string text = std::string(line.begin(), line.end()) + '\n';
+    // On the disk before it is renamed in and the game restarts (as the settings and the saves are):
+    // a power cut or a crash between could otherwise leave an empty request, set aside at the next
+    // start as a failed one, and the chosen save never restored.
+    std::FILE* out = qilin::rt::open_file(temporary, "wb");
+    bool written = out && std::fwrite(text.data(), 1, text.size(), out) == text.size() && qilin::rt::sync_file(out);
+    if (out) written = std::fclose(out) == 0 && written;
+    if (!written) {
+        std::error_code ignored;
+        fs::remove(temporary, ignored);
+        return fail(error, "cannot request save restore");
+    }
     std::error_code ec;
     fs::rename(temporary, folder / "restore-save.txt", ec);
     if (ec) return fail(error, "cannot commit restore request", ec);

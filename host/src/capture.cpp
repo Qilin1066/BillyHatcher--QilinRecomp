@@ -75,7 +75,7 @@ std::vector<uint8_t> png_rgb(const uint8_t* rgba, uint32_t width, uint32_t heigh
     return png;
 }
 
-TarWriter::TarWriter(const std::filesystem::path& file) {
+TarWriter::TarWriter(const std::filesystem::path& file) : file_(file) {
 #if defined(_WIN32)
     out_ = _wfopen(file.c_str(), L"wb");
 #else
@@ -85,7 +85,10 @@ TarWriter::TarWriter(const std::filesystem::path& file) {
 }
 
 TarWriter::~TarWriter() {
-    if (out_) std::fclose(out_);
+    if (!out_) return;
+    std::fclose(out_);  // never closed: not a whole archive
+    std::error_code ec;
+    std::filesystem::remove(file_, ec);
 }
 
 void TarWriter::add(const std::string& name, const void* data, size_t size) {
@@ -131,6 +134,10 @@ bool TarWriter::close() {
     ok_ = ok_ && std::fwrite(zeros, 1, sizeof zeros, out_) == sizeof zeros;
     ok_ = std::fclose(out_) == 0 && ok_;
     out_ = nullptr;
+    if (!ok_) {
+        std::error_code ec;
+        std::filesystem::remove(file_, ec);  // (a full disk, a name refused: the part written isn't a capture)
+    }
     return ok_;
 }
 
