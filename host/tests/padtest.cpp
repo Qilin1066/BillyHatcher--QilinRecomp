@@ -75,6 +75,19 @@ int main() {
     qilin::host::Display::Options o;
     o.width = 320, o.height = 180;
     qilin::host::Display d(o);  // SDL_Init again: counted, harmless
+    // Controllers are read only while the window has the focus (display.cpp): wait for it, and
+    // skip where this session can't give it (another program in front, no window manager), as
+    // Punch-Out!!'s and Wii Play's tests do. QILIN_TEST_WAIT_FOCUS waits a minute rather than a second.
+    SDL_RaiseWindow(static_cast<SDL_Window*>(d.sdl_window()));
+    const int focus_steps = std::getenv("QILIN_TEST_WAIT_FOCUS") ? 6000 : 100;
+    for (int i = 0; i < focus_steps && !d.focused(); ++i) {
+        d.poll();
+        SDL_Delay(10);
+    }
+    if (!d.focused()) {
+        std::puts("padtest: the test window cannot receive focus here: skipped");
+        return std::getenv("QILIN_REQUIRE_GRAPHICS") ? 1 : 77;
+    }
 
     namespace h = qilin::host;
     check(reaches(d, 0), "connected before the window: nothing held");
