@@ -116,15 +116,14 @@ bool backup_save(const fs::path& folder, const fs::path& file, std::string& erro
     if (!copy_flushed(file, temporary, error)) return false;
     qilin::rt::rename_file(temporary, destination, ec);
     if (ec) { const auto reason = ec; fs::remove(temporary, ec); return fail(error, "cannot commit save backup", reason); }
+    // The copies past the newest five go, as far as they can: the new copy is kept already, and an
+    // old one that can't be removed (held open by another program, say) mustn't refuse the save it
+    // was made for (and every later one); it is tried again at the next.
     std::vector<fs::path> backups;
     for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec))
         if (it->is_regular_file(ec) && it->path().extension() == ".bak") backups.push_back(it->path());
-    if (ec) return fail(error, "cannot list the save's backups to prune them", ec);
     std::sort(backups.begin(), backups.end());
-    for (size_t i = 0; i + kKeep < backups.size(); ++i) {
-        fs::remove(backups[i], ec);
-        if (ec) return fail(error, "cannot remove an expired backup", ec);
-    }
+    for (size_t i = 0; i + kKeep < backups.size(); ++i) fs::remove(backups[i], ec);
     error.clear(); return true;
 }
 
