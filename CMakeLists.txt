@@ -234,6 +234,9 @@ if(BUILD_TESTING)
         add_test(NAME qilin_crash_report_test_overflow COMMAND qilin_crash_report_test overflow)
         set_tests_properties(qilin_crash_report_test_overflow PROPERTIES TIMEOUT 30
             PASS_REGULAR_EXPRESSION "crashed: (a stack overflow|a segmentation fault|a bus error)[^\n]*\n  .not on a guest thread: on the test's thread")
+        # The log file stops at 64 MiB, but for a crash report after it.
+        add_test(NAME qilin_crash_report_test_log COMMAND qilin_crash_report_test log)
+        set_tests_properties(qilin_crash_report_test_log PROPERTIES TIMEOUT 120)
     endif()
 
     add_executable(qilin_disc_tests disc/tests/tests.cpp)

@@ -1,11 +1,18 @@
 // The crash handler writes a report (report.hpp), run by CTest once for each
 // kind and judged by what it prints: a bad access on a named host thread, and
 // a stack overflow, which needs the handler's own stack (prepare_crash_stack).
+// And the log file's size: it stops taking lines at 64 MiB, but a crash's report is still written.
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <string>
 #include <thread>
 
+#include "qilin/rt/file.hpp"
 #include "qilin/rt/report.hpp"
+#include "qilin/rt/system.hpp"
 
 namespace {
 volatile bool g_stop = false;
@@ -30,8 +37,37 @@ int deeper(int n) {
 int main(int argc, char** argv) {
     namespace rt = qilin::rt;
     if (argc != 2) {
-        std::fprintf(stderr, "usage: qilin_crash_report_test overflow|fault\n");
+        std::fprintf(stderr, "usage: qilin_crash_report_test overflow|fault|log\n");
         return 2;
+    }
+    if (std::strcmp(argv[1], "log") == 0) {
+        const std::filesystem::path path = std::filesystem::temp_directory_path() / "qilin_log_size_test.log";
+        std::FILE* log = rt::open_file(path, "wb");
+        if (!log) return std::printf("FAIL the log can't be made\n"), 1;
+        std::fflush(stderr);
+#if defined(_WIN32)
+        (void)std::freopen("NUL", "w", stderr);  // (the lines go there too: 70 MiB of them)
+#else
+        (void)std::freopen("/dev/null", "w", stderr);
+#endif
+        rt::set_log_file(log);
+        const std::string line(64 << 10, 'x');
+        for (int i = 0; i < 1120; ++i) rt::log("%s", line.c_str());  // 70 MiB
+        rt::report_crash("the test's last words");
+        rt::set_log_file(nullptr);
+        std::fclose(log);
+        std::string text;
+        {
+            std::ifstream in(path, std::ios::binary);
+            text.assign(std::istreambuf_iterator<char>(in), {});
+        }
+        std::filesystem::remove(path);
+        const size_t full = text.find("the log has reached 64 MiB");
+        const bool ok = text.size() <= (size_t{64} << 20) + 4096 && full != std::string::npos &&
+                        text.find("the log has reached", full + 1) == std::string::npos &&
+                        text.find("crashed: the test's last words", full) != std::string::npos;
+        std::printf("%s the log stops at 64 MiB, said once, and a crash after it is still written (%zu bytes)\n", ok ? "ok" : "FAIL", text.size());
+        return ok ? 0 : 1;
     }
     rt::install_crash_handler();
     const bool overflow = std::strcmp(argv[1], "overflow") == 0;
