@@ -24,6 +24,14 @@ struct StreamLock {
     ~StreamLock() { SDL_UnlockAudioStream(stream); }
 };
 size_t frames_of(double ms, unsigned rate) { return static_cast<size_t>(ms * double(rate) / 1000.0); }
+// SDL failing on a running stream (a driver hiccup, a device gone in the middle
+// of a call) doesn't end the game, as in Punch-Out!! QilinRecomp's host: the
+// device counts as lost, the sound goes nowhere, and keep_playing opens one
+// again on its next look (within half a second). Said once a loss.
+void lose(std::atomic<bool>& lost, const char* what) {
+    if (!lost.exchange(true, std::memory_order_acq_rel))
+        std::fprintf(stderr, "billy: sound: %s: %s: opening the device again\n", what, SDL_GetError());
+}
 }  // namespace
 
 std::vector<std::string> AudioOut::playback_devices() {
@@ -190,27 +198,34 @@ void AudioOut::set_target() {
 std::string AudioOut::keep_playing() {
     const uint64_t now = SDL_GetTicksNS();
     if (now - checked_ns_ < 500'000'000) return {};
-    const uint64_t since = now - checked_ns_;
-    checked_ns_ = now;
-    const uint64_t feeds = feeds_.load(std::memory_order_relaxed);
-    const bool moved = feeds != feeds_seen_;
-    feeds_seen_ = feeds;
-    if (paused_) {  // quiet because it was asked to be (set_paused)
-        silent_ = 0;
-        return {};
+    // A stream SDL failed on (lose): opened again now, paused or not.
+    const bool lost = lost_.load(std::memory_order_acquire);
+    if (lost) {
+        checked_ns_ = now, feeds_seen_ = feeds_.load(std::memory_order_relaxed);
+    } else {
+        const uint64_t since = now - checked_ns_;
+        checked_ns_ = now;
+        const uint64_t feeds = feeds_.load(std::memory_order_relaxed);
+        const bool moved = feeds != feeds_seen_;
+        feeds_seen_ = feeds;
+        if (paused_) {  // quiet because it was asked to be (set_paused)
+            silent_ = 0;
+            return {};
+        }
+        // A long time since the last look: this thread didn't run either (the PC asleep): not the device's fault.
+        if (moved || since > 2'000'000'000) {
+            silent_ = 0;
+            return {};
+        }
+        if (stream_ && ++silent_ < 2) return {};
+        if (!stream_ && now - retry_ns_ < 3'000'000'000) return {};
     }
-    // A long time since the last look: this thread didn't run either (the PC asleep): not the device's fault.
-    if (moved || since > 2'000'000'000) {
-        silent_ = 0;
-        return {};
-    }
-    if (stream_ && ++silent_ < 2) return {};
-    if (!stream_ && now - retry_ns_ < 3'000'000'000) return {};
     retry_ns_ = now;
     const std::string was = device_name_;
     const std::lock_guard l(device_lock_);
     close();
     silent_ = 0;
+    lost_.store(false, std::memory_order_release);  // (the old stream is gone: nothing more of it)
     if (!audio_up_) {
         audio_up_ = SDL_InitSubSystem(SDL_INIT_AUDIO);
         if (!audio_up_) return {};
@@ -219,7 +234,7 @@ std::string AudioOut::keep_playing() {
         device_name_ = "none";
         return was == "none" ? std::string() : "sound: " + was + " stopped, and there is no other sound device: silent until one is connected";
     }
-    return "sound: " + was + " stopped (unplugged?): now on " + device_name_ + (surround() ? ", 5.1" : ", stereo");
+    return "sound: " + was + (lost ? " failed" : " stopped (unplugged?)") + ": now on " + device_name_ + (surround() ? ", 5.1" : ", stereo");
 }
 
 void AudioOut::stop_device_for_test() {
@@ -251,7 +266,7 @@ void AudioOut::feed(SDL_AudioStream* stream, int bytes) {
         surround_.decode(feeding_.data(), frames, decoded_.data());
         data = decoded_.data();
     }
-    if (!SDL_PutAudioStreamData(stream, data, static_cast<int>(frames * frame_bytes))) fail("sound callback cannot queue data");
+    if (!SDL_PutAudioStreamData(stream, data, static_cast<int>(frames * frame_bytes))) lose(lost_, "the sound callback can't queue data");
 }
 
 void AudioOut::push(const int16_t* lr, size_t frames, unsigned rate) {
@@ -259,15 +274,16 @@ void AudioOut::push(const int16_t* lr, size_t frames, unsigned rate) {
     if (!lr || rate == 0 || rate > 192000 || frames > size_t(std::numeric_limits<int>::max()) / 4)
         fail("invalid sound buffer or sample rate");
     const std::lock_guard device_lock(device_lock_);  // (before the stream's: keep_playing takes them in this order)
-    if (!stream_) return;                              // no device for now: the sound goes nowhere
+    // No device for now, or a lost one until keep_playing opens another: the sound goes nowhere.
+    if (!stream_ || lost_.load(std::memory_order_acquire)) return;
     const StreamLock stream_lock(stream_);
     size_t before, dropped;
     {
         if (rate != rate_) {  // what is queued was made for the old rate: it goes
-            if (!SDL_ClearAudioStream(stream_)) fail("old sound format cannot be cleared");
+            if (!SDL_ClearAudioStream(stream_)) return lose(lost_, "the old sound format can't be cleared");
             smoothed_ms_ = target_ms_;
             const SDL_AudioSpec spec{SDL_AUDIO_S16, static_cast<int>(channels_), static_cast<int>(rate)};
-            if (!SDL_SetAudioStreamFormat(stream_, &spec, nullptr)) fail("the sound rate can't change");
+            if (!SDL_SetAudioStreamFormat(stream_, &spec, nullptr)) return lose(lost_, "the sound rate can't change");
             rate_ = rate;
             surround_.set_rate(rate_);
             transitions_.set_rate(rate_);
@@ -289,7 +305,7 @@ void AudioOut::push(const int16_t* lr, size_t frames, unsigned rate) {
     smoothed_ms_ += ((dropped ? target_ms_ : ms) - smoothed_ms_) * 0.02;
     const double ratio = audio_rate_ratio(smoothed_ms_, target_ms_);
     if (std::fabs(ratio - ratio_) >= 0.0001) {  // SDL rebuilds its resampler: not for every push
-        if (!SDL_SetAudioStreamFrequencyRatio(stream_, static_cast<float>(ratio))) fail("the sound speed can't change");
+        if (!SDL_SetAudioStreamFrequencyRatio(stream_, static_cast<float>(ratio))) return lose(lost_, "the sound speed can't change");
         ratio_ = ratio;
         ratio_ppm_.store(static_cast<uint32_t>(std::lround(ratio * 1e6)), std::memory_order_relaxed);
     }
@@ -312,7 +328,7 @@ void AudioOut::set_volume(unsigned percent, bool muted) {
     if (exclusive_) return exclusive_->set_gain(gain);  // (with Windows' own volume where the device doesn't apply it)
 #endif
     const StreamLock stream_lock(stream_);
-    if (!SDL_SetAudioStreamGain(stream_, gain)) fail("sound volume cannot change");
+    if (!SDL_SetAudioStreamGain(stream_, gain)) lose(lost_, "the sound volume can't change");
 }
 
 void AudioOut::set_paused(bool paused) {

@@ -8,6 +8,7 @@
 #include <windows.h>
 #else
 #include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 namespace qilin::rt {
@@ -45,8 +46,12 @@ bool GuestMemory::commit(uint32_t address, uint32_t size) {
 #if defined(_WIN32)
     return VirtualAlloc(base_ + address, size, MEM_COMMIT, PAGE_READWRITE) != nullptr;
 #else
-    // mprotect needs page-aligned bounds.
-    const uint64_t page = 4096, lo = address & ~(page - 1), hi = (uint64_t{address} + size + page - 1) & ~(page - 1);
+    // mprotect needs page-aligned bounds: the system's pages (16 KB on Apple
+    // silicon and some Android ARM64 devices), not 4 KB (from Mario Kart: Double Dash!!).
+    const long system_page = sysconf(_SC_PAGESIZE);
+    if (system_page <= 0) return false;
+    const uint64_t page = static_cast<uint64_t>(system_page);
+    const uint64_t lo = address & ~(page - 1), hi = (uint64_t{address} + size + page - 1) & ~(page - 1);
     return mprotect(base_ + lo, hi - lo, PROT_READ | PROT_WRITE) == 0;
 #endif
 }

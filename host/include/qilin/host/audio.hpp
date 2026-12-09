@@ -265,6 +265,7 @@ private:
     std::string exclusive_refused_;                 // why it was last refused (said once)
 #endif
     std::atomic<uint64_t> feeds_{0};  // the device's callbacks so far
+    std::atomic<bool> lost_{false};   // SDL failed on the stream (lose): keep_playing opens a device again
     uint64_t feeds_seen_ = 0, checked_ns_ = 0, retry_ns_ = 0;  // keep_playing's own
     unsigned silent_ = 0;
     bool paused_ = false;  // set_paused's (the main thread's, as keep_playing)

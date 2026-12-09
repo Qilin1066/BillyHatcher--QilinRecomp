@@ -8,6 +8,10 @@
 #include <cstdlib>
 #include <cstring>
 
+#if defined(QILIN_IOS)
+#include "qilin/host/ios.hpp"
+#endif
+
 namespace qilin::host {
 
 #if defined(QILIN_IOS)
@@ -29,6 +33,9 @@ void die(const char* format, ...) {
     if (const auto handler = g_fatal.load(std::memory_order_acquire)) handler(text);  // (doesn't return)
     std::fprintf(stderr, "billy: %s\n", text);
     std::fflush(nullptr);
+#if defined(QILIN_IOS)
+    ios::show_fatal(text);  // before the game's own fatal path is set: nobody sees an app's stderr (from Punch-Out!!)
+#endif
     std::_Exit(70);
 }
 
