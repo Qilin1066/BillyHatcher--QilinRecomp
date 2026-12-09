@@ -138,11 +138,14 @@ int main() {
         }
     };
     auto svalue = [&]() -> uint64_t {
-        static const uint32_t special[] = {0, 0x80000000u, 0x3F800000u, 0xBF800000u, 0x7F800000u, 0x7FC00000u, 0x7F800001u, 1, 0x00800000u, 0x7F7FFFFFu};
+        static const uint32_t special[] = {0, 0x80000000u, 0x3F800000u, 0xBF800000u, 0x7F800000u, 0x7FC00000u, 0x7F800001u, 1, 0x00800000u, 0x7F7FFFFFu,
+                                           0xFF800000u, 0xFFC00001u, 0xFFBFFFFFu, 0x807FFFFFu, 0x80800000u, 0x00800001u, 0xFF7FFFFFu};
         uint32_t f;
-        switch (rng() % 6) {
+        switch (rng() % 8) {
         case 0: f = special[rng() % std::size(special)]; break;
         case 1: f = static_cast<uint32_t>(rng()); break;
+        case 2: f = (static_cast<uint32_t>(rng()) & 0x807FFFFFu) | ((rng() % 4) << 23); break;        // the bottom: denormals to 2^-124
+        case 3: f = (static_cast<uint32_t>(rng()) & 0x807FFFFFu) | ((60 + rng() % 10) << 23); break;  // products land at the bottom
         default: f = (static_cast<uint32_t>(rng()) & 0x807FFFFFu) | ((117 + rng() % 20) << 23); break;
         }
         return rt::fp::bits(rt::fp::load_single(f));

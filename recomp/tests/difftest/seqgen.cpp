@@ -77,11 +77,18 @@ int gpr_written(const Insn& in) {
 
 // The instructions a program may use: the slice's, but for lmw (it would write the bases).
 std::vector<const ppc::Spec*> g_pool;
+// The floating-point ones, but the FPSCR's (they end single mode): the programs after the first
+// `count` draw three in four instructions from here, so that most of them are single mode, and
+// with paired singles among them vector mode (lift.cpp), with scalar single and double
+// instructions, calls, loops and the int-to-float idiom mixed in.
+std::vector<const ppc::Spec*> g_fp_pool;
+bool g_fp_bias = false;
 
 // One random instruction for a program (a callee leaves LR alone: its blr must return).
 uint32_t random_insn(bool callee) {
     for (;;) {
-        const ppc::Spec& s = *g_pool[below(static_cast<unsigned>(g_pool.size()))];
+        const std::vector<const ppc::Spec*>& pool = g_fp_bias && below(4) ? g_fp_pool : g_pool;
+        const ppc::Spec& s = *pool[below(static_cast<unsigned>(pool.size()))];
         uint32_t w = s.match;
         for (Opnd o : s.operands) {
             switch (o) {
@@ -282,11 +289,12 @@ LiftInput input_for(uint32_t start, const std::vector<uint32_t>& words, uint32_t
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::println(stderr, "usage: qilin_seqtest_gen <out.cpp> [cases] [seed]");
+        std::println(stderr, "usage: qilin_seqtest_gen <out.cpp> [cases] [floating-point cases] [seed]");
         return 2;
     }
     const unsigned count = argc > 2 ? static_cast<unsigned>(std::atoi(argv[2])) : 1500;
-    if (argc > 3) g_rng.seed(static_cast<unsigned>(std::strtoul(argv[3], nullptr, 10)));
+    const unsigned fp_count = argc > 3 ? static_cast<unsigned>(std::atoi(argv[3])) : 600;
+    if (argc > 4) g_rng.seed(static_cast<unsigned>(std::strtoul(argv[4], nullptr, 10)));
     for (const ppc::Spec& s : ppc::specs()) {
         if (s.op == Op::invalid || (s.flags & ppc::kBranch) || s.op == Op::lmw) continue;
         Insn bare;
@@ -294,8 +302,13 @@ int main(int argc, char** argv) {
         bare.word = s.match;
         if (in_slice(bare, nullptr) || s.op == Op::mfspr || s.op == Op::mtspr || s.op == Op::mftb) g_pool.push_back(&s);
     }
+    for (const ppc::Spec* s : g_pool)
+        if ((s->flags & ppc::kFloat) && s->op != Op::mffs && s->op != Op::mtfsf && s->op != Op::mtfsfi && s->op != Op::mtfsb0 && s->op != Op::mtfsb1)
+            g_fp_pool.push_back(s);
+    unsigned single = 0, vector = 0;
     std::string fns, table;
-    for (unsigned k = 0; k < count; ++k) {
+    for (unsigned k = 0; k < count + fp_count; ++k) {
+        g_fp_bias = k >= count;
         const uint32_t start = kSeqBase + kCaseStride * k, callee = below(3) ? start + kCalleeOffset : 0;
         const std::vector<uint32_t> cw = callee ? make_callee() : std::vector<uint32_t>{};
         const std::vector<uint32_t> w = make_caller(start, callee != 0, callee);
@@ -327,6 +340,7 @@ int main(int argc, char** argv) {
                 return 1;
             }
             fns += l.code + "\n";
+            single += l.code.contains("float f") || l.code.contains("ps::V q"), vector += l.code.contains("ps::V q");
         }
         const Lifted l = lift(caller_in);
         if (!l.ok) {
@@ -334,6 +348,7 @@ int main(int argc, char** argv) {
             return 1;
         }
         fns += l.code + "\n";
+        single += l.code.contains("float f") || l.code.contains("ps::V q"), vector += l.code.contains("ps::V q");
         table += std::format("    {{0x{:08X}u, {}u, {}, {}u, {}, ::qilin::gen::{}}},\n", start, w.size(), words, cw.size(), cwords, fn_name(start));
     }
     std::ofstream f(argv[1], std::ios::binary);
@@ -341,11 +356,11 @@ int main(int argc, char** argv) {
          "#include \"qilin/rt/cpu.hpp\"\n#include \"seq_cases.hpp\"\n\n"
          "namespace qilin::gen {\nusing namespace ::qilin::rt;\n\n"
       << fns << "}  // namespace qilin::gen\n\nnamespace qilin::seqtest {\nextern const Case kCases[] = {\n" << table
-      << std::format("}};\nextern const unsigned kCaseCount = {};\n}}  // namespace qilin::seqtest\n", count);
+      << std::format("}};\nextern const unsigned kCaseCount = {};\n}}  // namespace qilin::seqtest\n", count + fp_count);
     if (!f) {
         std::println(stderr, "seqtest_gen: cannot write {}", argv[1]);
         return 1;
     }
-    std::println("seqtest_gen: {} programs", count);
+    std::println("seqtest_gen: {} programs; {} functions in single mode, {} of them with paired singles as vectors", count + fp_count, single, vector);
     return 0;
 }
