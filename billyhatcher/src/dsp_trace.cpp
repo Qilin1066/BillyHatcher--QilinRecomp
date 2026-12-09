@@ -7,14 +7,18 @@
 //                               microcode's share of the time.
 // Neither costs anything when unset. The dump is game data: keep it out of the repository.
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <map>
 #include <mutex>
 #include <string>
 
 #include "audio.hpp"
+#include "qilin/path.hpp"
+#include "qilin/rt/file.hpp"
 #include "qilin/rt/report.hpp"
 
 namespace billy::dsp::trace {
@@ -89,9 +93,16 @@ void report() {
 }  // namespace
 
 bool init() {
-    if (const char* path = std::getenv("BILLY_AUDIO_DUMP"); path && *path) {
-        g_wav = std::fopen(path, "wb");
-        if (!g_wav) rt::fatal(nullptr, "BILLY_AUDIO_DUMP: can't write %s", path);
+    // (Wide on Windows: a file name outside the ANSI code page is kept.)
+#if defined(_WIN32)
+    const wchar_t* named = _wgetenv(L"BILLY_AUDIO_DUMP");
+#else
+    const char* named = std::getenv("BILLY_AUDIO_DUMP");
+#endif
+    if (named && *named) {
+        const std::filesystem::path path(named);
+        g_wav = rt::open_file(path, "wb");
+        if (!g_wav) rt::fatal(nullptr, "BILLY_AUDIO_DUMP: can't write %s", qilin::utf8_path(path).c_str());
     }
     g_on = std::getenv("BILLY_AUDIO_TRACE") != nullptr;
     return g_on || g_wav;
@@ -109,8 +120,21 @@ void samples(const int16_t* lr, size_t frames, unsigned rate) {
     if (g_wav) {
         if (g_wav_rate && rate != g_wav_rate) rt::log("audio trace: the rate changed from %u to %u Hz: the dump keeps the first", g_wav_rate, rate);
         if (!g_wav_rate) g_wav_rate = rate, wav_header();
-        for (size_t i = 0; i < frames * 2; ++i) put16(g_wav, static_cast<uint16_t>(lr[i]));
-        g_wav_frames += frames;
+        // A WAV's sizes are 32-bit: the dump ends before they would wrap (about 9 hours at 32 kHz), and
+        // at a write that fails (a full disk), said, with a header for the sound written before it.
+        const bool room = (g_wav_frames + frames) * 4 <= UINT32_MAX - 36;
+        if (room)
+            for (size_t i = 0; i < frames * 2; ++i) put16(g_wav, static_cast<uint16_t>(lr[i]));
+        if (!room || std::ferror(g_wav)) {
+            if (room) std::clearerr(g_wav);  // (so that the header can still be put right)
+            wav_header();
+            rt::log("audio trace: BILLY_AUDIO_DUMP: %s: the dump ends here (%llu frames of sound)", room ? "can't write more" : "a WAV holds no more",
+                    static_cast<unsigned long long>(g_wav_frames));
+            std::fclose(g_wav);
+            g_wav = nullptr;
+        } else {
+            g_wav_frames += frames;
+        }
     }
     if (!g_wav_rate) g_wav_rate = rate;
     ++g_w.dma;
