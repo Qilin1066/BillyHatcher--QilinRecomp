@@ -101,13 +101,13 @@ bool parse_binding(const std::string& text, Binding& b, std::string& why) {
 
 // A list of inputs split at its commas. The comma key is written key:, (the settings menu binds it
 // by its SDL name): a "key:" that a comma ends, with nothing but spaces before the next comma or
-// the end, takes that comma as its name.
+// the end, takes that comma as its name. So does "key:Keypad" (the keypad's comma is "Keypad ,").
 std::vector<std::string> input_items(const std::string& value) {
     std::vector<std::string> items;
     for (size_t at = 0;;) {
         size_t comma = value.find(',', at);
         std::string item = value.substr(at, comma == std::string::npos ? std::string::npos : comma - at);
-        if (comma != std::string::npos && lower(trim(item)) == "key:") {
+        if (comma != std::string::npos && (lower(trim(item)) == "key:" || lower(trim(item)) == "key:keypad")) {
             const size_t next = value.find(',', comma + 1);
             if (trim(value.substr(comma + 1, next == std::string::npos ? std::string::npos : next - comma - 1)).empty())
                 item += ',', comma = next;

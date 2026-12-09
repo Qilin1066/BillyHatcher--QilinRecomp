@@ -136,10 +136,14 @@ int main() {
         billy::Settings s = billy::default_settings(), back;
         s.players[0].controls[billy::kCtlA] = {Binding{Binding::kKey, 0, ","}, Binding{Binding::kPad, host::kPadB, {}}};
         s.players[0].controls[billy::kCtlB] = {Binding{Binding::kPad, host::kPadA, {}}, Binding{Binding::kKey, 0, ","}};
+        s.players[0].controls[billy::kCtlX] = {Binding{Binding::kKey, 0, "Keypad ,"}, Binding{Binding::kPad, host::kPadX, {}}};  // the keypad's
+        s.players[0].controls[billy::kCtlY] = {Binding{Binding::kPad, host::kPadY, {}}, Binding{Binding::kKey, 0, "Keypad ,"}};
         std::string e;
         check(billy::parse_settings(billy::settings_text(s), back, e) &&
                   back.players[0].controls[billy::kCtlA] == s.players[0].controls[billy::kCtlA] &&
-                  back.players[0].controls[billy::kCtlB] == s.players[0].controls[billy::kCtlB],
+                  back.players[0].controls[billy::kCtlB] == s.players[0].controls[billy::kCtlB] &&
+                  back.players[0].controls[billy::kCtlX] == s.players[0].controls[billy::kCtlX] &&
+                  back.players[0].controls[billy::kCtlY] == s.players[0].controls[billy::kCtlY],
               "the comma key reads back from the file, first or last in a list");
         check(error_has("[player1]\na = key:, pad:B\n", "needs a key's name"), "but key: followed by another input is still a key without a name");
     }
