@@ -2226,6 +2226,9 @@ struct Renderer::Impl {
                 }
                 return;
             }
+            VkRect2D cs{{c.src[0] * int(xscale), c.src[1] * int(scale)}, {uint32_t(c.src[2]) * xscale, uint32_t(c.src[3]) * scale}};
+            clamp_rect(cs);
+            if (!cs.extent.width || !cs.extent.height) return;
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, clear_pipeline(mask, c.clear_depth));
             set_stencil(cmd, Stencil::kOff, 0);
             vkCmdSetCullMode(cmd, VK_CULL_MODE_NONE);
@@ -2235,10 +2238,9 @@ struct Renderer::Impl {
             // (The topology is dynamic in the clear pipeline too: left alone it was the last draw's,
             // lines or points, or never set in a frame that starts with a clear: VUID-vkCmdDraw-None-07842.)
             vkCmdSetPrimitiveTopology(cmd, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
-            const VkViewport cv{float(c.src[0] * int(xscale)), float(c.src[1] * int(scale)), float(c.src[2] * int(xscale)),
-                                float(c.src[3] * int(scale)), 0, 1};
-            VkRect2D cs{{c.src[0] * int(xscale), c.src[1] * int(scale)}, {uint32_t(c.src[2]) * xscale, uint32_t(c.src[3]) * scale}};
-            clamp_rect(cs);
+            // (The viewport is the clamped rectangle too: the same pixels, as the clear is one value, but
+            // the raw one widened can pass the device's largest viewport, VUID-VkViewport-width-01771.)
+            const VkViewport cv{float(cs.offset.x), float(cs.offset.y), float(cs.extent.width), float(cs.extent.height), 0, 1};
             vkCmdSetViewport(cmd, 0, 1, &cv);
             vkCmdSetScissor(cmd, 0, 1, &cs);
             FullscreenPush q{};
