@@ -177,6 +177,10 @@ std::deque<Command> g_waiting;
 Command g_executing{};
 std::shared_ptr<Fetch> g_fetch;  // the executing command's bytes
 bool g_busy = false, g_completion_posted = false;
+// While the finished command's callbacks run, the SDK's executing block is its dummy (a read's end:
+// 801DDF6C, its callback at 801DDF90): a read queued from them waits (issueCommand starts one only
+// with the drive idle), and the best one waiting starts after them (stateReady, 801DD718, at 801DDF94).
+bool g_finishing = false;
 uint64_t g_serial = 0;   // of the command running: a completion posted for one cancelled since finds another
 uint64_t g_done_at = 0;  // time base
 uint64_t g_head = 0;     // where the last read ended on the disc
@@ -209,7 +213,7 @@ uint64_t read_ticks(uint64_t offset, uint32_t length) {
 }
 
 void start_next() {
-    if (g_busy || g_waiting.empty()) return;
+    if (g_busy || g_finishing || g_waiting.empty()) return;
     g_executing = g_waiting.front();
     g_waiting.pop_front();
     g_busy = true;
@@ -223,17 +227,23 @@ void start_next() {
     wake_idle();
 }
 
-void finish(Cpu& c, const Command& cmd, uint32_t state, int32_t result) {
+// `drive`: the command the drive was running, whose end starts the next one after the callbacks
+// (the read's, then a cancel's), as the SDK's stateReady comes after them.
+void finish(Cpu& c, const Command& cmd, uint32_t state, int32_t result, bool drive, uint32_t cancel_callback = 0) {
     rt::poke32(cmd.block + kState, state);
-    if (cmd.callback) {
+    if (cmd.callback || cancel_callback) {
         // The SDK calls it from the drive's interrupt, interrupts off. A cancel
         // comes here from the caller's own thread: off for the callback there
         // too, so nothing is delivered (and no thread switched to) inside it.
         const bool enabled = interrupts_enabled();
         set_interrupts_enabled(false);
-        guest_callback(c, cmd.callback, static_cast<uint32_t>(result), cmd.block);
+        g_finishing = drive;
+        if (cmd.callback) guest_callback(c, cmd.callback, static_cast<uint32_t>(result), cmd.block);
+        if (cancel_callback) guest_callback(c, cancel_callback, 0, cmd.block);
+        g_finishing = false;
         set_interrupts_enabled(enabled);
     }
+    if (drive) start_next();
     wake_all(c, kSyncQueue);
 }
 
@@ -262,8 +272,7 @@ void complete(Cpu& c, uint64_t serial) {  // as an interrupt
     g_head = uint64_t{offset} + length;
     rt::poke32(b + kTransferred, length);
     g_busy = false;
-    start_next();  // before the callback, which may queue more behind it
-    finish(c, cmd, kEnd, static_cast<int32_t>(length));
+    finish(c, cmd, kEnd, static_cast<int32_t>(length), true);
 }
 
 void poll_drive() {
@@ -338,9 +347,7 @@ void stop_cancelled(Cpu& c) {
     g_cancel_callback = 0;
     g_fetch->dropped.store(true, std::memory_order_relaxed);  // its bytes never reach the guest
     g_fetch.reset();
-    start_next();
-    finish(c, cmd, kCancelled, -3);
-    if (cancel_callback) guest_callback(c, cancel_callback, 0, cmd.block);  // an interrupt: off already
+    finish(c, cmd, kCancelled, -3, true, cancel_callback);
 }
 
 // DVDCancel: take a command out of the queue, or stop the one running; its
@@ -352,7 +359,7 @@ void cancel(Cpu& c, uint32_t block) {
             if (it->block == block) {
                 const Command cmd = *it;
                 g_waiting.erase(it);
-                finish(c, cmd, kCancelled, -3);
+                finish(c, cmd, kCancelled, -3, false);
                 return;
             }
     } else if (state == kBusy && g_busy && g_executing.block == block && !g_canceling) {  // (else DVDCancelAsync's stop ends it)
@@ -360,8 +367,7 @@ void cancel(Cpu& c, uint32_t block) {
         g_busy = false;
         g_fetch->dropped.store(true, std::memory_order_relaxed);  // its bytes never reach the guest
         g_fetch.reset();
-        start_next();
-        finish(c, cmd, kCancelled, -3);
+        finish(c, cmd, kCancelled, -3, true);
     }
 }
 bool running(uint32_t block) { return rt::peek32(block + kState) == kBusy && g_busy && g_executing.block == block; }
