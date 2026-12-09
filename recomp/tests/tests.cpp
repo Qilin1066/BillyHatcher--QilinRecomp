@@ -1551,6 +1551,26 @@ void test_cfg_switches() {
         const auto g = run_switch(d);
         CHECK(g && (g->jtabs.empty() || !g->jtabs[0].proven));
     }
+    // The bound check scheduled far above the bctr (35 instructions, as in Wii
+    // Sports' 802FD318, among floating-point stores).
+    {
+        SwitchCase c{{{0x80003260, 0x28030001}}, {0x800032F0, 0x800032F8}};  // cmplwi r3,1
+        for (uint32_t a = 0x80003264; a < 0x800032D4; a += 4) c.code.push_back({a, 0x90810008});  // stw r4,8(r1)
+        for (const auto& w : std::initializer_list<std::pair<uint32_t, uint32_t>>{
+                 {0x800032D4, P::bc(0x800032D4, 12, 1, 0x800032F4)},  // bgt default
+                 {0x800032D8, 0x3C808000},                            // lis r4,0x8000
+                 {0x800032DC, 0x5460103A},                            // slwi r0,r3,2
+                 {0x800032E0, 0x38845040},                            // addi r4,r4,0x5040
+                 {0x800032E4, 0x7C04002E},                            // lwzx r0,r4,r0
+                 {0x800032E8, mtctr_r0},
+                 {0x800032EC, bctr},
+                 {0x800032F0, P::li(3, 0)},
+                 {0x800032F4, blr},
+                 {0x800032F8, P::li(3, 1)},
+                 {0x800032FC, blr}})
+            c.code.push_back(w);
+        CHECK(proven_two(run_switch(c), 0x800032F0, 0x800032F8));
+    }
     // A loop whose table base is set (lis r31) after an earlier, unrelated use
     // of r31: constant from the loop's head on.
     const std::vector<std::pair<uint32_t, uint32_t>> loop_base = {

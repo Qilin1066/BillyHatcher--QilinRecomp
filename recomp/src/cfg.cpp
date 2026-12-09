@@ -14,7 +14,8 @@ using ppc::Op;
 namespace {
 
 constexpr unsigned kCtr = 9;            // SPR number of CTR
-constexpr uint32_t kTableWindow = 24;   // instructions searched back from a bctr
+constexpr uint32_t kTableWindow = 48;   // instructions searched back from a bctr (CodeWarrior schedules the bound
+                                        // check up to 38 before it in Wii Sports)
 constexpr size_t kMaxHeuristicTable = 1024;
 
 bool branch_always(unsigned bo) { return (bo & 0x14) == 0x14; }
