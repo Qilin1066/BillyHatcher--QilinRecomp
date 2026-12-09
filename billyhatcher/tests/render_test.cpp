@@ -59,10 +59,13 @@ namespace gx = billy::gx;
 // registers are never mapped here and its GPU thread never started, so these
 // only have to exist; the draw-done and token events it queues go nowhere.
 namespace billy {
-uint64_t time_base() { return 0; }
+uint64_t g_time = 0;                 // (--pe moves the clock on)
+std::vector<uint32_t> g_raised;      // the interrupts raised, in order (--pe)
+std::function<void()> g_poll_pe;     // gpu.cpp's timer source (--pe)
+uint64_t time_base() { return g_time; }
 void wake_idle() {}
-void raise_interrupt(uint32_t) {}
-void add_timer_source(std::function<void()>, std::function<uint64_t()>, bool) {}
+void raise_interrupt(uint32_t n) { g_raised.push_back(n); }
+void add_timer_source(std::function<void()> poll, std::function<uint64_t()>, bool) { g_poll_pe = std::move(poll); }
 void on_wpar_write(void (*)()) {}
 std::vector<MmioRange> g_mapped;  // (--mtxtag writes the FIFO's registers through these)
 void map_mmio(const MmioRange& range) { g_mapped.push_back(range); }
@@ -3314,11 +3317,52 @@ const rt::FunctionEntry kWrapped[] = {{0x800308D4u, cursor_original}};  // (mtxt
 
 }  // namespace
 
+// billyhatcher_render_test --pe: the pixel engine's interrupts are levels until GX acknowledges them, as on the
+// console. Two tokens and two draw-dones that arrive before one timer poll raise one token and one
+// finish interrupt (the handler reads the later token once), not one each; after the acknowledgement
+// the next token raises another, and while it's unacknowledged one more raises none.
+int pe_interrupts() {
+    billy::init_gpu();
+    rt::Cpu c = rt::new_cpu();
+    const auto reg = [&](uint32_t address, uint32_t value) {
+        for (const billy::MmioRange& r : billy::g_mapped)
+            if (address >= r.begin && address < r.end) return r.write(c, address, value, 2);
+        rt::fatal(nullptr, "render_test: register %08X isn't mapped", address);
+    };
+    const auto read = [&](uint32_t address) -> uint32_t {
+        for (const billy::MmioRange& r : billy::g_mapped)
+            if (address >= r.begin && address < r.end) return r.read(c, address, 2);
+        rt::fatal(nullptr, "render_test: register %08X isn't mapped", address);
+    };
+    constexpr uint32_t kPeCtrl = 0xCC00100Au, kPeToken = 0xCC00100Eu;
+    reg(kPeCtrl, 0xF);  // both interrupts on, both acknowledged (as GXInit)
+    const auto bp = [](std::vector<uint8_t>& v, uint32_t r, uint32_t value) {
+        v.insert(v.end(), {0x61, uint8_t(r), uint8_t(value >> 16), uint8_t(value >> 8), uint8_t(value)});
+    };
+    std::vector<uint8_t> cmds;
+    bp(cmds, 0x48, 0x1111), bp(cmds, 0x48, 0x2222), bp(cmds, 0x45, 2), bp(cmds, 0x45, 2);
+    billy::decode_commands(cmds.data(), cmds.size());
+    billy::g_time += 1'000'000;  // (past the GPU's latency)
+    billy::g_poll_pe();
+    check(billy::g_raised == std::vector<uint32_t>{18, 19}, "pe: two tokens and two draw-dones in one poll raise one token and one finish interrupt");
+    check(read(kPeToken) == 0x2222 && (read(kPeCtrl) & 0xC) == 0xC, "pe: the token register holds the later token; both are pending");
+    reg(kPeCtrl, 0x3 | 4);  // the token handler's acknowledgement
+    cmds.clear(), bp(cmds, 0x48, 0x3333), bp(cmds, 0x45, 2);
+    billy::decode_commands(cmds.data(), cmds.size());
+    billy::g_time += 1'000'000;
+    billy::g_poll_pe();
+    check(billy::g_raised == std::vector<uint32_t>{18, 19, 18} && read(kPeToken) == 0x3333,
+          "pe: after its acknowledgement a token raises again; the unacknowledged finish none");
+    std::puts(g_failures ? "FAILED" : "all passed");
+    return g_failures ? 1 : 0;
+}
+
 int main(int argc, char** argv) {
     if (argc >= 2 && std::strcmp(argv[1], "--watch-test") == 0) return watch_test();  // (no GPU needed)
     rt::init({kNoFunctions, {}, kWrapped});  // guest memory, for textures
     // (These need no GPU either.)
     if (argc >= 2 && std::strcmp(argv[1], "--decode-test") == 0) return decode_test();
+    if (argc >= 2 && std::strcmp(argv[1], "--pe") == 0) return pe_interrupts();
     if (argc >= 2 && std::strcmp(argv[1], "--pack-test") == 0) return pack_test();
     if (argc >= 2 && std::strcmp(argv[1], "--mtxtag") == 0) return mtxtag_bytes();
     if (argc >= 2 && std::strcmp(argv[1], "--mtxtag-check") == 0) return mtxtag_check();
