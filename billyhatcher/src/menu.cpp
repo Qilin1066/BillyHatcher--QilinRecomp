@@ -834,6 +834,8 @@ void Menu::display_page() {
             int hz = int(std::clamp(s_.frame_rate_hz, kFrameRateLeast, kFrameRateMost));
             if (ImGui::SliderInt("Pictures a second", &hz, int(kFrameRateLeast), int(kFrameRateMost), "%d", ImGuiSliderFlags_AlwaysClamp | ImGuiSliderFlags_Logarithmic))
                 s_.frame_rate_hz = unsigned(hz);
+            // Left at 60, it's the file's "60" (each frame as it comes), as it would read back at the next start
+            if (ImGui::IsItemDeactivatedAfterEdit() && s_.frame_rate_hz == 60) s_.frame_rate = FrameRate::sixty;
             ImGui::TextDisabled("(Ctrl+click to type a number; with vsync, no more than the display's refresh)");
         }
         if (s_.frame_rate != FrameRate::original && s_.frame_rate != FrameRate::sixty) {

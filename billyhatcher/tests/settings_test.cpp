@@ -6,6 +6,8 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <map>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -134,10 +136,14 @@ int main() {
         billy::Settings s = billy::default_settings(), back;
         s.players[0].controls[billy::kCtlA] = {Binding{Binding::kKey, 0, ","}, Binding{Binding::kPad, host::kPadB, {}}};
         s.players[0].controls[billy::kCtlB] = {Binding{Binding::kPad, host::kPadA, {}}, Binding{Binding::kKey, 0, ","}};
+        s.players[0].controls[billy::kCtlX] = {Binding{Binding::kKey, 0, "Keypad ,"}, Binding{Binding::kPad, host::kPadX, {}}};  // the keypad's
+        s.players[0].controls[billy::kCtlY] = {Binding{Binding::kPad, host::kPadY, {}}, Binding{Binding::kKey, 0, "Keypad ,"}};
         std::string e;
         check(billy::parse_settings(billy::settings_text(s), back, e) &&
                   back.players[0].controls[billy::kCtlA] == s.players[0].controls[billy::kCtlA] &&
-                  back.players[0].controls[billy::kCtlB] == s.players[0].controls[billy::kCtlB],
+                  back.players[0].controls[billy::kCtlB] == s.players[0].controls[billy::kCtlB] &&
+                  back.players[0].controls[billy::kCtlX] == s.players[0].controls[billy::kCtlX] &&
+                  back.players[0].controls[billy::kCtlY] == s.players[0].controls[billy::kCtlY],
               "the comma key reads back from the file, first or last in a list");
         check(error_has("[player1]\na = key:, pad:B\n", "needs a key's name"), "but key: followed by another input is still a key without a name");
     }
@@ -451,6 +457,12 @@ int main() {
         s.texture_dump = true, s.texture_load = false;
         s.volume = 65, s.mute_unfocused = true, s.sound_output = host::SoundOutput::device, s.sound_device = "Speakers (Realtek Audio) #2"; s.sound_latency_ms = 15, s.sound_exclusive = true;
         s.stick_deadzone = 5, s.stick_threshold = 20, s.trigger_threshold = 30, s.rumble_strength = 45;
+        s.lod_bias = -3; s.interpolation_delay = 25;
+        for (unsigned p = 0; p < billy::kPlayers; ++p) {  // every control of every player away from its default
+            s.players[p].rumble = false;
+            for (unsigned c = 0; c < billy::kControlCount; ++c) s.players[p].controls[c] = {{Binding::kKey, 0, "Keypad " + std::to_string(100 * p + c)}};
+        }
+        s.players[2].controller = "guid:n:70616433:0";
         s.players[0].controller = "guid:n:70616431:0", s.players[1].controller = "guid:n:70616432:0", s.players[3].controller = "none";
         s.players[2].rumble = false;
         s.players[0].controls[billy::kCtlR] = {{Binding::kPad, host::kPadRB, {}}, {Binding::kKey, 0, "Left Shift"}};
@@ -462,6 +474,25 @@ int main() {
         billy::Settings back;
         std::string e;
         check(billy::parse_settings(billy::settings_text(s), back, e) && same(back, s), "every setting reads back as written");
+        // ... every one: each key the file has is written otherwise for s than for the defaults (a key
+        // added to the file and not to s above would read back unchecked).
+        const auto keys = [](const std::string& text) {
+            std::map<std::string, std::string> out;
+            std::string section;
+            std::istringstream in(text);
+            for (std::string l; std::getline(in, l);) {
+                if (l.empty() || l[0] == '#') continue;
+                if (l[0] == '[') section = l;
+                else if (const size_t eq = l.find(" ="); eq != std::string::npos) out[section + l.substr(0, eq)] = l.substr(eq);
+            }
+            return out;
+        };
+        const auto written = keys(billy::settings_text(s)), defaults = keys(billy::settings_text(d));
+        std::string unchanged;
+        for (const auto& [key, value] : defaults)
+            if (key != "[console]language" && (!written.contains(key) || written.at(key) == value)) unchanged += " " + key;  // (english alone)
+        check(!defaults.empty() && unchanged.empty(), ("every key of the file is in that check (unchanged:" + unchanged + ")").c_str());
+        check(billy::settings_text(back) == billy::settings_text(s), "and every one is written back as it was read");
     }
     {
         // Names from drivers can end in a tab: quoted, so reading doesn't trim it (found by fuzzing

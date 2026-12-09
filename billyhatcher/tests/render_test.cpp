@@ -293,6 +293,13 @@ int lit(const std::vector<uint8_t>& px, int x0, int y0, int x1, int y1) {
         for (int x = x0; x < x1; ++x) n += at(px, x, y)[0] > 128;
     return n;
 }
+// The light in a window, in whole pixels' worth of white (the red channel).
+double light(const std::vector<uint8_t>& px, int x0, int y0, int x1, int y1) {
+    double sum = 0;
+    for (int y = y0; y < y1; ++y)
+        for (int x = x0; x < x1; ++x) sum += at(px, x, y)[0] / 255.0;
+    return sum;
+}
 
 bool vulkan_13_device() {
     if (volkInitialize() != VK_SUCCESS || volkGetInstanceVersion() < VK_API_VERSION_1_3) return false;
@@ -578,6 +585,13 @@ void lines_and_points(Target& t, Gx& g, bool wide, const char* how) {
     if (wide) {
         check(std::abs(line - 6) <= 1, "a line 6 pixels wide is " + std::to_string(line) + " (" + how + ")");
         check(std::abs(point - 100) <= 21, "a point 10 pixels across covers " + std::to_string(point) + " pixels (" + how + ")");
+    } else if (t.renderer.msaa() > 1) {
+        // Multisampled, a pixel-wide line or point on the pixels' boundary is shared out between the
+        // pixels each side (half to each, or a quarter to four): a pixel's worth of light all the same.
+        const double line_light = light(px, 320, 180, 321, 220), point_light = light(px, 300, 380, 340, 420);
+        check(std::abs(line_light - 1.0) <= 0.2 && std::abs(point_light - 1.0) <= 0.2,
+              std::string("without wide lines and large points, multisampled: a pixel's light each (") + how + "), got " +
+                  std::to_string(line_light) + " and " + std::to_string(point_light));
     } else {
         check(line == 1 && point == 1, std::string("without wide lines and large points: 1 pixel each (") + how + "), got " +
                                            std::to_string(line) + " and " + std::to_string(point));
@@ -674,6 +688,35 @@ void depth_copy(Target& t, Gx& g) {
         std::snprintf(want, sizeof want, "0x%02X", k.want);
         check(near(p, k.want, k.want, k.want, 2), std::string("an EFB copy of depth as ") + k.name + " is " + want + ": " + rgb(p));
     }
+}
+
+// An EFB copy is drawn from while the memory under it holds what it did then (the copy itself
+// isn't written there): the CPU writing past its first 4 KB, the texture is drawn from memory.
+void copy_memory_rewritten(Target& t, Gx& g) {
+    uint8_t* const m = rt::guest_ptr(0x80000000u | kCopyTex);
+    std::memset(m, 0x20, 128 * 128);
+    quad(g, 0, 0, 640, 528, -0.3f, 0, 0, 0);
+    g.BP(0x43, 3);                                        // Z24: a Z8 copy, 0x4C, at 128x128 I8 (16 KB)
+    g.BP(0x49, 0), g.BP(0x4A, 127u | (127u << 10));
+    g.BP(0x4B, kCopyTex >> 5), g.BP(0x4D, 128 / 32);
+    g.BP(0x52, 1u << 3);
+    gx::record_copy(g.regs(), 1u << 3);
+    g.BP(0x43, 0);
+    const auto drawn = [&] {
+        g.texture(kCopyTex, 128, 128, 1);
+        g.color_from(8, 4);
+        quad(g, 0, 0, 640, 528, -0.1f, 255, 255, 255, true);
+        g.no_texture();
+        g.color_from(10, 5);
+        return t.finish(g);
+    };
+    const auto copied = drawn();
+    std::memset(m + 8192, 0xFF, 8192);                    // the copy's lower half, by the CPU
+    const auto rewritten = drawn();
+    check(near(at(copied, 320, 400), 0x4C, 0x4C, 0x4C) && near(at(rewritten, 320, 100), 0x20, 0x20, 0x20) &&
+              near(at(rewritten, 320, 400), 255, 255, 255),
+          "a copy's memory rewritten past its first 4 KB is drawn as written: " + rgb(at(copied, 320, 400)) + " then " +
+              rgb(at(rewritten, 320, 100)) + " | " + rgb(at(rewritten, 320, 400)));
 }
 
 void rg8_gb8(Target& t, Gx& g) {
@@ -1202,6 +1245,32 @@ void split_screen(Target& t, Stream& st) {
                   " | " + rgb(at(px, 303, 224)) + " | " + rgb(at(px, 304, 224)));
 }
 
+// XF's viewport left wild (not a number, or millions of pixels across: past what a device's viewport
+// can be): the draw is skipped, as one with an empty viewport, and the draws around it are as ever.
+void wild_viewports(Target& t, Stream& st) {
+    stream_begin(st);
+    st.port(0, 0, 640, 528);
+    stream_quad(st, 0, 0, 640, 528, -0.5f, 0xFF0000FFu);
+    const float nan = std::numeric_limits<float>::quiet_NaN(), mid_x = 342.0f + 320.0f, mid_y = 342.0f + 264.0f;
+    st.xff(0x101A, {nan, -264.0f, 16777215.0f, mid_x, mid_y, 16777215.0f});
+    stream_quad(st, 0, 0, 640, 528, -0.4f, 0x00FF00FFu);
+    st.xff(0x101A, {320.0f, -264.0f, nan, mid_x, mid_y, nan});  // (the depth range)
+    stream_quad(st, 0, 0, 640, 528, -0.4f, 0x00FF00FFu);
+    st.xff(0x101A, {5.0e6f, -264.0f, 16777215.0f, mid_x, mid_y, 16777215.0f});
+    stream_quad(st, 0, 0, 640, 528, -0.4f, 0x0000FFFFu);
+    st.xff(0x101A, {320.0f, -264.0f, 16777215.0f, mid_x - 4.0e6f, mid_y, 16777215.0f});
+    stream_quad(st, 0, 0, 640, 528, -0.4f, 0x0000FFFFu);
+    st.port(0, 0, 640, 528);
+    stream_quad(st, 100, 100, 200, 200, -0.3f, 0xFFFF00FFu);
+    st.end_frame();
+    st.send();
+    const auto px = t.shown();
+    const bool ok = near(at(px, 50, 50), 255, 0, 0) && near(at(px, 600, 500), 255, 0, 0) && near(at(px, 320, 264), 255, 0, 0) &&
+                    near(at(px, 150, 150), 255, 255, 0);
+    check(ok, "a draw with a viewport that's not a number or past the device's is skipped, the others drawn: " + rgb(at(px, 50, 50)) +
+                  " | " + rgb(at(px, 320, 264)) + " | " + rgb(at(px, 150, 150)));
+}
+
 // J3D loads a shape's matrices by index from its own arrays (commands 0x20 and
 // 0x28, which the SDK's API never writes here): a position matrix that moves
 // the quad 200 to the right.
@@ -1264,7 +1333,10 @@ void lod_bias(Target& t, Stream& st) {
         stream_quad(st, 0, 0, 320, 320, -0.5f, 0xFFFFFFFFu, true, 20.0f, 20.0f);
         st.end_frame();
         st.send();
-        got[biased] = at(t.shown(), 160, 160)[0];
+        // (Off the quad's diagonal: multisampled, the pixels along the edge its two triangles share
+        // take their texture coordinates at a covered sample, not the centre, which upsets the
+        // level of detail there; one texel a pixel is just where a slip picks the next level.)
+        got[biased] = at(t.shown(), 80, 240)[0];
     }
     check(got[0] == 255 && got[1] == 0, "a LOD bias of +1 samples the next mip level: " + std::to_string(got[0]) + " without, " +
                                             std::to_string(got[1]) + " with");
@@ -1692,8 +1764,14 @@ void widened(Target& t, Stream& st) {
         for (unsigned c = 495 * xs; c < 506 * xs; ++c) line += px[(size_t(100 * ys) * w + c) * 4 + 1] > 128;
         check(line == int(ys), std::string(k.name) + ": a one-pixel line is " + std::to_string(line) + " columns wide (" + std::to_string(ys) + ")");
         // The copy's edge was at column 101, 37 texels into it: red up to 336, blue from 337, in every column of each.
+        // Multisampled, the last column before the edge may hold up to half blue: GX's pixel centre
+        // (7/12 of a pixel: recorder.cpp's pixel_center) moves the edge a twelfth of a console pixel
+        // left, past a sample or two of that column where the columns are a half or a third as wide.
+        const auto edge_mix = [&](const uint8_t* p) { return p[1] <= 8 && std::abs(p[0] + p[2] - 255) <= 8 && p[2] <= 136; };
         bool edge = true;
-        for (unsigned sub = 0; sub < xs; ++sub) edge = edge && near(at2(336, 330, sub), 255, 0, 0, 8) && near(at2(337, 330, sub), 0, 0, 255, 8);
+        for (unsigned sub = 0; sub < xs; ++sub)
+            edge = edge && (near(at2(336, 330, sub), 255, 0, 0, 8) || (t.renderer.msaa() > 1 && sub == xs - 1 && edge_mix(at2(336, 330, sub)))) &&
+                   near(at2(337, 330, sub), 0, 0, 255, 8);
         check(edge, std::string(k.name) + ": a texture copy holds the console's pixels: " + rgb(at2(336, 330)) + " | " + rgb(at2(337, 330)));
         const uint8_t* m = guest(kZTile);
         char got[24];
@@ -3300,6 +3378,7 @@ int main(int argc, char** argv) {
         strips_and_lists(t, g);
         z_textures(t, g);
         depth_copy(t, g);
+        copy_memory_rewritten(t, g);
         rg8_gb8(t, g);
         t.finish(g, false);  // everything this renderer's textures are in, drawn by it
         Stream st;
@@ -3312,6 +3391,7 @@ int main(int argc, char** argv) {
         cpu_frame_buffer(t, st);
         if (gpu.dual_src_blend) constant_alpha(t, st, "dual-source blending");
         split_screen(t, st);
+        wild_viewports(t, st);
         indexed_matrices(t, st);
         lod_bias(t, st);
         z_before_alpha_test(t, st);

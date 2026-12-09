@@ -2416,6 +2416,19 @@ struct Renderer::Impl {
         return vkWaitSemaphores(r.gpu.device, &wi, timeout_ns) == VK_SUCCESS;
     }
 
+    // A draw's viewport at the internal scale (sx across, sy down); false where it's empty or one the
+    // device can't take (VUIDs 01771-01777: wider or taller than maxViewportDimensions, past
+    // viewportBoundsRange, or not a number, from XF registers left wild): that draw is skipped.
+    bool draw_viewport(const gx::Draw& d, float sx, float sy, VkViewport& vp) const {
+        vp = {d.viewport[0] * sx, d.viewport[1] * sy, d.viewport[2] * sx, d.viewport[3] * sy,
+              std::clamp(d.viewport[4], 0.0f, 1.0f), std::clamp(d.viewport[5], 0.0f, 1.0f)};
+        const VkPhysicalDeviceLimits& l = gpu.properties.limits;
+        const float lo = l.viewportBoundsRange[0], hi = l.viewportBoundsRange[1];
+        return vp.width > 0.0f && vp.height > 0.0f && vp.width <= float(l.maxViewportDimensions[0]) &&
+               vp.height <= float(l.maxViewportDimensions[1]) && vp.x >= lo && vp.y >= lo && vp.x + vp.width <= hi &&
+               vp.y + vp.height <= hi && vp.minDepth == vp.minDepth && vp.maxDepth == vp.maxDepth;  // (NaN fails each)
+    }
+
     void clamp_rect(VkRect2D& r) const {
         const int32_t W = int32_t(efb.width), H = int32_t(efb.height);
         int32_t x0 = std::clamp(r.offset.x, 0, W), y0 = std::clamp(r.offset.y, 0, H);
@@ -2816,7 +2829,8 @@ struct Renderer::Impl {
                 continue;
             }
             const gx::Draw& d = f.draws[pk.index];
-            if (d.viewport[2] <= 0.0f || d.viewport[3] <= 0.0f || d.scissor[2] <= 0 || d.scissor[3] <= 0) continue;
+            VkViewport vp;
+            if (!draw_viewport(d, float(xscale), float(scale), vp) || d.scissor[2] <= 0 || d.scissor[3] <= 0) continue;
             const bool push_all = need_bind;  // (set once anything else was bound: the push constants too)
             const DrawBlend db = draw_blend(f, d);
             VkPipeline p = gx_pipeline(db.key, d.shape, db.flags);
@@ -2869,9 +2883,6 @@ struct Renderer::Impl {
                 std::memcpy(last_samplers, d.samplers, sizeof last_samplers);
             }
             const float sc = float(scale);
-            const float sx = float(xscale);
-            VkViewport vp{d.viewport[0] * sx, d.viewport[1] * sc, d.viewport[2] * sx, d.viewport[3] * sc,
-                          std::clamp(d.viewport[4], 0.0f, 1.0f), std::clamp(d.viewport[5], 0.0f, 1.0f)};
             VkRect2D r{{d.scissor[0] * int(xscale), d.scissor[1] * int(scale)}, {uint32_t(d.scissor[2]) * xscale, uint32_t(d.scissor[3]) * scale}};
             clamp_rect(r);
             if (r.extent.width == 0 || r.extent.height == 0) continue;
