@@ -226,7 +226,9 @@ bool Menu::handle(const void* event) {
         }
         default: break;
     }
-    if (open_) ImGui_ImplSDL3_ProcessEvent(&e);
+    // ImGui's SDL side opens the controllers it reads at a controller's coming or going only: one
+    // plugged in (or in again) while the menu was closed couldn't work it.
+    if (open_ || e.type == SDL_EVENT_GAMEPAD_ADDED || e.type == SDL_EVENT_GAMEPAD_REMOVED) ImGui_ImplSDL3_ProcessEvent(&e);
     if (!shown) return false;
     switch (e.type) {  // the game doesn't see input while the menu is up
         case SDL_EVENT_KEY_DOWN:
