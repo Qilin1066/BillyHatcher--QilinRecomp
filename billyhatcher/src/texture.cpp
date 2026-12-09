@@ -672,9 +672,12 @@ uint32_t copy_bits(uint32_t format) {
 // A texture format's bits a texel.
 uint32_t texture_bits(unsigned format) { return texture_bytes(format, 8, 8) / 8; }
 
-uint64_t ram_hash(uint32_t address, uint32_t w, uint32_t h) {
-    const uint32_t n = std::min<uint32_t>(texture_bytes(6, w, h), 4096);  // its first 4 KB says enough
-    return hash_bytes(guest(address, n, 9), n);
+// The memory under a copy of `bits` a texel (copy_bits; 0: as 32), all of it: a write anywhere in
+// it (the CPU's, a heap's reuse) is seen. Hashed as textures are, so with the page watch not again
+// until those pages are written.
+uint64_t ram_hash(uint32_t address, uint32_t w, uint32_t h, uint32_t bits) {
+    const uint32_t n = texture_bytes(bits == 4 ? 0 : bits == 8 ? 1 : bits == 16 ? 3 : 6, w, h);
+    return hash_texture(address, guest(address, n, 9), n);
 }
 
 }  // namespace
@@ -1263,7 +1266,7 @@ static int32_t texture_lookup(const uint32_t*, unsigned map, Frame& frame, uint3
         // Of the same depth too: memory the game reused (a heap's) for a texture of its own
         // (a glyph sheet the CPU draws into) may hash as it did under a copy of the same size.
         if (c->second.width == w && c->second.height == h && c->second.bits == texture_bits(format) &&
-            c->second.ram == ram_hash(address, w, h)) {
+            c->second.ram == ram_hash(address, w, h, c->second.bits)) {
             c->second.used = g_frame;
             return c->second.id;
         }
@@ -1335,7 +1338,7 @@ int32_t texture_from_copy(uint32_t address, uint32_t w, uint32_t h, uint32_t for
     forget_memo();
     auto& e = g_copies[address & 0x03FFFFFFu];
     if (e.id) frame.released.push_back(e.id);
-    e = {g_next_id++, w, h, copy_bits(format), ram_hash(address, w, h), g_frame};
+    e = {g_next_id++, w, h, copy_bits(format), ram_hash(address, w, h, copy_bits(format)), g_frame};
     return e.id;
 }
 

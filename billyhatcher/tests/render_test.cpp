@@ -690,6 +690,35 @@ void depth_copy(Target& t, Gx& g) {
     }
 }
 
+// An EFB copy is drawn from while the memory under it holds what it did then (the copy itself
+// isn't written there): the CPU writing past its first 4 KB, the texture is drawn from memory.
+void copy_memory_rewritten(Target& t, Gx& g) {
+    uint8_t* const m = rt::guest_ptr(0x80000000u | kCopyTex);
+    std::memset(m, 0x20, 128 * 128);
+    quad(g, 0, 0, 640, 528, -0.3f, 0, 0, 0);
+    g.BP(0x43, 3);                                        // Z24: a Z8 copy, 0x4C, at 128x128 I8 (16 KB)
+    g.BP(0x49, 0), g.BP(0x4A, 127u | (127u << 10));
+    g.BP(0x4B, kCopyTex >> 5), g.BP(0x4D, 128 / 32);
+    g.BP(0x52, 1u << 3);
+    gx::record_copy(g.regs(), 1u << 3);
+    g.BP(0x43, 0);
+    const auto drawn = [&] {
+        g.texture(kCopyTex, 128, 128, 1);
+        g.color_from(8, 4);
+        quad(g, 0, 0, 640, 528, -0.1f, 255, 255, 255, true);
+        g.no_texture();
+        g.color_from(10, 5);
+        return t.finish(g);
+    };
+    const auto copied = drawn();
+    std::memset(m + 8192, 0xFF, 8192);                    // the copy's lower half, by the CPU
+    const auto rewritten = drawn();
+    check(near(at(copied, 320, 400), 0x4C, 0x4C, 0x4C) && near(at(rewritten, 320, 100), 0x20, 0x20, 0x20) &&
+              near(at(rewritten, 320, 400), 255, 255, 255),
+          "a copy's memory rewritten past its first 4 KB is drawn as written: " + rgb(at(copied, 320, 400)) + " then " +
+              rgb(at(rewritten, 320, 100)) + " | " + rgb(at(rewritten, 320, 400)));
+}
+
 void rg8_gb8(Target& t, Gx& g) {
     for (int gb = 0; gb < 2; ++gb) {
         quad(g, 0, 0, 640, 528, -0.5f, 0x40, 0x80, 0xC0);
@@ -3349,6 +3378,7 @@ int main(int argc, char** argv) {
         strips_and_lists(t, g);
         z_textures(t, g);
         depth_copy(t, g);
+        copy_memory_rewritten(t, g);
         rg8_gb8(t, g);
         t.finish(g, false);  // everything this renderer's textures are in, drawn by it
         Stream st;
