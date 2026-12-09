@@ -8,6 +8,9 @@
 
 ### Fixed
 
+- **A sound error no longer ends the game** (as Punch-Out!! QilinRecomp's host): SDL failing on a running stream (the callback queuing samples, a change of rate, speed or volume) stopped the game with a fatal error. The device now counts as lost, the sound goes nowhere meanwhile, and `keep_playing` opens a device again on its next look, within half a second.
+- **Guest memory on 16 KB pages** (from Mario Kart: Double Dash QilinRecomp): the ranges made usable are aligned to the system's page size, not 4 KB, as `mprotect` needs on Apple silicon and some Android devices.
+- **iPadOS and iOS: a Vulkan failure before the game's own fatal path is set is shown** (from Punch-Out!! QilinRecomp), not left to an app's stderr, which nobody sees.
 - `Play Billy Hatcher.bat`'s launcher (the one built from the source) links again with launcher 16: it checks the disc through the launcher's own check, with this build's `qilin` copied into its `kit` folder as a download has it, instead of its own copy of that check.
 - With MSAA on, dots of the wrong colour along texture seams: multisampled draws interpolate their colours and texture coordinates at the centroid (a SPIR-V decoration added as the shader modules are made), so a pixel whose centre is just past a triangle's edge is no longer shaded from values carried past it (as Mario Kart: Double Dash QilinRecomp does). With MSAA off the shaders are exactly as before. `billyhatcher_render_test` checks a texture seam (196 wrong pixels at 4x without the fix, none with).
 - At a render resolution above 1x the frame buffer copy's deflicker filter keeps to the line itself instead of blurring across several rows of the sharper picture (as Wii Sports QilinRecomp does); effect copies with other weights and texture copies keep theirs.
