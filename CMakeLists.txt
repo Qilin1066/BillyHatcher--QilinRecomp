@@ -34,6 +34,15 @@ endif()
 option(QILIN_VULKAN "Build the Vulkan 1.3 host" ON)
 option(QILIN_NATIVE "Optimize for the local CPU with GCC/Clang" OFF)
 option(QILIN_WERROR "Treat warnings in this project's own code as errors (CI)" OFF)
+# Symbols for BILLY_PROFILE's report on Windows (tools/analysis/profile_report.py): with MSVC,
+# everything is compiled with /Zi and linked with /DEBUG, beside the executable's PDB. /OPT:REF
+# and /OPT:ICF, which /DEBUG would turn off, are kept, so the code is the release build's. Off:
+# the builds that are shipped have none.
+option(QILIN_PROFILE_SYMBOLS "MSVC: a PDB for the profiler's report (/Zi, /DEBUG; the same code)" OFF)
+if(MSVC AND QILIN_PROFILE_SYMBOLS)
+    add_compile_options(/Zi)
+    add_link_options(/DEBUG /OPT:REF /OPT:ICF)
+endif()
 # Sanitizers (GCC and Clang): -DQILIN_SANITIZE=address,undefined builds everything with them, and
 # the first report stops the program. The code lifted from the game is left out unless
 # QILIN_SANITIZE_LIFTED is on (32 large files: several times the build time); the lifter's output

@@ -17,6 +17,16 @@
 
 #include "qilin/rt/memory.hpp"
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 namespace qilin::rt {
 namespace {
 
@@ -319,7 +329,18 @@ Cpu* thread_cpu() { return tl_cpu; }
 void set_log_path(const char* path) { g_log_path = path ? path : ""; }
 void set_build(const char* text) { g_build.store(text, std::memory_order_release); }
 
-void set_thread_role(const char* role) { tl_role = role; }
+void set_thread_role(const char* role) {
+    tl_role = role;
+#if defined(_WIN32)
+    // Also the thread's description, which debuggers and BILLY_PROFILE's report show
+    // (SetThreadDescription: Windows 10 1607 and newer).
+    using SetDescription = HRESULT(WINAPI*)(HANDLE, PCWSTR);
+    static const auto set_description =
+        reinterpret_cast<SetDescription>(reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetThreadDescription")));
+    wchar_t wide[128];
+    if (set_description && MultiByteToWideChar(CP_UTF8, 0, role, -1, wide, 128) > 0) set_description(GetCurrentThread(), wide);
+#endif
+}
 
 void report_crash(const char* what) {
     tl_last_words = true;
