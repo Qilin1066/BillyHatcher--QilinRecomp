@@ -173,6 +173,7 @@ struct Display::Impl {
     unsigned suboptimal_rebuilds = 0;
     unsigned surfaces_lost = 0;  // in a row, without a present between
     std::chrono::steady_clock::time_point hidden_next{};  // minimised: the next present's time
+    bool acquire_stuck = false;  // the last acquire got no image in time (show)
     // With vsync and VK_KHR_present_wait: each present has an id, and the next
     // frame waits until the one before is on screen, so at most one waits in
     // the queue (a frame less latency than a full FIFO queue). 0: none yet on
@@ -952,7 +953,7 @@ void Display::Impl::show(VkImage src, VkImageView view, uint32_t sw, uint32_t sh
             return;
         }
         const auto waited_from = std::chrono::steady_clock::now();
-        if (d.gpu.present_wait && d.vsync_built && d.picture.low_latency && d.waitable_id) {
+        if (d.gpu.present_wait && d.vsync_built && d.picture.low_latency && d.waitable_id && !d.acquire_stuck) {
             // Bounded: a display that stops refreshing (asleep, covered) only costs 50 ms.
             const VkResult w = vkWaitForPresentKHR(d.gpu.device, d.swapchain, d.waitable_id, 50'000'000);
             if (w == VK_ERROR_OUT_OF_DATE_KHR) {
@@ -963,14 +964,22 @@ void Display::Impl::show(VkImage src, VkImageView view, uint32_t sw, uint32_t sh
             if (w != VK_TIMEOUT && w != VK_SUBOPTIMAL_KHR) check(w, "vkWaitForPresentKHR");
         }
         // Bounded too: a compositor that stops releasing images (a covered window on some
-        // Wayland ones, a display asleep) drops this picture instead of stopping the game.
-        const VkResult r = vkAcquireNextImageKHR(d.gpu.device, d.swapchain, 250'000'000, d.acquired, VK_NULL_HANDLE, &index);
+        // Wayland ones, a display asleep) drops this picture instead of stopping the game. Once
+        // one has timed out, the next ones only ask (no wait, and no wait for the last present,
+        // which isn't shown either) until an image comes again, paced as a minimised window is:
+        // the quarter second is paid once, not by every picture (4 a second, the game crawling).
+        const VkResult r =
+            vkAcquireNextImageKHR(d.gpu.device, d.swapchain, d.acquire_stuck ? 0 : 250'000'000, d.acquired, VK_NULL_HANDLE, &index);
+        const bool was_stuck = std::exchange(d.acquire_stuck, r == VK_TIMEOUT || r == VK_NOT_READY);
         if (r == VK_ERROR_OUT_OF_DATE_KHR) {
             d.need_rebuild = true;
             return;
         }
         if (r == VK_ERROR_SURFACE_LOST_KHR) return d.recreate_surface();
-        if (r == VK_TIMEOUT || r == VK_NOT_READY) return;  // (the semaphore wasn't signalled: nothing to undo)
+        if (d.acquire_stuck) {  // (the semaphore wasn't signalled: nothing to undo)
+            if (was_stuck) d.wait_hidden();
+            return;
+        }
         if (r != VK_SUBOPTIMAL_KHR) check(r, "vkAcquireNextImageKHR");
         // This image's last present done with its semaphore, before it is signalled again (at once:
         // the image came back), and its fence ready for this one.
