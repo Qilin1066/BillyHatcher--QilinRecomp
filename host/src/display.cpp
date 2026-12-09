@@ -418,7 +418,11 @@ struct Display::Impl {
     void build_swapchain() {
         vkDeviceWaitIdle(gpu.device);
         VkSurfaceCapabilitiesKHR caps;
-        check(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(gpu.physical, surface, &caps), "vkGetPhysicalDeviceSurfaceCapabilitiesKHR");
+        // A surface lost here (the window moved to a display another adapter drives, which asks for
+        // this rebuild) is made again, as one lost at a present is; the swapchain follows next time.
+        const VkResult asked = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(gpu.physical, surface, &caps);
+        if (asked == VK_ERROR_SURFACE_LOST_KHR) return recreate_surface();
+        check(asked, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR");
         if (!(caps.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) die("the window's surface can't be drawn into");
         int w = 0, h = 0;
         SDL_GetWindowSizeInPixels(window, &w, &h);
@@ -461,7 +465,9 @@ struct Display::Impl {
         sci.clipped = VK_TRUE;
         sci.oldSwapchain = swapchain;
         VkSwapchainKHR next;
-        check(vkCreateSwapchainKHR(gpu.device, &sci, nullptr, &next), "vkCreateSwapchainKHR");
+        const VkResult made = vkCreateSwapchainKHR(gpu.device, &sci, nullptr, &next);
+        if (made == VK_ERROR_SURFACE_LOST_KHR) return recreate_surface();  // (the old swapchain is retired: it goes there)
+        check(made, "vkCreateSwapchainKHR");
         destroy_views();
         if (swapchain) vkDestroySwapchainKHR(gpu.device, swapchain, nullptr);
         swapchain = next;
