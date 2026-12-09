@@ -339,6 +339,10 @@ void AudioOut::set_paused(bool paused) {
     const std::lock_guard device_lock(device_lock_);
     if (paused == paused_) return;
     paused_ = paused;
+    // Resumed: keep_playing's look for a device that stopped starts again from now (as Mario Kart:
+    // Double Dash!! QilinRecomp's), so a device slow to start again (an iPad's audio session back
+    // in front) isn't taken for an unplugged one by a look whose count began while it was paused.
+    if (!paused) silent_ = 0, checked_ns_ = SDL_GetTicksNS(), feeds_seen_ = feeds_.load(std::memory_order_relaxed);
     if (!stream_) return;  // (a device opened later takes it: open)
 #if defined(_WIN32)
     if (exclusive_) return exclusive_->set_paused(paused);
