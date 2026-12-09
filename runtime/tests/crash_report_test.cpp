@@ -74,6 +74,7 @@ int main(int argc, char** argv) {
         return ok ? 0 : 1;
     }
     rt::install_crash_handler();
+    rt::set_build("the test's build 1.2.3");  // (named in the report)
     const bool overflow = std::strcmp(argv[1], "overflow") == 0;
     std::thread([overflow] {
         rt::set_thread_role("the test's thread");
