@@ -8,6 +8,7 @@
 #if defined(_WIN32)
 #include <io.h>
 #else
+#include <fcntl.h>
 #include <unistd.h>
 #endif
 
@@ -40,12 +41,23 @@ inline int64_t tell_file(FILE* file) {
 // through on Windows, the folder synced elsewhere): a file synced and swapped in this way is the
 // new one after a power cut that follows, not the one it replaced. ec as std::filesystem::rename's.
 void rename_file(const std::filesystem::path& from, const std::filesystem::path& to, std::error_code& ec);
+#if !defined(_WIN32)
+// fsync, but on macOS and iOS F_FULLFSYNC first: their fsync only hands the data to the drive, whose
+// own cache can still lose it at a power cut (Apple's fsync(2)); F_FULLFSYNC has the drive write it
+// out. A file system that doesn't take it (some network or FAT ones) gets the fsync.
+inline bool sync_descriptor(int fd) {
+#if defined(__APPLE__) && defined(F_FULLFSYNC)
+    if (fcntl(fd, F_FULLFSYNC) == 0) return true;
+#endif
+    return fsync(fd) == 0;
+}
+#endif
 inline bool sync_file(FILE* file) {
     if (std::fflush(file) != 0) return false;
 #if defined(_WIN32)
     return _commit(_fileno(file)) == 0;
 #else
-    return fsync(fileno(file)) == 0;
+    return sync_descriptor(fileno(file));
 #endif
 }
 }  // namespace qilin::rt

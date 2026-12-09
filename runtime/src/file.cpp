@@ -39,7 +39,7 @@ void rename_file(const std::filesystem::path& from, const std::filesystem::path&
     const std::filesystem::path folder = to.has_parent_path() ? to.parent_path() : std::filesystem::path(".");
     const int fd = open(folder.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (fd >= 0) {
-        (void)fsync(fd);
+        (void)sync_descriptor(fd);
         close(fd);
     }
 #endif
