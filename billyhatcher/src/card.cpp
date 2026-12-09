@@ -144,7 +144,7 @@ bool replace_file(const fs::path& target, const std::vector<uint8_t>& image) {
     bool ok = std::fwrite(image.data(), 1, image.size(), f) == image.size();
     ok = rt::sync_file(f) && ok;
     ok = std::fclose(f) == 0 && ok;
-    if (ok) fs::rename(temporary, target, ec);
+    if (ok) rt::rename_file(temporary, target, ec);
     if (!ok || ec) {
         fs::remove(temporary, ec);
         return false;
