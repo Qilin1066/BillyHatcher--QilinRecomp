@@ -222,6 +222,9 @@ public:
     std::string keep_playing();
     // Tests: the device stops asking for sound, as an unplugged one does.
     void stop_device_for_test();
+    // Tests: the queue's limits set for a device that takes `period_ms` at a time, as after SDL moved
+    // the stream to another device (keep_playing reads the device's own period again).
+    void set_device_period_for_test(double period_ms);
 
     double target_ms() const { return target_ms_; }
     // The device's own buffer, played after the queue: a period, the sound it takes at a time (0: not known).
@@ -252,6 +255,8 @@ private:
     void feed(SDL_AudioStream* stream, int bytes);
     bool open(bool fallback);
     void set_target();
+    std::string follow_device_period();
+    void set_device_period(double period_ms);
     void close();
 
     Options options_;

@@ -147,6 +147,32 @@ int main() {
         }
         std::printf("a lost device: %s; then %u callbacks in 300 ms\n", note.c_str(), stats.callbacks);
     }
+    // SDL moves a stream on the default device to the new default when the system's changes, and
+    // that device takes its sound in pieces of its own size: the queue's target follows the period
+    // keep_playing reads again. Here the limits are set as for a device of 1024 frames at 48 kHz, and
+    // the next look reads the dummy device's own short one (the latency's) and goes back to it.
+    {
+        AudioOut::Options options;
+        options.latency_ms = AudioOut::kLeastLatencyMs;
+        AudioOut out(options);
+        std::atomic<bool> stop{false};
+        std::thread producer([&] { play(out, stop); });
+        SDL_Delay(300);
+        const double own = out.device_period_ms(), own_target = out.target_ms();
+        out.set_device_period_for_test(21.3);
+        const bool followed = out.device_period_ms() == 21.3 && out.target_ms() == qilin::host::audio_limits(10, 21.3).target_ms;
+        std::string note;
+        for (int i = 0; i < 120 && note.empty(); ++i) note = out.keep_playing(), SDL_Delay(10);
+        stop.store(true);
+        producer.join();
+        if (own <= 0 || own > 10 || !followed || note.find("period is now") == std::string::npos || out.device_period_ms() != own ||
+            out.target_ms() != own_target) {
+            std::printf("FAIL the device's period isn't followed: %.1f ms (target %.1f), then %s, %.1f ms (target %.1f)\n", own, own_target,
+                        followed ? "followed" : "not followed", out.device_period_ms(), out.target_ms());
+            return 1;
+        }
+        std::printf("a device's period read again: %s\n", note.c_str());
+    }
     // The latency setting: what is queued at each push (how far the device's output trails the
     // game's mixing, the device's own period after it), over 2 s once settled.
     for (const unsigned latency : {AudioOut::kDefaultLatencyMs, 30u, 20u, 16u, AudioOut::kLeastLatencyMs}) {

@@ -56,7 +56,20 @@ bool write(const std::filesystem::path& path, std::string_view bytes) {
     if (std::fclose(file) != 0) ok = false;
     if (ok) {
 #ifdef _WIN32
-        ok = MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+        // A replacement fails for a moment with ACCESS_DENIED or SHARING_VIOLATION while the file it
+        // replaces is held: by another writer's rename to the same name (two at once fail this way on
+        // some volumes every time), a virus scanner or the search indexer reading the new file. Tried
+        // again for up to a second, not for a folder in its place. (One such moment failed the write.)
+        for (int tries = 0;; ++tries) {
+            ok = MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+            if (ok || tries == 100) break;
+            const DWORD error = GetLastError();
+            const DWORD attributes = GetFileAttributesW(path.c_str());
+            if ((error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION && error != ERROR_LOCK_VIOLATION) ||
+                (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY)))
+                break;
+            Sleep(10);
+        }
 #else
         std::error_code ec;
         std::filesystem::rename(temporary, path, ec);

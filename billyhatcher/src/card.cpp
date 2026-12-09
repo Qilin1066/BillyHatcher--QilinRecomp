@@ -248,11 +248,30 @@ void scan(uint32_t slot) {
     }
 }
 
+// The free space of the host disk a card's folder is on (std::filesystem::space's available
+// bytes), or none when it can't be told.
+std::optional<uint64_t> host_disk_space(const fs::path& folder) {
+    std::error_code ec;
+    const fs::space_info room = fs::space(folder, ec);
+    if (ec) return std::nullopt;
+    return room.available;
+}
+DiskSpaceQuery g_disk_space = host_disk_space;
+
+// The card's free blocks, and no more than the host disk can take: a full disk is a full card
+// (CARDFreeBlocks's count, CARDCreate's INSSPACE), so the game says so before a save, rather
+// than an I/O error partway through it. (The disk wasn't looked at.) Each block needs room twice
+// there while it's written (the copy swapped in for the file, replace_file), and a sector is kept
+// for the entries and the file system's rounding.
 uint32_t free_blocks(const Card& k) {
     uint32_t used = 0;
     for (const auto& f : k.dir)
         if (f) used += blocks_of(*f);
-    return kCardBlocks - used;
+    const uint32_t card = kCardBlocks - used;
+    const std::optional<uint64_t> disk = g_disk_space(card_folder(static_cast<uint32_t>(&k - g_cards.data())));
+    if (!disk) return card;
+    const uint64_t host = *disk > kCardSectorSize ? (*disk - kCardSectorSize) / (2 * uint64_t{kCardSectorSize}) : 0;
+    return static_cast<uint32_t>(std::min<uint64_t>(card, host));
 }
 
 // The OS's clock in seconds, as the card stamps its files (from 2000).
@@ -794,6 +813,7 @@ const rt::Provided kReplacements[] = {
 }  // namespace
 
 fs::path card_folder(uint32_t slot) { return user() / (slot == 0 ? "card-a" : "card-b"); }
+void set_disk_space_query(DiskSpaceQuery query) { g_disk_space = query ? query : host_disk_space; }
 bool card_present(uint32_t slot) {
     std::error_code ec;
     return slot < kSlots && fs::is_directory(card_folder(slot), ec);

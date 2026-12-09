@@ -10,6 +10,7 @@
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <optional>
 #include <string>
 
 #include "boot.hpp"
@@ -125,6 +126,21 @@ int main() {
     check(rt::peek32(info) == 0 && rt::peek32(info + 4) == 0 && rt::peek32(info + 12) == 0x6000, "the new file is open: slot 0, file 0");
     check(free_bytes() == 248 * 8192 && free_files() == 126, "3 blocks and a directory entry are taken");
     check(call("CARDCreateAsync", 0, name, 0x6000, info2, done) == -7, "a second file of the same name: exists");
+    // ---- a host disk nearly full: a full card to the game (free blocks, INSSPACE), not an I/O error
+    // partway through a save. Each block needs room twice on the disk while it's written, and a sector more.
+    static uint64_t disk_bytes = 0;
+    billy::set_disk_space_query([](const fs::path&) -> std::optional<uint64_t> { return disk_bytes; });
+    disk_bytes = 8192 + 2 * 2 * 8192;
+    set(name2, "Second");
+    check(free_bytes() == 2 * 8192, "a disk with room for 2 blocks: 2 blocks free on the card");
+    check(call("CARDCreateAsync", 0, name2, 0x6000, info2, done) == -9 && !fs::exists(folder / "card-a" / "GEZE8P-Second.gci"),
+          "a 3-block file is refused for lack of space (INSSPACE), and nothing is written");
+    disk_bytes = 8191;
+    check(free_bytes() == 0, "a full disk: no blocks free");
+    billy::set_disk_space_query([](const fs::path&) -> std::optional<uint64_t> { return std::nullopt; });
+    check(free_bytes() == 248 * 8192, "a disk that can't be asked: the card's own count");
+    billy::set_disk_space_query(nullptr);
+    check(free_bytes() == 248 * 8192 && free_files() == 126, "the system's disk, with room: the card's own count");
     std::string image = bytes(save);
     check(image.size() == 64 + 0x6000 && image.compare(0, 6, "GEZE8P") == 0 && image.compare(8, 14, std::string("Billy Hatcher") + '\0') == 0 &&
           image[0x38] == 0 && image[0x39] == 3 && image[0x34] == 4 && static_cast<uint8_t>(image[64]) == 0xFF,
