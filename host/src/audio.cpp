@@ -220,7 +220,7 @@ std::string AudioOut::keep_playing() {
         // A long time since the last look: this thread didn't run either (the PC asleep): not the device's fault.
         if (moved || since > 2'000'000'000) {
             silent_ = 0;
-            return {};
+            return moved ? follow_device_period() : std::string();
         }
         if (stream_ && ++silent_ < 2) return {};
         if (!stream_ && now - retry_ns_ < 3'000'000'000) return {};
@@ -243,6 +243,42 @@ std::string AudioOut::keep_playing() {
     if (was == "none") return "sound: a device is connected: now on " + device_name_ + (surround() ? ", 5.1" : ", stereo");
     return "sound: " + was + (lost ? " failed" : " stopped (unplugged?)") + ": now on " + device_name_ + (surround() ? ", 5.1" : ", stereo");
 }
+
+// SDL moves a stream on the system's default device to the new default when the system's
+// changes, and that device takes its sound in pieces of its own size: the period asked for at
+// open (a short one for a low latency) isn't asked of it. The queue's target follows the period
+// read again while the device plays, so a longer one doesn't run it dry until a restart; what is
+// queued stays. Returns what changed, for the log. (The period was read only at open.)
+std::string AudioOut::follow_device_period() {
+#if defined(_WIN32)
+    if (exclusive_) return {};  // (its own device, never moved)
+#endif
+    SDL_AudioSpec device{};
+    int piece = 0;
+    if (!stream_ || !SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(stream_), &device, &piece) || device.freq <= 0 || piece <= 0)
+        return {};
+    const double period = double(piece) * 1000.0 / double(device.freq), was = device_period_ms_;
+    if (std::fabs(period - was) < 0.5) return {};
+    set_device_period(period);
+    char note[160];
+    std::snprintf(note, sizeof note, "sound: the device's period is now %.1f ms (was %.1f): aiming for %.1f ms queued", period, was, target_ms_);
+    return note;
+}
+
+// The queue's target and cap for a device period, without emptying it.
+void AudioOut::set_device_period(double period_ms) {
+    const std::lock_guard l(device_lock_);
+    device_period_ms_ = period_ms;
+    const AudioLimits limits = audio_limits(double(std::clamp(options_.latency_ms, kLeastLatencyMs, kMostLatencyMs)), period_ms);
+    if (!stream_) {
+        target_ms_ = limits.target_ms, cap_ms_ = limits.cap_ms;
+        return;
+    }
+    const StreamLock stream_lock(stream_);
+    target_ms_ = limits.target_ms, cap_ms_ = limits.cap_ms;
+    queue_.set_limits(frames_of(target_ms_, rate_), frames_of(cap_ms_, rate_));
+}
+void AudioOut::set_device_period_for_test(double period_ms) { set_device_period(period_ms); }
 
 void AudioOut::stop_device_for_test() {
     const std::lock_guard l(device_lock_);
