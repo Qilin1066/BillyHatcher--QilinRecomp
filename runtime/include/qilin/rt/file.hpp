@@ -20,7 +20,11 @@ inline FILE* open_file(const std::filesystem::path& path, const char* mode) {
     const std::wstring wide_mode(mode, mode + std::char_traits<char>::length(mode));
     return _wfopen(path.c_str(), wide_mode.c_str());
 #else
-    return std::fopen(path.c_str(), mode);
+    // Not kept across an exec: the reset (restart.cpp) starts the game again in this process, and
+    // each file open then (the log, a save) stayed open, unseen, in the new copy, one more a reset.
+    std::FILE* file = std::fopen(path.c_str(), mode);
+    if (file) (void)fcntl(fileno(file), F_SETFD, FD_CLOEXEC);
+    return file;
 #endif
 }
 inline bool seek_file(FILE* file, int64_t offset, int whence) {

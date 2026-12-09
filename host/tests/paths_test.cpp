@@ -37,6 +37,9 @@ int main() {
     check(fs::is_directory(want, ec), "and it is created");
     const fs::path file = got / u8"セーブ.gci";
     if (FILE* f = qilin::rt::open_file(file, "wb")) {
+#if !defined(_WIN32)
+        check((fcntl(fileno(f), F_GETFD) & FD_CLOEXEC) != 0, "a file opened isn't kept across an exec (a reset)");
+#endif
         std::fputs("saved", f);
         check(std::fclose(f) == 0, "a file in it is written");
     } else {
