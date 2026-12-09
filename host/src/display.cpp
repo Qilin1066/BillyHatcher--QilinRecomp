@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <map>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
@@ -195,6 +196,7 @@ struct Display::Impl {
     unsigned stick_threshold = 50, trigger_threshold = 50, rumble_strength = 100;
     std::array<std::string, kPlayerPlaces> selected;
     std::vector<std::string> joined;   // in the order each first had a button pressed
+    std::map<std::string, std::string> last_paths;  // a controller's key: its SDL path when last opened
     bool log_input = false;    // BILLY_INPUT_LOG: every change of the buttons
     uint32_t logged = 0;
 
@@ -217,11 +219,11 @@ struct Display::Impl {
         if (identity) for (const unsigned char* at = reinterpret_cast<const unsigned char*>(identity); *at; ++at) {
             key += hex[*at >> 4]; key += hex[*at & 15];
         }
-        const std::string family = key;
-        for (unsigned index = 0;; ++index) {
-            key = family + ":" + std::to_string(index);
-            if (std::none_of(pads.begin(), pads.end(), [&](const Pad& existing) { return existing.key == key; })) break;
-        }
+        std::vector<std::string> open;
+        for (const Pad& existing : pads) open.push_back(existing.key);
+        const char* path = SDL_GetGamepadPath(pad);
+        key = controller_key(key, path, open, last_paths);
+        if (path && *path) last_paths[key] = path;
         Pad entry;
         entry.pad = pad; entry.id = id; entry.key = key;
         pads.push_back(std::move(entry));
@@ -484,11 +486,7 @@ struct Display::Impl {
         vkGetPhysicalDeviceSurfaceFormatsKHR(gpu.physical, surface, &n, nullptr);
         std::vector<VkSurfaceFormatKHR> formats(n);
         vkGetPhysicalDeviceSurfaceFormatsKHR(gpu.physical, surface, &n, formats.data());
-        VkSurfaceFormatKHR chosen = formats.at(0);
-        for (const auto& f : formats)
-            if ((f.format == VK_FORMAT_B8G8R8A8_UNORM || f.format == VK_FORMAT_R8G8B8A8_UNORM) &&
-                f.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)
-                chosen = f;
+        const VkSurfaceFormatKHR chosen = choose_surface_format(formats);
         swap_format = chosen.format;
         need_format(gpu, swap_format, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT, "the window's pixel format");
         // vsync: FIFO (every driver has it). Off: mailbox, else immediate, else FIFO after all.
@@ -640,6 +638,24 @@ struct Display::Impl {
     }
 };
 
+VkSurfaceFormatKHR choose_surface_format(const std::vector<VkSurfaceFormatKHR>& formats) {
+    const auto rank = [](const VkSurfaceFormatKHR& f) {
+        if (f.colorSpace != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) return 0;
+        switch (f.format) {
+            case VK_FORMAT_B8G8R8A8_UNORM: case VK_FORMAT_R8G8B8A8_UNORM: return 4;
+            case VK_FORMAT_A2B10G10R10_UNORM_PACK32: case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
+            case VK_FORMAT_R16G16B16A16_UNORM: case VK_FORMAT_A8B8G8R8_UNORM_PACK32: return 3;
+            case VK_FORMAT_B8G8R8A8_SRGB: case VK_FORMAT_R8G8B8A8_SRGB: case VK_FORMAT_A8B8G8R8_SRGB_PACK32: return 1;  // (pale)
+            default: return 2;
+        }
+    };
+    VkSurfaceFormatKHR chosen{VK_FORMAT_UNDEFINED, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR};
+    int best = -1;
+    for (const VkSurfaceFormatKHR& f : formats)
+        if (const int r = rank(f); r > best || (r == best && r == 4)) chosen = f, best = r;  // (8-bit: the last listed, as before)
+    return chosen;
+}
+
 bool use_controller_db(const char* folder) {
     if (!folder) return false;
     const std::string path = std::string(folder) + "gamecontrollerdb.txt";
@@ -648,6 +664,19 @@ bool use_controller_db(const char* folder) {
     SDL_SetHint(SDL_HINT_GAMECONTROLLERCONFIG_FILE, path.c_str());
     say("controllers: layouts from %s too", path.c_str());
     return true;
+}
+
+std::string controller_key(const std::string& family, const char* path, const std::vector<std::string>& open,
+                           const std::map<std::string, std::string>& last_paths) {
+    const auto unused = [&](const std::string& key) { return std::find(open.begin(), open.end(), key) == open.end(); };
+    const std::string numbered = family + ":";
+    if (path && *path)
+        for (const auto& [key, last] : last_paths)
+            if (last == path && key.starts_with(numbered) && unused(key)) return key;
+    for (unsigned index = 0;; ++index) {
+        std::string key = numbered + std::to_string(index);
+        if (unused(key)) return key;
+    }
 }
 
 Display::Display(const Options& options) : impl_(std::make_unique<Impl>()) {

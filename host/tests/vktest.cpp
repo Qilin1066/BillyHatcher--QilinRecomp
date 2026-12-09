@@ -7,6 +7,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <random>
 #include <string>
 #include <system_error>
@@ -70,10 +71,62 @@ int controller_db_test() {
     fs::remove_all(dir, ec);
     return failures;
 }
+// Two identical controllers without serials (one family), at two USB ports: unplugged and plugged in
+// again in the other order, each takes its own number back. Without a path, or with its number in use,
+// the lowest free one; another family's number at the same path isn't taken.
+int controller_key_test() {
+    using qilin::host::controller_key;
+    std::map<std::string, std::string> last;
+    std::vector<std::string> open;
+    const auto plug = [&](const std::string& family, const char* path) {
+        std::string key = controller_key(family, path, open, last);
+        if (path && *path) last[key] = path;
+        open.push_back(key);
+        return key;
+    };
+    int failures = 0;
+    const auto expect = [&](const std::string& got, const char* want, const char* what) {
+        if (got != want) std::printf("vktest: controller keys: %s is %s, not %s\n", what, got.c_str(), want), ++failures;
+    };
+    expect(plug("pad", "usb1"), "pad:0", "the first");
+    expect(plug("pad", "usb2"), "pad:1", "the second");
+    open.clear();
+    expect(plug("pad", "usb2"), "pad:1", "the second, back first");
+    expect(plug("pad", "usb1"), "pad:0", "the first, back second");
+    open.clear();
+    expect(plug("pad", nullptr), "pad:0", "one without a path");
+    expect(plug("pad", "usb1"), "pad:1", "the first, its number in use");
+    expect(plug("other", "usb2"), "other:0", "another kind at the second's port");
+    expect(plug("pa", "usb2"), "pa:0", "a kind whose name begins the other's");
+    return failures;
+}
+
+// The window's pixel format: 8-bit UNORM where offered, a 10-bit UNORM one on a display offering only
+// that and _SRGB formats (never an _SRGB one: the picture would be encoded twice, pale), the first otherwise.
+int surface_format_test() {
+    using F = VkSurfaceFormatKHR;
+    constexpr VkColorSpaceKHR srgb = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR, hdr = VK_COLOR_SPACE_HDR10_ST2084_EXT;
+    int failures = 0;
+    const auto expect = [&](const std::vector<F>& offered, VkFormat want, const char* what) {
+        const F got = qilin::host::choose_surface_format(offered);
+        if (got.format != want || (want != VK_FORMAT_UNDEFINED && got.colorSpace != srgb))
+            std::printf("vktest: the window's format, %s: %d (colour space %d)\n", what, int(got.format), int(got.colorSpace)), ++failures;
+    };
+    expect({{VK_FORMAT_B8G8R8A8_SRGB, srgb}, {VK_FORMAT_B8G8R8A8_UNORM, srgb}, {VK_FORMAT_A2B10G10R10_UNORM_PACK32, srgb}},
+           VK_FORMAT_B8G8R8A8_UNORM, "8-bit among others");
+    expect({{VK_FORMAT_B8G8R8A8_SRGB, srgb}, {VK_FORMAT_A2B10G10R10_UNORM_PACK32, srgb}}, VK_FORMAT_A2B10G10R10_UNORM_PACK32,
+           "10-bit and sRGB-encoded only");
+    expect({{VK_FORMAT_A2B10G10R10_UNORM_PACK32, hdr}, {VK_FORMAT_R16G16B16A16_SFLOAT, srgb}}, VK_FORMAT_R16G16B16A16_SFLOAT,
+           "HDR10's colour space and a float format");
+    expect({{VK_FORMAT_B8G8R8A8_UNORM, hdr}, {VK_FORMAT_B8G8R8A8_UNORM, srgb}}, VK_FORMAT_B8G8R8A8_UNORM, "8-bit in two colour spaces");
+    expect({{VK_FORMAT_B8G8R8A8_SRGB, srgb}, {VK_FORMAT_R16G16B16A16_SFLOAT, srgb}}, VK_FORMAT_R16G16B16A16_SFLOAT, "sRGB-encoded or float");
+    expect({}, VK_FORMAT_UNDEFINED, "none");
+    return failures;
+}
 }  // namespace
 
 int main() {
-    if (const int failures = controller_db_test()) return failures;
+    if (const int failures = controller_db_test() + controller_key_test() + surface_format_test()) return failures;
     if (!vulkan_13_device()) {
         std::puts("vktest: no Vulkan 1.3 device here: skipped");
         return std::getenv("QILIN_REQUIRE_GRAPHICS") ? 1 : 77;
