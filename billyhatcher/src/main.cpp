@@ -438,7 +438,11 @@ int main(int argc, char** argv) {
         const std::filesystem::path dir = qilin::host::user_folder(), log = dir / "billy.log";
         std::error_code ec;
         std::filesystem::create_directories(dir, ec);
-        std::filesystem::rename(log, dir / "billy.old.log", ec);
+        // The run before's log is kept even when that run is still ending: a reset (restart.cpp)
+        // starts this copy before the old one has closed its log, and a rename then fails while it
+        // is open (SHARING_VIOLATION), so the "w" below emptied the old run's log, the reset's
+        // reason with it. rename_file waits up to a second for it to be let go.
+        qilin::rt::rename_file(log, dir / "billy.old.log", ec);
         static const std::string log_path = qilin::utf8_path(log);
         if (std::FILE* f = qilin::rt::open_file(log, "w")) {
             rt::set_log_file(f);  // open until the process ends

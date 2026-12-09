@@ -1,5 +1,6 @@
 // The settings file (billyhatcher/src/settings.cpp): what it writes reads back
 // the same, edits are read, and mistakes are reported with their line.
+#include <chrono>
 #include <clocale>
 #include <cstdio>
 #include <limits>
@@ -7,8 +8,11 @@
 #include <fstream>
 #include <iterator>
 #include <map>
+#include <memory>
+#include <random>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "settings.hpp"
@@ -515,7 +519,8 @@ int main() {
         // The data folder's file: written with the defaults, then kept.
         // (Named outside the code page, as a Japanese or accented user name makes
         // %LOCALAPPDATA%; this test has no UTF-8 manifest.)
-        const std::filesystem::path dir = std::filesystem::temp_directory_path() / u8"billy_settings_test_設定_Ærø";
+        std::filesystem::path dir = std::filesystem::temp_directory_path() / u8"billy_settings_test_設定_Ærø";
+        dir += "-" + std::to_string(std::random_device{}());  // this run's own: runs at once can't share it
         std::filesystem::remove_all(dir);
         std::filesystem::create_directories(dir);
         const billy::Settings s = billy::load_settings(dir);
@@ -526,6 +531,24 @@ int main() {
         const billy::Settings again = billy::save_settings(dir, changed) ? billy::load_settings(dir) : s;
         check(again.look == host::Look::crt && same(again, changed), "saving, then loading, keeps a change");
         check(!std::filesystem::exists(dir / "billy.ini.tmp"), "the temporary file is gone");
+        {
+            // billy.ini held for a moment while it's replaced (a virus scanner or the search indexer reading
+            // it, as they do a file just written; the C runtime's open doesn't share deletion, as theirs
+            // don't): the save waits for it. (It failed at once.)
+            auto held = std::make_unique<std::ifstream>(dir / "billy.ini", std::ios::binary);
+            check(held->is_open(), "billy.ini is opened as a scanner would");
+            std::thread release([&held] {
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                held.reset();
+            });
+            billy::Settings held_change = changed;
+            held_change.volume = 37;
+            const bool saved = billy::save_settings(dir, held_change);
+            release.join();
+            check(saved && billy::load_settings(dir).volume == 37 && !std::filesystem::exists(dir / "billy.ini.tmp"),
+                  "a save over billy.ini held for a moment waits for it and is written");
+            check(billy::save_settings(dir, changed), "(and the change before it is written back)");
+        }
         // A folder nothing can be written in (here: "inside" a file): the defaults, and the game goes on.
         { std::ofstream(dir / "not-a-folder") << "x"; }
         const billy::Settings unwritable = billy::load_settings(dir / "not-a-folder");

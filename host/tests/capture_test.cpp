@@ -5,6 +5,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <random>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -88,7 +89,9 @@ int main() {
         }
     check(pixels, "the lines: unfiltered RGB, as given");
 
-    const std::filesystem::path file = std::filesystem::temp_directory_path() / "qilin_capture_test.tar";
+    // Named for this run: the sister projects' tests, run at once, wrote and removed one file of that name.
+    const std::filesystem::path file =
+        std::filesystem::temp_directory_path() / ("qilin_capture_test-" + std::to_string(std::random_device{}()) + ".tar");
     {
         TarWriter tar(file);
         tar.add("capture/info.txt", "hello\n", 6);

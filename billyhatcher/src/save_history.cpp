@@ -14,7 +14,6 @@
 #include <string_view>
 #include <system_error>
 #include <ctime>
-#include <thread>
 
 namespace billy {
 namespace fs = std::filesystem;
@@ -217,14 +216,10 @@ bool apply_request(const fs::path& folder, std::string& error) {
     fs::remove(temporary, ec); ec.clear();
     if (!copy_flushed(backup, temporary, error)) return false;
     if (fs::exists(target, ec) && !backup_save(folder, target, error)) { fs::remove(temporary, ec); return false; }
+    // A restarted child can reach this before the old process has finished closing its handles:
+    // rename_file waits up to a second for a save held open. (A loop here retried it 25 times
+    // more, which with that wait could hold the start for 26 s over a save another program keeps.)
     qilin::rt::rename_file(temporary, target, ec);
-#if defined(_WIN32)
-    // A restarted child can reach this before the old process has finished closing its handles.
-    for (int attempt = 0; ec && attempt < 25; ++attempt) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        qilin::rt::rename_file(temporary, target, ec);
-    }
-#endif
     if (ec) { const auto reason = ec; fs::remove(temporary, ec); return fail(error, "cannot restore save", reason); }
     fs::remove(request, ec);
     if (ec) return fail(error, "save restored but restore request cannot be removed", ec);

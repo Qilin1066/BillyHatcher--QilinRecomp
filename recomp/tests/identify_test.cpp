@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <fstream>
 #include <print>
+#include <random>
 #include <span>
 #include <string>
 #include <string_view>
@@ -127,8 +128,20 @@ void check_shape(const Identity& i, const fs::path& scratch) {
 
 }  // namespace
 
+namespace {
+// The test's folder, removed however the test ends (write's exit included).
+fs::path scratch;
+void remove_scratch() {
+    std::error_code ec;
+    fs::remove_all(scratch, ec);
+}
+}  // namespace
+
 int main() {
-    const fs::path scratch = fs::temp_directory_path() / ("qilin-identify-test-" + std::to_string(std::rand() % 100000));
+    // Its own to this run: rand() unseeded gave every run the same name, so runs at once (the sister
+    // projects' test runs in parallel) removed each other's files.
+    scratch = fs::temp_directory_path() / ("qilin-identify-test-" + std::to_string(std::random_device{}()));
+    std::atexit(remove_scratch);
     std::error_code ec;
     fs::remove_all(scratch, ec);
     fs::create_directories(scratch);
