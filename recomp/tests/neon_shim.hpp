@@ -15,6 +15,9 @@ struct float32x2_t {
 struct uint32x2_t {
     uint32_t v[2];
 };
+struct int32x2_t {
+    int32_t v[2];
+};
 struct uint64x1_t {
     uint64_t v[1];
 };
@@ -65,3 +68,15 @@ inline float32x2_t vzip1_f32(float32x2_t a, float32x2_t b) { return {{a.v[0], b.
 inline float32x2_t vzip2_f32(float32x2_t a, float32x2_t b) { return {{a.v[1], b.v[1]}}; }
 inline float32x2_t vext_f32(float32x2_t a, float32x2_t b, int n) { return n == 0 ? a : float32x2_t{{a.v[1], b.v[0]}}; }  // (n is 0 or 1)
 inline float32x2_t vdup_lane_f32(float32x2_t q, int n) { return {{q.v[n], q.v[n]}}; }
+inline uint32x2_t vcgt_f32(float32x2_t a, float32x2_t b) { return {{a.v[0] > b.v[0] ? ~0u : 0u, a.v[1] > b.v[1] ? ~0u : 0u}}; }
+inline uint32x2_t vclt_f32(float32x2_t a, float32x2_t b) { return {{a.v[0] < b.v[0] ? ~0u : 0u, a.v[1] < b.v[1] ? ~0u : 0u}}; }
+inline int32x2_t vreinterpret_s32_u64(uint64x1_t q) { return {{static_cast<int32_t>(q.v[0]), static_cast<int32_t>(q.v[0] >> 32)}}; }
+inline uint64x1_t vreinterpret_u64_s32(int32x2_t q) { return {{uint64_t{static_cast<uint32_t>(q.v[1])} << 32 | static_cast<uint32_t>(q.v[0])}}; }
+inline float32x2_t vcvt_f32_s32(int32x2_t q) { return {{static_cast<float>(q.v[0]), static_cast<float>(q.v[1])}}; }
+inline int32_t fcvtzs(float f) {  // toward zero, saturating, a NaN to 0
+    if (f != f) return 0;
+    if (f >= 2147483648.0f) return INT32_MAX;
+    if (f < -2147483648.0f) return INT32_MIN;
+    return static_cast<int32_t>(f);
+}
+inline int32x2_t vcvt_s32_f32(float32x2_t q) { return {{fcvtzs(q.v[0]), fcvtzs(q.v[1])}}; }

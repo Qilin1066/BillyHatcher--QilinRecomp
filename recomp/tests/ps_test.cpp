@@ -11,10 +11,12 @@
 #if defined(QILIN_PS_NEON_SHIM)
 #include "neon_shim.hpp"
 #endif
+#include <cmath>
 #include <cstring>
 #include <iterator>
 #include <limits>
 #include <print>
+#include <vector>
 
 #include "qilin/rt/cpu.hpp"
 #include "qilin/rt/memory.hpp"
@@ -209,12 +211,136 @@ void test_psq() {
     CHECK(bad == 0 && runs == 2 * 5 * 64 * 120);
 }
 
+// The integer types' vector forms (ps::load_ints / ps::store_ints through psq_load_v and
+// psq_store_v) against psq_load_s and psq_store_s and against the double helpers (the hardware
+// model, fp::dequantize and fp::quantize): every type, every one of the 64 scales, both widths.
+// Loads: every value in each lane (u8/s8: every pair). Stores: per lane, the special values,
+// every clamping edge and the values either side of it, halves and the floats either side of
+// them, -0, denormals, NaNs, infinities, each as the stored product (divided by the scale) and
+// as itself; one lane chosen independently of the other. Then the memory paths: unaligned,
+// across a page, the uncached mirror (the slow way: nothing inline) and both ends of the slow
+// range's check.
+float next_up(float f) { return std::nextafter(f, std::numeric_limits<float>::infinity()); }
+float next_down(float f) { return std::nextafter(f, -std::numeric_limits<float>::infinity()); }
+
+void test_psq_ints() {
+    qilin::rt::GuestMemory memory;
+    if (!memory.reserve() || !memory.commit(0x80000000u, 0x01800000u)) {
+        CHECK(!"guest memory for the psq test");
+        return;
+    }
+    qilin::rt::Cpu c;
+    c.mem = memory.base();
+    const qilin::rt::Mem m{c.mem, c};
+    const uint32_t at = 0x80200003u;  // (odd: unaligned for every size)
+    unsigned bad_load = 0, bad_model = 0, loads = 0, bad_store = 0, stores = 0;
+    for (const unsigned type : {4u, 5u, 6u, 7u}) {
+        const unsigned n = fp::quant_size(type);
+        const float lo = type == 4 || type == 5 ? 0.0f : type == 6 ? -128.0f : -32768.0f;
+        const float hi = type == 4 ? 255.0f : type == 5 ? 65535.0f : type == 6 ? 127.0f : 32767.0f;
+        for (unsigned scale = 0; scale < 64; ++scale) {
+            const uint32_t g = type << 16 | scale << 24 | type | scale << 8;
+            c.gqr[5] = g;
+            // Loads.
+            auto load = [&](uint32_t r0, uint32_t r1, bool w) {
+                uint8_t* p = c.mem + at;
+                if (n == 1) p[0] = static_cast<uint8_t>(r0), p[1] = static_cast<uint8_t>(r1);
+                else p[0] = static_cast<uint8_t>(r0 >> 8), p[1] = static_cast<uint8_t>(r0), p[2] = static_cast<uint8_t>(r1 >> 8), p[3] = static_cast<uint8_t>(r1);
+                float s0 = -7.0f, s1 = -7.0f;
+                qilin::rt::psq_load_s(m, at, 5, g, w, s0, s1);
+                V q = ps::make(-9.0f, -9.0f);
+                qilin::rt::psq_load_v(m, at, 5, g, w, q);
+                bad_load += !same(q, s0, s1);
+                bad_model += fp::bits(fp::to_d(ps::lo(q))) != fp::bits(fp::dequantize(type, scale, r0)) ||
+                             fp::bits(fp::to_d(ps::hi(q))) != fp::bits(w ? 1.0 : fp::dequantize(type, scale, r1));
+                ++loads;
+            };
+            const uint32_t span = n == 1 ? 256 : 65536;
+            for (uint32_t r = 0; r < span; ++r) {
+                if (n == 1)
+                    for (uint32_t r1 = 0; r1 < 256; ++r1) load(r, r1, false);
+                else load(r, rnd() & 0xFFFF, false), load(rnd() & 0xFFFF, r, false);
+                load(r, rnd(), true);
+            }
+            // Stores.
+            const float k = fp::pow2f(-fp::signed_scale(scale));  // a stored value is multiplied by 1/k
+            std::vector<float> vals;
+            for (const uint32_t x : kSpecial) vals.push_back(fp::ffrom(x));
+            for (const float e : {lo, hi, lo - 1.0f, hi + 1.0f, 0.0f, -1.0f, 1.0f, 0.5f, -0.5f, 1.5f, -1.5f, 2.5f, hi - 0.5f, hi + 0.5f, lo + 0.5f,
+                                  lo - 0.5f, 100.5f, -100.5f, 65536.0f, -65536.0f, 2147483648.0f, -2147483648.0f, 4294967296.0f})
+                for (const float v : {e, next_up(e), next_down(e)}) vals.push_back(v * k), vals.push_back(v);
+            vals.push_back(-0.0f), vals.push_back(std::numeric_limits<float>::denorm_min()), vals.push_back(-std::numeric_limits<float>::denorm_min());
+            vals.push_back(std::numeric_limits<float>::max()), vals.push_back(-std::numeric_limits<float>::max());
+            for (int r = 0; r < 64; ++r) vals.push_back(operand()), vals.push_back(static_cast<float>(static_cast<int32_t>(rnd()) >> (rnd() % 31)) * k * 0.25f);
+            auto store = [&](float v0, float v1, bool w) {
+                uint8_t bytes[8];
+                for (uint8_t& b : bytes) b = static_cast<uint8_t>(rnd());
+                std::memcpy(c.mem + at, bytes, 8);
+                qilin::rt::psq_store_s(m, at, 5, g, w, v0, w ? 0.0f : v1);
+                uint8_t want[8];
+                std::memcpy(want, c.mem + at, 8);
+                std::memcpy(c.mem + at, bytes, 8);
+                qilin::rt::psq_store_v(m, at, 5, g, w, ps::make(v0, v1));
+                bad_store += std::memcmp(want, c.mem + at, 8) != 0;
+                // The double helper, element by element.
+                uint8_t model[8];
+                std::memcpy(model, bytes, 8);
+                const uint32_t e0 = fp::quantize(type, scale, fp::to_d(v0)), e1 = fp::quantize(type, scale, fp::to_d(v1));
+                if (n == 1) model[0] = static_cast<uint8_t>(e0), model[1] = w ? model[1] : static_cast<uint8_t>(e1);
+                else {
+                    model[0] = static_cast<uint8_t>(e0 >> 8), model[1] = static_cast<uint8_t>(e0);
+                    if (!w) model[2] = static_cast<uint8_t>(e1 >> 8), model[3] = static_cast<uint8_t>(e1);
+                }
+                bad_model += std::memcmp(model, c.mem + at, 8) != 0;
+                ++stores;
+            };
+            for (const float a : vals)
+                for (const float b : vals) store(a, b, false);
+            for (const float a : vals) store(a, vals[rnd() % vals.size()], true);
+        }
+    }
+    CHECK(bad_load == 0 && bad_store == 0 && bad_model == 0);
+    std::println("psq integers: {} loads, {} stores", loads, stores);
+    // The memory paths, each type and width at a few scales: unaligned, across a page (4 KB and
+    // 64 KB), the uncached mirror, and the two ends of the slow range's check (the last bytes
+    // below it are plain memory here only if committed: 0x817FFFFx is MEM1's end, plain).
+    unsigned bad_path = 0;
+    for (const unsigned type : {4u, 5u, 6u, 7u})
+        for (const unsigned scale : {0u, 3u, 31u, 32u, 60u})
+            for (const uint32_t base : {0x80100FFFu, 0x8010FFFDu, 0x80100FFEu, 0x817FFFFCu, 0xC0100FFFu, 0xC1000003u})
+                for (const bool w : {false, true}) {
+                    const uint32_t g = type << 16 | scale << 24 | type | scale << 8;
+                    c.gqr[2] = g;
+                    const uint32_t plain = (base & 0x3FFFFFFFu) | 0x80000000u;
+                    for (int r = 0; r < 64; ++r) {
+                        uint8_t bytes[4];
+                        for (uint8_t& b : bytes) b = static_cast<uint8_t>(rnd());
+                        std::memcpy(c.mem + plain, bytes, 4);
+                        float s0 = -7.0f, s1 = -7.0f;
+                        qilin::rt::psq_load_s(m, base, 2, g, w, s0, s1);
+                        V q = ps::make(-9.0f, -9.0f);
+                        qilin::rt::psq_load_v(m, base, 2, g, w, q);
+                        bad_path += !same(q, s0, s1);
+                        const float v0 = r % 2 ? operand() : static_cast<float>(static_cast<int32_t>(rnd()) >> (rnd() % 31)),
+                                    v1 = r % 3 ? operand() : static_cast<float>(static_cast<int32_t>(rnd()) >> (rnd() % 31));
+                        qilin::rt::psq_store_s(m, base, 2, g, w, v0, w ? 0.0f : v1);
+                        uint8_t want[4];
+                        std::memcpy(want, c.mem + plain, 4);
+                        std::memcpy(c.mem + plain, bytes, 4);
+                        qilin::rt::psq_store_v(m, base, 2, g, w, ps::make(v0, v1));
+                        bad_path += std::memcmp(want, c.mem + plain, 4) != 0;
+                    }
+                }
+    CHECK(bad_path == 0);
+}
+
 }  // namespace
 
 int main() {
     test_operations();
     test_fetch();
     test_psq();
+    test_psq_ints();
     if (failures) {
         std::println(stderr, "{} check(s) failed", failures);
         return 1;

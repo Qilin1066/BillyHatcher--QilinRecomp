@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <type_traits>
 #if defined(_MSC_VER) && !defined(__clang__)
 #include <intrin.h>  // __cpuid, __iso_volatile_load8
 #if defined(__AVX2__) || defined(_M_X64)
@@ -1192,6 +1193,43 @@ inline namespace neon {
 inline namespace pairs {
 #endif
 
+// psq_l and psq_st's integer types (T: uint8_t, int8_t, uint16_t, int16_t) at host bytes p, in
+// guest order (big-endian), w: one element. The lanes as integers, for the implementations that
+// gather them one at a time (NEON, pairs), and the bytes to write for two lanes' (or one's)
+// quantised values, as psq_store_ints writes them.
+template <typename T>
+QILIN_INLINE int32_t int_at(const uint8_t* p) {
+    if constexpr (sizeof(T) == 1) return static_cast<int32_t>(static_cast<T>(p[0]));
+    else {
+        uint16_t v;
+        std::memcpy(&v, p, 2);
+        return static_cast<int32_t>(static_cast<T>(std::byteswap(v)));
+    }
+}
+template <typename T>
+QILIN_INLINE void put_ints(uint8_t* p, uint32_t b0, uint32_t b1, bool w) {
+    if constexpr (sizeof(T) == 1) {
+        if (w) {
+            p[0] = static_cast<uint8_t>(b0);
+            return;
+        }
+        const uint16_t v = static_cast<uint16_t>((b0 & 0xFFu) | (b1 & 0xFFu) << 8);  // (b0 at p: memory order)
+        std::memcpy(p, &v, 2);
+    } else {
+        if (w) {
+            const uint16_t v = std::byteswap(static_cast<uint16_t>(b0));
+            std::memcpy(p, &v, 2);
+            return;
+        }
+        const uint32_t v = std::byteswap((b0 & 0xFFFFu) << 16 | (b1 & 0xFFFFu));
+        std::memcpy(p, &v, 4);
+    }
+}
+template <typename T>
+inline constexpr float kIntLo = static_cast<float>(std::numeric_limits<T>::min());
+template <typename T>
+inline constexpr float kIntHi = static_cast<float>(std::numeric_limits<T>::max());
+
 #if QILIN_PS_IMPL == 1
 using V = __m128;
 QILIN_INLINE V zero() { return _mm_setzero_ps(); }
@@ -1270,6 +1308,93 @@ QILIN_INLINE V fma_fast(V a, V c, V b) {
 }
 #endif
 #endif
+// psq_l of integers: the n (w) or 2n bytes at p to 32-bit lanes (SSE4.1's extensions and byte
+// shuffle, or SSE2's unpacks and shifts), converted, times k: exact both ways (an integer of 16
+// bits or fewer is a single, and so is its product by a power of two from 2^-31 to 2^32), so
+// the same float as psq_load_ints's per element. Lane 1 is 1.0 for w.
+template <typename T>
+QILIN_INLINE V load_ints(const uint8_t* p, bool w, float k) {
+    __m128i x;
+    if constexpr (sizeof(T) == 1) {
+        if (w) x = _mm_cvtsi32_si128(p[0]);
+        else {
+            uint16_t v;
+            std::memcpy(&v, p, 2);
+            x = _mm_cvtsi32_si128(v);
+        }
+    } else {
+        if (w) {
+            uint16_t v;
+            std::memcpy(&v, p, 2);
+            x = _mm_cvtsi32_si128(v);
+        } else {
+            int32_t v;
+            std::memcpy(&v, p, 4);
+            x = _mm_cvtsi32_si128(v);
+        }
+    }
+    __m128i n;
+    if constexpr (std::is_same_v<T, uint8_t>) {
+#if defined(QILIN_PS_SSE41)
+        n = _mm_cvtepu8_epi32(x);
+#else
+        n = _mm_unpacklo_epi16(_mm_unpacklo_epi8(x, _mm_setzero_si128()), _mm_setzero_si128());
+#endif
+    } else if constexpr (std::is_same_v<T, int8_t>) {
+#if defined(QILIN_PS_SSE41)
+        n = _mm_cvtepi8_epi32(x);
+#else
+        const __m128i t = _mm_unpacklo_epi8(x, x);
+        n = _mm_srai_epi32(_mm_unpacklo_epi16(t, t), 24);
+#endif
+    } else {
+        // Big-endian halves: each one's bytes swapped into a lane (the top half of it for the
+        // signed type, then shifted down with its sign).
+        constexpr bool s = std::is_same_v<T, int16_t>;
+#if defined(QILIN_PS_SSE41)
+        n = s ? _mm_srai_epi32(_mm_shuffle_epi8(x, _mm_setr_epi8(-1, -1, 1, 0, -1, -1, 3, 2, -1, -1, -1, -1, -1, -1, -1, -1)), 16)
+              : _mm_shuffle_epi8(x, _mm_setr_epi8(1, 0, -1, -1, 3, 2, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1));
+#else
+        const __m128i h = _mm_or_si128(_mm_slli_epi16(x, 8), _mm_srli_epi16(x, 8));
+        n = s ? _mm_srai_epi32(_mm_unpacklo_epi16(_mm_setzero_si128(), h), 16) : _mm_unpacklo_epi16(h, _mm_setzero_si128());
+#endif
+    }
+    const V r = _mm_mul_ps(_mm_cvtepi32_ps(n), _mm_set1_ps(k));
+    return w ? set_hi(r, 1.0f) : r;
+}
+// psq_st of integers: quantize_s on both lanes (the product, then maxps and minps, which are
+// exactly its `v > lo ? v : lo` and `x < hi ? x : hi`, a NaN taking the second operand; for the
+// signed types a NaN then 0; truncated), then each lane's low byte or big-endian half to p.
+template <typename T>
+QILIN_INLINE void store_ints(uint8_t* p, V q, float k, bool w) {
+    const V v = _mm_mul_ps(q, _mm_set1_ps(k));
+    V x = _mm_min_ps(_mm_max_ps(v, _mm_set1_ps(kIntLo<T>)), _mm_set1_ps(kIntHi<T>));
+    if constexpr (std::is_signed_v<T>) x = _mm_and_ps(x, _mm_cmpord_ps(v, v));
+    const __m128i n = _mm_cvttps_epi32(x);
+    if constexpr (sizeof(T) == 1) {
+#if defined(QILIN_PS_SSE41)
+        const __m128i b = _mm_shuffle_epi8(n, _mm_setr_epi8(0, 4, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1));
+#else
+        const __m128i h = _mm_packs_epi32(n, n);  // (in range: the values themselves)
+        const __m128i b = std::is_signed_v<T> ? _mm_packs_epi16(h, h) : _mm_packus_epi16(h, h);
+#endif
+        const uint32_t v2 = static_cast<uint32_t>(_mm_cvtsi128_si32(b));
+        if (w) p[0] = static_cast<uint8_t>(v2);
+        else {
+            const uint16_t v16 = static_cast<uint16_t>(v2);
+            std::memcpy(p, &v16, 2);
+        }
+    } else {
+#if defined(QILIN_PS_SSE41)
+        const __m128i b = _mm_shuffle_epi8(n, _mm_setr_epi8(1, 0, 5, 4, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1));
+#else
+        const __m128i h = _mm_shufflelo_epi16(n, _MM_SHUFFLE(0, 0, 2, 0));  // each lane's low half
+        const __m128i b = _mm_or_si128(_mm_slli_epi16(h, 8), _mm_srli_epi16(h, 8));
+#endif
+        const uint32_t v4 = static_cast<uint32_t>(_mm_cvtsi128_si32(b));
+        std::memcpy(p, &v4, w ? 2 : 4);
+    }
+}
 
 #elif QILIN_PS_IMPL == 2
 using V = float32x2_t;
@@ -1320,6 +1445,25 @@ QILIN_INLINE V flush_subnormal(V q) {
 }
 #define QILIN_PS_FUSED 1
 QILIN_INLINE V fma_fast(V a, V c, V b) { return vfma_f32(b, a, c); }  // b + a * c, one rounding
+// psq_l of integers: the lanes gathered as integers, converted and scaled together (exact, as
+// the SSE form says). Lane 1 is 1.0 for w.
+template <typename T>
+QILIN_INLINE V load_ints(const uint8_t* p, bool w, float k) {
+    const uint32_t a = static_cast<uint32_t>(int_at<T>(p)), b = w ? 0u : static_cast<uint32_t>(int_at<T>(p + sizeof(T)));
+    const V r = vmul_f32(vcvt_f32_s32(vreinterpret_s32_u64(vcreate_u64(uint64_t{b} << 32 | a))), vdup_n_f32(k));
+    return w ? set_hi(r, 1.0f) : r;
+}
+// psq_st of integers: quantize_s on both lanes, its comparisons as compares and selects (not
+// FMAX/FMIN, which would pass a NaN on), truncated (FCVTZS), then the bytes one by one.
+template <typename T>
+QILIN_INLINE void store_ints(uint8_t* p, V q, float k, bool w) {
+    const V v = vmul_f32(q, vdup_n_f32(k)), lo = vdup_n_f32(kIntLo<T>), hi = vdup_n_f32(kIntHi<T>);
+    V x = vbsl_f32(vcgt_f32(v, lo), v, lo);
+    x = vbsl_f32(vclt_f32(x, hi), x, hi);
+    if constexpr (std::is_signed_v<T>) x = vbsl_f32(vceq_f32(v, v), x, vdup_n_f32(0.0f));
+    const uint64_t n = vget_lane_u64(vreinterpret_u64_s32(vcvt_s32_f32(x)), 0);
+    put_ints<T>(p, static_cast<uint32_t>(n), static_cast<uint32_t>(n >> 32), w);
+}
 
 #else
 struct V {
@@ -1346,6 +1490,14 @@ QILIN_INLINE V dup_hi(V q) { return {q.b, q.b}; }
 QILIN_INLINE V from_pair(uint64_t v) { return {fp::ffrom(static_cast<uint32_t>(v >> 32)), fp::ffrom(static_cast<uint32_t>(v))}; }
 QILIN_INLINE uint64_t to_pair(V q) { return uint64_t{fp::fbits(q.a)} << 32 | fp::fbits(q.b); }
 QILIN_INLINE V flush_subnormal(V q) { return {fp::ffrom(psq_bits_s(q.a)), fp::ffrom(psq_bits_s(q.b))}; }
+template <typename T>
+QILIN_INLINE V load_ints(const uint8_t* p, bool w, float k) {
+    return {static_cast<float>(int_at<T>(p)) * k, w ? 1.0f : static_cast<float>(int_at<T>(p + sizeof(T))) * k};
+}
+template <typename T>
+QILIN_INLINE void store_ints(uint8_t* p, V q, float k, bool w) {
+    put_ints<T>(p, quantize_s(q.a, k, kIntLo<T>, kIntHi<T>), w ? 0u : quantize_s(q.b, k, kIntLo<T>, kIntHi<T>), w);
+}
 #endif
 
 // Both lanes by the scalar helpers: the rare paths, and the operations kept scalar.
@@ -1436,19 +1588,60 @@ QILIN_INLINE bool fetch_hi(double d, V& q) {
 }  // inline namespace
 }  // namespace ps
 
-// psq_l and psq_st of a vector: psq_load_s and psq_store_s, with the float pairs as one move.
+// psq_l and psq_st of a vector: psq_load_s and psq_store_s, with the float pairs as one move, and
+// the integer types (where psq_load_s and psq_store_s take them inline: a GQR other than 0, and
+// plain memory) converted, scaled and clamped as one vector. The rest the general way.
+template <typename T>
+QILIN_INLINE bool psq_load_ints_v(Mem m, uint32_t ea, float k, bool w, ps::V& q) {
+    if (is_slow_n(ea, w ? sizeof(T) : 2 * sizeof(T))) [[unlikely]] return false;
+    q = ps::load_ints<T>(m.base + ea, w, k);
+    return true;
+}
+template <typename T>
+QILIN_INLINE bool psq_store_ints_v(Mem m, uint32_t ea, float k, bool w, ps::V q) {
+    if (is_slow_n(ea, w ? sizeof(T) : 2 * sizeof(T))) [[unlikely]] return false;
+    ps::store_ints<T>(m.base + ea, q, k, w);
+    return true;
+}
 QILIN_INLINE void psq_load_v(Mem m, uint32_t ea, unsigned i, uint32_t g, bool w, ps::V& q) {
-    if (((g >> 16) & 7) == 0 && !w) [[likely]] {
-        q = ps::from_pair(read64(m, ea));
+    const unsigned type = (g >> 16) & 7;
+    if (type == 0) [[likely]] {
+        if (!w) q = ps::from_pair(read64(m, ea));
+        else q = ps::make(fp::ffrom(read32(m, ea)), 1.0f);
         return;
     }
+    if (i != 0) {
+        const float k = fp::pow2f(-fp::signed_scale((g >> 24) & 63));
+        switch (type) {
+        case 4: if (psq_load_ints_v<uint8_t>(m, ea, k, w, q)) return; break;
+        case 5: if (psq_load_ints_v<uint16_t>(m, ea, k, w, q)) return; break;
+        case 6: if (psq_load_ints_v<int8_t>(m, ea, k, w, q)) return; break;
+        case 7: if (psq_load_ints_v<int16_t>(m, ea, k, w, q)) return; break;
+        default: break;
+        }
+    }
     float a, b;
-    psq_load_s(m, ea, i, g, w, a, b);
+    psq_load_quantized_s(m.c, ea, i, w, a, b);
     q = ps::make(a, b);
 }
 QILIN_INLINE void psq_store_v(Mem m, uint32_t ea, unsigned i, uint32_t g, bool w, ps::V q) {
-    if ((g & 7) == 0 && !w) [[likely]] return write64(m, ea, ps::to_pair(ps::flush_subnormal(q)));
-    psq_store_s(m, ea, i, g, w, ps::lo(q), w ? 0.0f : ps::hi(q));
+    const unsigned type = g & 7;
+    if (type == 0) [[likely]] {
+        if (!w) write64(m, ea, ps::to_pair(ps::flush_subnormal(q)));
+        else write32(m, ea, psq_bits_s(ps::lo(q)));
+        return;
+    }
+    if (i != 0) {
+        const float k = fp::pow2f(fp::signed_scale((g >> 8) & 63));
+        switch (type) {
+        case 4: if (psq_store_ints_v<uint8_t>(m, ea, k, w, q)) return; break;
+        case 5: if (psq_store_ints_v<uint16_t>(m, ea, k, w, q)) return; break;
+        case 6: if (psq_store_ints_v<int8_t>(m, ea, k, w, q)) return; break;
+        case 7: if (psq_store_ints_v<int16_t>(m, ea, k, w, q)) return; break;
+        default: break;
+        }
+    }
+    psq_store_quantized_s(m.c, ea, i, w, ps::lo(q), w ? 0.0f : ps::hi(q));
 }
 QILIN_INLINE void psq_load_v_stack(Mem m, uint32_t ea, unsigned i, uint32_t g, bool w, ps::V& q) {
     if (((g >> 16) & 7) == 0 && !w) [[likely]] {
