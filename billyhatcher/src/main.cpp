@@ -827,7 +827,11 @@ int main(int argc, char** argv) {
             // a script.
             billy::KeySource keys;
             if (display && display->sdl_window()) {
-                keys.key_down = [&](int code) { return display->key_down(code); };
+                // (The keyboard looked at once a pass: each key asked of the display asks SDL
+                // for the window's focus again.)
+                int count = 0;
+                const bool* down = display->keys_down(count);
+                keys.key_down = [down, count](int code) { return down && code >= 0 && code < count && down[code]; };
                 keys.mouse = (display->buttons() & qilin::host::kPadClick) != 0;
             }
             const double now = billy::frame_count() / 60.0;  // game time: see the top
