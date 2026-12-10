@@ -83,11 +83,20 @@ std::vector<const ppc::Spec*> g_pool;
 // instructions, calls, loops and the int-to-float idiom mixed in.
 std::vector<const ppc::Spec*> g_fp_pool;
 bool g_fp_bias = false;
+// psq_l, psq_lu, psq_lx, psq_lux and the stores: the programs after those draw half their
+// instructions from here and a quarter from the floating-point ones (so vector mode, mostly),
+// with a GQR now and then written from r26 between them (seqrun gives these programs GQRs of
+// every integer type with a few scales, and values on and around the clamping edges).
+std::vector<const ppc::Spec*> g_psq_pool;
+bool g_psq_bias = false;
 
 // One random instruction for a program (a callee leaves LR alone: its blr must return).
 uint32_t random_insn(bool callee) {
     for (;;) {
-        const std::vector<const ppc::Spec*>& pool = g_fp_bias && below(4) ? g_fp_pool : g_pool;
+        const unsigned draw = g_psq_bias ? below(4) : 0;
+        const std::vector<const ppc::Spec*>& pool = g_psq_bias ? (draw < 2 ? g_psq_pool : draw == 2 ? g_fp_pool : g_pool)
+                                                               : g_fp_bias && below(4) ? g_fp_pool : g_pool;
+        if (g_psq_bias && below(12) == 0) return 0x7C0003A6u | 26u << 21 | ((912u + below(8)) & 31u) << 16 | (912u >> 5) << 11;  // mtspr GQRn, r26
         const ppc::Spec& s = *pool[below(static_cast<unsigned>(pool.size()))];
         uint32_t w = s.match;
         for (Opnd o : s.operands) {
@@ -289,12 +298,13 @@ LiftInput input_for(uint32_t start, const std::vector<uint32_t>& words, uint32_t
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::println(stderr, "usage: qilin_seqtest_gen <out.cpp> [cases] [floating-point cases] [seed]");
+        std::println(stderr, "usage: qilin_seqtest_gen <out.cpp> [cases] [floating-point cases] [psq cases] [seed]");
         return 2;
     }
     const unsigned count = argc > 2 ? static_cast<unsigned>(std::atoi(argv[2])) : 1500;
     const unsigned fp_count = argc > 3 ? static_cast<unsigned>(std::atoi(argv[3])) : 600;
-    if (argc > 4) g_rng.seed(static_cast<unsigned>(std::strtoul(argv[4], nullptr, 10)));
+    const unsigned psq_count = argc > 4 ? static_cast<unsigned>(std::atoi(argv[4])) : 400;
+    if (argc > 5) g_rng.seed(static_cast<unsigned>(std::strtoul(argv[5], nullptr, 10)));
     for (const ppc::Spec& s : ppc::specs()) {
         if (s.op == Op::invalid || (s.flags & ppc::kBranch) || s.op == Op::lmw) continue;
         Insn bare;
@@ -305,10 +315,19 @@ int main(int argc, char** argv) {
     for (const ppc::Spec* s : g_pool)
         if ((s->flags & ppc::kFloat) && s->op != Op::mffs && s->op != Op::mtfsf && s->op != Op::mtfsfi && s->op != Op::mtfsb0 && s->op != Op::mtfsb1)
             g_fp_pool.push_back(s);
+    for (const ppc::Spec* s : g_pool)
+        if (s->op == Op::psq_l || s->op == Op::psq_lu || s->op == Op::psq_lx || s->op == Op::psq_lux || s->op == Op::psq_st || s->op == Op::psq_stu ||
+            s->op == Op::psq_stx || s->op == Op::psq_stux)
+            g_psq_pool.push_back(s);
+    if (g_psq_pool.size() != 8) {
+        std::println(stderr, "seqtest_gen: {} psq instructions in the slice, not 8", g_psq_pool.size());
+        return 1;
+    }
     unsigned single = 0, vector = 0;
     std::string fns, table;
-    for (unsigned k = 0; k < count + fp_count; ++k) {
-        g_fp_bias = k >= count;
+    for (unsigned k = 0; k < count + fp_count + psq_count; ++k) {
+        g_fp_bias = k >= count && k < count + fp_count;
+        g_psq_bias = k >= count + fp_count;
         const uint32_t start = kSeqBase + kCaseStride * k, callee = below(3) ? start + kCalleeOffset : 0;
         const std::vector<uint32_t> cw = callee ? make_callee() : std::vector<uint32_t>{};
         const std::vector<uint32_t> w = make_caller(start, callee != 0, callee);
@@ -356,11 +375,13 @@ int main(int argc, char** argv) {
          "#include \"qilin/rt/cpu.hpp\"\n#include \"seq_cases.hpp\"\n\n"
          "namespace qilin::gen {\nusing namespace ::qilin::rt;\n\n"
       << fns << "}  // namespace qilin::gen\n\nnamespace qilin::seqtest {\nextern const Case kCases[] = {\n" << table
-      << std::format("}};\nextern const unsigned kCaseCount = {};\n}}  // namespace qilin::seqtest\n", count + fp_count);
+      << std::format("}};\nextern const unsigned kCaseCount = {};\nextern const unsigned kPsqFrom = {};\n}}  // namespace qilin::seqtest\n",
+                     count + fp_count + psq_count, count + fp_count);
     if (!f) {
         std::println(stderr, "seqtest_gen: cannot write {}", argv[1]);
         return 1;
     }
-    std::println("seqtest_gen: {} programs; {} functions in single mode, {} of them with paired singles as vectors", count + fp_count, single, vector);
+    std::println("seqtest_gen: {} programs; {} functions in single mode, {} of them with paired singles as vectors", count + fp_count + psq_count, single,
+                 vector);
     return 0;
 }

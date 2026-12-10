@@ -21,5 +21,6 @@ struct Case {
 };
 extern const Case kCases[];
 extern const unsigned kCaseCount;
+extern const unsigned kPsqFrom;  // the first of the quantised-heavy programs
 
 }  // namespace qilin::seqtest

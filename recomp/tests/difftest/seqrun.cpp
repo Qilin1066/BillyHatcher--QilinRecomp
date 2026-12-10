@@ -151,15 +151,38 @@ int main() {
         return rt::fp::bits(rt::fp::load_single(f));
     };
 
+    // The quantised-heavy programs (from kPsqFrom): GQRs of the integer types (now and then the
+    // float type) with a few scales each way, and FPR halves around what those scales store at
+    // the types' edges: the clamping bounds and the values either side, halves and the floats
+    // either side of them, -0, and (one in three) the single-precision values above.
+    static const unsigned kQuantScales[] = {0, 1, 7, 8, 31, 32, 57, 63};
+    auto quant_gqr = [&]() {
+        static const unsigned types[] = {4, 5, 6, 7, 4, 5, 6, 7, 0};
+        const auto half = [&] { return types[rng() % std::size(types)] | kQuantScales[rng() % std::size(kQuantScales)] << 8; };
+        return half() | half() << 16;
+    };
+    auto qvalue = [&]() -> uint64_t {
+        if (rng() % 3 == 0) return svalue();
+        static const float edges[] = {0.0f,   -0.0f,   1.0f,     -1.0f,    0.5f,     -0.5f,    1.5f,     2.5f,     -2.5f,  127.0f,  128.0f,
+                                      -128.0f, -129.0f, 255.0f,   256.0f,   254.5f,   255.5f,   -128.5f,  127.5f,   100.5f, -100.5f, 32767.0f,
+                                      32768.0f, -32768.0f, -32769.0f, 65535.0f, 65536.0f, 65535.5f, 32767.5f, -32768.5f};
+        float e = edges[rng() % std::size(edges)];
+        if (rng() % 3 == 0) e = std::nextafter(e, rng() % 2 ? 1e30f : -1e30f);
+        const int scale = static_cast<int>(kQuantScales[rng() % std::size(kQuantScales)]);
+        const float v = std::ldexp(e, -(scale < 32 ? scale : scale - 64));  // stored as e (multiplied by 2^scale)
+        return rt::fp::bits(rt::fp::load_single(std::bit_cast<uint32_t>(v)));
+    };
+
     unsigned failures = 0, runs = 0, trapped_runs = 0;
     for (unsigned k = 0; k < seqtest::kCaseCount; ++k) {
         const Case& t = seqtest::kCases[k];
+        const bool quant = k >= seqtest::kPsqFrom;
         for (int trial = 0; trial < kTrials; ++trial, ++runs) {
             rt::Cpu c;
             for (uint32_t& r : c.r) r = value();
             c.r[1] = kWin + 0x8000u;
             c.r[25] = 1 + rng() % 3;  // the loop count
-            c.r[26] = valid_gqr();    // what mtspr writes to a GQR
+            c.r[26] = quant ? quant_gqr() : valid_gqr();  // what mtspr writes to a GQR
             c.r[27] = kWin + 0x6000u;  // the base update forms move
             c.r[28] = rng() % 0x400;   // the index
             c.r[29] = kWin + 0x3000u, c.r[30] = kWin + 0xB000u, c.r[31] = kWin + 0xE000u;
@@ -178,12 +201,12 @@ int main() {
             c.set_xer(static_cast<uint32_t>(rng()));
             c.lr = value();
             c.ctr = value();
-            for (uint32_t& g : c.gqr) g = valid_gqr();  // (an invalid type traps from inside a helper: not compared here)
+            for (uint32_t& g : c.gqr) g = quant ? quant_gqr() : valid_gqr();  // (an invalid type traps from inside a helper: not compared here)
             const bool singles = trial % 2 == 1;
             uint64_t f0[32], f1[32];
             for (unsigned n = 0; n < 32; ++n) {
-                f0[n] = singles ? svalue() : fvalue();
-                f1[n] = singles ? svalue() : fvalue();
+                f0[n] = singles ? (quant ? qvalue() : svalue()) : fvalue();
+                f1[n] = singles ? (quant ? qvalue() : svalue()) : fvalue();
                 c.ps0[n] = std::bit_cast<double>(f0[n]);
                 c.ps1[n] = std::bit_cast<double>(f1[n]);
             }
