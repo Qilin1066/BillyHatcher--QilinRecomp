@@ -24,6 +24,7 @@
 
 ### Performance
 
+- **Performance**: on Windows a game started at normal priority runs at above-normal priority (as Grabbed by the Ghoulies and Wii Play QilinRecomp do), so a busy machine's other programs (a build, say) don't take the processor from the game's threads that the multimedia scheduler doesn't lift; the shader compiles and cache saves drop to the lowest level, at most level with other programs' ordinary threads. A game started lower on purpose stays there; `BILLY_PRIORITY=normal` keeps it normal.
 - **Performance**: GX RGB565 and RGB5A3 texture decoding uses vector rows for full tiles on x86-64.
 - **Performance**: GX CMPR decompression blends packed colours and writes pixel rows in blocks.
 - **Performance**: skip GX texture-cache sweeps until an idle entry can expire.

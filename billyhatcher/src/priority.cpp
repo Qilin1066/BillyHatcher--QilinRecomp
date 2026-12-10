@@ -10,7 +10,11 @@
 #endif
 #include <windows.h>
 #include <dwmapi.h>  // the types only: the function is looked up at run time
+#include <atomic>
 #include <chrono>
+#include <cstdlib>
+#include <cstring>
+#include "qilin/rt/system.hpp"
 #elif defined(__APPLE__)
 #include <pthread.h>
 #include <pthread/qos.h>
@@ -31,6 +35,9 @@ F from_dll(const wchar_t* dll, const char* name) {
     HMODULE m = LoadLibraryW(dll);
     return m ? reinterpret_cast<F>(reinterpret_cast<void*>(GetProcAddress(m, name))) : nullptr;
 }
+// The process runs above normal (tune_process): background threads then go to the lowest
+// level, 8 there, level with other programs' ordinary threads rather than above them.
+std::atomic<bool> g_above_normal{false};
 }  // namespace
 #endif
 
@@ -42,8 +49,8 @@ bool set_this_thread_priority(Priority p) {
         DWORD task = 0;
         if (av) av(L"Games", &task);  // without the scheduler service: no change
     }
-    return SetThreadPriority(GetCurrentThread(),
-                             p == Priority::high ? THREAD_PRIORITY_ABOVE_NORMAL : THREAD_PRIORITY_BELOW_NORMAL) != 0;
+    const int below = g_above_normal.load(std::memory_order_relaxed) ? THREAD_PRIORITY_LOWEST : THREAD_PRIORITY_BELOW_NORMAL;
+    return SetThreadPriority(GetCurrentThread(), p == Priority::high ? THREAD_PRIORITY_ABOVE_NORMAL : below) != 0;
 #elif defined(__APPLE__)
     return pthread_set_qos_class_self_np(p == Priority::high ? QOS_CLASS_USER_INTERACTIVE : QOS_CLASS_UTILITY, 0) == 0;
 #else
@@ -53,6 +60,16 @@ bool set_this_thread_priority(Priority p) {
 }
 
 void tune_process() {
+#if defined(_WIN32)
+    // Above normal unless BILLY_PRIORITY=normal, and only from normal: a process started lower on
+    // purpose (`start /low`, a script running it beside a build) stays where it was put. (Before
+    // any background thread starts, which reads it.)
+    const char* e = std::getenv("BILLY_PRIORITY");
+    if (!(e && std::strcmp(e, "normal") == 0) && GetPriorityClass(GetCurrentProcess()) == NORMAL_PRIORITY_CLASS) {
+        if (SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS)) g_above_normal.store(true, std::memory_order_relaxed);
+        else qilin::rt::log("priority: the process stays at normal priority (error %lu)", static_cast<unsigned long>(GetLastError()));
+    }
+#endif
 #if defined(_WIN32) && defined(PROCESS_POWER_THROTTLING_CURRENT_VERSION)
     PROCESS_POWER_THROTTLING_STATE t{};
     t.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
