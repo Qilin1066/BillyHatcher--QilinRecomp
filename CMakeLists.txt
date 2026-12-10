@@ -4,7 +4,7 @@ cmake_minimum_required(VERSION 3.25)
 if(CMAKE_SYSTEM_NAME STREQUAL "iOS" AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
     set(CMAKE_OSX_DEPLOYMENT_TARGET 16.0 CACHE STRING "oldest iOS the runtime runs on")
 endif()
-project(BillyHatcherQilinRecomp VERSION 0.3.4 LANGUAGES C CXX)
+project(BillyHatcherQilinRecomp VERSION 0.4.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
