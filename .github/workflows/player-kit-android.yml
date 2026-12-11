@@ -41,6 +41,17 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+      - name: Cache Gradle downloads
+        # Keeps the Android Gradle plugin's libraries between runs: without it
+        # every run fetches them from Maven Central, which refuses (429 Too Many
+        # Requests) when several repos build at once.
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-android-${{ hashFiles('tools/player-kit/android/**/*.gradle', 'tools/player-kit/android/gradle.properties', 'tools/player-kit/package-android.py') }}
+          restore-keys: gradle-android-
       - name: Install Android build tools
         run: |
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" 'platforms;android-35' 'build-tools;35.0.0' 'cmake;3.31.6'
