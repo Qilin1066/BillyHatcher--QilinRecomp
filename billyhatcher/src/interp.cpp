@@ -20,6 +20,16 @@ namespace billy::interp {
 
 namespace {
 
+}  // namespace
+
+bool scene_state(const gx::Frame& f, size_t state) {  // (a perspective projection)
+    float projection[4][4];
+    f.states.read(state, offsetof(gx::State, projection), sizeof projection, projection);
+    return projection[3][2] == -1.0f;
+}
+
+namespace {
+
 // ---- small matrix maths
 
 void multiply(const float a[12], const float b[12], float out[12]) {  // a after b

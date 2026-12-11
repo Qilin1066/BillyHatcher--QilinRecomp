@@ -41,6 +41,8 @@ struct Gpu {
     // Dual-source blending: a second colour output for the blend factors (GX's constant
     // destination alpha beside blending by the pixel's own alpha; not on a Pi 4).
     bool dual_src_blend = false;
+    // Storage images read and written without a format in the shader (FSR 3's passes need both).
+    bool storage_without_format = false;
     float max_line_width = 1.0f, max_point_size = 1.0f;
     // VK_KHR_present_id + VK_KHR_present_wait: the display can wait until a
     // frame is on screen, to keep at most one queued behind it (latency).

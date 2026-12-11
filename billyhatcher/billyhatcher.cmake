@@ -131,7 +131,11 @@ set(billy_runtime_sources
     card.cpp exi.cpp ar.cpp later.cpp hw.cpp dsp.cpp recorder.cpp texture.cpp renderer.cpp
     interp.cpp mtxtag.cpp settings.cpp restart.cpp profile.cpp menu.cpp priority.cpp dsp_trace.cpp input.cpp
     enhance.cpp hud.cpp rel_module.cpp)
+# AMD FSR 3 (FidelityFX SDK v2.4.0, MIT; third_party/fsr3): the renderer's upscaler, frame generation and motion vectors.
+set(billy_fsr3_sources fsr3/fsr3_upscale.cpp fsr3/fsr3_fg.cpp fsr3/fsr3_inputs.cpp)
+list(TRANSFORM billy_fsr3_sources PREPEND ${billy_src}/)
 list(TRANSFORM billy_runtime_sources PREPEND ${billy_src}/)
+list(APPEND billy_runtime_sources ${billy_fsr3_sources})
 list(APPEND billy_runtime_sources ${CMAKE_CURRENT_SOURCE_DIR}/host/src/dsp_core.cpp ${CMAKE_CURRENT_SOURCE_DIR}/host/src/dsp_ax.cpp ${ipl_font_dir}/ipl_font.cpp)
 list(APPEND billy_runtime_sources ${CMAKE_CURRENT_SOURCE_DIR}/recomp/src/rel.cpp)  # (linking the movie module again: rel_module.cpp)
 if(ANDROID)  # the touch controller (android_touch.hpp)
@@ -243,7 +247,7 @@ if(BUILD_TESTING)
     add_test(NAME qilin_paths_test COMMAND qilin_paths_test)
     add_executable(billyhatcher_render_test billyhatcher/tests/render_test.cpp ${billy_src}/recorder.cpp ${billy_src}/latency.cpp
                    ${billy_src}/texture.cpp ${billy_src}/renderer.cpp ${billy_src}/priority.cpp ${billy_src}/gpu.cpp
-                   ${billy_src}/interp.cpp ${billy_src}/mtxtag.cpp ${billy_src}/hud.cpp)
+                   ${billy_src}/interp.cpp ${billy_src}/mtxtag.cpp ${billy_src}/hud.cpp ${billy_fsr3_sources})
     target_include_directories(billyhatcher_render_test PRIVATE ${billy_src})
     target_link_libraries(billyhatcher_render_test PRIVATE qilin_host qilin_rt qilin_warnings)
     add_test(NAME billyhatcher_render_test COMMAND billyhatcher_render_test)

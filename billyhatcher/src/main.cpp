@@ -832,7 +832,6 @@ int main(int argc, char** argv) {
         if (renderer) renderer->set_anisotropy(settings.anisotropy);  // the menu's, once it's closed (unchanged: nothing to do)
         if (renderer) renderer->set_lod_bias(float(settings.lod_bias) / 4.0f);
         if (renderer) renderer->set_true_color(settings.true_color);
-        if (renderer) renderer->set_msaa(settings.msaa);  // (applied between two frames, when changed)
         apply_texture_packs();
         if (display && billy::enhance::aspect_supported()) {  // the picture's shape and the HUD's place, as they are now
             int ww = 0, wh = 0;
@@ -949,6 +948,14 @@ int main(int argc, char** argv) {
                     !between ? "" : billy::interp::unlimited() ? "unlimited, no vsync" : billy::interp::custom() ? "a number of the player's own" : "the display's refresh rate");
             was_between = between;
         }
+        {
+            // AMD FSR 3 (renderer.hpp): at the game's own frame rate and a render resolution high
+            // enough for its mode (settings.hpp's fsr3_in_effect), in MSAA's place; frame generation
+            // with a display of twice the game's rate or more.
+            const billy::Fsr3 fsr3 = between ? billy::Fsr3::off : billy::fsr3_in_effect(settings, renderer->scale());
+            renderer->set_fsr3(billy::fsr3_ratio(fsr3), settings.fsr3_frame_generation && present_hz > 90.0, float(settings.sharpness) / 100.0f);
+            renderer->set_msaa(fsr3 != billy::Fsr3::off ? 1 : settings.msaa);  // (applied between two frames, when changed)
+        }
         if (billy::interp::unlimited() && display->picture().vsync) {  // unlimited presents without waiting for the retrace
             qilin::host::Picture p = display->picture();
             p.vsync = false;
@@ -1007,7 +1014,7 @@ int main(int argc, char** argv) {
                             }
                         }
                 }
-                billy::gx::recycle_frame(std::move(f));
+                renderer->keep_for_motion(std::move(f));  // (FSR 3 pairs the next frame's matrices with its; else recycled)
             }
             else break;
         // Every second: the retrace rate follows the display (it may have moved, or changed mode).
@@ -1131,6 +1138,12 @@ int main(int argc, char** argv) {
             const bool cpu_wrote = xfb && renderer->cpu_wrote_xfb(xfb);
             if (xfb && newest_xfb && !newest_foretold && billy::gx::early_frame_end() && !cpu_wrote) xfb = newest_xfb;
             if (const qilin::host::Image* x = xfb && !cpu_wrote ? renderer->xfb(xfb) : nullptr) {
+                // FSR 3's frame generation: the frame made between the last one and this, a refresh before it.
+                if (const qilin::host::Image* m = renderer->take_made(xfb)) {
+                    renderer->set_shown(m);
+                    display->present_image(m->image, m->view, m->width, m->height, billy::enhance::shown_aspect(), h);
+                    g_pictures_shown.fetch_add(1, std::memory_order_relaxed);
+                }
                 renderer->set_shown(x);
                 display->present_image(x->image, x->view, x->width, x->height, billy::enhance::shown_aspect(), h);
                 if (const auto it = xfb_frame.find(xfb & 0x1FFFFFFFu); it != xfb_frame.end()) billy::latency::presented(it->second);

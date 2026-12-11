@@ -88,6 +88,10 @@ bool unlimited();
 // once the next frame is half a tick late (a load, a stall).
 double phase(uint64_t arrived_ns, uint64_t now_ns);
 
+// Whether state `state` of `f` draws the 3D scene (FSR 3's, renderer.cpp): a perspective
+// projection (the HUD and menus are orthographic).
+bool scene_state(const gx::Frame& f, size_t state);
+
 // ---- blending (renderer.cpp)
 
 // The blocks of a state (gx::States) Blender::place may make anew for a picture: the position and

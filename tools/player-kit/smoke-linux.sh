@@ -37,7 +37,7 @@ for f in "Play $title" README.txt kit/qilin kit/qilin-disc kit/qilin-dsp kit/lib
 done
 for f in "Play $title" kit/qilin kit/qilin-disc kit/qilin-dsp kit/toolchain/zig/zig; do [ -x "$top/$f" ] || fail "$f isn't executable"; done
 for f in zig/LICENSE zig/lib/libcxx/LICENSE.TXT SDL3/LICENSE.txt "Dear ImGui/LICENSE.txt" volk/LICENSE.md SMAA/LICENSE.txt \
-         FidelityFX-FSR/license.txt "Western font/font-licenses.txt" BillyHatcher--QilinRecomp/LICENSE.txt; do
+         FidelityFX-FSR/license.txt FidelityFX-SDK/LICENSE.txt "Western font/font-licenses.txt" BillyHatcher--QilinRecomp/LICENSE.txt; do
     [ -s "$top/LICENSES/$f" ] || fail "no LICENSES/$f"
 done
 head -c 8 "$kit/icon.png" | od -An -tx1 | tr -d ' \n' | grep -q '^89504e470d0a1a0a$' || fail "kit/icon.png isn't a PNG"

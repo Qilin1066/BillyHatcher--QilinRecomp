@@ -9,7 +9,7 @@ build=$2
 lic=$3
 . "$(cd "$(dirname "$0")" && pwd)/game.sh"
 mkdir -p "$lic/$PACKAGE" "$lic/SDL3" "$lic/Dear ImGui" "$lic/Vulkan-Headers" "$lic/volk" "$lic/SMAA" "$lic/FidelityFX-FSR" \
-         "$lic/Western font"
+         "$lic/FidelityFX-SDK" "$lic/Western font"
 if [ "${4:-}" = crlf ]; then sed 's/$/\r/' "$root/LICENSE" > "$lic/$PACKAGE/LICENSE.txt"; else cp "$root/LICENSE" "$lic/$PACKAGE/LICENSE.txt"; fi  # GPL-3.0
 cp "$build/_deps/sdl3-src/LICENSE.txt" "$lic/SDL3/"
 imgui=$(sed -n 's/^FETCHCONTENT_SOURCE_DIR_IMGUI:PATH=//p' "$build/CMakeCache.txt")
@@ -20,6 +20,8 @@ cp "$build/_deps/volk-src/LICENSE.md" "$lic/volk/"
 # Compiled in: SMAA's tables and shaders, FSR 1's shaders and constants.
 cp "$build/_deps/qilin_post/smaa/LICENSE.txt" "$lic/SMAA/"
 cp "$build/_deps/qilin_post/fsr1/license.txt" "$lic/FidelityFX-FSR/"
+# Compiled in: FSR 3's shaders (AMD FidelityFX SDK v2.4.0, MIT).
+cp "$root/third_party/fsr3/LICENSE.txt" "$lic/FidelityFX-SDK/"
 # Compiled in as bytes: Dolphin's replacement for the console's Western ROM font,
 # which the game draws its memory card messages with (billyhatcher.cmake).
 cp "$build/_deps/ipl_font/font-licenses.txt" "$lic/Western font/"

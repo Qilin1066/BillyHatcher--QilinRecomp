@@ -31,7 +31,7 @@ bool same(const billy::Settings& a, const billy::Settings& b) {
     if (a.preset != b.preset || a.fullscreen != b.fullscreen || a.monitor != b.monitor || a.aspect_w != b.aspect_w ||
         a.aspect_h != b.aspect_h || a.hud != b.hud || a.hud_placement != b.hud_placement || a.hud_inset_x != b.hud_inset_x ||
         a.hud_inset_y != b.hud_inset_y || a.scaling != b.scaling || a.smooth != b.smooth || a.smaa != b.smaa ||
-        a.fsr != b.fsr || a.sharpness != b.sharpness || a.look != b.look || a.scanlines != b.scanlines || a.mask != b.mask ||
+        a.fsr != b.fsr || a.sharpness != b.sharpness || a.fsr3 != b.fsr3 || a.fsr3_frame_generation != b.fsr3_frame_generation || a.look != b.look || a.scanlines != b.scanlines || a.mask != b.mask ||
         a.scale != b.scale || a.anisotropy != b.anisotropy || a.msaa != b.msaa || a.lod_bias != b.lod_bias || a.true_color != b.true_color || a.vsync != b.vsync ||
         a.frame_rate != b.frame_rate || a.frame_rate_hz != b.frame_rate_hz || a.interpolation_delay != b.interpolation_delay || a.low_latency != b.low_latency || a.gpu != b.gpu ||
         a.performance_overlay != b.performance_overlay || a.match_refresh != b.match_refresh ||
@@ -197,6 +197,23 @@ int main() {
                   billy::parse_settings("[display]\ntexture_dump = true\ntexture_load = false\n", s, e) && s.texture_dump && !s.texture_load &&
                   error_has("[display]\ntexture_dump = yes\n", "texture_dump is true or false"),
               "texture packs: dumping off and loading on by default, both switches read");
+    }
+    {  // AMD FSR 3: off by default; each mode only where the scene it takes has twice the console's lines
+        billy::Settings s;
+        std::string e;
+        check(billy::Settings{}.fsr3 == billy::Fsr3::off && !billy::Settings{}.fsr3_frame_generation, "FSR 3 is off by default");
+        check(billy::parse_settings("[display]\nfsr3 = quality\nfsr3_frame_generation = true\n", s, e) && s.fsr3 == billy::Fsr3::quality &&
+                  s.fsr3_frame_generation && billy::settings_text(s).find("\nfsr3 = quality\n") != std::string::npos,
+              "fsr3 and fsr3_frame_generation are read and written back");
+        check(error_has("[display]\nfsr3 = ultra\n", "fsr3"), "an FSR 3 mode that isn't one");
+        check(billy::fsr3_min_scale(billy::Fsr3::native) == 2 && billy::fsr3_min_scale(billy::Fsr3::quality) == 3 &&
+                  billy::fsr3_min_scale(billy::Fsr3::balanced) == 4 && billy::fsr3_min_scale(billy::Fsr3::performance) == 4,
+              "FSR 3's modes need render resolution 2x (native), 3x (quality), 4x (balanced, performance)");
+        check(billy::fsr3_in_effect(s, 2) == billy::Fsr3::off && billy::fsr3_in_effect(s, 3) == billy::Fsr3::quality,
+              "below its render resolution a mode isn't in effect (MSAA is used)");
+        check(billy::fsr3_ratio(billy::Fsr3::off) == 0.0f && billy::fsr3_ratio(billy::Fsr3::native) == 1.0f &&
+                  billy::fsr3_ratio(billy::Fsr3::performance) == 2.0f,
+              "FSR 3's ratios");
     }
     {
         billy::Settings s;
@@ -455,6 +472,7 @@ int main() {
         s.preset = "desktop", s.fullscreen = true, s.monitor = "\"Odd\" #1 monitor ", s.aspect_w = 64, s.aspect_h = 27, s.hud = billy::Hud::stretched;
         s.hud_placement = billy::HudPlacement::custom, s.hud_inset_x = 7, s.hud_inset_y = 9;
         s.scaling = host::Scaling::integer, s.smooth = false, s.smaa = true, s.fsr = true, s.sharpness = 35, s.look = host::Look::crt;
+        s.fsr3 = billy::Fsr3::balanced, s.fsr3_frame_generation = true;
         s.scanlines = 80, s.mask = 0, s.scale = 5, s.anisotropy = 8, s.msaa = 8, s.true_color = false, s.vsync = false;
         s.frame_rate = billy::FrameRate::unlimited, s.low_latency = false, s.gpu = "AMD Radeon RX 6600", s.performance_overlay = true;
         s.match_refresh = false, s.variable_refresh = true;

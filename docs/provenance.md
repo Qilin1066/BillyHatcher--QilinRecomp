@@ -26,6 +26,7 @@ None of these is copied into the repository. CMake fetches each at a pinned vers
 
 ## Third-party material in the source
 
+- AMD FidelityFX Super Resolution 3.1.6 from the [AMD FidelityFX SDK v2.4.0](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK) (MIT, `third_party/fsr3/LICENSE.txt`): its upscaler's and frame generation's shaders, compiled once with DXC to SPIR-V by `tools/fsr3_sdk.py` (pinned files and SHA-256s) and committed as `billyhatcher/src/fsr3/*_spirv.inc`, and their host logic ported in `billyhatcher/src/fsr3/`.
 - The PowerPC floating-point estimate tables and code in `runtime/include/qilin/rt/cpu.hpp` adapt hardware measurements and formulas from Dolphin's [FloatUtils.cpp](https://github.com/dolphin-emu/dolphin/blob/master/Source/Core/Common/FloatUtils.cpp). Copyright 2018 Dolphin Emulator Project, GPL-2.0-or-later.
 - The floating-point test vectors in `recomp/tests/tests.cpp` use Dolphin's [FloatUtilsTest.cpp](https://github.com/dolphin-emu/dolphin/blob/master/Source/UnitTests/Common/FloatUtilsTest.cpp) and [TestValues.h](https://github.com/dolphin-emu/dolphin/blob/master/Source/UnitTests/Core/PowerPC/TestValues.h). Copyright 2018 and 2021 Dolphin Emulator Project, GPL-2.0-or-later. The combined project uses GPL version 3.
 

@@ -964,6 +964,37 @@ void Menu::display_page() {
         if (s_.msaa > 1 && !(counts & s_.msaa)) ImGui::TextDisabled("This GPU hasn't %ux: the most below it is used.", s_.msaa);
         else ImGui::TextDisabled("Smooths polygons' and cut-outs' (leaves, grass) edges; costs GPU time and memory, more at a high resolution.");
     }
+    {  // AMD FSR 3: each mode where the render resolution gives the scene it takes twice the console's lines
+        static constexpr const char* kFsr3[] = {"Off", "Native (anti-aliasing)", "Quality (1.5x upscaling)", "Balanced (1.7x upscaling)",
+                                                "Performance (2x upscaling)"};
+        if (ImGui::BeginCombo("AMD FSR 3", kFsr3[unsigned(s_.fsr3)])) {
+            for (unsigned m = 0; m < 5; ++m) {
+                const unsigned need = fsr3_min_scale(Fsr3(m));
+                ImGui::BeginDisabled(running_scale_ < need);
+                if (ImGui::Selectable(kFsr3[m], unsigned(s_.fsr3) == m)) s_.fsr3 = Fsr3(m);
+                ImGui::EndDisabled();
+                if (running_scale_ < need) {
+                    ImGui::SameLine();
+                    ImGui::TextDisabled("(raise internal resolution to %ux for FSR 3)", need);
+                }
+            }
+            ImGui::EndCombo();
+        }
+        const unsigned need = fsr3_min_scale(s_.fsr3);
+        if (s_.fsr3 == Fsr3::off)
+            ImGui::TextDisabled("Temporal anti-aliasing and upscaling of the 3D scene, before the effects and the HUD.");
+        else if (running_scale_ < need)
+            ImGui::TextDisabled("Raise internal resolution to %ux for FSR 3: until then MSAA is used.", need);
+        else if (s_.frame_rate != FrameRate::original && enhance::frame_rate_supported())
+            ImGui::TextDisabled("FSR 3 works at the game's own frame rate (60): with pictures between frames, MSAA is used.");
+        else
+            ImGui::TextDisabled("Temporal anti-aliasing of the 3D scene, before the effects and the HUD, in MSAA's place.");
+        if (s_.fsr3 != Fsr3::off) {
+            ImGui::Checkbox("FSR 3 frame generation", &s_.fsr3_frame_generation);
+            ImGui::SameLine();
+            ImGui::TextDisabled("(a frame made between each two; a display of 120 Hz or more)");
+        }
+    }
     float lod = float(s_.lod_bias) / 4.0f;
     if (ImGui::SliderFloat("Texture LOD bias", &lod, -2.0f, 2.0f, s_.lod_bias == 0 ? "0 (the game's)" : "%+.2f", ImGuiSliderFlags_AlwaysClamp))
         s_.lod_bias = int(std::lround(lod * 4.0f));

@@ -91,6 +91,25 @@ public:
     void set_msaa(unsigned samples);
     unsigned msaa() const;      // what set_msaa asked for, after the device's limit
     unsigned max_msaa() const;  // the device's most (1: none)
+    // AMD FSR 3 (docs/design.md, "FSR 3"): `ratio` 0 off, 1 anti-aliasing alone (native), 1.5,
+    // 1.7 or 2 the 3D scene drawn that many times smaller and upscaled; `frame_generation` a
+    // frame made between each two (take_made); `sharpness` RCAS's, 0 to 1 (below 0: none). From
+    // the next frame; the caller asks for it at the game's own frame rate, without multisampling.
+    void set_fsr3(float ratio, bool frame_generation, float sharpness);
+    // The frame render() just drew, handed back: kept for FSR 3's motion (the next frame's
+    // matrices pair with its) while FSR 3 draws scenes; otherwise it, and the one kept before,
+    // go back to the recorder.
+    void keep_for_motion(std::unique_ptr<gx::Frame> frame);
+    // Frame generation: the picture made between the frame before and the one whose copy to the
+    // frame buffer at `address` was drawn last, to be shown before that one's (TRANSFER_SRC_OPTIMAL,
+    // as xfb()'s). Given once: null after, and when none was made.
+    const qilin::host::Image* take_made(uint32_t address);
+    // What FSR 3 has done: frames with a scene, draws whose motion was drawn, history restarts,
+    // frames made between.
+    struct Fsr3Counts {
+        uint64_t frames = 0, motion_draws = 0, resets = 0, made = 0;
+    };
+    Fsr3Counts fsr3_counts() const;
     // Write the pipeline cache and the keys met since the last save, now (the
     // program is about to end without its destructors).
     void save_now();

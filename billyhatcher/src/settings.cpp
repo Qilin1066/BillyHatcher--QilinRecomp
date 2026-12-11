@@ -149,6 +149,7 @@ std::string lod_text(int quarters) {
     return text;
 }
 // In their enumerations' order.
+constexpr const char* kFsr3Modes[] = {"off", "native", "quality", "balanced", "performance"};
 constexpr const char* kFrameRates[] = {"original", "60", "display", "unlimited"};
 constexpr const char* kHuds[] = {"edges", "middle", "stretched"};
 constexpr const char* kHudPlacements[] = {"original", "custom"};
@@ -295,6 +296,21 @@ unsigned render_scale(const Settings& s, int height_pixels) {
     return unsigned(k < 1 ? 1 : k > 8 ? 8 : k);
 }
 
+float fsr3_ratio(Fsr3 mode) {
+    switch (mode) {
+        case Fsr3::off: return 0.0f;
+        case Fsr3::native: return 1.0f;
+        case Fsr3::quality: return 1.5f;
+        case Fsr3::balanced: return 1.7f;
+        case Fsr3::performance: return 2.0f;
+    }
+    return 0.0f;
+}
+
+unsigned fsr3_min_scale(Fsr3 mode) { return mode == Fsr3::off ? 1u : unsigned(std::ceil(2.0f * fsr3_ratio(mode) - 0.001f)); }
+
+Fsr3 fsr3_in_effect(const Settings& s, unsigned scale) { return scale >= fsr3_min_scale(s.fsr3) ? s.fsr3 : Fsr3::off; }
+
 namespace {
 
 // Every line; a bad one stops it, or with keep_going is said and skipped (the rest still read).
@@ -426,6 +442,11 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
                 if (!boolean(s.fsr)) return false;
             } else if (name == "sharpness") {
                 if (!number(s.sharpness, 0, 100)) return false;
+            } else if (name == "fsr3") {
+                if (!choice(kFsr3Modes, pick)) return false;
+                s.fsr3 = Fsr3(pick);
+            } else if (name == "fsr3_frame_generation") {
+                if (!boolean(s.fsr3_frame_generation)) return false;
             } else if (name == "look") {
                 if (v == "plain") s.look = host::Look::plain;
                 else if (v == "crt") s.look = host::Look::crt;
@@ -495,7 +516,8 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
                 if (!boolean(s.texture_load)) return false;
             } else {
                 return fail("[display] has no '" + name +
-                            "' (preset fullscreen monitor aspect hud hud_placement hud_inset_x hud_inset_y scaling smooth smaa fsr sharpness look scanlines mask "
+                            "' (preset fullscreen monitor aspect hud hud_placement hud_inset_x hud_inset_y scaling smooth smaa fsr sharpness fsr3 "
+                            "fsr3_frame_generation look scanlines mask "
                             "render_resolution anisotropy msaa texture_lod_bias true_color vsync low_latency frame_rate interpolation_delay gpu performance_overlay "
                             "match_refresh variable_refresh texture_dump texture_load)");
             }
@@ -661,6 +683,14 @@ std::string settings_text(const Settings& s) {
         "smaa = " + b(s.smaa) + "\n"
         "fsr = " + b(s.fsr) + "\n"
         "sharpness = " + std::to_string(s.sharpness) + "\n"
+        "# AMD FSR 3 on the 3D scene, before the effects and the HUD: off; native (temporal anti-aliasing at the\n"
+        "# render resolution); quality, balanced or performance (the scene drawn 1.5, 1.7 or 2 times smaller and\n"
+        "# upscaled). It needs the scene it's given at twice the console's resolution or more: render_resolution 2\n"
+        "# for native, 3 for quality, 4 for balanced and performance; below that, and with frame_rate other than\n"
+        "# original, msaa is used instead. Its sharpening is sharpness's. fsr3_frame_generation: a frame made\n"
+        "# between each two of the game's, for a display of 120 Hz or more.\n"
+        "fsr3 = " + kFsr3Modes[unsigned(s.fsr3)] + "\n"
+        "fsr3_frame_generation = " + b(s.fsr3_frame_generation) + "\n"
         "# Its look: plain, or crt (a CRT television: raster lines and phosphor stripes). For crt, how dark the\n"
         "# gaps between lines are and how strong the stripes, 0 to 100.\n"
         "look = " + (s.look == host::Look::crt ? "crt" : "plain") + "\n"

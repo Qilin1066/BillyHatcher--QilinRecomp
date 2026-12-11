@@ -12,7 +12,7 @@ A static recompilation of **Billy Hatcher and the Giant Egg** (SEGA, GameCube, 2
 
 - **Any aspect ratio:** 16:10, 16:9, 21:9, 32:9 or anything up to 4:1, or the screen's own; the cameras are widened (Hor+), so you see more at the sides, with the HUD at the edges, in the middle or stretched, and menus, loading screens and movies kept 4:3. The HUD can also be moved in from the screen's edges (HUD placement Custom: 0-25% across and down, at any shape).
 - **Higher resolution:** the game drawn at 1x to 8x the GameCube's 640x480, or at whatever fills the window line for line.
-- **Anti-aliasing and upscaling:** SMAA, MSAA at 2, 4 or 8 samples (smoothing leaves, grass and fences too), and AMD FSR 1 upscaling with adjustable sharpening.
+- **Anti-aliasing and upscaling:** SMAA, MSAA at 2, 4 or 8 samples (smoothing leaves, grass and fences too), AMD FSR 1 upscaling with adjustable sharpening, and AMD FSR 3's temporal anti-aliasing, upscaling and frame generation of the 3D scene (the effects and the HUD drawn whole after it; from render resolution 2x).
 - **Sharper textures and colour:** anisotropic filtering up to 16x, a texture LOD bias for sharper distances, and 24-bit colour in place of the console's 18-bit dither.
 - **Texture packs:** replacement textures as PNG files at any size, with a dump of the game's own to start from and a reload while the game runs.
 - **CRT look:** raster lines and phosphor stripes, if you want the old television back.
@@ -134,7 +134,7 @@ The keyboard plays the first port (X is A, Z is B, Enter is Start, the arrow key
 | F9 | Capture the next frames for a bug report |
 | F11 or Alt+Enter | Full screen |
 
-The menu, carried over from the Mario Kart recompilation, has three pages: **Controls** (which controller plays which port, every control's inputs, dead zones, rumble, the console's reset button), **Display** (full screen, scaling, render resolution, SMAA, FSR 1, a CRT look, vsync, anisotropic filtering, colour depth, the graphics device) and **Game** (volume, sound device, the console's own settings, previous saves).
+The menu, carried over from the Mario Kart recompilation, has three pages: **Controls** (which controller plays which port, every control's inputs, dead zones, rumble, the console's reset button), **Display** (full screen, scaling, render resolution, SMAA, FSR 1, FSR 3 and its frame generation, a CRT look, vsync, anisotropic filtering, colour depth, the graphics device) and **Game** (volume, sound device, the console's own settings, previous saves).
 
 Some of the settings (each in `billy.ini` with its comment, and in the menu):
 

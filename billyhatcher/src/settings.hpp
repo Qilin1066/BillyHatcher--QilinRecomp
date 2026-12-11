@@ -68,6 +68,10 @@ struct Player {
 // Settings::frame_rate_hz). Above the game's own they are pictures drawn
 // between its frames (interp.hpp).
 enum class FrameRate : uint8_t { original, sixty, display, unlimited, custom };
+// AMD FSR 3 (docs/design.md, "FSR 3"): off; native, temporal anti-aliasing of the 3D scene at the
+// render resolution; quality, balanced and performance, the scene drawn 1.5, 1.7 or 2 times
+// smaller and upscaled to it.
+enum class Fsr3 : uint8_t { off, native, quality, balanced, performance };
 inline constexpr unsigned kFrameRateLeast = 31, kFrameRateMost = 1000;  // custom's range
 // The HUD where the picture is wider than 4:3: at the screen's edges, in the
 // middle 4:3, or stretched with the picture.
@@ -96,7 +100,9 @@ struct Settings {
     bool smooth = true;               // bilinear; off: nearest pixel
     bool smaa = false;                // SMAA 1x anti-aliasing
     bool fsr = false;                 // AMD FSR 1 where the picture is shown larger than it's drawn
-    unsigned sharpness = 80;          // FSR's sharpening, 0-100
+    unsigned sharpness = 80;          // FSR's sharpening, 0-100 (FSR 1's and FSR 3's)
+    Fsr3 fsr3 = Fsr3::off;            // AMD FSR 3 on the 3D scene (fsr3_in_effect: only at a render resolution high enough)
+    bool fsr3_frame_generation = false;  // with FSR 3: a frame made between each two (a display of 120 Hz or more)
     qilin::host::Look look = qilin::host::Look::plain;
     unsigned scanlines = 60;          // CRT: the gaps between raster lines, 0-100 (percent dark)
     unsigned mask = 30;               // CRT: the phosphor stripes, 0-100
@@ -160,6 +166,15 @@ void hud_insets(const Settings& s, float& across, float& down);
 // The render resolution for a window `height_pixels` high: the setting, or
 // for auto the smallest whole multiple whose 480 lines fill it (1-8).
 unsigned render_scale(const Settings& s, int height_pixels);
+// FSR 3's ratio, the render resolution over the scene's: 0 (off), 1 (native), 1.5, 1.7 or 2.
+float fsr3_ratio(Fsr3 mode);
+// The render resolution an FSR 3 mode needs (the console's is 1): the scene FSR 3 is given must
+// have at least twice the console's lines, so native needs 2x, quality 3x, balanced and
+// performance 4x.
+unsigned fsr3_min_scale(Fsr3 mode);
+// The FSR 3 mode in effect at render resolution `scale`: the chosen one, or off below its
+// minimum (the anti-aliasing chosen besides, MSAA, is used then).
+Fsr3 fsr3_in_effect(const Settings& s, unsigned scale);
 
 // Read settings from text. On a problem: false, with `error` saying what
 // and where ("line 12: ...").
