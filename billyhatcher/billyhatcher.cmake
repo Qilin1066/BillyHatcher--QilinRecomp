@@ -42,7 +42,10 @@ target_compile_definitions(qilin_imgui PUBLIC IMGUI_IMPL_VULKAN_NO_PROTOTYPES VK
 target_link_libraries(qilin_imgui PUBLIC SDL3::SDL3-static Vulkan::Headers)
 target_compile_options(qilin_imgui PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/W0,-w>)
 # The downloads' launcher, `Play Billy Hatcher` (tools/player-kit/launcher/launcher.cmake).
-qilin_launcher_program(IMGUI_DIR ${imgui_SOURCE_DIR} LIBRARIES qilin_imgui qilin_volk SDL3::SDL3-static Threads::Threads)
+# (Not on Android: the app's own LauncherActivity, tools/player-kit/android.)
+if(NOT ANDROID)
+    qilin_launcher_program(IMGUI_DIR ${imgui_SOURCE_DIR} LIBRARIES qilin_imgui qilin_volk SDL3::SDL3-static Threads::Threads)
+endif()
 # The same launcher over this checkout, for "Play Billy Hatcher.bat" (Windows, from the
 # source): it builds with tools/build-billy.ps1 and updates with Git
 # (tools/player-kit/source-launcher.cpp). launcher/Play Billy Hatcher.exe in the build
@@ -131,6 +134,9 @@ set(billy_runtime_sources
 list(TRANSFORM billy_runtime_sources PREPEND ${billy_src}/)
 list(APPEND billy_runtime_sources ${CMAKE_CURRENT_SOURCE_DIR}/host/src/dsp_core.cpp ${CMAKE_CURRENT_SOURCE_DIR}/host/src/dsp_ax.cpp ${ipl_font_dir}/ipl_font.cpp)
 list(APPEND billy_runtime_sources ${CMAKE_CURRENT_SOURCE_DIR}/recomp/src/rel.cpp)  # (linking the movie module again: rel_module.cpp)
+if(ANDROID)  # the touch controller (android_touch.hpp)
+    list(APPEND billy_runtime_sources ${billy_src}/android_touch.cpp)
+endif()
 
 function(billy_manifest target)
     if(MSVC)
@@ -204,7 +210,7 @@ elseif(QILIN_DISC_IMAGE)
         target_link_options(billyhatcher_dsp_bench PRIVATE /DEBUG /OPT:REF /OPT:ICF)
         target_link_libraries(billyhatcher_dsp_bench PRIVATE dbghelp)
     endif()
-elseif(NOT QILIN_IOS)  # (iOS: an app, linked by the iOS kit's Xcode project, tools/player-kit/check-ios-kit.sh)
+elseif(NOT QILIN_IOS AND NOT ANDROID)  # (iOS: an app, linked by the iOS kit's Xcode project, tools/player-kit/check-ios-kit.sh; Android: android.cmake's library)
     # Compile and link the complete runtime without game data.
     add_executable(billyhatcher_runtime_check ${billy_runtime_sources} tools/player-kit/link_check.cpp
                    ${billy_src}/dsp_no_ucode.cpp)
@@ -355,6 +361,11 @@ if(BUILD_TESTING)
     target_include_directories(billyhatcher_pad_test PRIVATE ${billy_src})
     target_link_libraries(billyhatcher_pad_test PRIVATE qilin_rt qilin_warnings)
     add_test(NAME billyhatcher_pad_test COMMAND billyhatcher_pad_test)
+    # The Android touch controller's bridge (android_touch.cpp) without Android: what PADRead gets.
+    add_executable(billyhatcher_touch_test billyhatcher/tests/touch_test.cpp ${billy_src}/android_touch.cpp)
+    target_include_directories(billyhatcher_touch_test PRIVATE ${billy_src})
+    target_link_libraries(billyhatcher_touch_test PRIVATE qilin_warnings)
+    add_test(NAME billyhatcher_touch_test COMMAND billyhatcher_touch_test)
     # (With an ARAM block of its own: the real one is the audio layer's.)
     add_executable(billyhatcher_ar_test billyhatcher/tests/ar_test.cpp ${billy_src}/ar.cpp ${billy_src}/exi.cpp ${billy_src}/later.cpp)
     target_include_directories(billyhatcher_ar_test PRIVATE ${billy_src})

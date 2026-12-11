@@ -16,7 +16,8 @@
 # the zig the download bundles (package-linux.sh). macOS: universal, merged with
 # Apple's libtool (package-macos.sh). iPadOS and iOS (CMAKE_SYSTEM_NAME=iOS): the
 # iOS kit the Mac download carries, libbilly_ios_kit.a (ios.cmake,
-# package-ios-kit.sh).
+# package-ios-kit.sh). Android (the NDK's toolchain, arm64-v8a): the experimental
+# Android kit, libbilly_android_kit.a (android.cmake, package-android.py).
 if(QILIN_DISC_IMAGE)
     message(FATAL_ERROR "the player kit holds no game code: configure it without QILIN_DISC_IMAGE")
 endif()
@@ -46,6 +47,11 @@ set(kit_archive "${kit_dir}/libbilly_kit.a")
 set(kit_cxxflags "-O2 -DNDEBUG -std=c++23 -w -ffp-contract=off -I$kit/include")
 if(QILIN_IOS)
     include(${CMAKE_SOURCE_DIR}/tools/player-kit/ios.cmake)  # billy_ios_kit; the rest is the desktops'
+    return()
+endif()
+if(ANDROID)
+    include(${CMAKE_SOURCE_DIR}/tools/player-kit/android.cmake)
+    qilin_player_kit_android()  # billy_android_kit and billy_android_link_check; the rest is the desktops'
     return()
 endif()
 

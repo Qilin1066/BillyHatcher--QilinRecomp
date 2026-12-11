@@ -1,0 +1,165 @@
+name: Experimental Android download
+
+# The experimental Android kit (tools/player-kit/android.cmake, as Mario Kart:
+# Double Dash!! QilinRecomp's): the runtime cross-compiled with the NDK for
+# arm64-v8a and linked as the APK links it, packaged with the app's Gradle
+# project (package-android.py), and an APK assembled from synthetic tables to
+# check the packaging (never uploaded). Then the Windows setup download:
+# the Android kit with this version's desktop disc and recompiler tools and the
+# setup window (android-builder). On a version tag (vX.Y.Z) both are attached
+# to the release. No game data is used or included: players build a personal
+# APK from their own disc.
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: Source revision to validate (blank uses the triggering commit)
+        required: false
+        type: string
+        default: ''
+permissions:
+  contents: write
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+jobs:
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      NDK_VERSION: 29.0.14206865
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.inputs.source_ref || github.sha }}
+      - name: Report source revision
+        run: echo "SOURCE_COMMIT=$(git rev-parse HEAD)"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install Android build tools
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" 'platforms;android-35' 'build-tools;35.0.0' 'cmake;3.31.6'
+      - name: Configure ARM64 runtime
+        run: |
+          cmake -S . -B build-android -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_HOME/ndk/$NDK_VERSION/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-33 -DANDROID_STL=c++_static \
+            -DQILIN_PLAYER_KIT=ON -DQILIN_WERROR=ON -DSDL_CAMERA=OFF -DSDL_OPENGLES=OFF
+      - name: Check touch pointer handling and transparent menu access
+        if: hashFiles('tools/tests/android_touch_test.py') != ''
+        run: python3 tools/tests/android_touch_test.py
+      - name: Cross-compile and link all runtime sources
+        run: cmake --build build-android --target billy_android_link_check --parallel 2
+      - name: Package runtime and application shell
+        run: |
+          version=$(sed -n 's/^project(BillyHatcherQilinRecomp VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt)
+          asset="BillyHatcher--QilinRecomp-$version-android-arm64.zip"
+          echo "ASSET=$asset" >> "$GITHUB_ENV"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          sh tools/player-kit/licences.sh "$PWD" build-android android-licenses
+          curl -fL https://raw.githubusercontent.com/gradle/gradle/v8.12.0/LICENSE -o android-licenses/Gradle-LICENSE.txt
+          python3 tools/player-kit/package-android.py build-android --sdl build-android/_deps/sdl3-src \
+            --licenses android-licenses --output "$asset"
+          python3 tools/tests/android_kit_test.py "$asset" \
+            --readelf "$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" \
+            --library build-android/libbilly_android_link_check.so
+      - name: Assemble APK with synthetic game tables
+        # This checks the complete app packaging without the game's code.
+        # The non-playable check APK is never uploaded or released.
+        run: |
+          unzip -q "$ASSET" -d android-check
+          kit=$(find android-check -mindepth 1 -maxdepth 1 -type d)
+          mkdir "$kit/generated"
+          cp tools/player-kit/link_check.cpp billyhatcher/src/dsp_no_ucode.cpp "$kit/generated/"
+          chmod +x "$kit/gradlew"
+          (cd "$kit" && ./gradlew --no-daemon --max-workers 2 -PqilinJobs=2 assembleRelease)
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify "$kit/app/build/outputs/apk/release/app-release.apk"
+          "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 4 "$kit/app/build/outputs/apk/release/app-release.apk"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-arm64-experimental
+          path: ${{ env.ASSET }}
+          retention-days: 14
+      - name: Attach experimental kit to versioned release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Other platform workflows create the release; retry if concurrent.
+          for attempt in 1 2 3 4 5; do
+            if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+              gh release upload "$GITHUB_REF_NAME" "$ASSET" --clobber
+              gh release view "$GITHUB_REF_NAME" --json body --jq .body > android-release-notes.txt
+              if ! grep -Fq 'Experimental Android kit' android-release-notes.txt; then
+                printf '\n\n%s\n' 'Experimental Android kit: Android 13+, ARM64 and a Vulkan 1.3 GPU driver are required. Touch controls laid out as the GameCube controller (the stick, A, B, X, Y, Z, L, R, Start, and a camera drag for the C-stick) can be switched off in the launcher for a controller; Settings opens a touch-operated F1 menu. The maintainer has not tested a physical Android device. Build a personal APK from your own disc with the included README; no game code or playable APK is distributed.' >> android-release-notes.txt
+                gh release edit "$GITHUB_REF_NAME" --notes-file android-release-notes.txt
+              fi
+              exit 0
+            fi
+            sleep 20
+          done
+          gh release create "$GITHUB_REF_NAME" "$ASSET" --title "Billy Hatcher QilinRecomp $VERSION" \
+            --notes 'Experimental Android kit: Android 13+, ARM64 and a Vulkan 1.3 GPU driver are required. Touch controls laid out as the GameCube controller (the stick, A, B, X, Y, Z, L, R, Start, and a camera drag for the C-stick) can be switched off in the launcher for a controller; Settings opens a touch-operated F1 menu. The maintainer has not tested a physical Android device. Build a personal APK from your own disc with the included README; no game code or playable APK is distributed. See README.md and CHANGELOG.md for all platforms.'
+
+  windows-builder:
+    needs: android
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.inputs.source_ref || github.sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: android-arm64-experimental
+          path: android-runtime
+      - name: Build matching Windows disc and recompiler tools
+        shell: pwsh
+        run: |
+          cmake -S . -B build-desktop -DQILIN_VULKAN=OFF -DBUILD_TESTING=OFF -DQILIN_WERROR=ON -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cmake --build build-desktop --config Release --parallel 2 --target qilin qilin_disc_tool qilin-dsp
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Build and check desktop window
+        if: hashFiles('tools/player-kit/android-builder/build.ps1') != ''
+        shell: pwsh
+        run: |
+          tools/player-kit/android-builder/build.ps1 -Output "$PWD/Set up Billy Hatcher for Android.exe"
+          $process = Start-Process -FilePath "$PWD/Set up Billy Hatcher for Android.exe" -ArgumentList @('--smoke-test', "$PWD/ui-check") -WindowStyle Hidden -Wait -PassThru
+          if ($process.ExitCode) { exit $process.ExitCode }
+          $process = Start-Process -FilePath "$PWD/Set up Billy Hatcher for Android.exe" -ArgumentList @("--job-test", (Get-Command python).Source) -WindowStyle Hidden -Wait -PassThru
+          if ($process.ExitCode) { exit $process.ExitCode }
+          python tools/tests/android_builder_test.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Package one Windows Android download
+        if: hashFiles('tools/player-kit/android-builder/build.ps1') != ''
+        shell: pwsh
+        run: |
+          $version = ((Select-String '^project\(BillyHatcherQilinRecomp VERSION ([0-9.]+)' CMakeLists.txt).Matches.Groups[1].Value)
+          $asset = "BillyHatcher--QilinRecomp-$version-android-setup-windows-x64.zip"
+          $kit = (Get-ChildItem android-runtime -Filter '*-android-arm64.zip').FullName
+          python tools/player-kit/package-android-windows.py "$kit" --tools build-desktop/Release --builder 'Set up Billy Hatcher for Android.exe' --output "$asset"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "WINDOWS_ASSET=$asset" >> $env:GITHUB_ENV
+      - uses: actions/upload-artifact@v4
+        if: hashFiles('tools/player-kit/android-builder/build.ps1') != ''
+        with:
+          name: android-windows-builder
+          path: ${{ env.WINDOWS_ASSET }}
+          retention-days: 14
+      - name: Attach Windows Android builder
+        if: startsWith(github.ref, 'refs/tags/v') && hashFiles('tools/player-kit/android-builder/build.ps1') != ''
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "$env:GITHUB_REF_NAME" "$env:WINDOWS_ASSET" --clobber
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }

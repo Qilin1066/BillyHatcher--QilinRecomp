@@ -1,0 +1,38 @@
+plugins { id 'com.android.application' }
+android {
+    namespace 'io.github.qilin1066.billy'
+    compileSdk 35
+    buildToolsVersion '35.0.0'
+    ndkVersion '29.0.14206865'
+    if (providers.gradleProperty('qilinNdk').isPresent()) ndkPath providers.gradleProperty('qilinNdk').get()
+    defaultConfig {
+        applicationId 'io.github.qilin1066.billy'
+        minSdk 33
+        targetSdk 35
+        versionCode 1
+        versionName providers.gradleProperty('qilinVersion').getOrElse('development')
+        ndk { abiFilters 'arm64-v8a' }
+        externalNativeBuild {
+            cmake {
+                arguments '-DANDROID_STL=c++_static'
+                // The Android plugin runs ninja without -j: a compile pool keeps
+                // to build-apk.py's --jobs (about 1.5 GB of RAM each).
+                if (providers.gradleProperty('qilinJobs').isPresent())
+                    arguments "-DCMAKE_JOB_POOLS=compile=${providers.gradleProperty('qilinJobs').get()}", '-DCMAKE_JOB_POOL_COMPILE=compile'
+                targets 'main'
+            }
+        }
+    }
+    externalNativeBuild { cmake { path 'src/main/cpp/CMakeLists.txt'; version '3.31.6' } }
+    // Keep each player's existing local key, so updates preserve their app
+    // data. This is a non-debuggable personal build, never a shared APK/key.
+    buildTypes {
+        release {
+            debuggable false
+            minifyEnabled false
+            signingConfig signingConfigs.debug
+        }
+    }
+    packaging { jniLibs { useLegacyPackaging = false } }
+}
+tasks.withType(JavaCompile).configureEach { options.encoding = 'UTF-8' }

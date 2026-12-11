@@ -1,6 +1,6 @@
 # BillyHatcher--QilinRecomp
 
-**Plays on Windows, macOS, Linux and iPad / iPhone (iOS).** The Mac download installs it on your iPad or iPhone.
+**Plays on Windows, macOS, Linux and iPad / iPhone (iOS).** The Mac download installs it on your iPad or iPhone. An experimental Android ARM64 kit builds a personal APK on your PC; its Windows download includes a guided setup that installs the tools it needs. Physical-device testing is still needed.
 
 A static recompilation of **Billy Hatcher and the Giant Egg** (SEGA, GameCube, 2003) into portable C++23 with a Vulkan 1.3 renderer, for 64-bit Windows, Linux and macOS on x86-64 or ARM64, and for the iPad through the Mac download. The game's own PowerPC code is translated ahead of time; there is no interpreter, JIT or emulator underneath.
 
@@ -62,8 +62,15 @@ Each tagged release (`vX.Y.Z`) is to have these attached, built by `.github/work
 | Linux ARM64 (Raspberry Pi 4 or 5, 64-bit Raspberry Pi OS) | `BillyHatcher--QilinRecomp-<version>-linux-arm64.tar.gz` | the same |
 | macOS 14.5 or newer, Apple silicon or Intel | `BillyHatcher--QilinRecomp-<version>-macos.dmg` | drag **Billy Hatcher.app** to Applications, open it |
 | iPad or iPhone, iOS 16 or newer | through the Mac download | build the game on the Mac, then **Play on iPad** |
+| Android 13 or newer, ARM64 (experimental) | `BillyHatcher--QilinRecomp-<version>-android-setup-windows-x64.zip` on Windows; `-android-arm64.zip` for manual builds | on Windows, extract and open **Set up Billy Hatcher for Android.exe**, choose your disc and click **Create Android app**; save **BillyHatcher-Android.apk** and install it on your phone; see the [Android instructions](tools/player-kit/android/README.txt) |
 
 The launcher asks for your disc (or takes it dropped onto its window), checks it with `qilin identify`, and the first time builds the game from it with the bundled compiler (LLVM-MinGW on Windows, zig on Linux; on a Mac, Apple's own, which it offers to install): it copies out `main.dol`, lifts it and the movie module to C++, lifts the DSP microcode, and compiles that against the prebuilt rest. That takes a few minutes, much longer on a Raspberry Pi. After that Play starts the game at once, and Check for updates fetches a newer release. The download holds nothing made from the game. Each download's `README.txt` has the details, and `tools/player-kit/` how they are made (the launcher in `tools/player-kit/launcher` is the shared one from Toy Commander QilinRecomp). On a Mac with Xcode, the app can also build the game for an iPad and install it there (**Play on iPad**, with your own Apple ID, a free one included; it copies your disc image across), as Toy Commander QilinRecomp's does: the Mac app carries the runtime built for iPadOS (`tools/player-kit/package-ios-kit.sh`, `ios.cmake`, `ios/`).
+
+### Android (experimental)
+
+The two Android downloads are built by `.github/workflows/player-kit-android.yml` (as Mario Kart: Double Dash!! QilinRecomp's): the runtime cross-compiled with the Android NDK for ARM64 (`tools/player-kit/android.cmake`), the app's Gradle project, and on Windows a setup window (`tools/player-kit/android-builder`) with this version's disc and recompiler tools. Neither holds anything made from the game: the setup lifts the code from your own disc on your PC, downloads Python, Java and the Android build tools from their official sources (pinned in `dependencies.json`), and builds a personal APK, signed with your PC's own Android key. On the phone, the app copies in the same disc image and plays it.
+
+A GPU driver with **Vulkan 1.3 is required**. This build is experimental and hasn't been tested on a physical Android device by the maintainer. The touch controls are the GameCube controller as the desktop game maps it, laid out for the game: the stick at the bottom left, A with B, X and Y around it at the bottom right and Z above them, L and R at the sides, Start at the top, and a drag anywhere else on the right half for the C-stick (the camera). They can be switched off in the app's launcher for a controller. A separate Settings button opens the settings menu (F1's), which works by touch. The game's reset, or a save restore, closes the app: open it again.
 
 ### From the source on Windows
 
@@ -181,7 +188,7 @@ build/qilin-dsp lift path/to/main.dol -o dsp_ucode.cpp            # the DSP micr
 | `host/` | The platform layer: window, Vulkan presentation and the picture's passes, controllers, sound output, captures, paths; the DSP core |
 | `billyhatcher/` | The game's runtime: OS, threads, disc, video, controllers, memory cards, ARAM, sound, the GX renderer, settings and the menu |
 | `data/GEZE8P/` | `plan.tsv`: which of the game's code is lifted, replaced natively or dropped |
-| `tools/player-kit/` | The downloads: the shared launcher (`launcher/`), the prebuilt runtime's CMake (`kit.cmake`), the game's details (`game.sh`), packaging and checks |
+| `tools/player-kit/` | The downloads: the shared launcher (`launcher/`), the prebuilt runtime's CMake (`kit.cmake`), the game's details (`game.sh`), packaging and checks; the experimental Android kit (`android.cmake`, `android/`, `android-builder/`) |
 | `docs/` | The design (`design.md`) and where the code came from (`provenance.md`) |
 
 ## Licence

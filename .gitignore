@@ -23,3 +23,10 @@
 *.dff
 *.adx
 *.log
+# The Android kit (tools/player-kit/android): personal APKs, keys and Gradle's and the NDK's files.
+*.apk
+*.aab
+*.keystore
+local.properties
+.gradle/
+.cxx/

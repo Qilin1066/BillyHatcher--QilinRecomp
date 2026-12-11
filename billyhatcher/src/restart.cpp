@@ -39,7 +39,13 @@ void set_command_line(int argc, char** argv) {
 
 void restart_program() {
     before_exit();  // the pipeline cache, for the program started next
-#if defined(QILIN_IOS)
+#if defined(QILIN_ANDROID)
+    // Nor can an Android app: it closes, and the player opens it again (a save restore asked for
+    // from the menu is written already, and done then).
+    qilin::rt::log("reset: an Android app can't start itself again: closing, to be opened again");
+    std::fflush(nullptr);
+    std::_Exit(0);  // guest threads are parked on host threads: no static destructors
+#elif defined(QILIN_IOS)
     // An app can't start itself again: the player opens it again (a save
     // restore asked for from the menu is written already, and done then).
     qilin::rt::log("reset: an iPad app can't start itself again: closing, to be opened again");

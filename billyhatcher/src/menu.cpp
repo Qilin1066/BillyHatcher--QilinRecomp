@@ -754,7 +754,7 @@ void Menu::controls_page() {
 }
 
 void Menu::display_page() {
-#if !defined(QILIN_IOS)  // iPadOS: the whole screen, always
+#if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)  // iPadOS and Android: the whole screen, always
     ImGui::SeparatorText("Window");
     bool full = display_.fullscreen();
     if (ImGui::Checkbox("Full screen (F11 or Alt+Enter)", &full)) {
@@ -913,7 +913,7 @@ void Menu::display_page() {
         ImGui::TextDisabled("(this graphics device can't wait for a frame to reach the screen)");
     }
     ImGui::Checkbox("Frame times (F3)", &s_.performance_overlay);
-#if !defined(QILIN_IOS)  // iPadOS: the display's own refresh, no modes to choose
+#if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)  // iPadOS and Android: the display's own refresh, no modes to choose
     ImGui::SeparatorText("Refresh rate");
     const bool was_match = s_.match_refresh, was_vrr = s_.variable_refresh;
     ImGui::Checkbox("Fullscreen at a multiple of 60 Hz (120 Hz on a 144 Hz monitor)", &s_.match_refresh);

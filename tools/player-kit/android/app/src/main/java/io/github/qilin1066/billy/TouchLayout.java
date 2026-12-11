@@ -1,0 +1,110 @@
+package io.github.qilin1066.billy;
+
+import java.util.HashMap;
+import java.util.Map;
+
+// Geometry and multi-pointer input without Android dependencies: the same
+// implementation is exercised by the desktop JVM tests (tools/tests/android).
+// The GameCube controller as the desktop game maps it (settings.cpp's
+// default_controls), laid out for a 3D platformer: the stick at the bottom
+// left; A, with B, X and Y around it as on the controller, at the bottom
+// right and Z above them; L and R at the sides below the Settings button;
+// Start at the top. A finger put down anywhere else on the right half is the
+// C-stick (the camera): dragging it from where it went down tilts the stick.
+final class TouchLayout {
+    static final int STICK = -1, CAMERA = -2;
+    // The SDK's PAD_BUTTON_* bits (billyhatcher/src/input.hpp).
+    static final int Z = 0x10, R = 0x20, L = 0x40, A = 0x100, B = 0x200, X = 0x400, Y = 0x800, START = 0x1000;
+    static final class Button {
+        final String label;
+        final int code;
+        final float x, y, radius;
+        Button(String label, int code, float x, float y, float radius) {
+            this.label = label; this.code = code; this.x = x; this.y = y; this.radius = radius;
+        }
+        boolean contains(float px, float py) { return (px-x)*(px-x)+(py-y)*(py-y) <= radius*radius; }
+    }
+    private static final class Pointer {
+        final Button button;
+        final float startX, startY;
+        float x, y;
+        Pointer(Button button, float x, float y) { this.button = button; startX = x; startY = y; this.x = x; this.y = y; }
+    }
+    final float scale;
+    final Button stick, camera;
+    final Button[] buttons;
+    private final float cameraLeft;  // camera drags start right of this
+    private final Map<Integer, Pointer> pointers = new HashMap<>();
+    boolean menu, enabled;
+    int held, stickX, stickY, cameraX, cameraY;
+    TouchLayout(float width, float height, float density, float left, float top, float right, float bottom) {
+        float w = width-left-right, h = height-top-bottom, edge = height-bottom, end = width-right;
+        scale = Math.min(density*1.1f, Math.min(w/800, h/420));
+        float margin = 20*scale, face = 28*scale;
+        stick = new Button("Move", STICK, left+96*scale, edge-104*scale, 74*scale);
+        // A at the middle of the face buttons, as on the controller: B below
+        // and left of it, X to its right, Y above.
+        float ax = end-margin-face-80*scale, ay = edge-margin-face-30*scale;
+        // L and R clear of GameActivity's Settings button (48 dp from 8 dp down).
+        float shoulderY = top+Math.max(100*scale, 64*density+30*scale);
+        buttons = new Button[] {
+            new Button("A", A, ax, ay, 38*scale),
+            new Button("B", B, ax-80*scale, ay+30*scale, face),
+            new Button("X", X, ax+80*scale, ay-10*scale, face),
+            new Button("Y", Y, ax-10*scale, ay-80*scale, face),
+            new Button("Z", Z, ax+70*scale, ay-110*scale, 24*scale),
+            new Button("L", L, left+margin+30*scale, shoulderY, 30*scale),
+            new Button("R", R, end-margin-30*scale, shoulderY, 30*scale),
+            new Button("Start", START, left+w/2, top+margin+24*scale, 24*scale)
+        };
+        // Its radius: how far a camera drag goes for the C-stick's whole tilt.
+        camera = new Button("Camera", CAMERA, 0, 0, 60*scale);
+        cameraLeft = left+w/2;
+    }
+    void mode(boolean enabled, boolean menu) {
+        if (this.enabled != enabled || this.menu != menu) clear();
+        this.enabled = enabled; this.menu = menu;
+    }
+    boolean down(int id, float x, float y) {
+        Button found = null;
+        if (enabled && !menu) {
+            if (stick.contains(x,y) && pointers.values().stream().noneMatch(p -> p.button == stick)) found = stick;
+            for (Button b : buttons) if (b.contains(x,y)) found = b;
+            if (found == null && x >= cameraLeft && pointers.values().stream().noneMatch(p -> p.button == camera)) found = camera;
+        }
+        if (found == null) return false;
+        pointers.put(id,new Pointer(found,x,y)); sample(); return true;
+    }
+    void move(int id, float x, float y) {
+        Pointer p = pointers.get(id);
+        if (p != null) { p.x=x; p.y=y; sample(); }
+    }
+    void up(int id) {
+        pointers.remove(id);
+        sample();
+    }
+    void clear() { pointers.clear(); held=stickX=stickY=cameraX=cameraY=0; }
+    // The camera drag as {from x, from y, finger x, finger y}, for drawing; null without one.
+    float[] cameraDrag() {
+        for (Pointer p : pointers.values()) if (p.button == camera) return new float[] {p.startX,p.startY,p.x,p.y};
+        return null;
+    }
+    // -100..100 each way, within a circle (a diagonal is no further than straight).
+    private static int[] tilt(float dx, float dy, float range) {
+        float x=dx/range, y=-dy/range;
+        float length=(float)Math.sqrt(x*x+y*y), divisor=Math.max(1,length);
+        return new int[] { Math.round(x/divisor*100), Math.round(y/divisor*100) };
+    }
+    private void sample() {
+        held=stickX=stickY=cameraX=cameraY=0;
+        for (Pointer p : pointers.values()) {
+            if (p.button == stick) {
+                int[] t=tilt(p.x-stick.x,p.y-stick.y,stick.radius);
+                stickX=t[0]; stickY=t[1];
+            } else if (p.button == camera) {
+                int[] t=tilt(p.x-p.startX,p.y-p.startY,camera.radius);
+                cameraX=t[0]; cameraY=t[1];
+            } else if (p.button.contains(p.x,p.y)) held |= p.button.code;
+        }
+    }
+}

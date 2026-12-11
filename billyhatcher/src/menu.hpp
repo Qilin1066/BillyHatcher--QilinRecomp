@@ -43,6 +43,12 @@ public:
     // Open and showing: the main loop shows the paused picture under it
     // (present_again) and gives the game no input.
     bool is_open() const { return open_; }
+    // Open, or opening (waiting for the game to park).
+    bool is_active() const { return open_ || opening_; }
+    // Opens or closes it as F1 does (Android's Settings button).
+    void request_toggle() {
+        if (ok_) toggle();
+    }
     // Once per pass of the main loop, after the display's poll: opens once
     // the game has parked, builds the menu's (or the hint's) drawing.
     void tick();

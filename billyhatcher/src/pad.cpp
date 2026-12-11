@@ -23,6 +23,9 @@
 #include "later.hpp"
 #include "latency.hpp"
 #include "os.hpp"
+#if defined(QILIN_ANDROID)
+#include "android_touch.hpp"
+#endif
 
 namespace billy {
 namespace rt = qilin::rt;
@@ -140,6 +143,9 @@ void PADRead(Cpu& c) {  // (PADStatus[4]) -> the ports whose controllers can rum
             disable(port);
             write_error(s, kErrNoController);
         } else {
+#if defined(QILIN_ANDROID)
+            if (port == 0) android_touch::apply(p);  // the touch controller
+#endif
             if (port == 0) latency::pad_read(p);
             write_status(s, p);
             motor |= bit(port);

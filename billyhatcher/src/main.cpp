@@ -78,6 +78,16 @@
 #include "qilin/host/ios.hpp"
 #include "qilin/rt/memory.hpp"
 #endif
+#if defined(QILIN_ANDROID)
+// Android: SDL's Java activity (the kit's GameActivity) loads the app's library
+// and calls this file's main (renamed SDL_main), which runs the game on a
+// thread of its own (at the end); the touch controller (android_touch.hpp).
+#include <SDL3/SDL.h>
+#include <SDL3/SDL_main.h>
+#include <exception>
+#include <pthread.h>
+#include "android_touch.hpp"
+#endif
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -366,7 +376,9 @@ static void report_timing(qilin::host::Display* display, billy::Menu* menu, qili
 
 #if defined(QILIN_IOS)
 static std::filesystem::path g_ios_log;  // billy.log, where ios::start put stderr (empty: kept on stderr)
-static int run(int argc, char** argv) {  // (main is at the end: the disc from Documents, on a big stack)
+#endif
+#if defined(QILIN_IOS) || defined(QILIN_ANDROID)
+static int run(int argc, char** argv) {  // (main is at the end: iOS's disc from Documents, both on a big stack)
 #else
 int main(int argc, char** argv) {
 #endif
@@ -727,7 +739,7 @@ int main(int argc, char** argv) {
     }();
     std::vector<uint8_t> rgba;
     if (display) start_watchdog();
-#if defined(QILIN_IOS)
+#if defined(QILIN_IOS) || defined(QILIN_ANDROID)
     bool parked_for_background = false;  // the app in the background: the game parked, its sound paused
 #endif
     for (;;) {
@@ -757,7 +769,7 @@ int main(int argc, char** argv) {
             std::fflush(nullptr);
             std::_Exit(0);  // guest threads are parked on host threads: no static destructors
         }
-#if defined(QILIN_IOS)
+#if defined(QILIN_IOS) || defined(QILIN_ANDROID)
         // The app in the background (the display saw it at its poll): the
         // game parks at its next retrace with its time stopped (os.hpp), its
         // sound pauses and nothing is drawn (the system allows no GPU work
@@ -786,7 +798,14 @@ int main(int argc, char** argv) {
             if (!billy::save_settings(data, settings)) rt::log("the settings can't be saved");
         }
         if (menu) {
+#if defined(QILIN_ANDROID)
+            if (billy::android_touch::take_menu_request()) menu->request_toggle();  // (its Settings button)
+#endif
             menu->tick();
+#if defined(QILIN_ANDROID)
+            // The touch controller gives the game nothing while the menu is up, nor until it is let go after.
+            billy::android_touch::update_ui(menu->is_active(), menu->is_active() || wait_control_release);
+#endif
             if (menu->quit_requested()) {
                 rt::log("quit from the settings menu");
                 billy::before_exit();
@@ -851,6 +870,9 @@ int main(int argc, char** argv) {
                 pads[p].connected = p == 0 || pad.connected || bound[p].has_keys || scripted[p];
                 any = any || pads[p].buttons || pads[p].stick_x || pads[p].stick_y || pads[p].c_x || pads[p].c_y || pads[p].l || pads[p].r;
             }
+#if defined(QILIN_ANDROID)
+            any = any || billy::android_touch::manual_held();  // (added to the first port at PADRead)
+#endif
             // The reset button, held while its input is; the game's own reset (ResetAgent) does the rest.
             bool reset = billy::reset_held(bound_reset, states, billy::kPlayers, keys);
             for (unsigned p = 0; p < billy::kPlayers; ++p) {
@@ -1254,5 +1276,44 @@ int main(int argc, char** argv) {
             qilin::rt::fatal(nullptr, "an exception nobody caught");
         }
     }, nullptr, 16u << 20);
+}
+#endif
+
+#if defined(QILIN_ANDROID)
+int main(int argc, char** argv) {  // (SDL_main: SDL's Java side gives it the disc, GameActivity.getArguments)
+    SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
+    SDL_SetHint(SDL_HINT_ANDROID_BLOCK_ON_PAUSE, "0");  // the main loop parks the game and its sound in the background
+    SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "1");        // the settings menu tapped and dragged as ImGui's mouse
+    qilin::rt::on_fatal([](const char* message) {         // nobody sees the log: the message is shown too
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Billy Hatcher", message, nullptr);
+    });
+    // SDL's thread, which Java made, has a small stack: the window, drawing and presenting on a
+    // thread of 16 MB, as Windows gives the desktop game's main thread (and threads.cpp the guest's).
+    struct Start {
+        int argc;
+        char** argv;
+        int result = 1;
+    } start{argc, argv};
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) != 0) qilin::rt::fatal(nullptr, "can't initialise the game's thread attributes");
+    const int sized = pthread_attr_setstacksize(&attr, 16u << 20);
+    pthread_t thread;
+    const int created = sized == 0 ? pthread_create(&thread, &attr, [](void* arg) -> void* {
+        auto& s = *static_cast<Start*>(arg);
+        try {
+            // SDL's video started here: its video, events and every Vulkan window call stay on this thread.
+            if (!SDL_Init(SDL_INIT_VIDEO)) qilin::rt::fatal(nullptr, "SDL can't start: %s", SDL_GetError());
+            s.result = run(s.argc, s.argv);
+        } catch (const std::exception& e) {
+            qilin::rt::fatal(nullptr, "%s", e.what());
+        } catch (...) {
+            qilin::rt::fatal(nullptr, "an exception nobody caught");
+        }
+        return nullptr;
+    }, &start) : sized;
+    pthread_attr_destroy(&attr);
+    if (created != 0) qilin::rt::fatal(nullptr, "can't start the game's thread (error %d)", created);
+    if (pthread_join(thread, nullptr) != 0) qilin::rt::fatal(nullptr, "can't wait for the game's thread");
+    return start.result;
 }
 #endif

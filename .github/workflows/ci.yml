@@ -93,7 +93,11 @@ jobs:
       # The checking scripts, at least compiled.
       - name: Scripts compile
         if: matrix.sweep
-        run: python3 -m py_compile tools/check/*.py tools/build_shaders.py recomp/tests/fp/fp_check.py
+        run: python3 -m py_compile tools/check/*.py tools/build_shaders.py recomp/tests/fp/fp_check.py tools/tests/*.py tools/player-kit/android/*.py tools/player-kit/package-android*.py
+      # The Android kit's PC setup (tools/player-kit/android): downloads, licence prompts and retries,
+      # with no download, SDK or game data.
+      - name: Android builder recovery, downloads and licence prompts
+        run: python tools/tests/android_builder_test.py
   # Every test with AddressSanitizer (and LeakSanitizer, but for the render test) and
   # UndefinedBehaviorSanitizer: GCC 14, the first report fails the run. The render test draws with
   # Mesa's lavapipe under Xvfb, as the build job's does; what the graphics stack and SDL keep until

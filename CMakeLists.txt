@@ -67,6 +67,17 @@ if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
 else()
     set(QILIN_IOS OFF)
 endif()
+# Android (the NDK's toolchain): the experimental Android kit only, arm64-v8a
+# (tools/player-kit/android.cmake). QILIN_ANDROID is defined for every compile: the
+# host layer's Android side (the app's files folder, the whole screen), the game's
+# own thread and touch controller (billyhatcher/src/main.cpp, android_touch.cpp).
+if(ANDROID)
+    if(NOT CMAKE_ANDROID_ARCH_ABI STREQUAL "arm64-v8a")
+        message(FATAL_ERROR "the experimental Android kit supports arm64-v8a only")
+    endif()
+    set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+    add_compile_definitions(QILIN_ANDROID=1)
+endif()
 include(CTest)
 find_package(Threads REQUIRED)
 
@@ -321,6 +332,13 @@ if(BUILD_TESTING)
     if(Python3_FOUND)
         add_test(NAME qilin_fp_check COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/recomp/tests/fp/fp_check.py
                  $<TARGET_FILE:qilin_fp_eval> --cases 40000)
+        # The Android kit's touch controller's layout and fingers (TouchLayout.java), on a desktop
+        # JVM where there is a JDK. (Its PC setup's test, android_builder_test.py, is CI's own step.)
+        find_package(Java QUIET COMPONENTS Runtime Development)
+        if(Java_FOUND)
+            add_test(NAME billyhatcher_android_touch_layout_test COMMAND Python3::Interpreter
+                     ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/android_touch_test.py --java ${Java_JAVA_EXECUTABLE} --javac ${Java_JAVAC_EXECUTABLE})
+        endif()
     endif()
 
     # The source tree's scripts (Play and Update Billy Hatcher.bat run build-billy.ps1;
