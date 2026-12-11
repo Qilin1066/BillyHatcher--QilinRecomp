@@ -705,6 +705,13 @@ int main(int argc, char** argv) {
     uint8_t trigger_clicks[billy::kPlayers] = {};
     bool wait_control_release = false;
     uint64_t sequence = 0, shown = 0;
+    // The wait for a frame to draw ends at VI's next retrace too, which is then shown at once: a
+    // retrace while the main thread waited showed its picture only when a frame came or the wait
+    // ran out (4 ms, or the input's time before the next retrace), as Punch-Out!! Wii
+    // QilinRecomp's did before the same change.
+    static const uint64_t* vi_seen = nullptr;
+    vi_seen = &sequence;
+    const auto vi_ahead = +[] { return billy::xfb_sequence() != *vi_seen; };
     uint64_t taken = 0;                                // frames taken from the recorder, numbered as it hands them over
     std::unordered_map<uint32_t, uint64_t> xfb_frame;  // the frame that last copied to each XFB (BILLY_LATENCY)
     uint32_t newest_xfb = 0;                           // the frame buffer the newest frame copied to
@@ -939,7 +946,7 @@ int main(int argc, char** argv) {
                     const uint64_t now = clock_ns();
                     if (vi_pending) return confirm_by > now ? (confirm_by - now) / 1000 : 0;
                     return input_due > now && input_due - now < 4'000'000 ? (input_due - now) / 1000 : 4000;
-                }() : 0)) {
+                }() : 0, vi_ahead)) {
                 if (!f->confirming) ++taken;  // (BILLY_LATENCY numbers the passes' frames)
                 billy::enhance::frame_taken(f->serial);  // (its shape: 4:3, or wide with a scene in it)
                 for (const auto& c : f->copies)

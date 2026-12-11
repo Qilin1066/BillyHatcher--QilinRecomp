@@ -1409,13 +1409,19 @@ static std::unique_ptr<Frame> spare_frame() {
 }
 
 std::unique_ptr<Frame> next_frame(unsigned timeout_ms) { return next_frame_us(uint64_t{timeout_ms} * 1000); }
-std::unique_ptr<Frame> next_frame_us(uint64_t timeout_us) {
+std::unique_ptr<Frame> next_frame_us(uint64_t timeout_us, bool (*stop)()) {
     std::unique_lock l(g_queue_lock);
-    if (!g_queue_cv.wait_for(l, std::chrono::microseconds(timeout_us), [] { return !g_queue.empty(); })) return nullptr;
+    g_queue_cv.wait_for(l, std::chrono::microseconds(timeout_us), [stop] { return !g_queue.empty() || (stop && stop()); });
+    if (g_queue.empty()) return nullptr;
     auto f = std::move(g_queue.front());
     g_queue.pop_front();
     g_queue_cv.notify_all();
     return f;
+}
+
+void wake_frame_waiter() {
+    { std::lock_guard l(g_queue_lock); }  // (a waiter is either before its look at `stop` or waiting: not between)
+    g_queue_cv.notify_all();
 }
 
 // A draw's look: what it takes from the BP and XF registers and the texture cache, kept while

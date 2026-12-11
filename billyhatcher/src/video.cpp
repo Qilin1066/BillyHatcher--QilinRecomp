@@ -7,10 +7,12 @@
 #include "video.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
 
+#include "gx.hpp"
 #include "qilin/rt/system.hpp"
 
 namespace billy {
@@ -20,6 +22,7 @@ namespace {
 std::mutex g_lock;
 std::condition_variable g_cv;
 uint64_t g_sequence = 0;
+std::atomic<uint64_t> g_sequence_seen{0};  // g_sequence, for xfb_sequence
 uint32_t g_xfb = 0, g_width = 0, g_height = 0;
 
 uint8_t clamp(int v) { return static_cast<uint8_t>(std::clamp(v, 0, 255)); }
@@ -32,9 +35,15 @@ void show_frame(uint32_t xfb, uint32_t width, uint32_t height) {
         g_width = width;
         g_height = height;
         ++g_sequence;
+        g_sequence_seen.store(g_sequence, std::memory_order_release);
     }
     g_cv.notify_one();
+    // The main thread may be waiting for the renderer's next frame, not for this (main.cpp): it
+    // shows this picture now, not when a frame comes or its wait ends (up to 4 ms later).
+    gx::wake_frame_waiter();
 }
+
+uint64_t xfb_sequence() { return g_sequence_seen.load(std::memory_order_acquire); }
 
 bool take_xfb(uint64_t* sequence, unsigned timeout_ms, uint32_t& xfb, uint32_t& width, uint32_t& height) {
     std::unique_lock l(g_lock);

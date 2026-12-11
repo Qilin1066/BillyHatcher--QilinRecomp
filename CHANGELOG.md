@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- **A retrace while the main thread waits for a frame is shown at once** (as Punch-Out!! Wii QilinRecomp's, `next_frame_us`'s stop test and `wake_frame_waiter`): VI's retrace wakes the main thread, which showed that picture only when a frame came or its wait ran out (up to 4 ms). From the retrace to the picture being taken, offscreen into stage 1, side by side with the wake turned off: a median of 0.3-2.1 ms before and 0.008 ms now, a mean of 0.9-2.3 ms before and 0.01-0.05 ms now; 10-600 retraces in 600 over 1 ms before (half of them in stage 1), 0-3 now.
+
 ## [0.4.0] - 2026-12-10
 
 ### Added
