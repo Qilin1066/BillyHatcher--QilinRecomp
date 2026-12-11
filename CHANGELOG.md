@@ -5,6 +5,7 @@
 ### Changed
 
 - **A retrace while the main thread waits for a frame is shown at once** (as Punch-Out!! Wii QilinRecomp's, `next_frame_us`'s stop test and `wake_frame_waiter`): VI's retrace wakes the main thread, which showed that picture only when a frame came or its wait ran out (up to 4 ms). From the retrace to the picture being taken, offscreen into stage 1, side by side with the wake turned off: a median of 0.3-2.1 ms before and 0.008 ms now, a mean of 0.9-2.3 ms before and 0.01-0.05 ms now; 10-600 retraces in 600 over 1 ms before (half of them in stage 1), 0-3 now.
+- **Three frames in flight on the GPU instead of two** (as Punch-Out!! Wii QilinRecomp's renderer; `BILLY_GPU_SLOTS=2` for two): a frame the GPU took longer over than usual had the main thread wait for it before recording the next. Offscreen in stage 1 at 8x with 8x MSAA and SMAA (alternated runs, the development PC's GPU shared with other programs): 279 and 289 frames shown in 300 retraces with three, against 180 and 272 with two; the main thread waited 0.1-3.7 ms a frame for the GPU against 12.5-25 ms. At 60 frames a second with the GPU keeping up, the third is never filled.
 
 ## [0.4.0] - 2026-12-10
 

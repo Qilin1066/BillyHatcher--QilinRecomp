@@ -104,6 +104,7 @@ billyhatcher [--headless | --offscreen] <disc image or extracted folder>
 - `--offscreen`: drawn by the GPU but not shown. With `BILLY_DUMP=<folder>`, every 60th frame shown is saved there as a PPM (`BILLY_DUMP_EVERY=<n>` changes the 60).
 - `BILLY_INPUT="Start@30,A@32"` plays the first controller port from a script, in seconds of game time (`BILLY_INPUT2` to `BILLY_INPUT4` the other ports); `billyhatcher/src/input_map.hpp` has the whole syntax.
 - `BILLY_PROFILE=<file>` (Linux, Windows): a sampling profiler, 1 kHz of each thread's CPU time (`BILLY_PROFILE_FROM=<seconds of game time>` to start later, `BILLY_PROFILE_WALL=1` on Windows to sample waits too); `python tools/analysis/profile_report.py <exe> <file>` names the hot functions, overall and per thread. On Windows the names come from the PDB: configure with `-DQILIN_PROFILE_SYMBOLS=ON` (`/Zi`, `/DEBUG`; the same optimised code).
+- `BILLY_GPU_SLOTS=2` keeps two frames in flight on the GPU instead of three (the old way, for comparing).
 
 ### Where things are kept
 
