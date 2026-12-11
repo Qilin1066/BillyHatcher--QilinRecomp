@@ -15,7 +15,7 @@ jobs:
   # The committed SPIR-V (billyhatcher/src/shaders.inc, host/src/*shaders.inc) made from the GLSL as it is:
   # tools/build_shaders.py --check compares the sources' hashes and compiles every shader.
   shaders:
-    runs-on: ubuntu-24.04
+    runs-on: avrea-ubuntu-24.04-2-vcpu
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
@@ -29,10 +29,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: linux-x64-gcc14,     os: ubuntu-24.04,     cc: gcc-14,   cxx: g++-14,     werror: OFF, sweep: true }
-          - { name: linux-x64-clang19,   os: ubuntu-24.04,     cc: clang-19, cxx: clang++-19, werror: ON }
-          - { name: linux-arm64-gcc14,   os: ubuntu-24.04-arm, cc: gcc-14,   cxx: g++-14,     werror: OFF }
-          - { name: linux-arm64-clang19, os: ubuntu-24.04-arm, cc: clang-19, cxx: clang++-19, werror: ON }
+          - { name: linux-x64-gcc14,     os: avrea-ubuntu-24.04-2-vcpu,     cc: gcc-14,   cxx: g++-14,     werror: OFF, sweep: true }
+          - { name: linux-x64-clang19,   os: avrea-ubuntu-24.04-2-vcpu,     cc: clang-19, cxx: clang++-19, werror: ON }
+          - { name: linux-arm64-gcc14,   os: avrea-ubuntu-24.04-arm-2-vcpu, cc: gcc-14,   cxx: g++-14,     werror: OFF }
+          - { name: linux-arm64-clang19, os: avrea-ubuntu-24.04-arm-2-vcpu, cc: clang-19, cxx: clang++-19, werror: ON }
           - { name: macos-arm64,         os: macos-15,                                        werror: ON }
           - { name: macos-x64,           os: macos-15-intel,                                  werror: ON }
           - { name: windows-x64,         os: windows-2022,                                    werror: ON }
@@ -104,7 +104,7 @@ jobs:
   # exit is suppressed (tools/check/lsan.supp). (As Mario Kart: Double Dash!! QilinRecomp's.)
   sanitize:
     name: linux-x64-asan-ubsan
-    runs-on: ubuntu-24.04
+    runs-on: avrea-ubuntu-24.04-2-vcpu
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v5
@@ -153,7 +153,7 @@ jobs:
   # more bits than TSan's memory layout allows: lowered for the run.
   tsan:
     name: linux-x64-tsan
-    runs-on: ubuntu-24.04
+    runs-on: avrea-ubuntu-24.04-2-vcpu
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
@@ -189,7 +189,7 @@ jobs:
       matrix:
         opt: [O2, O3]
     name: lifted-avx2-clang19-${{ matrix.opt }}
-    runs-on: ubuntu-24.04
+    runs-on: avrea-ubuntu-24.04-2-vcpu
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
