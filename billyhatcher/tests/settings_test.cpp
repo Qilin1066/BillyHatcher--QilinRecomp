@@ -28,7 +28,7 @@ void check(bool ok, const char* what) {
 }
 
 bool same(const billy::Settings& a, const billy::Settings& b) {
-    if (a.preset != b.preset || a.fullscreen != b.fullscreen || a.monitor != b.monitor || a.aspect_w != b.aspect_w ||
+    if ( a.fullscreen != b.fullscreen || a.monitor != b.monitor || a.aspect_w != b.aspect_w ||
         a.aspect_h != b.aspect_h || a.hud != b.hud || a.hud_placement != b.hud_placement || a.hud_inset_x != b.hud_inset_x ||
         a.hud_inset_y != b.hud_inset_y || a.scaling != b.scaling || a.smooth != b.smooth || a.smaa != b.smaa ||
         a.fsr != b.fsr || a.sharpness != b.sharpness || a.fsr3 != b.fsr3 || a.fsr3_frame_generation != b.fsr3_frame_generation || a.look != b.look || a.scanlines != b.scanlines || a.mask != b.mask ||
@@ -65,6 +65,17 @@ bool error_has(const std::string& text, const char* part) { return error_of(text
 }  // namespace
 
 int main() {
+    {
+        billy::Settings display;
+        display.scale = 3;
+        display.anisotropy = 8;
+        const std::string saved = billy::settings_text(display);
+        billy::set_original_display(display, true);
+        check(display.scale == 1 && display.anisotropy == 1, "Original uses native resolution and filtering");
+        check(billy::settings_text(display) == saved, "Original does not change the saved picture settings");
+        billy::set_original_display(display, false);
+        check(display.scale == 3 && display.anisotropy == 8, "leaving Original restores the enhanced settings");
+    }
     test_cross_game_settings();
     test_settings_locale();
     using billy::Binding;
@@ -219,7 +230,7 @@ int main() {
         billy::Settings s;
         std::string e;
         const bool ok = billy::parse_settings("[display]\npreset = desktop\nanisotropy = 4\n", s, e);
-        check(ok && s.scale == 0 && s.anisotropy == 4 && s.preset == "desktop", "a preset, then a key that overrides it");
+        check(ok && s.scale == 0 && s.anisotropy == 4, "a preset, then a key that overrides it");
         check(!billy::parse_settings("[display]\npreset = huge\n", s, e) && e.find("presets are") != std::string::npos,
               "an unknown preset");
         check(error_has("[display]\nanisotropy = 3\n", "1, 2, 4, 8 or 16") && error_has("[display]\nanisotropy = 32\n", "from 1 to 16"),
@@ -261,8 +272,8 @@ int main() {
               "desktop: the window's resolution (1080 lines: 3x), 16x filtering; what it doesn't set is kept");
         for (const char* p : {"original", "low-end", "desktop"}) {
             billy::Settings a = billy::default_settings(), back;
-            billy::apply_preset(a, p);
-            check(billy::parse_settings(billy::settings_text(a), back, eo) && same(back, a) && back.preset == p,
+            check(billy::parse_settings(std::string("[display]\npreset = ") + p + "\n", a, eo), "loads a legacy preset");
+            check(billy::parse_settings(billy::settings_text(a), back, eo) && same(back, a),
                   (std::string("the ") + p + " preset reads back as written").c_str());
         }
     }
@@ -469,7 +480,7 @@ int main() {
     check(error_has("[display]\nfullscreen\n", "expected name = value"), "a line that isn't a setting");
     {
         billy::Settings s = d;
-        s.preset = "desktop", s.fullscreen = true, s.monitor = "\"Odd\" #1 monitor ", s.aspect_w = 64, s.aspect_h = 27, s.hud = billy::Hud::stretched;
+        s.fullscreen = true, s.monitor = "\"Odd\" #1 monitor ", s.aspect_w = 64, s.aspect_h = 27, s.hud = billy::Hud::stretched;
         s.hud_placement = billy::HudPlacement::custom, s.hud_inset_x = 7, s.hud_inset_y = 9;
         s.scaling = host::Scaling::integer, s.smooth = false, s.smaa = true, s.fsr = true, s.sharpness = 35, s.look = host::Look::crt;
         s.fsr3 = billy::Fsr3::balanced, s.fsr3_frame_generation = true;

@@ -3,14 +3,14 @@
 // [player1] to [player4] and [console] sections, written with every key and
 // its comments the first time the game runs. The settings menu (F1 or Esc in
 // the game) changes them and saves them back; the file can be edited by hand
-// too. A preset sets the enhancements' defaults and any key after it
-// overrides one. A line that can't be read stops the program, naming the
+// too. A line that can't be read stops the program, naming the
 // line, rather than being ignored.
 //
 // Runtime code: no std::format (macOS 10.15).
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -83,7 +83,7 @@ inline constexpr unsigned kHudInsetMost = 25;  // percent of the picture's width
 
 struct Settings {
     // [display]
-    std::string preset = "original";  // original, low-end, desktop
+    std::shared_ptr<const Settings> enhanced_display;  // set only during Original comparison
     bool fullscreen = false;          // borderless, at the desktop's mode (F11 or Alt+Enter switch it)
     std::string monitor;              // the display's name (empty: the main one)
     // The picture's shape, width:height: 4:3 the original, wider ones show more
@@ -110,7 +110,7 @@ struct Settings {
     unsigned anisotropy = 1;          // texture filtering: 1 (the console's), 2, 4, 8 or 16
     unsigned msaa = 1;                // multisampling, samples a pixel: 1 (off, the console's), 2, 4 or 8
     int lod_bias = 0;                 // texture_lod_bias in quarters (-8 to 8: -2 to +2), added to each mipmapped texture's own
-    bool true_color = true;           // 24-bit colour; false: the console's 18 bits, dithered (the "original" preset)
+    bool true_color = true;           // 24-bit colour; false: the console's 18 bits, dithered (Original comparison)
     bool vsync = true;                // at the display's refresh (no tearing); off: the lowest latency
     FrameRate frame_rate = FrameRate::display;
     unsigned frame_rate_hz = 120;     // custom: pictures a second, kFrameRateLeast-kFrameRateMost (the file's frame_rate = 144)
@@ -153,8 +153,7 @@ Settings default_settings();
 // One player's controls back to the defaults: the pad's for
 // every player, the keyboard's for the first.
 void default_controls(Settings& s, unsigned player);
-// Sets a preset's enhancements (and its name); false for an unknown one.
-bool apply_preset(Settings& s, const std::string& name);
+void set_original_display(Settings& s, bool original);
 // The picture as the display takes it.
 qilin::host::Picture picture_of(const Settings& s);
 // The shape asked for: width over height, or `screen` (the screen's own, at

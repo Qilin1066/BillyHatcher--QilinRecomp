@@ -754,6 +754,12 @@ void Menu::controls_page() {
 }
 
 void Menu::display_page() {
+    bool original = bool(s_.enhanced_display);
+    if (ImGui::Checkbox("Original", &original)) set_original_display(s_, original);
+    if (original) {
+        ImGui::TextWrapped("Resume the game to compare. Untick Original to use your display settings.");
+        return;
+    }
 #if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)  // iPadOS and Android: the whole screen, always
     ImGui::SeparatorText("Window");
     bool full = display_.fullscreen();
@@ -929,12 +935,6 @@ void Menu::display_page() {
     ImGui::TextDisabled("(any key or button comes back)");
 
     ImGui::SeparatorText("Enhancements");
-    static constexpr const char* kPresets[] = {"original", "low-end", "desktop"};
-    if (ImGui::BeginCombo("Preset", s_.preset.c_str())) {
-        for (const char* p : kPresets)
-            if (ImGui::Selectable(p, s_.preset == p)) apply_preset(s_, p);
-        ImGui::EndCombo();
-    }
     const float limit = display_.gpu().max_anisotropy;
     ImGui::BeginDisabled(limit <= 1.0f);
     static constexpr unsigned kAniso[] = {1, 2, 4, 8, 16};
@@ -999,8 +999,6 @@ void Menu::display_page() {
     if (ImGui::SliderFloat("Texture LOD bias", &lod, -2.0f, 2.0f, s_.lod_bias == 0 ? "0 (the game's)" : "%+.2f", ImGuiSliderFlags_AlwaysClamp))
         s_.lod_bias = int(std::lround(lod * 4.0f));
     ImGui::TextDisabled("Below 0: sharper textures in the distance (they may shimmer); above, blurrier.");
-    ImGui::Checkbox("True colour", &s_.true_color);
-    ImGui::TextDisabled(s_.true_color ? "24-bit colour: smooth gradients." : "The console's 18-bit colour and its dither pattern, where the game draws that way.");
 
     ImGui::SeparatorText("Graphics device");
     const std::string chosen = s_.gpu.empty() ? "The best one" : s_.gpu;

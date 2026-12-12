@@ -30,6 +30,8 @@ A static recompilation of **Billy Hatcher and the Giant Egg** (SEGA, GameCube, 2
 - **Settings menu:** in the game (F1 or Esc), pausing it, for every option above.
 - **Platforms:** Windows, Linux on x86-64 and ARM64 (Raspberry Pi 4 and 5 included), macOS on Apple silicon and Intel, and iPad or iPhone through the Mac download.
 
+In F1, tick **Original** to compare the original picture with your current display settings. Untick it to restore your settings.
+
 ## Status
 
 The game boots and gets as far as the start of the first stage:
@@ -41,7 +43,7 @@ The game boots and gets as far as the start of the first stage:
 
 The project also checks itself with runs with `--headless` (no window, GPU or sound) or `--offscreen` (drawn, but not shown), with the controller played by a script, read from logs and frame dumps.
 
-**Enhancements.** Wider pictures (Hor+, with the HUD, menus and movies kept in proportion) and frame rates above the game's own (pictures made between the game's frames: its logic is a fixed 1/60 s step, so it isn't run faster). The **original** preset keeps 4:3 at the console's rate.
+**Enhancements.** Wider pictures (Hor+, with the HUD, menus and movies kept in proportion) and frame rates above the game's own (pictures made between the game's frames: its logic is a fixed 1/60 s step, so it isn't run faster). The **Original** checkbox previews the console?s 4:3 picture at its original frame rate.
 
 CI builds and tests everything except the game's own code (which needs the disc) on Windows, Linux and macOS.
 
@@ -134,7 +136,7 @@ The keyboard plays the first port (X is A, Z is B, Enter is Start, the arrow key
 | F9 | Capture the next frames for a bug report |
 | F11 or Alt+Enter | Full screen |
 
-The menu, carried over from the Mario Kart recompilation, has three pages: **Controls** (which controller plays which port, every control's inputs, dead zones, rumble, the console's reset button), **Display** (full screen, scaling, render resolution, SMAA, FSR 1, FSR 3 and its frame generation, a CRT look, vsync, anisotropic filtering, colour depth, the graphics device) and **Game** (volume, sound device, the console's own settings, previous saves).
+The menu, carried over from the Mario Kart recompilation, has three pages: **Controls** (which controller plays which port, every control's inputs, dead zones, rumble, the console's reset button), **Display** (full screen, scaling, render resolution, SMAA, FSR 1, FSR 3 and its frame generation, a CRT look, vsync, anisotropic filtering, the graphics device) and **Game** (volume, sound device, the console's own settings, previous saves). 24-bit colour is enabled by default.
 
 Some of the settings (each in `billy.ini` with its comment, and in the menu):
 
