@@ -42,6 +42,7 @@ done
 
 "$here/trim-toolchain.sh" "$LLVM_MINGW_WINDOWS" "$pkg/kit/toolchain"
 cp "$build/qilin_launcher.exe" "$pkg/Play $TITLE.exe"
+cp "$root/recomplauncher.json" "$pkg/recomplauncher.json"
 # The hardware check: the .bat beside the launcher, its script in the kit.
 cp "$root/Check controls and performance.bat" "$pkg/"
 cp "$here/check-controls.ps1" "$pkg/kit/"

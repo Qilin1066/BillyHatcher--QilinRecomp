@@ -1,0 +1,114 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "Billy Hatcher and the Giant Egg",
+  "repo": "Qilin1066/BillyHatcher--QilinRecomp",
+  "inputs": [
+    {
+      "id": "game",
+      "label": "Billy Hatcher and the Giant Egg (GEZE8P, revision 0) — USA",
+      "help": "Select your GameCube disc image. Keep it for play and updates.",
+      "role": "game",
+      "formats": [
+        {
+          "type": "file",
+          "extensions": [
+            "iso",
+            "gcm",
+            "ciso"
+          ]
+        }
+      ],
+      "check": {
+        "ids": [
+          "GEZE8P"
+        ]
+      }
+    }
+  ],
+  "start": {
+    "program": [
+      "Play Billy Hatcher.exe",
+      "Play Billy Hatcher",
+      "Billy Hatcher.app"
+    ],
+    "args": [
+      "--recomplauncher-play",
+      "--save-env=BILLY_SAVE_DIR"
+    ]
+  },
+  "prepare": {
+    "program": [
+      "Play Billy Hatcher.exe",
+      "Play Billy Hatcher",
+      "Billy Hatcher.app"
+    ],
+    "args": [
+      "--recomplauncher-prepare",
+      "--save-env=BILLY_SAVE_DIR",
+      "--disc=game:{input:game}"
+    ],
+    "label": "Build the recomp from your game files",
+    "done": [
+      "{data}/work/built-with.txt",
+      "{data}/launcher-disc.txt"
+    ]
+  },
+  "config": [
+    {
+      "id": "main",
+      "format": "ini",
+      "file": [
+        {
+          "path": "{data}/billy.ini"
+        }
+      ]
+    }
+  ],
+  "settings": [
+    {
+      "id": "fullscreen",
+      "label": "Fullscreen",
+      "in": "main",
+      "defaults": {
+        "display/fullscreen": "false"
+      },
+      "choices": [
+        {
+          "label": "Windowed",
+          "set": {
+            "display/fullscreen": "false"
+          }
+        },
+        {
+          "label": "Fullscreen",
+          "set": {
+            "display/fullscreen": "true"
+          }
+        }
+      ]
+    },
+    {
+      "id": "volume",
+      "label": "Volume",
+      "in": "main",
+      "slider": {
+        "key": "sound/volume",
+        "min": 0,
+        "max": 100,
+        "step": 1
+      }
+    }
+  ],
+  "saves": [
+    "{data}/card-a",
+    "{data}/card-b"
+  ],
+  "folders": {
+    "logs": [
+      {
+        "path": "{data}"
+      }
+    ]
+  }
+}

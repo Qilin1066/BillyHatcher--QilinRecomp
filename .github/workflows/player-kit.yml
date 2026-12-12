@@ -229,7 +229,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ env.PACKAGE }}-${{ env.VERSION }}-macos
-          path: ${{ env.PACKAGE }}-${{ env.VERSION }}-macos.dmg
+          path: |
+            ${{ env.PACKAGE }}-${{ env.VERSION }}-macos.dmg
+            ${{ env.PACKAGE }}-${{ env.VERSION }}-macos-universal.zip
           retention-days: 14
 
   # The same download on an Intel Mac: the x86_64 half, and Apple clang's -march=native there.
@@ -267,7 +269,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           version="${GITHUB_REF_NAME#v}"
-          files="$PACKAGE-$version-windows-x64.zip $PACKAGE-$version-linux-x86_64.tar.gz $PACKAGE-$version-linux-arm64.tar.gz $PACKAGE-$version-macos.dmg"
+          files="$PACKAGE-$version-windows-x64.zip $PACKAGE-$version-linux-x86_64.tar.gz $PACKAGE-$version-linux-arm64.tar.gz $PACKAGE-$version-macos.dmg $PACKAGE-$version-macos-universal.zip"
           for f in $files; do [ -f "$f" ] || { echo "missing: $f" >&2; exit 1; }; done
           notes="The game boots and reaches the start of the first stage (see the README).
 
