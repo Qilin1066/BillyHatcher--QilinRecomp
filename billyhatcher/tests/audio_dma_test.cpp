@@ -25,11 +25,17 @@ bool call_interrupt_handler(qilin::rt::Cpu& c, uint32_t n) {
     return true;
 }
 }  // namespace billy
-int main() {
+int main(int argc, char**) {
     using namespace harness;
     namespace rt = qilin::rt;
     rt::init({{}, {}});
     auto c = rt::new_cpu();
+    if (argc > 1) {
+        (void)billy::dsp::physical(&c, 0x80000004, UINT32_MAX);
+        return 1;
+    }
+    check(billy::dsp::physical(&c, 0x817FFFFF, 1) == rt::guest_ptr(0x817FFFFF),
+          "the DSP can read the last byte of main memory");
     billy::init_audio();
     billy::set_audio_sink([](const int16_t* lr, size_t frames, unsigned rate, void*) {
         check(rate == 32000 && frames == 160, "a DMA buffer of 20 blocks is 5 ms of stereo at 32 kHz");
@@ -82,6 +88,26 @@ int main() {
     ai_write(0x63);  // started again from 0
     advance(c, ms(3));
     check(counter() == 144, "a reset counts anew at the rate chosen");
+    ai_write(0x63);
+    constexpr uint64_t long_seconds = 200ull * 24 * 60 * 60;
+    now += long_seconds * billy::kTimerHz;
+    check(counter() == static_cast<uint32_t>(long_seconds * 48000), "the AI sample counter tracks long runs modulo 32 bits");
+
+    billy::dsp::trace::take_lateness();
+    ai_write(0x40);
+    write(0x36, 0x8000 | 20);
+    deliver(c);
+    check(billy::dsp::trace::take_lateness().poll_gap_us == 0,
+          "the first poll after a DMA restart excludes the stopped interval");
+    now += ms(2 * 60 * 60 * 1000);
+    deliver(c);
+    const auto late = billy::dsp::trace::take_lateness();
+    check(late.poll_gap_us == UINT32_MAX && late.dma_late_us == UINT32_MAX,
+          "long timing diagnostics saturate instead of rolling over");
+    const auto remaining = [&] { return ranges[0].read(c, 0xCC00503A, 2); };
+    check(remaining() == 19, "the reloaded buffer starts with all blocks remaining");
+    now += uint64_t{1} << 58;
+    check(remaining() == 0, "a long unpolled interval cannot make DMA blocks reappear");
     std::puts(failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;
 }

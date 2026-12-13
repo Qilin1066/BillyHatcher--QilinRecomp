@@ -2,6 +2,7 @@
 // a controller and the keyboard give the GameCube controller expected, the
 // ports hold what is put in them, and scripts read and play back.
 #include <cstdio>
+#include <limits>
 #include <set>
 #include <string>
 #include <vector>
@@ -189,6 +190,15 @@ int main() {
         check(drift.stick_x == -100 && drift.stick_y == 50 && (drift.buttons & billy::kGcR) && drift.r == 255 && at(23.0).stick_x == 0,
               "a stick and a trigger held for a duration");
         check(at(1.1).c_y == -128 && at(2.2).l == 200 && !(at(2.2).buttons & billy::kGcL), "the C-stick, and a trigger without its click");
+        check(billy::parse_input_script("A@5", script, e), "install an existing script");
+        check(!billy::parse_input_script("B@2,invalid", script, e) && script.size() == 1 &&
+              at(5).buttons == billy::kGcA && at(2).buttons == 0,
+              "a malformed replacement keeps the installed script");
+        const std::string embedded_nul("B@2\0garbage", 11);
+        check(!billy::parse_input_script(embedded_nul, script, e) && at(5).buttons == billy::kGcA,
+              "numeric fields cannot hide trailing bytes after a NUL");
+        check(at(std::numeric_limits<double>::quiet_NaN()).buttons == 0,
+              "an invalid clock sample cannot activate scripted input");
         check(billy::parse_input_script("", script, e) && script.empty(), "an empty script is no presses");
         check(!billy::parse_input_script("Jump@3", script, e) && e.find("isn't a button") != std::string::npos, "an unknown button is named");
         check(!billy::parse_input_script("A", script, e) && e.find("what@seconds") != std::string::npos, "a press needs a time");
@@ -311,6 +321,34 @@ int main() {
         check(!billy::parse_input_script("Walk:400@1", script, e) && !billy::parse_input_script("Walk:90:200@1", script, e) &&
                   !billy::parse_input_script("Walk:90:@1", script, e) && !billy::parse_input_script("Walk@1", script, e),
               "walks out of range or misshapen are refused");
+        check(billy::parse_input_script("A@0*101/0.1", script, e) && script.size() == 101 &&
+              script[10].at == 1 && script[100].at == 10,
+              "decimal repeats stay tied to the first press without cumulative drift");
+        check(billy::parse_input_script("Mark:80001000=0@1,A@0", script, e), "load a dependent script");
+        check(!billy::update_script_marks(script, 2, nullptr) && at(2).buttons == 0,
+              "a mark waits when guest memory is unavailable");
+        check(!billy::update_script_marks(script, std::numeric_limits<double>::quiet_NaN(),
+                                         [](uint32_t) { return 0u; }) && script.front().came < 0,
+              "invalid time cannot complete a script mark");
+        script.back().after = 100;
+        check(at(2).buttons == 0, "a reference outside the script does not activate input");
+
+        check(billy::parse_input_script("Stick:15:25@0,Walk:90@0,Goto:0:0@0", script, e),
+              "load camera-relative movement");
+        billy::ScriptWorld invalid_camera;
+        invalid_camera.camera = invalid_camera.player = true;
+        invalid_camera.heading[0] = std::numeric_limits<float>::quiet_NaN();
+        GcPad walking{};
+        billy::apply_input_script(script, 0, walking, &invalid_camera);
+        check(walking.stick_x == 15 && walking.stick_y == 25,
+              "an invalid camera leaves the earlier scripted direction intact");
+        check(billy::parse_input_script("Goto:0:0@0", script, e), "load a distant destination");
+        invalid_camera.heading[0] = 1;
+        invalid_camera.heading[1] = 0;
+        invalid_camera.at[0] = invalid_camera.at[1] = std::numeric_limits<float>::max();
+        billy::apply_input_script(script, 0, walking, &invalid_camera);
+        check(walking.stick_x == -71 && walking.stick_y == -71,
+              "large coordinates keep a usable normalized heading");
         check(billy::parse_input_script("Reset@5+1,A@5", script, e) && !billy::script_reset(script, 4.9) && billy::script_reset(script, 5.5) &&
                   !billy::script_reset(script, 6.0) && at(5.1).buttons == billy::kGcA && at(5.5).buttons == 0,
               "a script holds the reset button for its duration, apart from the controller");

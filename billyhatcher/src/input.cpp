@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdlib>
+#include <utility>
 #include <iterator>
 
 #include "input_map.hpp"
@@ -133,7 +134,11 @@ bool parse_input_script(const std::string& text, std::vector<ScriptStep>& out, s
         uint16_t bit;
     } kNames[] = {{"A", kGcA}, {"B", kGcB}, {"X", kGcX}, {"Y", kGcY}, {"Z", kGcZ}, {"L", kGcL}, {"R", kGcR}, {"Start", kGcStart},
                   {"Up", kGcUp}, {"Down", kGcDown}, {"Left", kGcLeft}, {"Right", kGcRight}};
-    out.clear();
+    if (text.contains('\0')) {
+        error = "input script contains an embedded NUL";
+        return false;
+    }
+    std::vector<ScriptStep> parsed;
     size_t at = 0;
     int mark = -1;  // the last Mark read
     while (at < text.size()) {
@@ -252,10 +257,15 @@ bool parse_input_script(const std::string& text, std::vector<ScriptStep>& out, s
         step.after = mark;  // (a Mark's own time counts from the Mark before it)
         if (step.mark) {
             if (repeats != 1) return fail("a mark can't repeat");
-            mark = int(out.size());
+            mark = int(parsed.size());
         }
-        for (unsigned i = 0; i < repeats; ++i, step.at += gap) out.push_back(step);
+        const double first = step.at;
+        for (unsigned i = 0; i < repeats; ++i) {
+            step.at = first + i * gap;
+            parsed.push_back(step);
+        }
     }
+    out = std::move(parsed);
     error.clear();
     return true;
 }
@@ -264,18 +274,21 @@ namespace {
 // When a step starts, its Mark's time added; false while its Mark hasn't come.
 bool step_start(const std::vector<ScriptStep>& script, const ScriptStep& s, double& start) {
     start = s.at;
-    if (s.after < 0) return true;
-    const double came = script[size_t(s.after)].came;
+    if (s.after < 0) return std::isfinite(start);
+    const size_t index = static_cast<size_t>(s.after);
+    if (index >= script.size() || !script[index].mark) return false;
+    const double came = script[index].came;
     start += came;
-    return came >= 0;
+    return came >= 0 && std::isfinite(start);
 }
 }  // namespace
 
 bool update_script_marks(std::vector<ScriptStep>& script, double now, uint32_t (*peek)(uint32_t), void (*poke)(uint32_t, uint32_t)) {
+    if (!std::isfinite(now)) return false;
     bool any = false;
     for (ScriptStep& s : script) {
         double start;
-        if (!(s.mark || (s.poke && poke)) || s.came >= 0 || !step_start(script, s, start) || now < start) continue;
+        if (!(s.mark ? peek != nullptr : s.poke && poke) || s.came >= 0 || !step_start(script, s, start) || now < start) continue;
         if (s.poke) poke(s.mark_address, s.mark_value), s.came = now, any = true;
         else {
             uint32_t a = s.mark_address;
@@ -292,20 +305,23 @@ void apply_input_script(const std::vector<ScriptStep>& script, double now, GcPad
     const auto steer = [&](float dx, float dz, float how_far) {
         const float* h = world->heading;
         const float ahead = dx * h[0] + dz * h[1], right = dz * h[0] - dx * h[1];
+        if (!std::isfinite(ahead) || !std::isfinite(right)) return;
         pad.stick_x = int8_t(std::lround(std::clamp(right * how_far, -128.0f, 127.0f)));
         pad.stick_y = int8_t(std::lround(std::clamp(ahead * how_far, -128.0f, 127.0f)));
     };
     for (const ScriptStep& s : script) {
         double start;
-        if (!step_start(script, s, start) || now < start || now >= start + s.duration) continue;
+        if (!step_start(script, s, start) || !(now >= start && now < start + s.duration)) continue;
         pad.buttons |= s.buttons;
         if (s.buttons & kGcL) pad.l = 255;
         if (s.buttons & kGcR) pad.r = 255;
         if (s.stick) pad.stick_x = s.x, pad.stick_y = s.y;
         if (s.walk && world && world->camera) steer(std::sin(s.yaw), std::cos(s.yaw), float(s.x));
         if (s.go && world && world->camera && world->player) {
-            const float dx = s.to[0] - world->at[0], dz = s.to[1] - world->at[1], d = std::sqrt(dx * dx + dz * dz);
-            if (d > s.near) steer(dx / d, dz / d, 100.0f);
+            const double dx = double{s.to[0]} - world->at[0], dz = double{s.to[1]} - world->at[1];
+            const double d = std::hypot(dx, dz);
+            if (std::isfinite(d) && d > std::max(0.0f, s.near))
+                steer(static_cast<float>(dx / d), static_cast<float>(dz / d), 100.0f);
         }
         if (s.c) pad.c_x = s.x, pad.c_y = s.y;
         if (s.lt) pad.l = s.trigger;
