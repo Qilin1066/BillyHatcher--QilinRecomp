@@ -6,9 +6,8 @@ name: Experimental Android download
 # project (package-android.py), and an APK assembled from synthetic tables to
 # check the packaging (never uploaded). Then the Windows setup download:
 # the Android kit with this version's desktop disc and recompiler tools and the
-# setup window (android-builder). On a version tag (vX.Y.Z) both are attached
-# to the release. No game data is used or included: players build a personal
-# APK from their own disc.
+# setup window (android-builder), for branch validation. Releases link to the
+# on-device APK preview. Players supply their own disc.
 on:
   push:
     branches: ['**']

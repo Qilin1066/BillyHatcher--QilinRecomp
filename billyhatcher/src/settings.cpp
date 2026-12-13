@@ -1,5 +1,6 @@
 #include "settings.hpp"
 
+#include <sstream>
 #include <algorithm>
 #include <cctype>
 #include <cmath>
