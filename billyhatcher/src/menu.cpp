@@ -422,23 +422,18 @@ void Menu::frame_shown() {
 void Menu::take_capture_frame() {
     uint32_t w = 0, h = 0;
     const std::vector<uint8_t> rgba = display_.capture(w, h);
-    if (!rgba.empty()) frames_.push_back(host::png_rgb(rgba.data(), w, h));
+    auto png = host::png_rgb(rgba, w, h);
+    if (!png.empty()) frames_.push_back(std::move(png));
 }
 
 // captures/capture-<date>-<time>.tar in the data folder: the pictures, the
 // log so far, the settings, and what the program knows of the machine.
 void Menu::finish_capture() {
     std::fflush(nullptr);  // the log, as far as it has got
-    char stamp[32] = "unknown";
-    const std::time_t now = std::time(nullptr);
-    if (const std::tm* local = std::localtime(&now)) std::strftime(stamp, sizeof stamp, "%Y%m%d-%H%M%S", local);
     const std::filesystem::path dir = folder_ / "captures";
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
-    // A second capture within the same second gets a name of its own instead of replacing the first.
-    const std::string base = std::string("capture-") + stamp;
-    std::string name = base;
-    for (int n = 2; n < 100 && std::filesystem::exists(dir / (name + ".tar"), ec); ++n) name = base + "-" + std::to_string(n);
+    const std::string name = qilin::host::capture_archive_name();
     const std::filesystem::path file = dir / (name + ".tar");
     host::TarWriter tar(file);
     for (size_t i = 0; i < frames_.size(); ++i)
