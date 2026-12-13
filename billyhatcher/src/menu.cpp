@@ -497,7 +497,8 @@ void Menu::draw_frame_times() {
             else if (!r.locked && s_.vsync && !s_.variable_refresh) ImGui::Text("display %.1f Hz: not a multiple of 59.94 (uneven)", hz);
             else ImGui::Text("display %.0f Hz", hz);
         }
-        const std::vector<float> recent = t.recent(240);
+        std::array<float, 240> samples;
+        const auto recent = t.recent(samples);
         ImGui::PlotLines("##ft", recent.data(), int(recent.size()), 0, nullptr, 0.0f, 50.0f, ImVec2(240.0f, 48.0f));
     }
     for (const std::string& line : frame_details_) ImGui::TextUnformatted(line.c_str());
