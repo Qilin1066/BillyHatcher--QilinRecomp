@@ -25,9 +25,16 @@
 
 namespace qilin::host::cache_file {
 
+namespace {
+bool valid_path(const std::filesystem::path& path) {
+    return !path.empty() && path.native().find(std::filesystem::path::value_type{}) == std::filesystem::path::string_type::npos;
+}
+}  // namespace
+
 // Road Rage's checked replacement: a unique sibling temporary, synced and
 // closed before replacing the last complete cache. No game data belongs here.
 bool write(const std::filesystem::path& path, std::string_view bytes) {
+    if (!valid_path(path)) return false;
     static std::atomic<unsigned> serial{0};
 #ifdef _WIN32
     const int pid = _getpid();
@@ -92,6 +99,7 @@ bool write(const std::filesystem::path& path, std::string_view bytes) {
 // without appending a duplicate prefix or a second header after a short write.
 // The renderer's saver serializes journal updates.
 bool append(const std::filesystem::path& path, std::string_view bytes) {
+    if (!valid_path(path)) return false;
     if (bytes.empty()) return true;
     std::error_code ec;
     const bool exists = std::filesystem::exists(path, ec);

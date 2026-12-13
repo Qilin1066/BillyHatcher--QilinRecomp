@@ -40,6 +40,16 @@ int main() {
     const auto path = root / fs::path(u8"cache-\u00e9-\u4fdd\u5b58.bin"), blocked = root / "blocked";
     check(cache::write(path, "old") && cache::write(path, "new") && read(path) == "new", "replace a cache completely");
     check(cache::append(path, "tail") && read(path) == "newtail", "append a whole key batch");
+    auto bad_name = path.native();
+    bad_name.push_back(fs::path::value_type{});
+    bad_name += fs::path("ignored").native();
+    const fs::path bad_path(bad_name);
+    check(!cache::write(bad_path, "bad") && read(path) == "newtail",
+          "a cache destination with an embedded NUL does not replace the file before it");
+    check(cache::write(path, "newtail"), "restore the fixture before checking append");
+    check(!cache::append(bad_path, "bad") && read(path) == "newtail",
+          "a journal path with an embedded NUL does not append to the file before it");
+    check(cache::write(path, "newtail"), "restore the fixture after checking invalid paths");
     check(fs::create_directory(blocked), "create blocked destination");
     check(!cache::write(blocked, "bad") && !cache::append(blocked, "bad") && fs::is_directory(blocked),
           "failed writes preserve their destination");

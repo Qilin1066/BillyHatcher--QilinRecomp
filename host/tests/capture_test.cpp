@@ -130,6 +130,30 @@ int main() {
         tar.add("capture/info.txt", "hello\n", 6);
     }
     check(!std::filesystem::exists(file), "nor one dropped before it was closed");
+    {
+        namespace fs = std::filesystem;
+        auto prefix = file;
+        prefix += ".nul-fixture";
+        auto bad_name = prefix.native();
+        bad_name.push_back(fs::path::value_type{});
+        bad_name += fs::path("ignored").native();
+        const fs::path bad_path(bad_name);
+        {
+            TarWriter archive(bad_path);
+            check(!archive.ok() && !archive.close(), "a destination path with an embedded NUL is refused");
+        }
+        check(!fs::exists(prefix), "an invalid archive destination cannot create the file before its NUL");
+        {
+            std::ofstream payload(prefix, std::ios::binary);
+            payload << "source bytes";
+        }
+        auto target = prefix;
+        target += ".tar";
+        TarWriter archive(target);
+        check(archive.ok() && !archive.add_file("source", bad_path) && archive.ok(),
+              "an invalid source path cannot read the file before its NUL");
+        fs::remove(prefix);
+    }
     std::error_code ec;
     std::filesystem::remove(file, ec);
     std::printf("%s\n", g_failures ? "FAILED" : "all passed");
