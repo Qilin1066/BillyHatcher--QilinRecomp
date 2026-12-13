@@ -2,7 +2,6 @@
 #include "qilin/path.hpp"
 #include "qilin/rt/file.hpp"
 #include <utility>
-#include <locale>
 #include <cstdint>
 #include <algorithm>
 #include <charconv>
@@ -10,10 +9,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
-#include <iomanip>
 #include <iterator>
 #include <limits>
-#include <sstream>
 #include <string_view>
 #include <system_error>
 #include <ctime>
@@ -120,10 +117,9 @@ bool backup_save(const fs::path& folder, const fs::path& file, std::string& erro
     fs::path destination, temporary;
     for (unsigned sequence = 0;; ++sequence) {
         if (sequence > 999999) return fail(error, "no free backup name");
-        std::ostringstream name;
-        name.imbue(std::locale::classic());
-        name << std::setw(20) << std::setfill('0') << ticks << '-' << std::setw(6) << sequence << ".bak";
-        destination = dir / name.str();
+        char name[32];
+        std::snprintf(name, sizeof name, "%020lld-%06u.bak", ticks, sequence);
+        destination = dir / name;
         const bool exists = fs::exists(destination, ec);
         if (ec) return fail(error, "cannot inspect a backup name", ec);
         if (exists) continue;
