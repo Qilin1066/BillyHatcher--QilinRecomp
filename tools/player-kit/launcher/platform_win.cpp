@@ -31,9 +31,14 @@ fs::path from_utf8(std::string_view utf8) { return fs::path(widen(utf8)); }
 std::string show(const fs::path& path) { return narrow(path.wstring()); }
 
 fs::path long_path(const fs::path& path) {
+    // The extended prefix is already absolute. Lexically normalizing this
+    // namespace through libc++ can drop the separator after the drive.
+    auto native = path;
+    native.make_preferred();
+    if (native.native().starts_with(L"\\\\?\\")) return native;
     std::error_code ec;
-    const std::wstring text = fs::absolute(path, ec).lexically_normal().make_preferred().wstring();
-    if (ec || text.starts_with(L"\\\\?\\")) return path;  // already prefixed (or can't be made absolute)
+    const std::wstring text = fs::absolute(native, ec).lexically_normal().make_preferred().wstring();
+    if (ec) return path;
     // Always prefixed, not only when long: a short folder can still hold a
     // file whose whole path passes the limit.
     if (text.starts_with(L"\\\\")) return fs::path(L"\\\\?\\UNC\\" + text.substr(2));  // \\server\share\...
