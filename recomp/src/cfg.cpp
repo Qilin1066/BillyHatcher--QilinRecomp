@@ -528,7 +528,7 @@ bool Cfg::resolve_table(uint32_t start, uint32_t bound, uint32_t fend, uint32_t 
             if (!high_value) high_value = region_constant(start, fend, at, high_reg, regions);  // ... or at a loop's head
         }
         if (!high_value) return false;
-        table = *high_value + low;
+        table = base.op == Op::ori ? (*high_value | low) : (*high_value + low);
     } else {
         // The whole address in a register set before a loop that is entered
         // by a jump to its condition at the foot (the SDK's GXSetVtxDescv):

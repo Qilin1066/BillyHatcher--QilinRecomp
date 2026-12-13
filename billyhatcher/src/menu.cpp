@@ -248,7 +248,7 @@ bool Menu::handle(const void* event) {
             if (!e.key.repeat && e.key.key == SDLK_F9) {  // a capture of the next frames, for a report
                 if (!frames_wanted_) {
                     frames_wanted_ = kCaptureFrames, frames_.clear();
-                    capture_asked_ms_ = SDL_GetTicks(), capture_asked_frame_ = frame_count();
+                    capture_last_frame_ms_ = SDL_GetTicks();
                 }
                 return true;
             }
@@ -363,20 +363,11 @@ void Menu::tick() {
         io.ConfigFlags = (io.ConfigFlags | ImGuiConfigFlags_NavEnableGamepad) & ~ImGuiConfigFlags_NoMouse;
         wait_release_ = false;
     }
-    // A capture asked for while the game stands still: the picture under the menu, once.
-    if (open_ && frames_wanted_) {
-        take_capture_frame();
-        frames_wanted_ = 0;
-        finish_capture();
-    }
-    // A capture of a game that has stopped drawing (stuck: what a report most needs): no new
-    // frame a second after F9, so the picture on the screen now, with the log so far.
-    if (!open_ && frames_wanted_ && SDL_GetTicks() - capture_asked_ms_ > 1000 && frames_.empty() &&
-        frame_count() == capture_asked_frame_) {
-        take_capture_frame();
-        frames_wanted_ = 0;
-        capture_stuck_ = true;
-        qilin::rt::log("F9: the game has drawn no new frame since it was pressed: capturing the picture as it is");
+    // A paused or stalled game may stop before all requested frames arrive.
+    if (frames_wanted_ && (open_ || SDL_GetTicks() - capture_last_frame_ms_ >= 1000)) {
+        capture_stuck_ = !open_;
+        if (capture_stuck_) qilin::rt::log("F9: no new frame for a second: finishing the capture");
+        if (frames_.empty()) take_capture_frame();
         finish_capture();
         capture_stuck_ = false;
     }
@@ -415,6 +406,7 @@ bool Menu::frame_times_shown() const { return s_.performance_overlay; }
 
 void Menu::frame_shown() {
     if (!ok_ || !frames_wanted_) return;
+    capture_last_frame_ms_ = SDL_GetTicks();
     take_capture_frame();
     if (--frames_wanted_ == 0) finish_capture();
 }
@@ -422,12 +414,14 @@ void Menu::frame_shown() {
 void Menu::take_capture_frame() {
     uint32_t w = 0, h = 0;
     const std::vector<uint8_t> rgba = display_.capture(w, h);
-    if (!rgba.empty()) frames_.push_back(host::png_rgb(rgba.data(), w, h));
+    auto png = host::png_rgb(rgba, w, h);
+    if (!png.empty()) frames_.push_back(std::move(png));
 }
 
 // captures/capture-<date>-<time>.tar in the data folder: the pictures, the
 // log so far, the settings, and what the program knows of the machine.
 void Menu::finish_capture() {
+    frames_wanted_ = 0;
     std::fflush(nullptr);  // the log, as far as it has got
     char stamp[32] = "unknown";
     const std::time_t now = std::time(nullptr);
@@ -459,7 +453,7 @@ void Menu::finish_capture() {
     for (const std::string& detail : frame_details_) info += detail + "\n";
     info += "frames captured: " + std::to_string(frames_.size()) +
             (open_            ? " (the settings menu was open: the paused picture)\n"
-             : capture_stuck_ ? " (the game drew no new frame for a second after F9: stuck? the picture as it was)\n"
+             : capture_stuck_ ? " (the game stopped drawing before capture completed)\n"
                               : "\n");
     info += "game frames so far: " + std::to_string(frame_count()) + "\n";
     tar.add(name + "/info.txt", info.data(), info.size());

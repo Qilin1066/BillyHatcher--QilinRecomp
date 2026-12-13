@@ -25,6 +25,11 @@
 // BILLY_PROFILE_FROM=<seconds of game time> drops the samples before that (to
 // profile one scene of a scripted run).
 #include "profile.hpp"
+#include "qilin/path.hpp"
+#include "qilin/rt/file.hpp"
+#include "qilin/rt/options.hpp"
+
+#include <filesystem>
 
 #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
 #include <link.h>
@@ -40,6 +45,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <locale>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -52,8 +60,32 @@ namespace billy {
 namespace {
 
 constexpr size_t kRing = 1u << 20;  // samples between flushes (5 s at 1 kHz is 5,000 per thread)
-uintptr_t g_ring[kRing];            // the thread's slot in the top 8 bits, the address below
+struct SampleSlot {
+    std::atomic_flag in_use{};
+    size_t sequence = 0;
+    uintptr_t value = 0;
+
+    void write(size_t index, uintptr_t sample) noexcept {
+        // The consumer may be the thread interrupted by the signal.
+        if (in_use.test_and_set(std::memory_order_acquire)) return;
+        if (sequence <= index) {
+            sequence = index + 1;
+            value = sample;
+        }
+        in_use.clear(std::memory_order_release);
+    }
+
+    std::optional<uintptr_t> read(size_t index) noexcept {
+        if (in_use.test_and_set(std::memory_order_acquire)) return std::nullopt;
+        const auto sample = sequence == index + 1 ? std::optional{value} : std::nullopt;
+        in_use.clear(std::memory_order_release);
+        return sample;
+    }
+};
+SampleSlot g_ring[kRing];  // Each value is the thread's slot in its top 8 bits, the address below.
 std::atomic<size_t> g_head{0};
+std::atomic<double> g_capture_from{0.0};
+static_assert(std::atomic<double>::is_always_lock_free && std::atomic<uint32_t>::is_always_lock_free);
 constexpr unsigned kThreads = 128;
 std::atomic<int> g_tids[kThreads];
 
@@ -70,20 +102,26 @@ uintptr_t thread_slot() {
 }
 
 void on_sample(int, siginfo_t*, void* context) {
+    const double from = g_capture_from.load(std::memory_order_relaxed);
+    // frame_count() uses a lock-free atomic load on these hosts.
+    if (from > 0 && frame_count() / 60.0 < from) return;
     const auto* uc = static_cast<const ucontext_t*>(context);
 #if defined(__x86_64__)
     const uintptr_t pc = static_cast<uintptr_t>(uc->uc_mcontext.gregs[REG_RIP]);
 #else
     const uintptr_t pc = static_cast<uintptr_t>(uc->uc_mcontext.pc);
 #endif
-    g_ring[g_head.fetch_add(1, std::memory_order_relaxed) % kRing] = (pc & 0x00FFFFFFFFFFFFFFull) | thread_slot() << 56;
+    const size_t index = g_head.fetch_add(1, std::memory_order_relaxed);
+    g_ring[index % kRing].write(index, (pc & 0x00FFFFFFFFFFFFFFull) | thread_slot() << 56);
 }
 
 }  // namespace
 
 void start_profiler() {
-    const char* path = std::getenv("BILLY_PROFILE");
-    if (!path || !*path) return;
+    const auto path = qilin::rt::environment_path("BILLY_PROFILE");
+    if (path.empty()) return;
+    const double from = qilin::rt::env_finite_real("BILLY_PROFILE_FROM").value_or(0.0);
+    g_capture_from.store(from, std::memory_order_relaxed);
     struct sigaction sa = {};
     sa.sa_sigaction = on_sample;
     sa.sa_flags = SA_SIGINFO | SA_RESTART;
@@ -100,51 +138,46 @@ void start_profiler() {
         *static_cast<uintptr_t*>(out) = info->dlpi_addr;
         return 1;
     }, &base);
-    const char* from_text = std::getenv("BILLY_PROFILE_FROM");
-    const double from = from_text ? std::atof(from_text) : 0.0;
-    std::thread([out = std::string(path), base, from] {
+    std::thread([out = path, base, from] {
         std::unordered_map<uintptr_t, uint64_t> counts;
         size_t done = 0;
+        bool waiting_to_begin = from > 0;
         for (;;) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(from > 0 ? 250 : 5000));
+            std::this_thread::sleep_for(std::chrono::milliseconds(waiting_to_begin ? 250 : 5000));
             const size_t head = g_head.load(std::memory_order_relaxed);
             if (head - done > kRing) done = head - kRing;  // overrun: keep the newest
-            if (frame_count() / 60.0 < from) {  // not yet: these samples don't count
-                done = head;
-                continue;
-            }
-            for (; done < head; ++done) ++counts[g_ring[done % kRing]];
-            if (FILE* f = std::fopen((out + ".tmp").c_str(), "w")) {
-                std::fprintf(f, "base %zx\n", static_cast<size_t>(base));
-                for (unsigned i = 0; i < kThreads; ++i)
-                    if (const int tid = g_tids[i].load(std::memory_order_relaxed)) {
-                        char name[64] = "?", path_comm[64];
-                        std::snprintf(path_comm, sizeof path_comm, "/proc/self/task/%d/comm", tid);
-                        if (FILE* c = std::fopen(path_comm, "r")) {
-                            if (std::fgets(name, sizeof name, c)) name[std::strcspn(name, "\n")] = 0;
-                            std::fclose(c);
-                        }
-                        std::fprintf(f, "thread %u %d %s\n", i, tid, name);
+            if (frame_count() / 60.0 < from) continue;
+            waiting_to_begin = false;
+            for (; done < head; ++done)
+                if (const auto sample = g_ring[done % kRing].read(done)) ++counts[*sample];
+            std::ostringstream snapshot;
+            snapshot.imbue(std::locale::classic());
+            snapshot << "base " << std::hex << base << std::dec << '\n';
+            for (unsigned i = 0; i < kThreads; ++i)
+                if (const int tid = g_tids[i].load(std::memory_order_relaxed)) {
+                    char name[64] = "?", path_comm[64];
+                    std::snprintf(path_comm, sizeof path_comm, "/proc/self/task/%d/comm", tid);
+                    if (FILE* c = std::fopen(path_comm, "r")) {
+                        if (std::fgets(name, sizeof name, c)) name[std::strcspn(name, "\n")] = 0;
+                        std::fclose(c);
                     }
-                if (FILE* m = std::fopen("/proc/self/maps", "r")) {
-                    char line[1024];
-                    while (std::fgets(line, sizeof line, m)) {
-                        unsigned long long a, b, off;
-                        char perms[8], file[768] = "";
-                        if (std::sscanf(line, "%llx-%llx %7s %llx %*s %*s %767s", &a, &b, perms, &off, file) >= 4 && perms[2] == 'x' && file[0] == '/')
-                            std::fprintf(f, "map %llx %llx %llx %s\n", a, b, off, file);
-                    }
-                    std::fclose(m);
+                    snapshot << "thread " << i << ' ' << tid << ' ' << name << '\n';
                 }
-                for (const auto& [pc, n] : counts)
-                    std::fprintf(f, "%u:%zx %llu\n", static_cast<unsigned>(pc >> 56), static_cast<size_t>(pc & 0x00FFFFFFFFFFFFFFull),
-                                 static_cast<unsigned long long>(n));
-                std::fclose(f);
-                std::rename((out + ".tmp").c_str(), out.c_str());
+            std::ifstream mappings("/proc/self/maps");
+            for (std::string line; std::getline(mappings, line);) {
+                unsigned long long first, last, offset;
+                char permissions[8]{};
+                int path_at = 0;
+                if (std::sscanf(line.c_str(), "%llx-%llx %7s %llx %*s %*s %n", &first, &last, permissions, &offset, &path_at) == 4 &&
+                    permissions[2] == 'x' && path_at > 0 && line[size_t(path_at)] == '/')
+                    snapshot << "map " << std::hex << first << ' ' << last << ' ' << offset << std::dec << ' ' << (line.c_str() + path_at) << '\n';
             }
+            for (const auto& [pc, n] : counts)
+                snapshot << (pc >> 56) << ':' << std::hex << (pc & 0x00FFFFFFFFFFFFFFull) << std::dec << ' ' << n << '\n';
+            if (snapshot) qilin::rt::write_file_atomically(out, snapshot.view());
         }
     }).detach();
-    qilin::rt::log("profiling to %s (SIGPROF, 1 kHz of CPU time)", path);
+    qilin::rt::log("profiling to %s (SIGPROF, 1 kHz of CPU time)", qilin::utf8_path(path).c_str());
 }
 
 }  // namespace billy
@@ -162,6 +195,8 @@ void start_profiler() {
 #include <cstdio>
 #include <cstdlib>
 #include <iterator>
+#include <locale>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -252,13 +287,13 @@ bool in_system_call(DWORD64 rip) {
     return false;
 }
 
-void sampler(std::string out, double from, bool wall) {
+void sampler(std::filesystem::path out, double from, bool wall) {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
     const ULONG64 per_ms = cycles_per_ms();
     const DWORD self = GetCurrentThreadId(), pid = GetCurrentProcessId();
     HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
     std::vector<Sampled> live;
-    std::unordered_map<DWORD, unsigned> slots;       // thread id: its slot, kept after it ends
+    std::unordered_map<DWORD, unsigned> slots;       // live thread id and its slot
     std::vector<std::pair<DWORD, std::string>> names;  // a slot's thread id and last name
     std::unordered_map<uintptr_t, uint64_t> counts;  // the slot in the top 8 bits, the address below
     auto look_for_threads = [&] {
@@ -282,10 +317,11 @@ void sampler(std::string out, double from, bool wall) {
     auto write = [&] {
         for (const Sampled& t : live)
             if (t.slot < names.size() && names[t.slot].first == t.tid) names[t.slot].second = thread_name(t.handle);
-        FILE* f = std::fopen((out + ".tmp").c_str(), "w");
-        if (!f) return;
-        std::fprintf(f, "base %zx\n", reinterpret_cast<size_t>(GetModuleHandleW(nullptr)));
-        for (unsigned i = 0; i < names.size(); ++i) std::fprintf(f, "thread %u %lu %s\n", i, static_cast<unsigned long>(names[i].first), names[i].second.c_str());
+        std::ostringstream snapshot;
+        snapshot.imbue(std::locale::classic());
+        snapshot << "base " << std::hex << reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr)) << std::dec << '\n';
+        for (unsigned i = 0; i < names.size(); ++i)
+            snapshot << "thread " << i << ' ' << names[i].first << ' ' << names[i].second << '\n';
         HMODULE modules[1024];
         DWORD bytes = 0;
         if (K32EnumProcessModules(GetCurrentProcess(), modules, sizeof modules, &bytes)) {
@@ -294,15 +330,13 @@ void sampler(std::string out, double from, bool wall) {
                 wchar_t path[MAX_PATH * 2];
                 if (K32GetModuleInformation(GetCurrentProcess(), modules[i], &mi, sizeof mi) &&
                     GetModuleFileNameW(modules[i], path, static_cast<DWORD>(std::size(path))))
-                    std::fprintf(f, "map %zx %zx 0 %s\n", reinterpret_cast<size_t>(mi.lpBaseOfDll),
-                                 reinterpret_cast<size_t>(mi.lpBaseOfDll) + mi.SizeOfImage, utf8(path).c_str());
+                    snapshot << "map " << std::hex << reinterpret_cast<uintptr_t>(mi.lpBaseOfDll) << ' '
+                             << reinterpret_cast<uintptr_t>(mi.lpBaseOfDll) + mi.SizeOfImage << std::dec << " 0 " << utf8(path) << '\n';
             }
         }
         for (const auto& [pc, n] : counts)
-            std::fprintf(f, "%u:%zx %llu\n", static_cast<unsigned>(pc >> 56), static_cast<size_t>(pc & 0x00FFFFFFFFFFFFFFull),
-                         static_cast<unsigned long long>(n));
-        std::fclose(f);
-        MoveFileExA((out + ".tmp").c_str(), out.c_str(), MOVEFILE_REPLACE_EXISTING);
+            snapshot << (pc >> 56) << ':' << std::hex << (pc & 0x00FFFFFFFFFFFFFFull) << std::dec << ' ' << n << '\n';
+        if (snapshot) qilin::rt::write_file_atomically(out, snapshot.view());
     };
     look_for_threads();
     auto next_look = std::chrono::steady_clock::now(), next_write = next_look + std::chrono::seconds(5);
@@ -310,8 +344,12 @@ void sampler(std::string out, double from, bool wall) {
         if (timer) {
             LARGE_INTEGER due;
             due.QuadPart = -10000;  // 1 ms
-            SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE);
-            WaitForSingleObject(timer, INFINITE);
+            if (!SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE) ||
+                WaitForSingleObject(timer, INFINITE) != WAIT_OBJECT_0) {
+                CloseHandle(timer);
+                timer = nullptr;
+                Sleep(1);
+            }
         } else {
             Sleep(1);  // (before Windows 10 1803; main.cpp's timeBeginPeriod makes it 1 ms)
         }
@@ -319,6 +357,7 @@ void sampler(std::string out, double from, bool wall) {
         if (now >= next_look) {  // threads started since; those ended go
             for (size_t i = 0; i < live.size();) {
                 if (WaitForSingleObject(live[i].handle, 0) == WAIT_OBJECT_0) {
+                    slots.erase(live[i].tid);
                     CloseHandle(live[i].handle);
                     live[i] = live.back();
                     live.pop_back();
@@ -363,13 +402,14 @@ void sampler(std::string out, double from, bool wall) {
 }  // namespace
 
 void start_profiler() {
-    const char* path = std::getenv("BILLY_PROFILE");
-    if (!path || !*path) return;
-    const char* from_text = std::getenv("BILLY_PROFILE_FROM");
+    const auto path = qilin::rt::environment_path("BILLY_PROFILE");
+    if (path.empty()) return;
+    const double from = qilin::rt::env_finite_real("BILLY_PROFILE_FROM").value_or(0.0);
     const char* wall_text = std::getenv("BILLY_PROFILE_WALL");
     const bool wall = wall_text && *wall_text && *wall_text != '0';
-    std::thread(sampler, std::string(path), from_text ? std::atof(from_text) : 0.0, wall).detach();
-    qilin::rt::log("profiling to %s (each thread suspended and sampled at 1 kHz of %s)", path, wall ? "real time" : "its CPU time");
+    std::thread(sampler, path, from, wall).detach();
+    qilin::rt::log("profiling to %s (each thread suspended and sampled at 1 kHz of %s)",
+                   qilin::utf8_path(path).c_str(), wall ? "real time" : "its CPU time");
 }
 
 }  // namespace billy

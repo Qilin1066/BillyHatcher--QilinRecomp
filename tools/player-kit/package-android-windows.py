@@ -36,11 +36,13 @@ def main():
         shutil.copytree(source, kit / "builder-source")
         name = "Billy Hatcher Android setup"
         args.output.parent.mkdir(parents=True, exist_ok=True)
-        with zipfile.ZipFile(args.output, "w", zipfile.ZIP_DEFLATED) as output:
-            for path in sorted(kit.rglob("*")):
-                if path.is_file():
-                    output.write(path, Path(name) / path.relative_to(kit))
-    print(args.output)
+        with tempfile.TemporaryDirectory(prefix=".qilin-package-", dir=args.output.parent) as archive_dir:
+            archive = Path(archive_dir) / "package.zip"
+            with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as output:
+                for path in sorted(kit.rglob("*")):
+                    if path.is_file():
+                        output.write(path, Path(name) / path.relative_to(kit))
+            archive.replace(args.output)
 
 
 if __name__ == "__main__":
