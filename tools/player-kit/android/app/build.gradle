@@ -1,4 +1,5 @@
 plugins { id 'com.android.application' }
+def deviceBuilder = providers.gradleProperty('qilinDeviceBuilder').orNull
 android {
     namespace 'io.github.qilin1066.billy'
     compileSdk 35
@@ -11,8 +12,9 @@ android {
         targetSdk 35
         versionCode 1
         versionName providers.gradleProperty('qilinVersion').getOrElse('development')
+        manifestPlaceholders = [qilinGameProcess: deviceBuilder == null ? 'io.github.qilin1066.billy' : ':game']
         ndk { abiFilters 'arm64-v8a' }
-        externalNativeBuild {
+        if (deviceBuilder == null) externalNativeBuild {
             cmake {
                 arguments '-DANDROID_STL=c++_static'
                 // The Android plugin runs ninja without -j: a compile pool keeps
@@ -23,16 +25,27 @@ android {
             }
         }
     }
-    externalNativeBuild { cmake { path 'src/main/cpp/CMakeLists.txt'; version '3.31.6' } }
+    if (deviceBuilder == null) {
+        externalNativeBuild { cmake { path 'src/main/cpp/CMakeLists.txt'; version '3.31.6' } }
+    } else {
+        defaultConfig.applicationIdSuffix '.device'
+        sourceSets.main.assets.srcDir rootProject.file("${deviceBuilder}/assets")
+        sourceSets.main.jniLibs.srcDir rootProject.file("${deviceBuilder}/jniLibs")
+    }
     // Keep each player's existing local key, so updates preserve their app
     // data. This is a non-debuggable personal build, never a shared APK/key.
     buildTypes {
         release {
             debuggable false
             minifyEnabled false
-            signingConfig signingConfigs.debug
+            if (deviceBuilder == null) signingConfig signingConfigs.debug
         }
     }
-    packaging { jniLibs { useLegacyPackaging = false } }
+    packaging {
+        jniLibs {
+            useLegacyPackaging = deviceBuilder != null
+            if (deviceBuilder != null) keepDebugSymbols += ['**/*.so']
+        }
+    }
 }
 tasks.withType(JavaCompile).configureEach { options.encoding = 'UTF-8' }

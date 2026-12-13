@@ -65,7 +65,18 @@ public final class GameActivity extends SDLActivity {
         if (controls != null) { controls.release(); nativeResumed(false); }
         super.onPause();
     }
+    @Override protected void onDestroy() {
+        super.onDestroy();
+        if (isFinishing() && DeviceBuild.installed(this)) android.os.Process.killProcess(android.os.Process.myPid());
+    }
     @Override protected String[] getLibraries() { return new String[] { "main" }; }
+    @Override public void loadLibraries() {
+        if (DeviceBuild.installed(this)) System.load(getMainSharedObject());
+        else super.loadLibraries();
+    }
+    @Override protected String getMainSharedObject() {
+        return DeviceBuild.installed(this) ? DeviceBuild.library(this).getAbsolutePath() : super.getMainSharedObject();
+    }
     @Override protected String[] getArguments() {
         return new String[] { LauncherActivity.discFile(this).getAbsolutePath() };
     }
