@@ -888,15 +888,15 @@ Settings load_settings(const std::filesystem::path& folder, std::vector<std::str
         s = parse_settings_keeping_going(text, errors);
         std::filesystem::path bad = file;
         bad += ".bad";
-        std::error_code ec;
-        std::filesystem::copy_file(file, bad, std::filesystem::copy_options::overwrite_existing, ec);
+        const bool backed_up = qilin::rt::write_file_atomically(bad, text);
         for (const std::string& e : errors) qilin::rt::log("settings: %s, %s: left at its default", qilin::utf8_path(file).c_str(), e.c_str());
-        const bool kept = !ec && save_settings(folder, s);
+        const bool kept = backed_up && save_settings(folder, s);
         qilin::rt::log("settings: %zu line%s of %s didn't read%s", errors.size(), errors.size() == 1 ? "" : "s", qilin::utf8_path(file).c_str(),
                        kept ? " (the file as it was is billy.ini.bad; the rest is kept)" : "");
         if (problems) {
             problems->push_back("billy.ini: " + std::to_string(errors.size()) + (errors.size() == 1 ? " line" : " lines") +
-                                " didn't read and went back to the default" + (kept ? " (the old file is billy.ini.bad)" : "") + ":");
+                                " didn't read and went back to the default" + (backed_up ? " (the old file is billy.ini.bad)" : "") + ":");
+            if (!kept) problems->push_back("  The settings file could not be repaired on disk.");
             for (size_t i = 0; i < errors.size() && i < 3; ++i) problems->push_back("  " + errors[i]);
             if (errors.size() > 3) problems->push_back("  ... (the log has the rest)");
         }

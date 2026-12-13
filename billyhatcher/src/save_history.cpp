@@ -1,6 +1,9 @@
 #include "save_history.hpp"
 #include "qilin/path.hpp"
 #include "qilin/rt/file.hpp"
+#include <utility>
+#include <locale>
+#include <cstdint>
 #include <algorithm>
 #include <charconv>
 #include <chrono>
@@ -118,6 +121,7 @@ bool backup_save(const fs::path& folder, const fs::path& file, std::string& erro
     for (unsigned sequence = 0;; ++sequence) {
         if (sequence > 999999) return fail(error, "no free backup name");
         std::ostringstream name;
+        name.imbue(std::locale::classic());
         name << std::setw(20) << std::setfill('0') << ticks << '-' << std::setw(6) << sequence << ".bak";
         destination = dir / name.str();
         const bool exists = fs::exists(destination, ec);
@@ -157,21 +161,31 @@ std::vector<SaveBackup> save_backups(const fs::path& folder) {
         if (backup_paths(folder, it->path(), relative, target, error))
         {
             const std::string stamp = qilin::utf8_path(it->path().stem()).substr(0, 20);
-            const auto seconds = static_cast<std::time_t>(std::strtoll(stamp.c_str(), nullptr, 10) / 1000000);
-            std::tm calendar{};
-            // (The computer's own time, as the player knows it.)
+            int64_t ticks = 0;
+            const char* stamp_end = stamp.data() + stamp.size();
+            const auto parsed = std::from_chars(stamp.data(), stamp_end, ticks);
+            const char* label = "Unknown date";
+            char formatted[64]{};
+            if (parsed.ec == std::errc{} && parsed.ptr == stamp_end && ticks >= 0 && std::in_range<std::time_t>(ticks / 1000000)) {
+                const auto seconds = static_cast<std::time_t>(ticks / 1000000);
+                std::tm calendar{};
 #if defined(_WIN32)
-            localtime_s(&calendar, &seconds);
+                const bool converted = localtime_s(&calendar, &seconds) == 0;
 #else
-            localtime_r(&seconds, &calendar);
+                const bool converted = localtime_r(&seconds, &calendar) != nullptr;
 #endif
-            char label[64]{};
-            std::strftime(label, sizeof label, "%Y-%m-%d %H:%M:%S", &calendar);
+                if (converted && std::strftime(formatted, sizeof formatted, "%Y-%m-%d %H:%M:%S", &calendar) != 0)
+                    label = formatted;
+            }
             const std::string kind = *target.lexically_relative(folder).begin() == "card-a" ? "Card A: " : "Card B: ";
             out.push_back({it->path(), kind + qilin::utf8_path(target.stem()) + " / " + label});
         }
     }
-    std::sort(out.begin(), out.end(), [](const SaveBackup& a, const SaveBackup& b) { return a.file.filename() > b.file.filename(); });
+    std::sort(out.begin(), out.end(), [](const SaveBackup& a, const SaveBackup& b) {
+        const auto a_name = a.file.filename();
+        const auto b_name = b.file.filename();
+        return a_name == b_name ? a.file > b.file : a_name > b_name;
+    });
     return out;
 }
 
@@ -192,10 +206,39 @@ bool request_save_restore(const fs::path& folder, const fs::path& backup, std::s
 }
 
 namespace {
+// Keep the staged copy on the destination filesystem so the final rename
+// can be atomic. Reserve a private directory without touching existing files.
+fs::path reserve_restore_stage(const fs::path& target, std::string& error) {
+    for (unsigned sequence = 0; sequence < 64; ++sequence) {
+        fs::path stage = target;
+        stage += ".stage" + std::to_string(sequence);
+        std::error_code ec;
+        if (fs::create_directory(stage, ec)) return stage;
+        if (ec && ec != std::errc::file_exists) {
+            fail(error, "cannot reserve restore staging directory", ec);
+            return {};
+        }
+    }
+    fail(error, "no free restore staging directory");
+    return {};
+}
+
+struct RestoreStage {
+    fs::path directory;
+    ~RestoreStage() {
+        std::error_code ec;
+        fs::remove(directory / "save", ec);
+        fs::remove(directory, ec);
+    }
+};
+
 bool apply_request(const fs::path& folder, std::string& error) {
     const fs::path request = folder / "restore-save.txt";
     std::error_code ec;
-    if (!fs::exists(request, ec)) return ec ? fail(error, "cannot inspect restore request", ec) : true;
+    const auto status = fs::symlink_status(request, ec);
+    if (status.type() == fs::file_type::not_found) return true;
+    if (ec) return fail(error, "cannot inspect restore request", ec);
+    if (!fs::is_regular_file(status)) return fail(error, "restore request is not a regular file");
     std::string name;
     {
         // Closed before the request is removed at the end: Windows won't
@@ -226,20 +269,21 @@ bool apply_request(const fs::path& folder, std::string& error) {
     // may remove the selected old backup when the present copy is added.
     fs::create_directories(target.parent_path(), ec);
     if (ec) return fail(error, "cannot create restore destination", ec);
-    fs::path temporary = target; temporary += ".restore.tmp";
-    fs::remove(temporary, ec); ec.clear();
+    fs::path stage = reserve_restore_stage(target, error);
+    if (stage.empty()) return false;
+    const RestoreStage cleanup{std::move(stage)};
+    const fs::path temporary = cleanup.directory / "save";
     if (!copy_flushed(backup, temporary, error)) return false;
     const bool target_exists = fs::exists(target, ec);
     if (ec || (target_exists && !backup_save(folder, target, error))) {
         if (ec) fail(error, "cannot inspect the current save", ec);
-        fs::remove(temporary, ec);
         return false;
     }
     // A restarted child can reach this before the old process has finished closing its handles:
     // rename_file waits up to a second for a save held open. (A loop here retried it 25 times
     // more, which with that wait could hold the start for 26 s over a save another program keeps.)
     qilin::rt::rename_file(temporary, target, ec);
-    if (ec) { const auto reason = ec; fs::remove(temporary, ec); return fail(error, "cannot restore save", reason); }
+    if (ec) return fail(error, "cannot restore save", ec);
     fs::remove(request, ec);
     if (ec) return fail(error, "save restored but restore request cannot be removed", ec);
     error.clear(); return true;
@@ -269,14 +313,16 @@ void remove_cut_short_backups(const fs::path& folder) {
 
 bool apply_save_restore(const fs::path& folder, std::string& error) {
     remove_cut_short_backups(folder);
-    if (apply_request(folder, error)) return true;
+    if (apply_request(folder, error)) {
+        error.clear();
+        return true;
+    }
     // A request that can't be carried out is set aside, so the next start plays the current save
     // rather than stopping at the same request every time.
     std::error_code ec;
     const fs::path request = folder / "restore-save.txt", failed = folder / "restore-save.failed.txt";
-    if (fs::exists(request, ec)) {
-        fs::remove(failed, ec);
-        fs::rename(request, failed, ec);
+    if (fs::is_regular_file(fs::symlink_status(request, ec))) {
+        qilin::rt::rename_file(request, failed, ec);
         if (!ec) error += " (the request was set aside as restore-save.failed.txt; the next start plays the current save)";
     }
     return false;

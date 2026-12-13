@@ -92,7 +92,9 @@ internal sealed class Builder : Form
     readonly object logLock = new object();
     Process child;
     Job job;
-    bool busy, ready, closing, smoke;
+    bool busy, ready, smoke, sawBuilt;
+    volatile bool closing;
+    int logWriteFailed;
     bool completeKit = true;
     volatile bool cancelled;
     volatile HttpWebRequest activeDownload;
@@ -219,7 +221,12 @@ internal sealed class Builder : Form
             if (picker.ShowDialog(this) == DialogResult.OK) work.Text = picker.SelectedPath;
     }
     string Python { get { return Path.Combine(root, "python", "python.exe"); } }
-    void Ui(Action action) { if (!closing && !IsDisposed && IsHandleCreated) BeginInvoke(action); }
+    void Ui(Action action)
+    {
+        if (closing || IsDisposed || !IsHandleCreated) return;
+        try { BeginInvoke((Action)delegate { if (!closing && !IsDisposed) action(); }); }
+        catch (InvalidOperationException) { if (!closing && !IsDisposed && IsHandleCreated) throw; }
+    }
     void Buttons()
     {
         foreach (var button in browseButtons) button.Enabled = !busy;
@@ -234,8 +241,20 @@ internal sealed class Builder : Form
     void Busy(bool value) { busy = value; progress.Visible = value; progress.Style = value ? ProgressBarStyle.Marquee : ProgressBarStyle.Blocks; Buttons(); }
     void Append(string text)
     {
-        lock (logLock) { Directory.CreateDirectory(root); File.AppendAllText(logFile, text + Environment.NewLine, Encoding.UTF8); }
-        Ui(delegate { if (log.TextLength > 150000) log.Text = log.Text.Substring(log.TextLength - 80000); log.AppendText(text + Environment.NewLine); });
+        string displayed = text;
+        try
+        {
+            lock (logLock) { Directory.CreateDirectory(root); File.AppendAllText(logFile, text + Environment.NewLine, Encoding.UTF8); }
+            Interlocked.Exchange(ref logWriteFailed, 0);
+        }
+        catch (IOException error) { displayed = LogFallback(text, error); }
+        catch (UnauthorizedAccessException error) { displayed = LogFallback(text, error); }
+        Ui(delegate { if (log.TextLength > 150000) log.Text = log.Text.Substring(log.TextLength - 80000); log.AppendText(displayed + Environment.NewLine); });
+    }
+    string LogFallback(string text, Exception error)
+    {
+        return Interlocked.Exchange(ref logWriteFailed, 1) == 0
+            ? "Could not write the build log: " + error.Message + Environment.NewLine + text : text;
     }
     void Open(string path) { try { Process.Start(new ProcessStartInfo(path) { UseShellExecute = true }); } catch (Exception error) { MessageBox.Show(this, error.Message); } }
 
@@ -257,7 +276,7 @@ internal sealed class Builder : Form
         if ((!ready || action == "install") && MessageBox.Show(this,
             "This PC may need several GB of build tools. Setup downloads missing tools automatically and keeps them for next time. Your game is never uploaded.\n\nContinue?",
             "Prepare this PC", MessageBoxButtons.OKCancel, MessageBoxIcon.Information) != DialogResult.OK) return;
-        if (action == "create") { apk = null; result.Text = "Creating your Android app. You can save it here when it is ready."; SaveSettings(); }
+        if (action == "create") SaveSettings();
         if (HasCurrentPython()) { StartBackend(action, extra); return; }
         cancelled = false; failure = null; Busy(true); status.Text = "Preparing this PC for Android setup...";
         Task.Run(delegate
@@ -273,10 +292,31 @@ internal sealed class Builder : Form
         {
             if (picker.ShowDialog(this) != DialogResult.OK) return;
             try {
-                if (!string.Equals(Path.GetFullPath(apk), Path.GetFullPath(picker.FileName), StringComparison.OrdinalIgnoreCase)) File.Copy(apk, picker.FileName, true);
+                if (!string.Equals(Path.GetFullPath(apk), Path.GetFullPath(picker.FileName), StringComparison.OrdinalIgnoreCase))
+                    SaveApkCopy(apk, picker.FileName);
                 status.Text = "Saved. Copy BillyHatcher-Android.apk to your phone and tap it to install.";
             } catch (Exception error) { MessageBox.Show(this, error.Message, "Could not save the app"); }
         }
+    }
+
+    static void SaveApkCopy(string source, string destination)
+    {
+        string temporary = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(destination)), ".qilin-apk-" + Guid.NewGuid().ToString("N") + ".tmp");
+        try
+        {
+            File.Copy(source, temporary, false);
+            PublishFile(temporary, destination);
+        }
+        finally
+        {
+            if (File.Exists(temporary)) File.Delete(temporary);
+        }
+    }
+
+    static void PublishFile(string source, string destination)
+    {
+        if (File.Exists(destination)) File.Replace(source, destination, null);
+        else File.Move(source, destination);
     }
 
     void RestoreSettings()
@@ -319,7 +359,7 @@ internal sealed class Builder : Form
 
     bool HasCurrentPython()
     {
-        try { return HasCurrentPython((string)PythonDownload()["sha256"]); }
+        try { return HasCurrentPython(PythonDigest(PythonDownload())); }
         catch (Exception) { return false; }  // EnsurePython reports manifest or filesystem errors.
     }
 
@@ -329,23 +369,41 @@ internal sealed class Builder : Form
         return expected != null && expected.Length == 64 && File.Exists(Python) && File.Exists(marker) && File.ReadAllText(marker) == expected;
     }
 
+    static string PythonDigest(Dictionary<string, object> info)
+    {
+        object value;
+        string digest = info.TryGetValue("sha256", out value) ? value as string : null;
+        if (digest == null || digest.Length != 64)
+            throw new InvalidDataException("The Python download has no SHA-256 digest.");
+        foreach (char character in digest)
+            if (!Uri.IsHexDigit(character)) throw new InvalidDataException("The Python download has an invalid SHA-256 digest.");
+        return digest.ToLowerInvariant();
+    }
+
     void EnsurePython()
     {
+        if (cancelled) throw new OperationCanceledException("Setup stopped. You can retry it.");
         var python = PythonDownload();
-        string expected = (string)python["sha256"], url = (string)python["url"];
-        if (expected.Length != 64 || new Uri(url).Scheme != "https" || new Uri(url).Host != "www.python.org") throw new Exception("The Python download information is invalid.");
+        string expected = PythonDigest(python);
+        Uri url;
+        object rawUrl;
+        if (!python.TryGetValue("url", out rawUrl) || !Uri.TryCreate(rawUrl as string, UriKind.Absolute, out url) ||
+            url.Scheme != Uri.UriSchemeHttps || url.Host != "www.python.org")
+            throw new InvalidDataException("The Python download information is invalid.");
         if (HasCurrentPython(expected)) return;
         Directory.CreateDirectory(root);
-        string archive = Path.Combine(root, "python.zip"), partial = archive + ".part";
+        string archive = Path.Combine(root, "python.zip");
+        string partial = archive + "." + Guid.NewGuid().ToString("N") + ".part";
         if (!File.Exists(archive) || Hash(archive) != expected)
         {
             ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
             try
             {
                 var request = WebRequest.CreateHttp(url); activeDownload = request; request.UserAgent = "Qilin-Android-Builder/1.0"; request.Timeout = 90000; request.ReadWriteTimeout = 90000;
+                if (cancelled) throw new OperationCanceledException("Setup stopped. You can retry it.");
                 using (var response = request.GetResponse())
                 using (var input = response.GetResponseStream())
-                using (var output = File.Create(partial))
+                using (var output = new FileStream(partial, FileMode.CreateNew, FileAccess.Write))
                 {
                     byte[] buffer = new byte[65536]; int count; long received = 0;
                     while ((count = input.Read(buffer, 0, buffer.Length)) > 0)
@@ -357,7 +415,7 @@ internal sealed class Builder : Form
                     }
                 }
                 if (Hash(partial) != expected) throw new Exception("The setup download could not be verified. Click Try again to retry.");
-                if (File.Exists(archive)) File.Delete(archive); File.Move(partial, archive);
+                PublishFile(partial, archive);
             }
             finally { activeDownload = null; if (File.Exists(partial)) File.Delete(partial); }
         }
@@ -394,6 +452,12 @@ internal sealed class Builder : Form
                 if (previous != null && !Directory.Exists(target)) Directory.Move(previous, target);
                 throw;
             }
+            if (previous != null)
+            {
+                try { Directory.Delete(previous, true); }
+                catch (IOException error) { Append("Could not remove the previous Python installation: " + error.Message); }
+                catch (UnauthorizedAccessException error) { Append("Could not remove the previous Python installation: " + error.Message); }
+            }
         }
         finally
         {
@@ -407,6 +471,7 @@ internal sealed class Builder : Form
         if (busy) return;
         if (!File.Exists(Python)) { status.Text = "Click Install dependencies first."; return; }
         operation = action;
+        sawBuilt = false;
         failure = null; cancelled = false; Busy(true); status.Text = action == "check" ? "Checking this PC..." : "Preparing your Android app...";
         var args = new List<string> { "-X", "utf8", "-u", Path.Combine(kit, "android_setup.py"), action, "--root", root, "--handshake" };
         args.AddRange(extra);
@@ -417,19 +482,41 @@ internal sealed class Builder : Form
             child = new Process { StartInfo = new ProcessStartInfo(Python, command.ToString()) {
                 WorkingDirectory = kit, UseShellExecute = false, CreateNoWindow = true,
                 RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
-                StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8 }, EnableRaisingEvents = true };
-            child.StartInfo.EnvironmentVariables["PYTHONIOENCODING"] = "utf-8";
-            child.OutputDataReceived += delegate(object sender, DataReceivedEventArgs e) { if (e.Data != null) Ui(delegate { Protocol(e.Data); }); };
-            child.ErrorDataReceived += delegate(object sender, DataReceivedEventArgs e) { if (e.Data != null) Append(e.Data); };
+                StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8 } };
             var running = child;
+            child.StartInfo.EnvironmentVariables["PYTHONIOENCODING"] = "utf-8";
+            child.OutputDataReceived += delegate(object sender, DataReceivedEventArgs e)
+            {
+                if (e.Data != null) Ui(delegate { if (child == running && !cancelled) Protocol(e.Data); });
+            };
+            child.ErrorDataReceived += delegate(object sender, DataReceivedEventArgs e) { if (e.Data != null) Append(e.Data); };
             child.Exited += delegate
             {
                 int code;
                 try { running.WaitForExit(); code = running.ExitCode; } catch (InvalidOperationException) { return; }
-                Ui(delegate { if (child != running) return; if (job != null) { job.Dispose(); job = null; } running.Dispose(); child = null; Busy(false); if (cancelled) status.Text = "Stopped. Click Create Android app to continue later."; else if (code != 0) { failure = failure ?? "Could not finish. Open build details and try again."; status.Text = failure; details.Visible = true; } else if (operation == "create" && apk != null) AppReady(); Buttons(); });
+                Ui(delegate
+                {
+                    if (child != running) return;
+                    if (job != null) { job.Dispose(); job = null; }
+                    running.Dispose();
+                    child = null;
+                    if (cancelled)
+                        status.Text = "Stopped. Click Create Android app to continue later.";
+                    else if (code != 0 || (operation == "create" && !sawBuilt))
+                    {
+                        failure = failure ?? (code == 0
+                            ? "The build did not report an Android app. Open build details and try again."
+                            : "Could not finish. Open build details and try again.");
+                        status.Text = failure;
+                        details.Visible = true;
+                    }
+                    else if (operation == "create") AppReady();
+                    Busy(false);
+                });
             };
             child.Start(); job.Assign(child);
             child.BeginOutputReadLine(); child.BeginErrorReadLine();
+            child.EnableRaisingEvents = true;
             // Start reading before allowing the backend to run and exit.
             child.StandardInput.WriteLine("start"); child.StandardInput.Flush();
         }
@@ -441,36 +528,66 @@ internal sealed class Builder : Form
         }
     }
 
+    static object ProtocolField(Dictionary<string, object> item, string name)
+    {
+        object field;
+        return item.TryGetValue(name, out field) ? field : null;
+    }
+
     void Protocol(string line)
     {
         Dictionary<string, object> item;
-        try { item = json.Deserialize<Dictionary<string, object>>(line); } catch (ArgumentException) { Append(line); return; }
-        if (item == null || !item.ContainsKey("type")) return;
-        string type = item["type"] as string;
+        try { item = json.Deserialize<Dictionary<string, object>>(line); }
+        catch (ArgumentException) { Append(line); return; }
+        catch (InvalidOperationException) { Append(line); return; }
+        if (item == null) return;
+        string type = ProtocolField(item, "type") as string;
+        string message = ProtocolField(item, "message") as string;
         if (type == "check")
         {
-            ready = (bool)item["ready"];
-            var missing = new List<string>();
-            foreach (object value in (System.Collections.IEnumerable)item["missing"]) missing.Add(Convert.ToString(value));
+            object available = ProtocolField(item, "ready");
+            if (!(available is bool)) { Append("Ignored an invalid readiness result."); return; }
+            ready = (bool)available;
             requirements.Text = ready ? "This PC is ready. Your game image will be checked before creating the app." : "Missing tools will be installed automatically when you create the app.";
             if (operation == "check") status.Text = apk != null ? "Your saved Android app is ready. Continue with step 3." : "Choose your game, then click Create Android app.";
             Buttons();
         }
-        else if (type == "status" || type == "error") { status.Text = (string)item["message"]; if (type == "error") failure = status.Text; Append(status.Text); if (busy && type == "status") { progress.Style = ProgressBarStyle.Marquee; progress.Value = 0; } }
-        else if (type == "log") Append((string)item["message"]);
+        else if ((type == "status" || type == "error") && message != null) { status.Text = message; if (type == "error") failure = status.Text; Append(message); if (busy && type == "status") { progress.Style = ProgressBarStyle.Marquee; progress.Value = 0; } }
+        else if (type == "log" && message != null) Append(message);
         else if (type == "download")
         {
-            long total = Convert.ToInt64(item["total"]), received = Convert.ToInt64(item["received"]);
-            if (total > 0) { progress.Style = ProgressBarStyle.Blocks; progress.Value = (int)Math.Min(100, received * 100 / total); }
+            long total, received;
+            if (long.TryParse(Convert.ToString(ProtocolField(item, "total")), out total) && total > 0 &&
+                long.TryParse(Convert.ToString(ProtocolField(item, "received")), out received) && received >= 0)
+            {
+                progress.Style = ProgressBarStyle.Blocks;
+                progress.Value = (int)(100m * Math.Min(received, total) / total);
+            }
         }
-        else if (type == "project") { lastProject = (string)item["work"]; SaveSettings(); }
-        else if (type == "built") { apk = (string)item["apk"]; AppReady(); SaveSettings(); }
-        else if (type == "installed") { status.Text = (string)item["message"]; result.Text = "Installed. Copy your game image to the phone.\nOpen Billy Hatcher, choose your game image, then tap Play."; }
+        else if (type == "project")
+        {
+            string folder = ProtocolField(item, "work") as string;
+            if (!string.IsNullOrWhiteSpace(folder)) { lastProject = folder; SaveSettings(); }
+        }
+        else if (type == "built")
+        {
+            string built = ProtocolField(item, "apk") as string;
+            if (!File.Exists(built)) { Append("Ignored a build result without an existing app."); return; }
+            apk = built;
+            sawBuilt = true;
+            AppReady();
+            SaveSettings();
+        }
+        else if (type == "installed" && message != null) { status.Text = message; result.Text = "Installed. Copy your game image to the phone.\nOpen Billy Hatcher, choose your game image, then tap Play."; }
         else if (type == "license")
         {
+            string terms = ProtocolField(item, "text") as string;
+            var running = child;
+            if (string.IsNullOrEmpty(terms) || running == null) return;
             bool accept;
-            using (var dialog = new Licence((string)item["text"])) accept = dialog.ShowDialog(this) == DialogResult.OK;
-            try { child.StandardInput.WriteLine(accept ? "accept" : "decline"); child.StandardInput.Flush(); }
+            using (var dialog = new Licence(terms)) accept = dialog.ShowDialog(this) == DialogResult.OK;
+            if (child != running || cancelled) return;
+            try { running.StandardInput.WriteLine(accept ? "accept" : "decline"); running.StandardInput.Flush(); }
             catch (Exception error) { Append(error.Message); }
         }
     }
