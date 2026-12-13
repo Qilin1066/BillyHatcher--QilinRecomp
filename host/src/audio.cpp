@@ -156,12 +156,11 @@ bool AudioOut::open(bool fallback) {
     if (SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(stream_), &device, &piece) && device.freq > 0 && piece > 0)
         device_period_ms_ = double(piece) * 1000.0 / double(device.freq);
     set_target();
-    if (!SDL_ResumeAudioStreamDevice(stream_)) {
+    if (!paused_ && !SDL_ResumeAudioStreamDevice(stream_)) {
         SDL_DestroyAudioStream(stream_);
         stream_ = nullptr;
         return false;
     }
-    if (paused_) SDL_PauseAudioStreamDevice(stream_);  // opened while paused: stays quiet
     return true;
 }
 
@@ -213,7 +212,7 @@ std::string AudioOut::keep_playing() {
         const uint64_t feeds = feeds_.load(std::memory_order_relaxed);
         const bool moved = feeds != feeds_seen_;
         feeds_seen_ = feeds;
-        if (paused_) {  // quiet because it was asked to be (set_paused)
+        if (paused_ && stream_) {  // quiet because it was asked to be (set_paused)
             silent_ = 0;
             return {};
         }
