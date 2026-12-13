@@ -3,7 +3,9 @@
 #include <cstdio>
 #include <cstdint>
 #include <filesystem>
+#include <span>
 #include <string>
+#include <string_view>
 #include <system_error>
 #if defined(_WIN32)
 #include <io.h>
@@ -45,6 +47,15 @@ inline int64_t tell_file(FILE* file) {
 // through on Windows, the folder synced elsewhere): a file synced and swapped in this way is the
 // new one after a power cut that follows, not the one it replaced. ec as std::filesystem::rename's.
 void rename_file(const std::filesystem::path& from, const std::filesystem::path& to, std::error_code& ec);
+// Read a complete file, changing bytes only on success.
+bool read_file(const std::filesystem::path& path, std::string& bytes);
+// Read an environment variable as a native filesystem path.
+std::filesystem::path environment_path(const char* name);
+// Write a centered crop of a complete RGBA readback as PPM.
+bool write_ppm(const std::filesystem::path& path, std::span<const uint8_t> rgba,
+               uint32_t source_width, uint32_t source_height, uint32_t width, uint32_t height);
+// Store a complete file through an exclusive sibling temporary, preserving an old copy on failure.
+bool write_file_atomically(const std::filesystem::path& path, std::string_view bytes, std::error_code* error = nullptr);
 #if !defined(_WIN32)
 // fsync, but on macOS and iOS F_FULLFSYNC first: their fsync only hands the data to the drive, whose
 // own cache can still lose it at a power cut (Apple's fsync(2)); F_FULLFSYNC has the drive write it

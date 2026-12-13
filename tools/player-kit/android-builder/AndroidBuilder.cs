@@ -181,7 +181,7 @@ internal sealed class Builder : Form
                           File.Exists(Path.Combine(kit, "android_setup.py")) && File.Exists(Path.Combine(kit, "lib", "libbilly_android_kit.a")) &&
                           File.Exists(Path.Combine(kit, "desktop-tools", "qilin.exe"));
             if (!completeKit) { requirements.Text = "Extract the whole Android setup ZIP first."; status.Text = "Open the builder from the extracted folder, not from inside the ZIP."; Buttons(); return; }
-            if (File.Exists(Python)) StartBackend("check", new string[0]);
+            if (HasCurrentPython()) StartBackend("check", new string[0]);
         };
         FormClosing += delegate(object sender, FormClosingEventArgs e)
         {
@@ -258,7 +258,7 @@ internal sealed class Builder : Form
             "This PC may need several GB of build tools. Setup downloads missing tools automatically and keeps them for next time. Your game is never uploaded.\n\nContinue?",
             "Prepare this PC", MessageBoxButtons.OKCancel, MessageBoxIcon.Information) != DialogResult.OK) return;
         if (action == "create") { apk = null; result.Text = "Creating your Android app. You can save it here when it is ready."; SaveSettings(); }
-        if (File.Exists(Python)) { StartBackend(action, extra); return; }
+        if (HasCurrentPython()) { StartBackend(action, extra); return; }
         cancelled = false; failure = null; Busy(true); status.Text = "Preparing this PC for Android setup...";
         Task.Run(delegate
         {
@@ -311,14 +311,30 @@ internal sealed class Builder : Form
         status.Text = "Your Android app is ready. Continue with step 3.";
     }
 
-    void EnsurePython()
+    Dictionary<string, object> PythonDownload()
     {
         var manifest = json.Deserialize<Dictionary<string, object>>(File.ReadAllText(Path.Combine(kit, "dependencies.json")));
-        var python = (Dictionary<string, object>)manifest["python"];
+        return (Dictionary<string, object>)manifest["python"];
+    }
+
+    bool HasCurrentPython()
+    {
+        try { return HasCurrentPython((string)PythonDownload()["sha256"]); }
+        catch (Exception) { return false; }  // EnsurePython reports manifest or filesystem errors.
+    }
+
+    bool HasCurrentPython(string expected)
+    {
+        string marker = Path.Combine(root, "python", ".installed-sha256");
+        return expected != null && expected.Length == 64 && File.Exists(Python) && File.Exists(marker) && File.ReadAllText(marker) == expected;
+    }
+
+    void EnsurePython()
+    {
+        var python = PythonDownload();
         string expected = (string)python["sha256"], url = (string)python["url"];
         if (expected.Length != 64 || new Uri(url).Scheme != "https" || new Uri(url).Host != "www.python.org") throw new Exception("The Python download information is invalid.");
-        string marker = Path.Combine(root, "python", ".installed-sha256");
-        if (File.Exists(Python) && File.Exists(marker) && File.ReadAllText(marker) == expected) return;
+        if (HasCurrentPython(expected)) return;
         Directory.CreateDirectory(root);
         string archive = Path.Combine(root, "python.zip"), partial = archive + ".part";
         if (!File.Exists(archive) || Hash(archive) != expected)
@@ -345,26 +361,44 @@ internal sealed class Builder : Form
             }
             finally { activeDownload = null; if (File.Exists(partial)) File.Delete(partial); }
         }
-        string stage = Path.Combine(root, ".python-" + Guid.NewGuid().ToString("N")); Directory.CreateDirectory(stage);
-        using (var zip = ZipFile.OpenRead(archive))
+        string stage = Path.Combine(root, ".python-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(stage);
+        try
         {
-            string prefix = Path.GetFullPath(stage) + Path.DirectorySeparatorChar;
-            foreach (var entry in zip.Entries)
+            using (var zip = ZipFile.OpenRead(archive))
             {
-                if (cancelled) throw new Exception("Setup stopped. You can retry it.");
-                string destination = Path.GetFullPath(Path.Combine(stage, entry.FullName));
-                if (!destination.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) throw new Exception("The Python archive contains an unsafe path.");
-                if (entry.Name.Length == 0) Directory.CreateDirectory(destination);
-                else { Directory.CreateDirectory(Path.GetDirectoryName(destination)); entry.ExtractToFile(destination, false); }
+                string prefix = Path.GetFullPath(stage) + Path.DirectorySeparatorChar;
+                foreach (var entry in zip.Entries)
+                {
+                    if (cancelled) throw new OperationCanceledException("Setup stopped. You can retry it.");
+                    string destination = Path.GetFullPath(Path.Combine(stage, entry.FullName));
+                    if (!destination.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) throw new Exception("The Python archive contains an unsafe path.");
+                    if (entry.Name.Length == 0) Directory.CreateDirectory(destination);
+                    else { Directory.CreateDirectory(Path.GetDirectoryName(destination)); entry.ExtractToFile(destination, false); }
+                }
+            }
+            if (cancelled) throw new OperationCanceledException("Setup stopped. You can retry it.");
+            if (!File.Exists(Path.Combine(stage, "python.exe"))) throw new Exception("Python could not be installed.");
+            File.WriteAllText(Path.Combine(stage, ".installed-sha256"), expected);
+            string target = Path.Combine(root, "python");
+            // Preserve an earlier install until the staged copy is ready.
+            string previous = null;
+            if (Directory.Exists(target))
+            {
+                previous = Path.Combine(root, "python-incomplete-" + Guid.NewGuid().ToString("N"));
+                Directory.Move(target, previous);
+            }
+            try { Directory.Move(stage, target); }
+            catch
+            {
+                if (previous != null && !Directory.Exists(target)) Directory.Move(previous, target);
+                throw;
             }
         }
-        if (!File.Exists(Path.Combine(stage, "python.exe"))) throw new Exception("Python could not be installed.");
-        File.WriteAllText(Path.Combine(stage, ".installed-sha256"), expected);
-        string target = Path.Combine(root, "python");
-        // Preserve any incomplete previous install. Only these explicit paths
-        // inside the builder's own tools folder are moved, with no shell.
-        if (Directory.Exists(target)) Directory.Move(target, Path.Combine(root, "python-incomplete-" + Guid.NewGuid().ToString("N")));
-        Directory.Move(stage, target);
+        finally
+        {
+            if (Directory.Exists(stage)) Directory.Delete(stage, true);
+        }
     }
     static string Hash(string file) { using (var sha = SHA256.Create()) using (var stream = File.OpenRead(file)) return BitConverter.ToString(sha.ComputeHash(stream)).Replace("-", "").ToLowerInvariant(); }
 
@@ -395,9 +429,9 @@ internal sealed class Builder : Form
                 Ui(delegate { if (child != running) return; if (job != null) { job.Dispose(); job = null; } running.Dispose(); child = null; Busy(false); if (cancelled) status.Text = "Stopped. Click Create Android app to continue later."; else if (code != 0) { failure = failure ?? "Could not finish. Open build details and try again."; status.Text = failure; details.Visible = true; } else if (operation == "create" && apk != null) AppReady(); Buttons(); });
             };
             child.Start(); job.Assign(child);
-            // The backend waits for this before it can create any children.
-            child.StandardInput.WriteLine("start"); child.StandardInput.Flush();
             child.BeginOutputReadLine(); child.BeginErrorReadLine();
+            // Start reading before allowing the backend to run and exit.
+            child.StandardInput.WriteLine("start"); child.StandardInput.Flush();
         }
         catch (Exception error)
         {

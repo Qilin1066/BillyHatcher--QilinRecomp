@@ -15,6 +15,7 @@ set -eu
 tarball=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 floor=${2:-2.35}
 here=$(cd "$(dirname "$0")" && pwd)
+. "$here/smoke-flags.sh"
 root=$(cd "$here/../.." && pwd)
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
@@ -53,7 +54,20 @@ zig="$kit/toolchain/zig/zig"
 "$zig" c++ --version | head -1
 
 # build-flags.txt as the launcher reads it (build.cpp): `name = value`, $kit the kit.
-flag() { sed -n "s/^$1[[:space:]]*=[[:space:]]*//p" "$kit/build-flags.txt" | sed "s|\\\$kit|$kit|g"; }
+flags_file="$kit/build-flags.txt"
+flag() { smoke_flag_value "$1" "$flags_file" || true; }
+default_game=$(smoke_flag_value game "$kit/game.txt" || true)
+compile_cc() (
+    compile_flags=$1
+    shift
+    smoke_build "$kit" "$default_game" "$compile_flags" '' "$zig" c++ "$@"
+)
+link_cc() (
+    link_game=$1
+    shift
+    smoke_build "$kit" "${link_game:-$default_game}" "$ldflags" "$libs" "$zig" c++ "$@"
+)
+
 cxxflags=$(flag cxxflags)
 native=$(flag native)
 ldflags=$(flag ldflags)
@@ -70,10 +84,10 @@ cp "$here/link_check.cpp" link_check.cpp
 cp "$root/billyhatcher/src/dsp_no_ucode.cpp" dsp_ucode.cpp
 for s in link_check dsp_ucode; do
     # shellcheck disable=SC2086
-    "$zig" c++ $cxxflags $native -c $s.cpp -o $s.o
+    compile_cc "$cxxflags $native" -c $s.cpp -o $s.o
 done
 # shellcheck disable=SC2086
-"$zig" c++ $ldflags -o "$exe" link_check.o dsp_ucode.o $libs
+link_cc '' -o "$exe" link_check.o dsp_ucode.o
 echo "kit link: ok ($(du -h "$exe" | cut -f1))"
 set +e
 "./$exe" > run.txt 2>&1
@@ -100,9 +114,11 @@ echo "tools: ok"
 
 # Nothing newer than the oldest glibc, and only the system's own libraries.
 for f in "$top/Play $title" "$kit/qilin" "$kit/qilin-disc" "$kit/qilin-dsp" "$scratch/$exe"; do
-    newest=$(objdump -T "$f" | grep -o 'GLIBC_[0-9][0-9.]*' | sed 's/GLIBC_//' | sort -uV | tail -1)
+    symbols=$(objdump -T "$f") || fail "can't read dynamic symbols from $f"
+    newest=$(printf '%s\n' "$symbols" | grep -o 'GLIBC_[0-9][0-9.]*' | sed 's/GLIBC_//' | sort -uV | tail -1)
     [ "$(printf '%s\n%s\n' "$newest" "$floor" | sort -V | tail -1)" = "$floor" ] || fail "$(basename "$f") needs glibc $newest (newer than $floor)"
-    needed=$(readelf -d "$f" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' | tr '\n' ' ')
+    dynamic=$(readelf -d "$f") || fail "can't read dynamic section from $f"
+    needed=$(printf '%s\n' "$dynamic" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' | tr '\n' ' ')
     for n in $needed; do
         case $n in
         libc.so.*|libm.so.*|libdl.so.*|libpthread.so.*|librt.so.*|ld-linux*.so.*) ;;

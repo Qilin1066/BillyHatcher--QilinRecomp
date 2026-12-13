@@ -69,14 +69,26 @@ int main() {
         billy::Settings display;
         display.scale = 3;
         display.anisotropy = 8;
+        display.scaling = qilin::host::Scaling::stretch;
         const std::string saved = billy::settings_text(display);
         billy::set_original_display(display, true);
+        check(display.scaling == qilin::host::Scaling::fit, "Original keeps the console picture's shape");
         check(display.scale == 1 && display.anisotropy == 1, "Original uses native resolution and filtering");
         check(billy::settings_text(display) == saved, "Original does not change the saved picture settings");
         billy::set_original_display(display, false);
+        check(display.scaling == qilin::host::Scaling::stretch, "leaving Original restores stretch scaling");
         check(display.scale == 3 && display.anisotropy == 8, "leaving Original restores the enhanced settings");
     }
     test_cross_game_settings();
+    {
+        std::vector<std::string> errors;
+        const auto settings = billy::parse_settings_keeping_going("[display]\nvsync = invalid\nvsync = false\nvsync = true\n", errors);
+        check(!settings.vsync && errors.size() == 2 && errors.back().find("set twice") != std::string::npos,
+              "settings recovery keeps the first valid declaration of a key");
+        errors.clear();
+        const auto recovered = billy::parse_settings_keeping_going("[old]\nfuture = \"unterminated\n  [display]\nvsync = false\n", errors);
+        check(!recovered.vsync && errors.size() == 1, "recovery skips unknown section contents until the next header");
+    }
     test_settings_locale();
     using billy::Binding;
     namespace host = qilin::host;
@@ -560,6 +572,13 @@ int main() {
         const billy::Settings again = billy::save_settings(dir, changed) ? billy::load_settings(dir) : s;
         check(again.look == host::Look::crt && same(again, changed), "saving, then loading, keeps a change");
         check(!std::filesystem::exists(dir / "billy.ini.tmp"), "the temporary file is gone");
+        {
+            const auto old_temporary = dir / "billy.ini.tmp";
+            std::filesystem::create_directory(old_temporary);
+            check(billy::save_settings(dir, changed) && std::filesystem::is_directory(old_temporary),
+                  "saving uses a fresh temporary without consuming an existing .tmp path");
+            std::filesystem::remove(old_temporary);
+        }
         {
             // billy.ini held for a moment while it's replaced (a virus scanner or the search indexer reading
             // it, as they do a file just written; the C runtime's open doesn't share deletion, as theirs

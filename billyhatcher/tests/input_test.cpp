@@ -192,6 +192,10 @@ int main() {
         check(billy::parse_input_script("", script, e) && script.empty(), "an empty script is no presses");
         check(!billy::parse_input_script("Jump@3", script, e) && e.find("isn't a button") != std::string::npos, "an unknown button is named");
         check(!billy::parse_input_script("A", script, e) && e.find("what@seconds") != std::string::npos, "a press needs a time");
+        check(!billy::parse_input_script("A@nan", script, e) && !billy::parse_input_script("A@1+inf", script, e) &&
+                  !billy::parse_input_script("A@1e308+1e308", script, e) &&
+                  !billy::parse_input_script("A@1*3/nan", script, e) && !billy::parse_input_script("A@1*3/1e308", script, e),
+              "scripted input times and their end points must be finite");
         check(!billy::parse_input_script("A@soon", script, e) && !billy::parse_input_script("A@3+", script, e) &&
                   !billy::parse_input_script("A@3x", script, e) && !billy::parse_input_script("A@-1", script, e),
               "times and durations must be numbers");
@@ -272,6 +276,15 @@ int main() {
             check(tick(2).buttons == 0 && tick(3.1).buttons == billy::kGcA, "and comes when the word it reaches is the value");
         }
         check(billy::parse_input_script("Mark:80001000>z=1@1", script, e) == false, "a mark's offset is hexadecimal");
+        check(billy::parse_input_script("Mark:0x80001000>-0x4>FFFFFFF8=-1@0", script, e) && script.size() == 1 &&
+                  script[0].mark_address == 0x80001000u && script[0].mark_offsets[0] == 0xFFFFFFFCu &&
+                  script[0].mark_offsets[1] == 0xFFFFFFF8u && script[0].mark_value == 0xFFFFFFFFu,
+              "addresses, offsets and values retain their word encoding");
+        check(!billy::parse_input_script("Mark:100000000=1@0", script, e) &&
+                  !billy::parse_input_script("Mark:80001000>100000000=1@0", script, e) &&
+                  !billy::parse_input_script("Poke:80001000=100000000@0", script, e) &&
+                  !billy::parse_input_script("Mark:80001000>=1@0", script, e),
+              "oversized or incomplete hexadecimal script fields are refused");
         check(billy::parse_input_script("Poke:80001004=2A@3,Poke:80001000!=1@1", script, e) == false, "a poke is never unequal");
         check(billy::parse_input_script("Mark:80001000=5@1,Poke:80001004=2A@3", script, e) && script.size() == 2, "pokes read");
         {

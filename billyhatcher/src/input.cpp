@@ -9,6 +9,7 @@
 
 #include "input_map.hpp"
 #include "qilin/host/analog.hpp"
+#include "qilin/rt/options.hpp"
 
 namespace billy {
 namespace host = qilin::host;
@@ -149,11 +150,11 @@ bool parse_input_script(const std::string& text, std::vector<ScriptStep>& out, s
         ScriptStep step;
         char* rest = nullptr;
         step.at = std::strtod(item.c_str() + sep + 1, &rest);
-        if (rest == item.c_str() + sep + 1 || step.at < 0) return fail("expected a time in seconds after @");
+        if (rest == item.c_str() + sep + 1 || !std::isfinite(step.at) || step.at < 0) return fail("expected a time in seconds after @");
         if (*rest == '+') {
             const char* from = rest + 1;
             step.duration = std::strtod(from, &rest);
-            if (rest == from || step.duration <= 0) return fail("expected a duration in seconds after +");
+            if (rest == from || !std::isfinite(step.duration) || step.duration <= 0) return fail("expected a duration in seconds after +");
         }
         // A repeat: *n/gap, n presses `gap` seconds apart, the first at the time given.
         unsigned repeats = 1;
@@ -164,10 +165,11 @@ bool parse_input_script(const std::string& text, std::vector<ScriptStep>& out, s
             if (rest == from || n < 1 || n > 10000 || *rest != '/') return fail("a repeat is *count/seconds apart");
             from = rest + 1;
             gap = std::strtod(from, &rest);
-            if (rest == from || gap <= 0) return fail("a repeat is *count/seconds apart");
+            if (rest == from || !std::isfinite(gap) || gap <= 0) return fail("a repeat is *count/seconds apart");
             repeats = unsigned(n);
         }
         if (*rest) return fail("unexpected text after the time");
+        if (!std::isfinite(step.at + (repeats - 1) * gap + step.duration)) return fail("the last press must end at a finite time");
         const std::string what = item.substr(0, sep);
         // A whole number in a range, from `from` up to a ':' or the end.
         const auto number = [&](size_t from, long lo, long hi, long& value, size_t& next) {
@@ -180,24 +182,29 @@ bool parse_input_script(const std::string& text, std::vector<ScriptStep>& out, s
         const size_t colon = what.find(':');
         const std::string head = what.substr(0, colon);
         if (head == "Mark" || head == "Poke") {
-            const std::string rest_text = what.substr(colon == std::string::npos ? what.size() : colon + 1);
+            const std::string_view rest_text = std::string_view(what).substr(colon == what.npos ? what.size() : colon + 1);
             const size_t eq = rest_text.find('=');
-            const bool unequal = head == "Mark" && eq != std::string::npos && eq > 0 && rest_text[eq - 1] == '!';
-            char* stop = nullptr;
-            const std::string address = eq == std::string::npos ? "" : rest_text.substr(0, unequal ? eq - 1 : eq);
-            const std::string value = eq == std::string::npos ? "" : rest_text.substr(eq + 1);
-            if (address.empty() || value.empty()) return fail("a mark is Mark:address=value or Mark:address!=value, a poke Poke:address=value, in hexadecimal");
-            step.mark_address = uint32_t(std::strtoul(address.c_str(), &stop, 16));
+            constexpr auto syntax = "a mark is Mark:address=value or Mark:address!=value, a poke Poke:address=value, in hexadecimal";
+            if (eq == rest_text.npos) return fail(syntax);
+            const bool unequal = head == "Mark" && eq > 0 && rest_text[eq - 1] == '!';
+            auto path = rest_text.substr(0, unequal ? eq - 1 : eq);
+            auto next = path.find('>');
+            const auto address = qilin::rt::parse_integer<uint32_t>(path.substr(0, next), 16);
+            const auto value = qilin::rt::parse_hex_offset(rest_text.substr(eq + 1));
+            if (!address || !value) return fail(syntax);
+            step.mark_address = *address;
             // A mark's address may go on through pointers (as BILLY_WATCH): 807372F8>10 is the word 0x10
             // past where the word at 807372F8 points.
-            while (head == "Mark" && *stop == '>' && step.mark_depth < std::size(step.mark_offsets)) {
-                const char* offset = stop + 1;
-                step.mark_offsets[step.mark_depth++] = uint32_t(std::strtoul(offset, &stop, 16));
-                if (stop == offset) break;
+            while (next != path.npos) {
+                if (head != "Mark" || step.mark_depth == std::size(step.mark_offsets))
+                    return fail("only a mark can follow pointers with >offset, up to 3");
+                path.remove_prefix(next + 1);
+                next = path.find('>');
+                const auto offset = qilin::rt::parse_hex_offset(path.substr(0, next));
+                if (!offset) return fail("a mark's pointer offsets must be hexadecimal");
+                step.mark_offsets[step.mark_depth++] = *offset;
             }
-            if (*stop) return fail("a mark is Mark:address=value or Mark:address!=value (the address may go on >offset through pointers, up to 3), a poke Poke:address=value, in hexadecimal");
-            step.mark_value = uint32_t(std::strtoul(value.c_str(), &stop, 16));
-            if (*stop) return fail("a mark is Mark:address=value or Mark:address!=value, a poke Poke:address=value, in hexadecimal");
+            step.mark_value = *value;
             (head == "Mark" ? step.mark : step.poke) = true;
             step.mark_unequal = unequal;
             step.duration = 0;

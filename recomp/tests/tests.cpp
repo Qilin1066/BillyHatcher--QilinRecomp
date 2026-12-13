@@ -833,6 +833,37 @@ struct Program {
     }
 };
 
+void test_cfg_ori_table_address() {
+    Program p;
+    for (uint32_t a = 0x80003100; a < 0x80003260; a += 4)
+        p.word(a, 0x60000000);  // space the pool setup far enough to use constant-register analysis
+    p.word(0x80003100, 0x3FE08000);  // lis r31,0x8000
+    p.word(0x80003104, 0x63FF5040);  // ori r31,r31,0x5040
+    p.word(0x80003260, 0x28030001);  // cmplwi r3,1
+    p.word(0x80003264, Program::bc(0x80003264, 12, 1, 0x80003284));  // bgt default
+    p.word(0x80003268, 0x5460103A);  // slwi r0,r3,2
+    p.word(0x8000326C, 0x63E40040);  // ori r4,r31,0x0040, a bit already set in the base
+    p.word(0x80003270, 0x7C04002E);  // lwzx r0,r4,r0
+    p.word(0x80003274, 0x7C0903A6);  // mtctr r0
+    p.word(0x80003278, 0x4E800420);  // bctr
+    p.word(0x8000327C, Program::li(3, 0));
+    p.word(0x80003280, 0x4E800020);
+    p.word(0x80003284, 0x4E800020);
+    p.word(0x80003288, Program::li(3, 1));
+    p.word(0x8000328C, 0x4E800020);
+    p.word(0x80005040, 0x8000327C);
+    p.word(0x80005044, 0x80003288);
+    const auto dol = Dol::parse(p.bytes);
+    CHECK(dol.has_value());
+    if (!dol) return;
+    Cfg cfg(*dol);
+    cfg.run();
+    const auto& fs = cfg.functions();
+    const auto f = fs.find(0x80003100);
+    CHECK(f != fs.end() && f->second.jtabs.size() == 1 && f->second.jtabs[0].proven &&
+          f->second.jtabs[0].table == 0x80005040);
+}
+
 void test_cfg() {
     const Program p;
     auto dol = Dol::parse(p.bytes);
@@ -1945,6 +1976,7 @@ int main() {
     test_rel();
     test_decoder();
     test_cfg();
+    test_cfg_ori_table_address();
     test_cfg_loop_callback();
     test_cfg_switches();
     test_cfg_data();
