@@ -944,13 +944,13 @@ private:
     }
 
     static void write(const Dump& job) {
-        std::error_code ec;
-        if (std::filesystem::exists(job.file, ec)) {
+        std::string error;
+        const auto result = qilin::host::save_new_png(job.file, job.width, job.height, job.rgba.data(), error);
+        if (result == qilin::host::NewPng::kept) {
             g_pack_kept.fetch_add(1, std::memory_order_relaxed);
             return;
         }
-        std::string error;
-        if (!qilin::host::save_png(job.file, job.width, job.height, job.rgba.data(), error)) {
+        if (result == qilin::host::NewPng::failed) {
             static std::atomic<unsigned> said{0};  // (a full disk would say it for every texture: the first few)
             if (said.fetch_add(1, std::memory_order_relaxed) < 5) rt::log("texture packs: cannot write %s: %s", utf8(job.file).c_str(), error.c_str());
             return;
