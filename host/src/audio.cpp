@@ -20,8 +20,9 @@ namespace {
 // take it first as well: there is no second mutex whose order can invert.
 struct StreamLock {
     SDL_AudioStream* stream;
-    explicit StreamLock(SDL_AudioStream* s) : stream(s) { if (!SDL_LockAudioStream(stream)) fail("sound lock failed"); }
-    ~StreamLock() { SDL_UnlockAudioStream(stream); }
+    explicit StreamLock(SDL_AudioStream* s) : stream(SDL_LockAudioStream(s) ? s : nullptr) {}
+    ~StreamLock() { if (stream) SDL_UnlockAudioStream(stream); }
+    explicit operator bool() const { return stream != nullptr; }
 };
 size_t frames_of(double ms, unsigned rate) { return static_cast<size_t>(ms * double(rate) / 1000.0); }
 // SDL failing on a running stream (a driver hiccup, a device gone in the middle
@@ -218,7 +219,7 @@ std::string AudioOut::keep_playing() {
             return {};
         }
         // A long time since the last look: this thread didn't run either (the PC asleep): not the device's fault.
-        if (moved || since > 2'000'000'000) {
+        if (moved || (stream_ && since > 2'000'000'000)) {
             silent_ = 0;
             return moved ? follow_device_period() : std::string();
         }
@@ -277,6 +278,10 @@ void AudioOut::set_device_period(double period_ms) {
         return;
     }
     const StreamLock stream_lock(stream_);
+    if (!stream_lock) {
+        lose(lost_, "cannot lock the audio stream");
+        return;
+    }
     target_ms_ = limits.target_ms, cap_ms_ = limits.cap_ms;
     queue_.set_limits(frames_of(target_ms_, rate_), frames_of(cap_ms_, rate_));
 }
@@ -329,6 +334,10 @@ void AudioOut::push(const int16_t* lr, size_t frames, unsigned rate) {
         return;
     }
     const StreamLock stream_lock(stream_);
+    if (!stream_lock) {
+        lose(lost_, "cannot lock the audio stream");
+        return;
+    }
     size_t before, dropped;
     {
         if (rate != rate_) {  // what is queued was made for the old rate: it goes
@@ -380,6 +389,10 @@ void AudioOut::set_volume(unsigned percent, bool muted) {
     // On the samples, over 10 ms (feed), exclusive or not: the stream's gain is left to Windows'
     // own volume (wasapi.cpp).
     const StreamLock stream_lock(stream_);
+    if (!stream_lock) {
+        lose(lost_, "cannot lock the audio stream");
+        return;
+    }
     gain_ramp_.set(gain);
 }
 
