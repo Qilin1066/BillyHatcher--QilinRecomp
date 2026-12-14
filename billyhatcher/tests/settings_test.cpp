@@ -561,6 +561,17 @@ int main() {
         check(again.look == host::Look::crt && same(again, changed), "saving, then loading, keeps a change");
         check(!std::filesystem::exists(dir / "billy.ini.tmp"), "the temporary file is gone");
         {
+            const auto legacy_stage = dir / "billy.ini.tmp";
+            { std::ofstream(legacy_stage, std::ios::binary) << "another writer"; }
+            const bool saved = billy::save_settings(dir, changed);
+            {
+                std::ifstream staged(legacy_stage, std::ios::binary);
+                const std::string bytes{std::istreambuf_iterator<char>(staged), {}};
+                check(saved && bytes == "another writer", "a settings save leaves another writer's staging file untouched");
+            }
+            std::filesystem::remove(legacy_stage);
+        }
+        {
             // billy.ini held for a moment while it's replaced (a virus scanner or the search indexer reading
             // it, as they do a file just written; the C runtime's open doesn't share deletion, as theirs
             // don't): the save waits for it. (It failed at once.)

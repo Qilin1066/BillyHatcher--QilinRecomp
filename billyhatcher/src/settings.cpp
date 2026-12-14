@@ -13,9 +13,9 @@
 #include <sstream>
 #include <system_error>
 
+#include "qilin/host/cache_file.hpp"
 #include "qilin/host/pad.hpp"
 #include "qilin/path.hpp"
-#include "qilin/rt/file.hpp"
 #include "qilin/rt/system.hpp"
 
 namespace billy {
@@ -864,23 +864,7 @@ std::string settings_text(const Settings& s) {
 std::filesystem::path settings_file(const std::filesystem::path& folder) { return folder / "billy.ini"; }
 
 bool save_settings(const std::filesystem::path& folder, const Settings& s) {
-    const std::filesystem::path file = settings_file(folder);
-    std::filesystem::path tmp = file;
-    tmp += ".tmp";  // (not through string(): a name outside the code page would throw there without the manifest)
-    // Flush and close before replacement; either failure leaves the old file intact.
-    FILE* out = qilin::rt::open_file(tmp, "wb");
-    if (!out) return false;
-    const std::string text = settings_text(s);
-    bool ok = std::fwrite(text.data(), 1, text.size(), out) == text.size();
-    ok = qilin::rt::sync_file(out) && ok;
-    ok = std::fclose(out) == 0 && ok;
-    std::error_code ec;
-    if (ok) {
-        qilin::rt::rename_file(tmp, file, ec);
-        ok = !ec;
-    }
-    if (!ok) std::filesystem::remove(tmp, ec);
-    return ok;
+    return host::cache_file::write(settings_file(folder), settings_text(s));
 }
 
 Settings load_settings(const std::filesystem::path& folder, std::vector<std::string>* problems) {
