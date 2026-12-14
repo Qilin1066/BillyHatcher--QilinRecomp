@@ -12,6 +12,7 @@
 #include <atomic>
 #include <bit>
 #include <cctype>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -1104,10 +1105,15 @@ bool parse_pack_name(std::string_view name, PackId& id) {
             std::equal(parts[1].begin(), parts[1].end(), kFormatNames[f], [](char a, char b) { return a == std::tolower(static_cast<unsigned char>(b)); }))
             format = f;
     if (format == 16 || (parts.size() == 4) != has_palette(format)) return false;
-    unsigned w = 0, h = 0;
-    char x = 0, extra = 0;
-    const std::string size(parts[2]);
-    if (std::sscanf(size.c_str(), "%u%c%u%c", &w, &x, &h, &extra) != 3 || x != 'x' || w == 0 || h == 0 || w > 1024 || h > 1024) return false;
+    const auto dimension = [](std::string_view text) {
+        const char* end = text.data() + text.size();
+        unsigned value = 0;
+        const auto parsed = std::from_chars(text.data(), end, value);
+        return parsed.ec == std::errc{} && parsed.ptr == end && value > 0 && value <= 1024;
+    };
+    const std::string_view size = parts[2];
+    const auto x = size.find('x');
+    if (x == size.npos || !dimension(size.substr(0, x)) || !dimension(size.substr(x + 1))) return false;
     PackId parsed;
     if (!hex(parts[0], parsed.texture) || (parts.size() == 4 && !hex(parts[3], parsed.palette))) return false;
     id = parsed;
