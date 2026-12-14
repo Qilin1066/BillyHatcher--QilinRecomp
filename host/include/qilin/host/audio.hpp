@@ -337,6 +337,7 @@ private:
     unsigned silent_ = 0;
     bool paused_ = false;  // set_paused's (the main thread's, as keep_playing)
     unsigned rate_ = 0, channels_ = 2;
+    unsigned requested_rate_ = 32000; // Latest producer rate, including during recovery.
     std::string device_name_;
     SurroundDecoder surround_;       // the device thread's own
     std::vector<int16_t> decoded_;

@@ -77,6 +77,7 @@ AudioOut::AudioOut(const Options& options) : options_(options) {
 // default whatever they name), at the current rate. Under device_lock_ once
 // running.
 bool AudioOut::open(bool fallback) {
+    rate_ = requested_rate_;
     // The device asked for, if it's there; else the system's default, which SDL
     // moves to the new default device when the system's changes.
     SDL_AudioDeviceID id = SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
@@ -283,7 +284,14 @@ void AudioOut::set_device_period(double period_ms) {
         return;
     }
     target_ms_ = limits.target_ms, cap_ms_ = limits.cap_ms;
+    const size_t before = queue_.size();
     queue_.set_limits(frames_of(target_ms_, rate_), frames_of(cap_ms_, rate_));
+    if (const size_t dropped = before - queue_.size()) {
+        discontinuity_ = true;
+        dropped_.fetch_add(1, std::memory_order_relaxed);
+        dropped_us_.fetch_add(static_cast<uint64_t>(double(dropped) * 1e6 / double(rate_)), std::memory_order_relaxed);
+        smoothed_ms_ = target_ms_;
+    }
 }
 void AudioOut::set_device_period_for_test(double period_ms) {
     const std::lock_guard lock(device_lock_);
@@ -329,10 +337,8 @@ void AudioOut::push(const int16_t* lr, size_t frames, unsigned rate) {
         fail("invalid sound buffer or sample rate");
     const std::lock_guard device_lock(device_lock_);  // (before the stream's: keep_playing takes them in this order)
     // No device for now, or a lost one until keep_playing opens another: the sound goes nowhere.
-    if (!stream_ || lost_.load(std::memory_order_acquire)) {
-        rate_ = rate;
-        return;
-    }
+    requested_rate_ = rate;
+    if (!stream_ || lost_.load(std::memory_order_acquire)) return;
     const StreamLock stream_lock(stream_);
     if (!stream_lock) {
         lose(lost_, "cannot lock the audio stream");
@@ -345,6 +351,9 @@ void AudioOut::push(const int16_t* lr, size_t frames, unsigned rate) {
             smoothed_ms_ = target_ms_;
             const SDL_AudioSpec spec{SDL_AUDIO_S16, static_cast<int>(channels_), static_cast<int>(rate)};
             if (!SDL_SetAudioStreamFormat(stream_, &spec, nullptr)) return lose(lost_, "the sound rate can't change");
+            if (!SDL_SetAudioStreamFrequencyRatio(stream_, 1.0f)) return lose(lost_, "the sound speed can't reset");
+            ratio_ = 1.0;
+            ratio_ppm_.store(1000000, std::memory_order_relaxed);
             rate_ = rate;
             surround_.set_rate(rate_);
             transitions_.set_rate(rate_);
