@@ -139,6 +139,9 @@ SDL_DisplayID display_named(const std::string& name) {
 }  // namespace
 
 struct Display::Impl {
+    std::array<bool, SDL_SCANCODE_COUNT> tapped_keys{};
+    std::array<bool, SDL_SCANCODE_COUNT> game_keys{};
+
     Options options;
     Picture picture;
     SDL_Window* window = nullptr;
@@ -798,8 +801,19 @@ Display::~Display() {
 bool Display::poll() {
     Impl& d = *impl_;
     if (!d.window) return true;
+    d.tapped_keys.fill(false);
+    const SDL_WindowID keyboard_window = SDL_GetWindowID(d.window);
+    bool accepts_keys = focused();
     SDL_Event e;
     while (SDL_PollEvent(&e)) {
+        if (e.type == SDL_EVENT_WILL_ENTER_BACKGROUND || e.type == SDL_EVENT_DID_ENTER_BACKGROUND ||
+            (e.type == SDL_EVENT_WINDOW_FOCUS_LOST && e.window.windowID == keyboard_window)) {
+            d.tapped_keys.fill(false);
+            accepts_keys = false;
+        } else if (e.type == SDL_EVENT_DID_ENTER_FOREGROUND ||
+                   (e.type == SDL_EVENT_WINDOW_FOCUS_GAINED && e.window.windowID == keyboard_window)) {
+            accepts_keys = focused();
+        }
         if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) return false;
         // A new size, or a display with another mode or scale (moved, or changed under it): a new swapchain.
         if (e.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED || e.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED ||
@@ -835,7 +849,15 @@ bool Display::poll() {
             continue;
         }
         if (d.hook && d.hook(&e)) continue;
+        // SDL's held state is already up for a press and release in this poll.
+        if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && accepts_keys &&
+            e.key.windowID == keyboard_window && e.key.scancode > SDL_SCANCODE_UNKNOWN && e.key.scancode < SDL_SCANCODE_COUNT)
+            d.tapped_keys[e.key.scancode] = true;
     }
+    int key_count = 0;
+    const bool* held_keys = SDL_GetKeyboardState(&key_count);
+    for (int i = 0; i < SDL_SCANCODE_COUNT; ++i)
+        d.game_keys[i] = d.tapped_keys[i] || (held_keys && i < key_count && held_keys[i]);
     if (!focused()) {  // nothing is held while another window has the focus
         d.buttons = 0;
         for (Impl::Pad& pad : d.pads) pad.analog_held = 0, pad.state = PadState{true, 0, 0, 0, 0, 0, 0, 0};
@@ -908,8 +930,8 @@ bool Display::key_down(int code) const {
     return k && code >= 0 && code < n && k[code];
 }
 const bool* Display::keys_down(int& count) const {
-    count = 0;
-    return focused() ? SDL_GetKeyboardState(&count) : nullptr;
+    count = focused() ? SDL_SCANCODE_COUNT : 0;
+    return count ? impl_->game_keys.data() : nullptr;
 }
 int Display::joined_pads() const { return static_cast<int>(std::count_if(impl_->pads.begin(), impl_->pads.end(), [](const Impl::Pad& pad) { return pad.pressed; })); }
 #if defined(QILIN_IOS) || defined(QILIN_ANDROID)
