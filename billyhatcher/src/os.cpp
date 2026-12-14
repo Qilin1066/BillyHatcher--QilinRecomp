@@ -852,8 +852,12 @@ void set_interrupts_enabled(bool on) { g_enabled = on; }
 bool in_interrupt() { return g_in_interrupt; }
 
 namespace {
-bool run_pending(Cpu& c) {
+void poll_timers() {
     for (const auto& timer : g_timers) timer.poll();
+}
+
+bool run_pending(Cpu& c) {
+    poll_timers();
     bool ran = false;
     while (!g_pending.empty()) {
         auto work = std::move(g_pending.front());
@@ -882,7 +886,7 @@ void poll_loop(Cpu& c) {
             return;
         }
     } else {
-        for (const auto& timer : g_timers) timer.poll();  // the hardware's state moves on; delivery waits
+        poll_timers();  // the hardware's state moves on; delivery waits
     }
     // Nothing came: wait for the next timed event, a millisecond at most, rather than spin.
     // Only a timer's own deadline needs meeting on time; the millisecond is a bound. Every
@@ -922,7 +926,8 @@ uint64_t poll_clock_count() { return g_clock_sets.load(std::memory_order_relaxed
 void poll_point(Cpu& c) {
     rt::g_poll_due.store(false, std::memory_order_relaxed);
     g_poll_points.fetch_add(1, std::memory_order_relaxed);
-    deliver_interrupts(c);
+    if (g_enabled && !g_in_interrupt) deliver_interrupts(c);
+    else poll_timers();
     next_timer_deadline();  // published: the clock's next wait
 }
 
