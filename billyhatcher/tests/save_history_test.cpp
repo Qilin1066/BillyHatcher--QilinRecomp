@@ -130,6 +130,46 @@ int main() {
     check_retention("restore-fixture", true);
 #endif
 
+    {
+        const auto fixture = folder / "failure-records";
+        const auto request = fixture / "restore-save.txt";
+        const auto first = fixture / "restore-save.failed.txt";
+        const auto second = fixture / "restore-save.failed.1.txt";
+        fs::create_directories(fixture);
+        std::ofstream(first, std::ios::binary) << "earlier failure";
+        fs::create_directory(second);
+        std::ofstream(second / "note", std::ios::binary) << "neighbor";
+        std::ofstream(request, std::ios::binary) << "next invalid request";
+        const bool failed = !billy::apply_save_restore(fixture, error);
+        check(failed && !fs::exists(request) && read(first) == "earlier failure" &&
+              read(second / "note") == "neighbor" &&
+              read(fixture / "restore-save.failed.2.txt") == "next invalid request",
+              "quarantine preserves prior failed requests and occupied paths");
+    }
+    {
+        const auto fixture = folder / "bad-request";
+        const auto request = fixture / "restore-save.txt";
+        fs::create_directories(request);
+        std::ofstream(request / "note", std::ios::binary) << "neighbor";
+        check(!billy::apply_save_restore(fixture, error) && read(request / "note") == "neighbor",
+              "a non-file request path is left untouched");
+#ifdef _WIN32
+        const auto malformed = folder / "invalid-utf8";
+        fs::create_directories(malformed);
+        std::ofstream(malformed / "restore-save.txt", std::ios::binary) << "\xff";
+        bool stopped_safely = false;
+        try {
+            stopped_safely = !billy::apply_save_restore(malformed, error) &&
+                             fs::exists(malformed / "restore-save.failed.txt");
+        } catch (const std::system_error&) {}
+        check(stopped_safely, "invalid UTF-8 in a restore request is reported without aborting startup");
+#endif
+        const auto staged = folder / "restore-save.txt.tmp";
+        std::ofstream(staged, std::ios::binary) << "neighbor";
+        check(billy::request_save_restore(folder, backups.back().file, error) && read(staged) == "neighbor",
+              "queueing a restore does not overwrite an occupied staging path");
+        fs::remove(folder / "restore-save.txt");
+    }
     const auto selected = backups.back().file; // oldest retained: exercises pruning during restore
     const std::string selected_data = read(selected);
     write("current save");

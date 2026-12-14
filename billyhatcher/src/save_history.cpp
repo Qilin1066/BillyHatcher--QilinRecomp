@@ -1,11 +1,13 @@
 #include "save_history.hpp"
 #include "qilin/path.hpp"
 #include "qilin/rt/file.hpp"
+#include "qilin/host/settings_save.hpp"
 #include <algorithm>
 #include <atomic>
 #include <array>
 #include <cstdint>
 #include <charconv>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -20,6 +22,7 @@ namespace billy {
 namespace fs = std::filesystem;
 namespace {
 constexpr size_t kKeep = 5;
+constexpr size_t kRestoreRequestBytes = 1024;
 constexpr const char* kSuffix = ".history";
 bool fail(std::string& error, const std::string& text, const std::error_code& ec = {}) {
     error = text + (ec ? ": " + ec.message() : ""); return false;
@@ -213,23 +216,12 @@ std::vector<SaveBackup> save_backups(const fs::path& folder) {
 bool request_save_restore(const fs::path& folder, const fs::path& backup, std::string& error) {
     fs::path relative, target;
     if (!backup_paths(folder, backup, relative, target, error)) return false;
-    const fs::path temporary = folder / "restore-save.txt.tmp";
-    const std::u8string line = relative.generic_u8string();  // (UTF-8 whatever the code page: apply_save_restore reads it so)
-    const std::string text = std::string(line.begin(), line.end()) + '\n';
-    // On the disk before it is renamed in and the game restarts (as the settings and the saves are):
-    // a power cut or a crash between could otherwise leave an empty request, set aside at the next
-    // start as a failed one, and the chosen save never restored.
-    std::FILE* out = qilin::rt::open_file(temporary, "wb");
-    bool written = out && std::fwrite(text.data(), 1, text.size(), out) == text.size() && qilin::rt::sync_file(out);
-    if (out) written = std::fclose(out) == 0 && written;
-    if (!written) {
-        std::error_code ignored;
-        fs::remove(temporary, ignored);
-        return fail(error, "cannot request save restore");
-    }
-    std::error_code ec;
-    qilin::rt::rename_file(temporary, folder / "restore-save.txt", ec);
-    if (ec) return fail(error, "cannot commit restore request", ec);
+    const std::u8string line = relative.generic_u8string();
+    if (line.size() >= kRestoreRequestBytes || line.find_first_of(u8"\r\n") != line.npos)
+        return fail(error, "the backup path cannot fit on one restore request line");
+    const std::string contents = std::string(line.begin(), line.end()) + '\n';
+    if (!qilin::settings_io::write_settings(folder / "restore-save.txt", contents, qilin::rt::rename_file))
+        return fail(error, "cannot commit restore request");
     error.clear(); return true;
 }
 
@@ -266,7 +258,10 @@ struct RestoreStage {
 bool apply_request(const fs::path& folder, std::string& error) {
     const fs::path request = folder / "restore-save.txt";
     std::error_code ec;
-    if (!fs::exists(request, ec)) return ec ? fail(error, "cannot inspect restore request", ec) : true;
+    const auto status = fs::symlink_status(request, ec);
+    if (status.type() == fs::file_type::not_found) return true;
+    if (ec) return fail(error, "cannot inspect restore request", ec);
+    if (!fs::is_regular_file(status)) return fail(error, "restore request is not a regular file");
     std::string name;
     {
         // Closed before the request is removed at the end: Windows won't
@@ -274,18 +269,24 @@ bool apply_request(const fs::path& folder, std::string& error) {
         // 1024 bytes; one saved by a Windows editor may start with a UTF-8
         // byte-order mark and end with CR LF.
         std::ifstream in(request, std::ios::binary);
-        name.resize(1025);
+        if (!in) return fail(error, "cannot open the restore request");
+        name.resize(kRestoreRequestBytes + 1);
         in.read(name.data(), std::streamsize(name.size()));
         if (in.bad()) return fail(error, "cannot read the restore request");
         name.resize(static_cast<size_t>(in.gcount()));
-        if (name.size() > 1024) return fail(error, "the restore request is longer than 1024 bytes");
+        if (name.size() > kRestoreRequestBytes) return fail(error, "the restore request is longer than 1024 bytes");
     }
     if (name.starts_with("\xEF\xBB\xBF")) name.erase(0, 3);
     if (name.ends_with('\n')) name.pop_back();
     if (name.ends_with('\r')) name.pop_back();
     if (name.empty() || name.find_first_of(std::string_view("\r\n\0", 3)) != std::string::npos) return fail(error, "invalid restore request");
     fs::path relative, target;
-    const fs::path backup = folder / "save-backups" / qilin::native_path(name);
+    fs::path backup;
+    try {
+        backup = folder / "save-backups" / qilin::native_path(name);
+    } catch (const std::system_error& e) {
+        return fail(error, "invalid UTF-8 in restore request", e.code());
+    }
     if (!backup_paths(folder, backup, relative, target, error)) return false;
     // Stage the selected backup before snapshotting the present save: retention
     // may remove the selected old backup when the present copy is added.
@@ -335,6 +336,36 @@ void remove_cut_short_backups(const fs::path& folder) {
     }
     for (const fs::path& path : leftovers) fs::remove(path, ec);
 }
+// Reserve a distinct name before moving the failed request. The first
+// failure keeps the familiar name; later failures never replace it.
+std::string quarantine_request(const fs::path& request) {
+    std::error_code ec;
+    if (!fs::is_regular_file(fs::symlink_status(request, ec))) return {};
+    for (unsigned version = 0; version < 10000; ++version) {
+        const std::string name = version ? "restore-save.failed." + std::to_string(version) + ".txt"
+                                         : "restore-save.failed.txt";
+        const auto destination = request.parent_path() / name;
+#if defined(_WIN32)
+        std::FILE* reserved = _wfopen(destination.c_str(), L"wbx");
+#else
+        std::FILE* reserved = std::fopen(destination.c_str(), "wbx");
+#endif
+        if (!reserved) {
+            const int reason = errno;
+            const auto status = fs::symlink_status(destination, ec);
+            if (reason == EEXIST || (!ec && fs::exists(status))) continue;
+            return {};
+        }
+        if (std::fclose(reserved) == 0) {
+            qilin::rt::rename_file(request, destination, ec);
+            if (!ec) return name;
+        }
+        fs::remove(destination, ec);
+        return {};
+    }
+    return {};
+}
+
 }  // namespace
 
 bool apply_save_restore(const fs::path& folder, std::string& error) {
@@ -342,13 +373,8 @@ bool apply_save_restore(const fs::path& folder, std::string& error) {
     if (apply_request(folder, error)) return true;
     // A request that can't be carried out is set aside, so the next start plays the current save
     // rather than stopping at the same request every time.
-    std::error_code ec;
-    const fs::path request = folder / "restore-save.txt", failed = folder / "restore-save.failed.txt";
-    if (fs::exists(request, ec)) {
-        fs::remove(failed, ec);
-        fs::rename(request, failed, ec);
-        if (!ec) error += " (the request was set aside as restore-save.failed.txt; the next start plays the current save)";
-    }
+    const auto saved = quarantine_request(folder / "restore-save.txt");
+    if (!saved.empty()) error += " (the request was set aside as " + saved + "; the next start plays the current save)";
     return false;
 }
 }  // namespace billy
