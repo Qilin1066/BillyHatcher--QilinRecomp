@@ -267,6 +267,25 @@ struct Display::Impl {
         }
     }
     // The controller at a place (display.hpp, set_player_controllers).
+    size_t join_pad(const Pad& pad) {
+        const auto prior = std::find(joined.begin(), joined.end(), pad.key);
+        if (prior != joined.end()) return static_cast<size_t>(prior - joined.begin());
+
+        // A new automatic controller can take a disconnected automatic place.
+        // Keep connected controllers in their current places and honor explicit bindings.
+        if (std::find(selected.begin(), selected.end(), pad.key) == selected.end()) {
+            const auto vacant = std::find_if(joined.begin(), joined.end(), [&](const std::string& key) {
+                return std::find(selected.begin(), selected.end(), key) == selected.end() &&
+                       std::none_of(pads.begin(), pads.end(), [&](const Pad& other) { return other.key == key; });
+            });
+            if (vacant != joined.end()) {
+                *vacant = pad.key;
+                return static_cast<size_t>(vacant - joined.begin());
+            }
+        }
+        joined.push_back(pad.key);
+        return joined.size() - 1;
+    }
     Pad* pad_at(int place) {
         if (place < 0 || place >= kPlayerPlaces) return nullptr;
         const std::string* key = &selected[static_cast<size_t>(place)];  // (not a copy: a pass asks for each place twice)
@@ -955,7 +974,7 @@ bool Display::poll() {
         b |= held;
         if (!pad.pressed && held) {
             pad.pressed = true;
-            if (std::find(d.joined.begin(), d.joined.end(), pad.key) == d.joined.end()) d.joined.push_back(pad.key);
+            d.join_pad(pad);
             say("controllers: \"%s\" works (buttons 0x%x)", SDL_GetGamepadName(p) ? SDL_GetGamepadName(p) : "the controller", held);
         }
     }
