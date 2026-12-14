@@ -2,6 +2,7 @@
 #include "qilin/path.hpp"
 #include "qilin/rt/file.hpp"
 #include <algorithm>
+#include <map>
 #include <charconv>
 #include <chrono>
 #include <cstdio>
@@ -163,6 +164,20 @@ std::vector<SaveBackup> save_backups(const fs::path& folder) {
         }
     }
     std::sort(out.begin(), out.end(), [](const SaveBackup& a, const SaveBackup& b) { return a.file.filename() > b.file.filename(); });
+    // Separate choices that have the same local time, including unknown dates.
+    struct Position {
+        size_t total = 0;
+        size_t newest_first = 0;
+    };
+    std::map<std::string, Position> labels;
+    for (const auto& backup : out) ++labels[backup.label].total;
+    for (auto& backup : out) {
+        auto& position = labels.at(backup.label);
+        if (position.total > 1) {
+            backup.label += " (" + std::to_string(++position.newest_first) + " of " +
+                            std::to_string(position.total) + ")";
+        }
+    }
     return out;
 }
 
