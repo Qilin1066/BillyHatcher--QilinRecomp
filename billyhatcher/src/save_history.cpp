@@ -157,8 +157,8 @@ bool same_save(const fs::path& a, const fs::path& b) {
     }
 }
 
-// Publish a flushed file without overwriting another writer's snapshot.
-void publish_backup(const fs::path& from, const fs::path& to, std::error_code& ec) {
+// Rename without replacing a name reserved by another writer.
+void rename_save_exclusively(const fs::path& from, const fs::path& to, std::error_code& ec) {
     ec.clear();
 #if defined(_WIN32)
     for (int tries = 0;; ++tries) {
@@ -272,7 +272,7 @@ bool make_snapshot(const fs::path& folder, const fs::path& file, Snapshot& snaps
         char name[32];
         std::snprintf(name, sizeof name, "%020lld-%06u.bak", ticks, sequence);
         const auto destination = dir / name;
-        publish_backup(temporary, destination, ec);
+        rename_save_exclusively(temporary, destination, ec);
         if (!ec) {
             snapshot.created = destination;
             return true;
@@ -332,13 +332,31 @@ bool request_save_restore(const fs::path& folder, const fs::path& backup, std::s
 }
 
 namespace {
-bool apply_request(const fs::path& folder, std::string& error) {
-    const fs::path request = folder / "restore-save.txt";
+// Keep the operation's request separate from new menu selections. A restart
+// first resumes a request it had already claimed.
+bool claim_restore(const fs::path& folder, fs::path& request, std::string& error) {
+    request = folder / "restore-save.applying.txt";
     std::error_code ec;
-    const auto status = fs::symlink_status(request, ec);
-    if (status.type() == fs::file_type::not_found) return true;
+    auto status = fs::symlink_status(request, ec);
+    if (status.type() != fs::file_type::not_found) {
+        if (ec) return fail(error, "cannot inspect the active restore request", ec);
+        if (!fs::is_regular_file(status)) return fail(error, "active restore request is not a regular file");
+        return true;
+    }
+    const auto pending = folder / "restore-save.txt";
+    status = fs::symlink_status(pending, ec);
+    if (status.type() == fs::file_type::not_found) {
+        request.clear();
+        return true;
+    }
     if (ec) return fail(error, "cannot inspect restore request", ec);
     if (!fs::is_regular_file(status)) return fail(error, "restore request is not a regular file");
+    rename_save_exclusively(pending, request, ec);
+    return !ec || fail(error, "cannot claim restore request", ec);
+}
+
+bool apply_request(const fs::path& folder, const fs::path& request, bool& restored, std::string& error) {
+    std::error_code ec;
     std::string name;
     {
         // Closed before the request is removed at the end: Windows won't
@@ -365,6 +383,17 @@ bool apply_request(const fs::path& folder, std::string& error) {
         return fail(error, "invalid UTF-8 in restore request", e.code());
     }
     if (!backup_paths(folder, backup, relative, target, error)) return false;
+    const auto finish_request = [&] {
+        restored = true;
+        fs::remove(request, ec);
+        return !ec || fail(error, "save restored but restore request cannot be removed", ec);
+    };
+    // A crash after replacing the save may have left the active request.
+    if (same_save(backup, target)) {
+        if (!finish_request()) return false;
+        prune(backup.parent_path(), error);
+        return true;
+    }
     // Stage the selected backup before snapshotting the present save: retention
     // may remove the selected old backup when the present copy is added.
     fs::create_directories(target.parent_path(), ec);
@@ -387,9 +416,9 @@ bool apply_request(const fs::path& folder, std::string& error) {
         if (!snapshot.created.empty()) fs::remove(snapshot.created, ec);
         return fail(error, "cannot restore save", replacement_error);
     }
+    // Consume the active request before retention can remove its source backup.
+    if (!finish_request()) return false;
     if (!snapshot.directory.empty()) prune(snapshot.directory, error);
-    fs::remove(request, ec);
-    if (ec) return fail(error, "save restored but restore request cannot be removed", ec);
     error.clear(); return true;
 }
 // Clear interrupted stages left by this and older versions. Leave recent copies
@@ -433,32 +462,16 @@ void remove_cut_short_backups(const fs::path& folder) {
     for (const fs::path& path : leftovers) fs::remove(path, ec);
     for (const fs::path& stage : stages) fs::remove(stage, ec);
 }
-// Reserve a distinct name before moving the failed request. The first
-// failure keeps the familiar name; later failures never replace it.
+// Publish the original request directly so an interruption cannot leave an empty failure record.
 std::string quarantine_request(const fs::path& request) {
     std::error_code ec;
     if (!fs::is_regular_file(fs::symlink_status(request, ec))) return {};
     for (unsigned version = 0; version < 10000; ++version) {
         const std::string name = version ? "restore-save.failed." + std::to_string(version) + ".txt"
                                          : "restore-save.failed.txt";
-        const auto destination = request.parent_path() / name;
-#if defined(_WIN32)
-        std::FILE* reserved = _wfopen(destination.c_str(), L"wbx");
-#else
-        std::FILE* reserved = std::fopen(destination.c_str(), "wbx");
-#endif
-        if (!reserved) {
-            const int reason = errno;
-            const auto status = fs::symlink_status(destination, ec);
-            if (reason == EEXIST || (!ec && fs::exists(status))) continue;
-            return {};
-        }
-        if (std::fclose(reserved) == 0) {
-            qilin::rt::rename_file(request, destination, ec);
-            if (!ec) return name;
-        }
-        fs::remove(destination, ec);
-        return {};
+        rename_save_exclusively(request, request.parent_path() / name, ec);
+        if (!ec) return name;
+        if (ec != std::errc::file_exists) break;
     }
     return {};
 }
@@ -467,11 +480,18 @@ std::string quarantine_request(const fs::path& request) {
 
 bool apply_save_restore(const fs::path& folder, std::string& error) {
     remove_cut_short_backups(folder);
-    if (apply_request(folder, error)) return true;
-    // A request that can't be carried out is set aside, so the next start plays the current save
-    // rather than stopping at the same request every time.
-    const auto saved = quarantine_request(folder / "restore-save.txt");
-    if (!saved.empty()) error += " (the request was set aside as " + saved + "; the next start plays the current save)";
+    fs::path request;
+    bool restored = false;
+    if (claim_restore(folder, request, error)) {
+        if (request.empty() || apply_request(folder, request, restored, error)) {
+            error.clear();
+            return true;
+        }
+        if (!restored) {
+            const auto saved = quarantine_request(request);
+            if (!saved.empty()) error += " (the request was set aside as " + saved + ")";
+        }
+    }
     return false;
 }
 }  // namespace billy
