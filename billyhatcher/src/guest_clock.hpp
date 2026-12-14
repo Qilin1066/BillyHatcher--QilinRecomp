@@ -52,10 +52,13 @@ public:
     // The menu's pause: the clock stands at its reading until thaw. Only the
     // caller that froze it thaws it (freeze returns whether it did).
     bool freeze(int64_t host_ns) {
-        const std::lock_guard l(lock_);
-        if (frozen_.load(std::memory_order_relaxed) >= 0) return false;
         int64_t gap = 0;
-        frozen_.store(advance_locked(host_ns, gap), std::memory_order_release);
+        {
+            const std::lock_guard l(lock_);
+            if (frozen_.load(std::memory_order_relaxed) >= 0) return false;
+            frozen_.store(advance_locked(host_ns, gap), std::memory_order_release);
+        }
+        if (gap && on_gap) on_gap(gap);
         return true;
     }
     void thaw(int64_t host_ns) {

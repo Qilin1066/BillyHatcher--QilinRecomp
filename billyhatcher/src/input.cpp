@@ -9,6 +9,7 @@
 
 #include "input_map.hpp"
 #include "qilin/host/analog.hpp"
+#include "qilin/host/script_timing.hpp"
 
 namespace billy {
 namespace host = qilin::host;
@@ -132,7 +133,11 @@ bool parse_input_script(const std::string& text, std::vector<ScriptStep>& out, s
         uint16_t bit;
     } kNames[] = {{"A", kGcA}, {"B", kGcB}, {"X", kGcX}, {"Y", kGcY}, {"Z", kGcZ}, {"L", kGcL}, {"R", kGcR}, {"Start", kGcStart},
                   {"Up", kGcUp}, {"Down", kGcDown}, {"Left", kGcLeft}, {"Right", kGcRight}};
-    out.clear();
+    if (text.find('\0') != std::string::npos) {
+        error = "input script contains an embedded NUL";
+        return false;
+    }
+    std::vector<ScriptStep> parsed;
     size_t at = 0;
     int mark = -1;  // the last Mark read
     while (at < text.size()) {
@@ -149,11 +154,11 @@ bool parse_input_script(const std::string& text, std::vector<ScriptStep>& out, s
         ScriptStep step;
         char* rest = nullptr;
         step.at = std::strtod(item.c_str() + sep + 1, &rest);
-        if (rest == item.c_str() + sep + 1 || step.at < 0) return fail("expected a time in seconds after @");
+        if (rest == item.c_str() + sep + 1 || !std::isfinite(step.at) || step.at < 0) return fail("expected a time in seconds after @");
         if (*rest == '+') {
             const char* from = rest + 1;
             step.duration = std::strtod(from, &rest);
-            if (rest == from || step.duration <= 0) return fail("expected a duration in seconds after +");
+            if (rest == from || !std::isfinite(step.duration) || step.duration <= 0) return fail("expected a duration in seconds after +");
         }
         // A repeat: *n/gap, n presses `gap` seconds apart, the first at the time given.
         unsigned repeats = 1;
@@ -164,7 +169,7 @@ bool parse_input_script(const std::string& text, std::vector<ScriptStep>& out, s
             if (rest == from || n < 1 || n > 10000 || *rest != '/') return fail("a repeat is *count/seconds apart");
             from = rest + 1;
             gap = std::strtod(from, &rest);
-            if (rest == from || gap <= 0) return fail("a repeat is *count/seconds apart");
+            if (rest == from || !std::isfinite(gap) || gap <= 0) return fail("a repeat is *count/seconds apart");
             repeats = unsigned(n);
         }
         if (*rest) return fail("unexpected text after the time");
@@ -245,10 +250,20 @@ bool parse_input_script(const std::string& text, std::vector<ScriptStep>& out, s
         step.after = mark;  // (a Mark's own time counts from the Mark before it)
         if (step.mark) {
             if (repeats != 1) return fail("a mark can't repeat");
-            mark = int(out.size());
+            mark = int(parsed.size());
         }
-        for (unsigned i = 0; i < repeats; ++i, step.at += gap) out.push_back(step);
+        const double first = step.at;
+        for (unsigned i = 0; i < repeats; ++i) {
+            const double start = std::fma(double(i), gap, first);
+            if (!std::isfinite(start) || (i != 0 && start <= step.at))
+                return fail("repeat times must be finite and strictly increasing");
+            if (step.duration != 0.0 && !qilin::input::valid_press_interval(start, step.duration))
+                return fail("the press must end at a finite time after it starts");
+            step.at = start;
+            parsed.push_back(step);
+        }
     }
+    out = std::move(parsed);
     error.clear();
     return true;
 }
@@ -288,12 +303,11 @@ void apply_input_script(const std::vector<ScriptStep>& script, double now, GcPad
         pad.stick_x = int8_t(std::lround(std::clamp(right * how_far, -128.0f, 127.0f)));
         pad.stick_y = int8_t(std::lround(std::clamp(ahead * how_far, -128.0f, 127.0f)));
     };
+    uint16_t scripted_buttons = 0;
     for (const ScriptStep& s : script) {
         double start;
-        if (!step_start(script, s, start) || now < start || now >= start + s.duration) continue;
-        pad.buttons |= s.buttons;
-        if (s.buttons & kGcL) pad.l = 255;
-        if (s.buttons & kGcR) pad.r = 255;
+        if (!step_start(script, s, start) || !(now >= start && now < start + s.duration)) continue;
+        scripted_buttons |= s.buttons;
         if (s.stick) pad.stick_x = s.x, pad.stick_y = s.y;
         if (s.walk && world && world->camera) steer(std::sin(s.yaw), std::cos(s.yaw), float(s.x));
         if (s.go && world && world->camera && world->player) {
@@ -304,6 +318,10 @@ void apply_input_script(const std::vector<ScriptStep>& script, double now, GcPad
         if (s.lt) pad.l = s.trigger;
         if (s.rt) pad.r = s.trigger;
     }
+    pad.buttons |= scripted_buttons;
+    // A scripted trigger click uses full travel even when a partial pull overlaps it.
+    if (scripted_buttons & kGcL) pad.l = 255;
+    if (scripted_buttons & kGcR) pad.r = 255;
 }
 
 bool script_reset(const std::vector<ScriptStep>& script, double now) {

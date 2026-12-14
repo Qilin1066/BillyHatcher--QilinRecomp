@@ -321,7 +321,8 @@ if(BUILD_TESTING)
     set_tests_properties(billyhatcher_threads_test PROPERTIES TIMEOUT 30)
 
     foreach(test settings input)
-        add_executable(billyhatcher_${test}_test billyhatcher/tests/${test}_test.cpp ${billy_src}/${test}.cpp ${billy_src}/settings.cpp)
+        add_executable(billyhatcher_${test}_test billyhatcher/tests/${test}_test.cpp ${billy_src}/${test}.cpp ${billy_src}/settings.cpp
+                       host/src/cache_file.cpp)
         target_include_directories(billyhatcher_${test}_test PRIVATE ${billy_src} host/include)
         target_link_libraries(billyhatcher_${test}_test PRIVATE qilin_rt qilin_warnings)
         add_test(NAME billyhatcher_${test}_test COMMAND billyhatcher_${test}_test)

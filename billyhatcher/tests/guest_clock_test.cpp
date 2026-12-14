@@ -56,10 +56,18 @@ int main() {
     {
         // A freeze long after the last read (the menu opened just after a stop) closes the gap too.
         GuestClock c;
+        g_gaps = g_gap_ns = 0;
+        c.on_gap = [](int64_t ns) { ++g_gaps; g_gap_ns += ns; };
         c.read_at(10 * ms);
-        c.freeze(10 * s);
-        check(c.read_at(11 * s) <= 10 * ms + 2 * GuestClock::kNote, "a freeze after a stop leaves the stop out");
+        check(c.freeze(10 * s), "freeze captures the gap before the pause");
+        const int64_t paused_at = 10 * ms + 2 * GuestClock::kNote;
+        check(c.read_at(11 * s) == paused_at, "a freeze after a stop leaves the stop out");
+        check(g_gaps == 1 && g_gap_ns == 10 * s - paused_at && c.left_out_ns() == g_gap_ns,
+              "a gap discovered on freeze is announced with its exact length");
+        check(!c.freeze(11 * s), "a second freeze does not take over after a gap");
         c.thaw(12 * s);
+        check(c.read_at(12 * s + ms) == paused_at + ms && g_gaps == 1,
+              "thaw resumes without reporting the gap again");
     }
     {
         // Several threads reading one host clock that jumps: each sees a clock that never goes back,

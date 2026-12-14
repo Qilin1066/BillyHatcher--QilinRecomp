@@ -339,6 +339,7 @@ void poll_alarms() {
         due.back().work = [alarm, handler, gen](Cpu& c) {
             const auto it = g_alarms.find(alarm);
             if (it == g_alarms.end() || it->second.generation != gen) return;  // cancelled or set again since
+            g_alarms.erase(it);
             rt::poke32(alarm, 0);
             guest_callback(c, handler, alarm, g_current ? g_current->guest : 0);
         };

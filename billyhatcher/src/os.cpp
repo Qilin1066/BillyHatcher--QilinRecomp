@@ -795,7 +795,6 @@ namespace {
 std::atomic<uint64_t> g_poll_points{0}, g_clock_sets{0};
 std::atomic<uint64_t> g_due_at{UINT64_MAX};  // the next deadline, as the guest's thread last published it
 std::atomic<uint64_t> g_published_at{0};     // when (time base)
-std::atomic<uint64_t> g_clock_until{0};      // what the clock waits for
 std::atomic<bool> g_clock_running{false};
 #if defined(_WIN32)
 HANDLE clock_event() {
@@ -822,7 +821,8 @@ void wake_clock() {
 void publish_deadline(uint64_t t, uint64_t now) {
     const uint64_t was = g_due_at.exchange(t, std::memory_order_relaxed);
     g_published_at.store(now, std::memory_order_relaxed);
-    if (t < was && t < g_clock_until.load(std::memory_order_relaxed) && g_clock_running.load(std::memory_order_relaxed)) wake_clock();
+    // The wake stays set even if the clock is about to start an older wait.
+    if (t < was && g_clock_running.load(std::memory_order_relaxed)) wake_clock();
 }
 }  // namespace
 
@@ -852,8 +852,12 @@ void set_interrupts_enabled(bool on) { g_enabled = on; }
 bool in_interrupt() { return g_in_interrupt; }
 
 namespace {
-bool run_pending(Cpu& c) {
+void poll_timers() {
     for (const auto& timer : g_timers) timer.poll();
+}
+
+bool run_pending(Cpu& c) {
+    poll_timers();
     bool ran = false;
     while (!g_pending.empty()) {
         auto work = std::move(g_pending.front());
@@ -882,7 +886,7 @@ void poll_loop(Cpu& c) {
             return;
         }
     } else {
-        for (const auto& timer : g_timers) timer.poll();  // the hardware's state moves on; delivery waits
+        poll_timers();  // the hardware's state moves on; delivery waits
     }
     // Nothing came: wait for the next timed event, a millisecond at most, rather than spin.
     // Only a timer's own deadline needs meeting on time; the millisecond is a bound. Every
@@ -922,7 +926,8 @@ uint64_t poll_clock_count() { return g_clock_sets.load(std::memory_order_relaxed
 void poll_point(Cpu& c) {
     rt::g_poll_due.store(false, std::memory_order_relaxed);
     g_poll_points.fetch_add(1, std::memory_order_relaxed);
-    deliver_interrupts(c);
+    if (g_enabled && !g_in_interrupt) deliver_interrupts(c);
+    else poll_timers();
     next_timer_deadline();  // published: the clock's next wait
 }
 
@@ -939,12 +944,14 @@ void clock_wait(uint64_t until) {
     const HANDLE event = clock_event();
     LARGE_INTEGER due;
     due.QuadPart = -std::max<int64_t>(1, ns / 100);
-    if (!timer.h || !event || !SetWaitableTimer(timer.h, &due, 0, nullptr, nullptr, FALSE)) {
-        std::this_thread::sleep_for(std::chrono::nanoseconds(ns));
-        return;
+    if (timer.h && event && SetWaitableTimer(timer.h, &due, 0, nullptr, nullptr, FALSE)) {
+        const HANDLE both[2] = {event, timer.h};
+        if (WaitForMultipleObjects(2, both, FALSE, INFINITE) != WAIT_FAILED) return;
     }
-    const HANDLE both[2] = {event, timer.h};
-    WaitForMultipleObjects(2, both, FALSE, INFINITE);
+    // A normal event wait still notices a new deadline if the timer is unavailable.
+    const auto milliseconds = static_cast<DWORD>((ns + 999999) / 1000000);
+    if (event && WaitForSingleObject(event, milliseconds) != WAIT_FAILED) return;
+    std::this_thread::sleep_for(std::chrono::nanoseconds(ns));
 #else
     std::unique_lock l(g_clock_lock);
     g_clock_cv.wait_for(l, std::chrono::nanoseconds(ns), [] { return g_clock_woken; });
@@ -983,7 +990,6 @@ void clock_main() {
         } else {
             until = flagged_stale == published ? due : std::min(due, published + kStale);
         }
-        g_clock_until.store(until, std::memory_order_relaxed);
         clock_wait(until);
     }
 }

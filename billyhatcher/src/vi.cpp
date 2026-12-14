@@ -36,6 +36,7 @@ constexpr uint32_t kRetraceQueue = 0x00000100u;  // threads in VIWaitForRetrace 
 uint32_t g_post_cb = 0;
 uint32_t g_retraces = 0;       // VIGetRetraceCount
 uint64_t g_next_retrace = 0;   // time base of the next retrace
+bool g_retrace_pending = false;
 std::atomic<uint64_t> g_next_retrace_seen{0};  // the same, for the main thread (next_retrace_ns)
 // What the game has set, what VIFlush has passed on for the next retrace, and
 // what is on the screen: the hardware's registers change only at a retrace,
@@ -163,6 +164,9 @@ void poll_retrace() {
             g_next_retrace += period;
             g_next_retrace_seen.store(g_next_retrace, std::memory_order_relaxed);
         }
+        // Keep counting deadlines while a masked retrace waits for delivery.
+        if (g_retrace_pending) return;
+        g_retrace_pending = true;
         post_interrupt([](Cpu& c) {
             park_if_requested();  // the settings menu's pause: here, between frames
             ++g_retraces;
@@ -191,6 +195,7 @@ void poll_retrace() {
             if (g_flush_pending) g_shown = g_flushed, g_flush_pending = false;
             show_frame(g_shown.black ? 0 : g_shown.fb, g_shown.width, g_shown.height);
             if (g_post_cb) guest_callback(c, g_post_cb, g_retraces, 0);
+            g_retrace_pending = false;
             wake_all(c, kRetraceQueue);
         });
     }
