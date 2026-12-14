@@ -414,6 +414,10 @@ void AudioOut::set_paused(bool paused) {
     checked_ns_ = SDL_GetTicksNS();
     feeds_seen_ = feeds_.load(std::memory_order_relaxed);
     if (!stream_ || (!paused && lost_.load(std::memory_order_acquire))) return;
+    if (!paused) {
+        (void)follow_device_period();
+        if (lost_.load(std::memory_order_acquire)) return;
+    }
 #if defined(_WIN32)
     if (exclusive_) exclusive_->set_paused(paused);
     else
