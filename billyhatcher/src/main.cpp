@@ -54,6 +54,7 @@
 #include "qilin/host/paths.hpp"
 #include "qilin/path.hpp"
 #include "qilin/rt/file.hpp"
+#include "qilin/rt/options.hpp"
 #include "qilin/rt/report.hpp"
 #include "renderer.hpp"
 #include "recorder.hpp"
@@ -685,22 +686,24 @@ int main(int argc, char** argv) {
         if (text && !billy::parse_input_script(text, scripts[p], error)) rt::fatal(nullptr, "%s: %s", variable.c_str(), error.c_str());
     }
 
-    const char* dump = offscreen ? std::getenv("BILLY_DUMP") : nullptr;
+    const auto dump_root = offscreen ? rt::environment_path("BILLY_DUMP") : std::filesystem::path{};
+    std::filesystem::path dump;
     std::ofstream dump_index;
-    if (dump) {
-        std::filesystem::create_directories(dump);
-        dump_index.open(std::filesystem::path(dump) / "frames.csv", std::ios::trunc);
-        if (!dump_index) rt::fatal(nullptr, "cannot write capture frame index");
-        dump_index << "file,vi_retrace\n";
+    if (!dump_root.empty()) {
+        std::error_code error;
+        dump = rt::open_frame_dump(dump_root, error);
+        if (error) rt::fatal(nullptr, "cannot prepare capture folder %s: %s", qilin::utf8_path(dump_root).c_str(),
+                             error.message().c_str());
+        const auto index = dump / "frames.csv";
+        dump_index.open(index, std::ios::app);
+        if (!dump_index) rt::fatal(nullptr, "cannot open capture frame index %s", qilin::utf8_path(index).c_str());
+        rt::log("writing frame dumps to %s", qilin::utf8_path(dump).c_str());
     }
-    const char* every_text = std::getenv("BILLY_DUMP_EVERY");
-    const uint64_t every = every_text ? std::max<uint64_t>(1, std::strtoull(every_text, nullptr, 10)) : 60;
-    const char* from_text = std::getenv("BILLY_DUMP_FROM");  // seconds of game time before which nothing is saved
-    const uint32_t dump_from = from_text ? uint32_t(std::max(0.0, std::atof(from_text)) * 60.0) : 0;
+    const uint64_t every = std::max<uint64_t>(1, rt::env_integer<uint64_t>("BILLY_DUMP_EVERY").value_or(60));
+    const double dump_from = std::max(0.0, rt::env_finite_real("BILLY_DUMP_FROM").value_or(0.0));  // game seconds
     const uint32_t dump_w = 1280, dump_h = 960;  // the offscreen target's size (above)
     const uint32_t dump_burst = [] {  // BILLY_DUMP_BURST=n: see the dump, at the end of the loop
-        const char* t = std::getenv("BILLY_DUMP_BURST");
-        return t ? uint32_t(std::clamp(std::atoi(t), 1, 16)) : 1u;
+        return static_cast<uint32_t>(std::clamp(rt::env_integer<int>("BILLY_DUMP_BURST").value_or(1), 1, 16));
     }();
     // Pictures between frames (interp.hpp): when the newest frame came, what VI shows, and the
     // clock for presents that nothing else paces. BILLY_PRESENT_HZ stands in for a display's
@@ -1001,25 +1004,32 @@ int main(int argc, char** argv) {
                     for (const auto& c : f->copies)
                         if (const qilin::host::Image* x = c.to_xfb && &c == &f->copies.back() ? renderer->xfb(c.dest) : nullptr) {
                             renderer->set_shown(x);
-                            display->present_image(x->image, x->view, x->width, x->height, billy::enhance::shown_aspect(), x->height / renderer_scale);
+                            if (!display->present_image(x->image, x->view, x->width, x->height, billy::enhance::shown_aspect(), x->height / renderer_scale)) continue;
                             billy::latency::hash_picture(display->read_back(), billy::frame_count() / 60.0,
                                                         f->foretold ? "foretold" : f->confirming ? "real" : "frame");
                         }
-                if (f->captured && display) {  // BILLY_DFF: our picture of the captured frame, beside it
-                    for (const auto& c : f->copies)
-                        if (const qilin::host::Image* x = c.to_xfb ? renderer->xfb(c.dest) : nullptr) {
+                if (f->captured && display) {  // BILLY_DFF: write a companion PPM for offscreen captures
+                    if (display->sdl_window()) {
+                        rt::log("BILLY_DFF: the companion PPM requires --offscreen");
+                    } else {
+                        for (auto it = f->copies.rbegin(); it != f->copies.rend(); ++it) {
+                            const auto* x = it->to_xfb ? renderer->xfb(it->dest) : nullptr;
+                            if (!x) continue;
                             renderer->set_shown(x);
-                            display->present_image(x->image, x->view, x->width, x->height, billy::enhance::shown_aspect(), x->height / renderer_scale);
-                            const std::vector<uint8_t> px = display->read_back();
-                            std::string name = std::getenv("BILLY_DFF");
-                            name = name.substr(0, name.rfind('@')) + ".ppm";
-                            if (FILE* fp = std::fopen(name.c_str(), "wb")) {
-                                std::fprintf(fp, "P6\n%u %u\n255\n", dump_w, dump_h);
-                                for (size_t k = 0; k + 3 < px.size(); k += 4) std::fwrite(&px[k], 1, 3, fp);
-                                std::fclose(fp);
-                                rt::log("BILLY_DFF: our picture of the frame: %s", name.c_str());
+                            if (!display->present_image(x->image, x->view, x->width, x->height, billy::enhance::shown_aspect(), x->height / renderer_scale)) {
+                                rt::log("BILLY_DFF: the captured frame could not be presented for readback");
+                                break;
                             }
+                            const auto px = display->read_back();
+                            std::string name = qilin::utf8_path(rt::environment_path("BILLY_DFF"));
+                            name = name.substr(0, name.rfind('@')) + ".ppm";
+                            if (rt::write_ppm(qilin::native_path(name), px, dump_w, dump_h, dump_w, dump_h))
+                                rt::log("BILLY_DFF: our picture of the frame: %s", name.c_str());
+                            else
+                                rt::log("BILLY_DFF: can't write %s", name.c_str());
+                            break;
                         }
+                    }
                 }
                 renderer->keep_for_motion(std::move(f));  // (FSR 3 pairs the next frame's matrices with its; else recycled)
             }
@@ -1173,22 +1183,18 @@ int main(int argc, char** argv) {
                 }
             }
         }
-        if (presented && dump && ++shown % every == 0 && billy::frame_count() >= dump_from) {
+        if (presented && !dump.empty() && ++shown % every == 0 && billy::frame_count() / 60.0 >= dump_from) {
             const auto write = [&](const char* name, const std::vector<uint8_t>& px, double phase) {
-                FILE* fp = std::fopen(name, "wb");
-                if (!fp) return;
-                std::fprintf(fp, "P6\n%u %u\n255\n", dump_w, dump_h);
-                std::vector<uint8_t> rgb(px.size() / 4 * 3);
-                for (size_t n = 0; n < px.size() / 4; ++n) std::memcpy(&rgb[n * 3], &px[n * 4], 3);
-                std::fwrite(rgb.data(), 1, rgb.size(), fp);
-                std::fclose(fp);
-                dump_index << std::filesystem::path(name).filename().string() << ',' << sequence << '\n';
+                const auto path = dump / name;
+                if (!rt::write_ppm(path, px, dump_w, dump_h, dump_w, dump_h))
+                    rt::fatal(nullptr, "cannot write capture frame %s", qilin::utf8_path(path).c_str());
+                dump_index << name << ',' << sequence << '\n';
                 dump_index.flush();
                 if (!dump_index) rt::fatal(nullptr, "capture frame index write failed");
                 rt::log("dumped %s at %.1f s of game time (phase %.3f)", name, billy::frame_count() / 60.0, phase);
             };
-            char name[512];
-            std::snprintf(name, sizeof name, "%s/frame%05llu.ppm", dump, static_cast<unsigned long long>(shown / every));
+            char name[80];
+            std::snprintf(name, sizeof name, "frame%05llu.ppm", static_cast<unsigned long long>(shown / every));
             write(name, display->read_back(), shown_phase);
             // BILLY_DUMP_BURST=n, with pictures between frames: the same two frames at phases 1/n to
             // n/n as well (whatever the clock says), for comparing a picture between with its
@@ -1208,7 +1214,7 @@ int main(int argc, char** argv) {
                     renderer->set_shown(x);
                     if (!display->present_image(x->image, x->view, x->width, x->height, billy::enhance::shown_aspect(),
                                                 vi_h ? vi_h : x->height / renderer->scale())) continue;
-                    std::snprintf(name, sizeof name, "%s/frame%05llu_%uof%u%s.ppm", dump, static_cast<unsigned long long>(shown / every), k,
+                    std::snprintf(name, sizeof name, "frame%05llu_%uof%u%s.ppm", static_cast<unsigned long long>(shown / every), k,
                                   dump_burst, blended || k == dump_burst ? "" : "_unblended");
                     write(name, display->read_back(), phase);
                 }
