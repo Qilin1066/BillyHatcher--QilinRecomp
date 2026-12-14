@@ -211,6 +211,7 @@ struct Display::Impl {
         bool pressed = false;  // a button seen since it was opened (said once; it has joined)
     };
     std::vector<Pad> pads;                // every controller, as opened
+    uint64_t next_pad_scan = 0;
     unsigned stick_threshold = 50, trigger_threshold = 50, rumble_strength = 100;
     std::array<std::string, kPlayerPlaces> selected;
     std::vector<std::string> joined;   // in the order each first had a button pressed
@@ -248,7 +249,7 @@ struct Display::Impl {
         const char* name = SDL_GetGamepadName(pad);
         say("controllers: \"%s\" connected (press a button to check it)", name ? name : "a controller");
     }
-    void close_pad(SDL_JoystickID id) {
+    void close_pad(SDL_JoystickID id, bool reassign = true) {
         for (size_t i = 0; i < pads.size(); ++i)
             if (pads[i].id == id) {
                 const char* name = SDL_GetGamepadName(pads[i].pad);
@@ -256,11 +257,29 @@ struct Display::Impl {
                 SDL_RumbleGamepad(pads[i].pad, 0, 0, 0);
                 SDL_CloseGamepad(pads[i].pad);
                 pads.erase(pads.begin() + static_cast<std::ptrdiff_t>(i));
-                fill_automatic_places();
+                if (reassign) {
+                    fill_automatic_places();
+                }
                 return;
             }
     }
+    void close_disconnected_pads() {
+        bool removed = false;
+        for (size_t i = pads.size(); i > 0;) {
+            --i;
+            if (SDL_GamepadConnected(pads[i].pad)) continue;
+            close_pad(pads[i].id, false);
+            removed = true;
+        }
+        if (!removed) return;
+        fill_automatic_places();
+    }
+    void refresh_gamepads(bool force_scan) {
+        close_disconnected_pads();
+        if (force_scan || SDL_GetTicks() >= next_pad_scan) open_all_pads();
+    }
     void open_all_pads() {
+        next_pad_scan = SDL_GetTicks() + 1000;
         int n = 0;
         if (SDL_JoystickID* ids = SDL_GetGamepads(&n)) {
             for (int i = 0; i < n; ++i) open_pad(ids[i]);
@@ -895,8 +914,11 @@ bool Display::poll() {
         for (Impl::Pad& pad : d.pads) pad.analog_held = 0, pad.state = PadState{true, 0, 0, 0, 0, 0, 0, 0};
         rumble_off();
     };
+    bool refresh_pads = false;
     while (SDL_PollEvent(&e)) {
         if (!accepts_event(e, window_id)) continue;
+        if (e.type == SDL_EVENT_WINDOW_FOCUS_GAINED || e.type == SDL_EVENT_DID_ENTER_FOREGROUND)
+            refresh_pads = true;
         // Clear input even when focus returns before this poll drains the queue.
         if (e.type == SDL_EVENT_WINDOW_FOCUS_LOST) clear_focus_input();
         if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) return false;
@@ -926,7 +948,11 @@ bool Display::poll() {
         }
 #endif
         if (e.type == SDL_EVENT_JOYSTICK_ADDED && !SDL_IsGamepad(e.jdevice.which)) list_controllers();  // say why it isn't used
-        if (e.type == SDL_EVENT_GAMEPAD_ADDED) d.open_pad(e.gdevice.which);
+        if (e.type == SDL_EVENT_GAMEPAD_ADDED) {
+            // Free stale identities before a reconnected controller gets its key.
+            d.close_disconnected_pads();
+            d.open_pad(e.gdevice.which);
+        }
         if (e.type == SDL_EVENT_GAMEPAD_REMOVED) d.close_pad(e.gdevice.which);
         // Full screen, whatever else is going on.
         if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat &&
@@ -936,6 +962,7 @@ bool Display::poll() {
         }
         if (d.hook && d.hook(&e)) continue;
     }
+    d.refresh_gamepads(refresh_pads);
     if (!focused()) {
         clear_focus_input();
         return true;
