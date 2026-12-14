@@ -767,6 +767,7 @@ int main(int argc, char** argv) {
             if (const std::string note = audio->keep_playing(); !note.empty()) rt::log("%s", note.c_str());
         if (display && (window_closed || !display->poll())) {
             rt::log("window closed");
+            if (menu) menu->finish_pending_capture();
             billy::before_exit();
             std::fflush(nullptr);
             std::_Exit(0);  // guest threads are parked on host threads: no static destructors
@@ -810,6 +811,7 @@ int main(int argc, char** argv) {
 #endif
             if (menu->quit_requested()) {
                 rt::log("quit from the settings menu");
+                if (menu) menu->finish_pending_capture();
                 billy::before_exit();
                 std::fflush(nullptr);
                 std::_Exit(0);
@@ -1120,7 +1122,7 @@ int main(int argc, char** argv) {
             }
             if (!x) continue;  // (no picture of it yet)
             renderer->set_shown(x);  // (kept for the menu and a capture: renderer.hpp)
-            display->present_image(x->image, x->view, x->width, x->height, billy::enhance::shown_aspect(),
+            const bool presented = display->present_image(x->image, x->view, x->width, x->height, billy::enhance::shown_aspect(),
                                    vi_h ? vi_h : x->height / renderer->scale());
             billy::latency::presented(taken);  // (blended or whole, the newest frame is in it)
             if ((billy::latency::checking() || billy::latency::hashing()) && !display->sdl_window()) {
@@ -1130,7 +1132,7 @@ int main(int argc, char** argv) {
             }
             g_pictures_shown.fetch_add(1, std::memory_order_relaxed);
             if (frame_came) steer_to_vblank();
-            if (menu) menu->frame_shown();  // (F9: a capture takes it)
+            if (menu && presented) menu->frame_shown();  // (F9: a capture takes it)
         } else {
             if (!vi_new) {
                 if (between) std::this_thread::sleep_for(std::chrono::milliseconds(1));  // (frames aren't waited for above)
@@ -1150,7 +1152,7 @@ int main(int argc, char** argv) {
                     g_pictures_shown.fetch_add(1, std::memory_order_relaxed);
                 }
                 renderer->set_shown(x);
-                display->present_image(x->image, x->view, x->width, x->height, billy::enhance::shown_aspect(), h);
+                const bool presented = display->present_image(x->image, x->view, x->width, x->height, billy::enhance::shown_aspect(), h);
                 if (const auto it = xfb_frame.find(xfb & 0x1FFFFFFFu); it != xfb_frame.end()) billy::latency::presented(it->second);
                 if ((billy::latency::checking() || billy::latency::hashing()) && !display->sdl_window()) {
                     const std::vector<uint8_t> px = display->read_back();
@@ -1159,14 +1161,14 @@ int main(int argc, char** argv) {
                 }
                 g_pictures_shown.fetch_add(1, std::memory_order_relaxed);
                 steer_to_vblank();
-                if (menu) menu->frame_shown();  // (F9: a capture takes it)
+                if (menu && presented) menu->frame_shown();  // (F9: a capture takes it)
             } else {
                 uint64_t s2 = sequence - 1;
                 if (billy::take_frame(&s2, 0, rgba, w, h)) {
                     renderer->set_shown(nullptr);
-                    display->present(w, h, rgba.data(), billy::enhance::shown_aspect(), h);
+                    const bool presented = display->present(w, h, rgba.data(), billy::enhance::shown_aspect(), h);
                     g_pictures_shown.fetch_add(1, std::memory_order_relaxed);
-                    if (menu) menu->frame_shown();
+                    if (menu && presented) menu->frame_shown();
                 }
             }
         }

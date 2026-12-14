@@ -510,7 +510,12 @@ bool Menu::take_capture_frame() {
 
 // captures/capture-<date>-<time>.tar in the data folder: the pictures, the
 // log so far, the settings, and what the program knows of the machine.
-void Menu::finish_capture() {
+void Menu::finish_pending_capture() {
+    if (!frames_wanted_) return;
+    finish_capture(true);
+}
+
+void Menu::finish_capture(bool exiting) {
     frames_wanted_ = 0;
     std::fflush(nullptr);  // the log, as far as it has got
     const std::filesystem::path dir = folder_ / "captures";
@@ -536,7 +541,8 @@ void Menu::finish_capture() {
     info += line;
     for (const std::string& detail : frame_details_) info += detail + "\n";
     info += "frames captured: " + std::to_string(frames_.size()) +
-            (open_            ? " (capture ended while settings paused the game)\n"
+            (exiting ? " (capture ended when the game closed)\n"
+             : open_ ?  " (capture ended while settings paused the game)\n"
              : capture_stuck_ ? " (the game stopped drawing before capture completed)\n"
                               : "\n");
     info += "game frames so far: " + std::to_string(frame_count()) + "\n";

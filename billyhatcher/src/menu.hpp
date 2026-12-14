@@ -71,6 +71,8 @@ public:
     void set_frame_details(std::vector<std::string> lines) { frame_details_ = std::move(lines); }
     bool frame_times_shown() const;
 
+    void finish_pending_capture();
+
 private:
     qilin::MenuShortcut menu_shortcut_;
     qilin::MenuPreviewInput preview_input_;
@@ -90,7 +92,7 @@ private:
     uint32_t capture_buttons() const;
     void bind(const Binding& b);
     bool take_capture_frame();
-    void finish_capture();
+    void finish_capture(bool exiting = false);
 
     qilin::host::Display& display_;
     Settings& s_;

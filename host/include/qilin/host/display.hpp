@@ -91,13 +91,14 @@ public:
     // Show a frame of RGBA8 pixels, at `aspect` (displayed width / height);
     // `lines`: the console picture's height in its own pixels (whole
     // multiples and the CRT's raster go by it). Black around it.
-    void present(uint32_t width, uint32_t height, const uint8_t* rgba, float aspect, uint32_t lines);
+    // False when the frame could not be presented or drawn headless.
+    bool present(uint32_t width, uint32_t height, const uint8_t* rgba, float aspect, uint32_t lines);
     // Show an image drawn on this display's GPU (in TRANSFER_SRC_OPTIMAL
     // layout, with sampled usage and a colour view, its work submitted to the
     // same queue before this call), the same way. It's left as it was given.
     // The display keeps the handles for present_again and capture: the image
     // must stay alive, in that layout, until the next present or present_image.
-    void present_image(VkImage image, VkImageView view, uint32_t width, uint32_t height, float aspect, uint32_t lines);
+    bool present_image(VkImage image, VkImageView view, uint32_t width, uint32_t height, float aspect, uint32_t lines);
     // Show the last picture again (for a menu over a paused game). Not
     // counted in frame_times().
     void present_again();
