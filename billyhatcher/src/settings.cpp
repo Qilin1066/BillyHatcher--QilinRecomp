@@ -1,4 +1,5 @@
 #include "settings.hpp"
+#include "qilin/host/settings_storage.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -886,17 +887,8 @@ bool save_settings(const std::filesystem::path& folder, const Settings& s) {
 Settings load_settings(const std::filesystem::path& folder, std::vector<std::string>* problems) {
     const std::filesystem::path file = settings_file(folder);
     std::string text;
-    bool read = false;
-    {
-        std::ifstream in(file, std::ios::binary);
-        if (in) {
-            std::stringstream buf;
-            buf << in.rdbuf();
-            text = buf.str();
-            read = !in.bad() && !buf.bad();
-        }
-    }
-    if (read) {
+    bool missing = false;
+    if (qilin::settings_io::read_text(file, text, missing)) {
         Settings s;
         std::string error;
         if (parse_settings(text, s, error)) {
@@ -908,24 +900,21 @@ Settings load_settings(const std::filesystem::path& folder, std::vector<std::str
         // kept beside it as billy.ini.bad. (As Mario Kart: Double Dash!! QilinRecomp's.)
         std::vector<std::string> errors;
         s = parse_settings_keeping_going(text, errors);
-        std::filesystem::path bad = file;
-        bad += ".bad";
-        std::error_code ec;
-        std::filesystem::copy_file(file, bad, std::filesystem::copy_options::overwrite_existing, ec);
+        const auto bad = qilin::settings_io::keep_bad_copy(file, text);
+        const bool backed_up = !bad.empty();
         for (const std::string& e : errors) qilin::rt::log("settings: %s, %s: left at its default", qilin::utf8_path(file).c_str(), e.c_str());
-        const bool kept = !ec && save_settings(folder, s);
+        const bool kept = backed_up && save_settings(folder, s);
         qilin::rt::log("settings: %zu line%s of %s didn't read%s", errors.size(), errors.size() == 1 ? "" : "s", qilin::utf8_path(file).c_str(),
-                       kept ? " (the file as it was is billy.ini.bad; the rest is kept)" : "");
+                       kept ? " (the original is kept beside it; the rest is kept)" : "");
         if (problems) {
             problems->push_back("billy.ini: " + std::to_string(errors.size()) + (errors.size() == 1 ? " line" : " lines") +
-                                " didn't read and went back to the default" + (kept ? " (the old file is billy.ini.bad)" : "") + ":");
+                                " didn't read and went back to the default" + (backed_up ? " (the old file is " + qilin::utf8_path(bad.filename()) + ")" : "") + ":");
             for (size_t i = 0; i < errors.size() && i < 3; ++i) problems->push_back("  " + errors[i]);
             if (errors.size() > 3) problems->push_back("  ... (the log has the rest)");
         }
         return s;
     }
-    std::error_code read_ec;
-    if (std::filesystem::exists(file, read_ec) || read_ec)
+    if (!missing)
         qilin::rt::fatal(nullptr, "cannot read %s (the existing settings have been kept)", qilin::utf8_path(file).c_str());
     const Settings s = default_settings();
     // A folder that can't be written (read-only, full) needn't stop the game: the defaults, said so.
