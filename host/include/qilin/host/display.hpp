@@ -49,6 +49,8 @@ public:
     // The buttons held on all of them together and the mouse's left button
     // (PadButton bits), as of the last poll.
     uint32_t buttons() const;
+    // Physical mouse input also remains available to the settings controls.
+    uint32_t buttons_for_menu() const;
     // Whose controller is whose: four places, each with a controller of its
     // own. A place set to a device's identity (Controller::key) is that
     // device's; one left empty is automatic: the controllers nobody named,
