@@ -17,6 +17,19 @@
 #include <string_view>
 #include <system_error>
 #include <ctime>
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#endif
+#endif
 
 namespace billy {
 namespace fs = std::filesystem;
@@ -51,7 +64,7 @@ bool plain_path(const fs::path& root, const fs::path& relative) {
 bool copy_flushed(const fs::path& from, const fs::path& to, std::string& error) {
     std::error_code ec;
     fs::copy_file(from, to, fs::copy_options::none, ec);
-    if (ec) { const auto reason = ec; fs::remove(to, ec); return fail(error, "cannot copy save", reason); }
+    if (ec) return fail(error, "cannot copy save", ec);
     // The copy is this program's to flush, whatever the save's own permissions: a read-only save (or
     // backup) was copied read-only and couldn't be opened to flush, so it could be neither kept (nor
     // then deleted by the game) nor restored.
@@ -68,10 +81,37 @@ bool on_a_card(const fs::path& relative) {
     const auto first = relative.begin();
     return first != relative.end() && (*first == "card-a" || *first == "card-b") && std::next(first) != relative.end();
 }
+bool digits(std::string_view text) {
+    return !text.empty() && std::ranges::all_of(text, [](char c) { return c >= '0' && c <= '9'; });
+}
+
+// Existing histories use a timestamp and sequence. Merged card histories may
+// also have numbered collision suffixes.
+bool backup_name(const fs::path& path, int64_t* saved_at = nullptr) {
+    if (path.extension() != ".bak") return false;
+    const std::string name = qilin::utf8_path(path.stem());
+    if (name.size() < 27 || name[20] != '-') return false;
+    const auto first = std::string_view(name).substr(0, 20);
+    if (!digits(first) || !digits(std::string_view(name).substr(21, 6))) return false;
+    int64_t ticks = 0;
+    const auto result = std::from_chars(first.data(), first.data() + first.size(), ticks);
+    if (result.ec != std::errc{}) return false;
+    std::string_view suffix(name.data() + 27, name.size() - 27);
+    while (suffix.starts_with('-')) {
+        suffix.remove_prefix(1);
+        const auto next = std::min(suffix.find('-'), suffix.size());
+        if (!digits(suffix.substr(0, next))) return false;
+        suffix.remove_prefix(next);
+    }
+    if (!suffix.empty()) return false;
+    if (saved_at) *saved_at = ticks;
+    return true;
+}
+
 bool backup_paths(const fs::path& folder, const fs::path& backup, fs::path& relative, fs::path& target, std::string& error) {
     const fs::path history = folder / "save-backups";
     relative = backup.lexically_relative(history);
-    if (!plain_path(history, relative) || backup.extension() != ".bak") return fail(error, "invalid backup path");
+    if (!plain_path(history, relative) || !backup_name(backup)) return fail(error, "invalid backup path");
     std::string parent = qilin::utf8_path(relative.parent_path().filename());
     if (!parent.ends_with(kSuffix)) return fail(error, "invalid backup directory");
     parent.resize(parent.size() - std::char_traits<char>::length(kSuffix));
@@ -84,7 +124,7 @@ bool backup_paths(const fs::path& folder, const fs::path& backup, fs::path& rela
 }
 bool is_backup_entry(const fs::directory_entry& entry) {
     std::error_code ec;
-    return entry.path().extension() == ".bak" && fs::is_regular_file(entry.symlink_status(ec));
+    return backup_name(entry.path()) && fs::is_regular_file(entry.symlink_status(ec));
 }
 bool prune(const fs::path& dir, std::string& error) {
     // The copies past the newest five go, as far as they can: the new copy is kept (or moved) already,
@@ -117,6 +157,79 @@ bool same_save(const fs::path& a, const fs::path& b) {
     }
 }
 
+// Publish a flushed file without overwriting another writer's snapshot.
+void publish_backup(const fs::path& from, const fs::path& to, std::error_code& ec) {
+    ec.clear();
+#if defined(_WIN32)
+    for (int tries = 0;; ++tries) {
+        if (MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_WRITE_THROUGH)) return;
+        const DWORD error = GetLastError();
+        if (error == ERROR_ALREADY_EXISTS || error == ERROR_FILE_EXISTS || GetFileAttributesW(to.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            ec = std::make_error_code(std::errc::file_exists);
+            return;
+        }
+        if (tries == 100 || (error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION && error != ERROR_LOCK_VIOLATION)) {
+            ec.assign(static_cast<int>(error), std::system_category());
+            return;
+        }
+        Sleep(10);
+    }
+#else
+    bool moved = false;
+#if defined(__linux__) && defined(SYS_renameat2)
+    constexpr unsigned rename_noreplace = 1;
+    moved = syscall(SYS_renameat2, AT_FDCWD, from.c_str(), AT_FDCWD, to.c_str(), rename_noreplace) == 0;
+    if (!moved && errno != ENOSYS && errno != EINVAL && errno != EOPNOTSUPP) {
+        ec.assign(errno, std::generic_category());
+        return;
+    }
+#elif defined(__APPLE__) && defined(RENAME_EXCL)
+    moved = renamex_np(from.c_str(), to.c_str(), RENAME_EXCL) == 0;
+    if (!moved && errno != EINVAL && errno != EOPNOTSUPP && errno != ENOTSUP) {
+        ec.assign(errno, std::generic_category());
+        return;
+    }
+#endif
+    if (!moved && (link(from.c_str(), to.c_str()) != 0 || unlink(from.c_str()) != 0)) {
+        ec.assign(errno, std::generic_category());
+        return;
+    }
+    const int dir = open(to.parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dir >= 0) {
+        (void)fsync(dir);
+        close(dir);
+    }
+#endif
+}
+
+// Stage on the destination filesystem, in a private directory.
+fs::path reserve_stage(const fs::path& parent, std::string_view kind, std::string& error) {
+    static std::atomic<uint64_t> sequence{0};
+    const auto ticks = std::chrono::steady_clock::now().time_since_epoch().count();
+    const std::string prefix = ".qilin-" + std::string(kind) + "-" + std::to_string(static_cast<uint64_t>(ticks)) + "-";
+    for (unsigned attempt = 0; attempt < 64; ++attempt) {
+        const auto stage = parent /
+            (prefix + std::to_string(sequence.fetch_add(1, std::memory_order_relaxed)));
+        std::error_code ec;
+        if (fs::create_directory(stage, ec)) return stage;
+        if (ec && ec != std::errc::file_exists) {
+            fail(error, "cannot reserve save staging directory", ec);
+            return {};
+        }
+    }
+    fail(error, "cannot find an unused save staging directory");
+    return {};
+}
+
+struct SaveStage {
+    fs::path directory;
+    ~SaveStage() {
+        std::error_code ec;
+        fs::remove(directory / "save", ec);
+        fs::remove(directory, ec);
+    }
+};
+
 struct Snapshot {
     fs::path directory;
     fs::path created;
@@ -143,37 +256,30 @@ bool make_snapshot(const fs::path& folder, const fs::path& file, Snapshot& snaps
     for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
         if (!is_backup_entry(*it)) continue;
         if (latest.empty() || it->path().filename() > latest.filename()) latest = it->path();
-        const std::string kept = qilin::utf8_path(it->path().filename());
-        long long stamp = 0;
-        if (kept.size() <= 20) continue;
-        const auto read = std::from_chars(kept.data(), kept.data() + 20, stamp);
-        if (read.ec == std::errc() && read.ptr == kept.data() + 20 && stamp < std::numeric_limits<long long>::max())
-            ticks = std::max(ticks, stamp + 1);
+        int64_t stamp = 0;
+        if (backup_name(it->path(), &stamp) && stamp < std::numeric_limits<int64_t>::max())
+            ticks = std::max(ticks, static_cast<long long>(stamp + 1));
     }
     if (ec) return fail(error, "cannot list the save's backups", ec);
     snapshot.directory = dir;
     if (!latest.empty() && same_save(file, latest)) return true;
-    fs::path destination, temporary;
-    for (unsigned sequence = 0;; ++sequence) {
-        if (sequence > 999999) return fail(error, "no free backup name");
-        char name[32];
-        std::snprintf(name, sizeof name, "%020lld-%06u.bak", static_cast<long long>(ticks), sequence);
-        destination = dir / name;
-        const bool exists = fs::exists(destination, ec);
-        if (ec) return fail(error, "cannot inspect a backup name", ec);
-        if (exists) continue;
-        // A copy cut short (a crash, a power cut) leaves its .tmp, which copy_file won't write over:
-        // with the clock set back the same name comes round again. The leftover goes; if it can't
-        // (held open), the next name is taken.
-        temporary = destination; temporary += ".tmp";
-        fs::remove(temporary, ec);
-        if (!ec) break;
-    }
+    auto stage = reserve_stage(dir, "backup", error);
+    if (stage.empty()) return false;
+    const SaveStage staged{std::move(stage)};
+    const auto temporary = staged.directory / "save";
     if (!copy_flushed(file, temporary, error)) return false;
-    qilin::rt::rename_file(temporary, destination, ec);
-    if (ec) { const auto reason = ec; fs::remove(temporary, ec); return fail(error, "cannot commit save backup", reason); }
-    snapshot.created = destination;
-    return true;
+    for (unsigned sequence = 0; sequence <= 999999; ++sequence) {
+        char name[32];
+        std::snprintf(name, sizeof name, "%020lld-%06u.bak", ticks, sequence);
+        const auto destination = dir / name;
+        publish_backup(temporary, destination, ec);
+        if (!ec) {
+            snapshot.created = destination;
+            return true;
+        }
+        if (ec != std::errc::file_exists) return fail(error, "cannot commit save backup", ec);
+    }
+    return fail(error, "no free backup name");
 }
 }  // namespace
 
@@ -226,35 +332,6 @@ bool request_save_restore(const fs::path& folder, const fs::path& backup, std::s
 }
 
 namespace {
-// Keep the staged copy beside the destination so the final rename can be
-// atomic. A short, fresh name avoids old stages and long save filenames.
-fs::path reserve_restore_stage(const fs::path& target, std::string& error) {
-    static std::atomic<uint64_t> sequence{0};
-    const auto ticks = std::chrono::steady_clock::now().time_since_epoch().count();
-    const std::string prefix = ".qilin-restore-" + std::to_string(ticks) + "-";
-    for (unsigned attempt = 0; attempt < 64; ++attempt) {
-        const auto stage = target.parent_path() /
-            (prefix + std::to_string(sequence.fetch_add(1, std::memory_order_relaxed)));
-        std::error_code ec;
-        if (fs::create_directory(stage, ec)) return stage;
-        if (ec && ec != std::errc::file_exists) {
-            fail(error, "cannot reserve restore staging directory", ec);
-            return {};
-        }
-    }
-    fail(error, "cannot find an unused restore staging directory");
-    return {};
-}
-
-struct RestoreStage {
-    fs::path directory;
-    ~RestoreStage() {
-        std::error_code ec;
-        fs::remove(directory / "save", ec);
-        fs::remove(directory, ec);
-    }
-};
-
 bool apply_request(const fs::path& folder, std::string& error) {
     const fs::path request = folder / "restore-save.txt";
     std::error_code ec;
@@ -292,9 +369,9 @@ bool apply_request(const fs::path& folder, std::string& error) {
     // may remove the selected old backup when the present copy is added.
     fs::create_directories(target.parent_path(), ec);
     if (ec) return fail(error, "cannot create restore destination", ec);
-    fs::path stage = reserve_restore_stage(target, error);
+    fs::path stage = reserve_stage(target.parent_path(), "restore", error);
     if (stage.empty()) return false;
-    const RestoreStage cleanup{std::move(stage)};
+    const SaveStage cleanup{std::move(stage)};
     const fs::path temporary = cleanup.directory / "save";
     if (!copy_flushed(backup, temporary, error)) return false;
     Snapshot snapshot;
@@ -315,26 +392,46 @@ bool apply_request(const fs::path& folder, std::string& error) {
     if (ec) return fail(error, "save restored but restore request cannot be removed", ec);
     error.clear(); return true;
 }
-// A backup cut short (a crash, a power cut) leaves its <name>.bak.tmp. backup_save removes one only
-// when its name comes round again, which with a clock running forwards it never does: they stayed in
-// the history for good. Removed at the start, before any save is written (the folder is this copy's,
-// locked): only ones untouched for ten minutes, as a copy takes seconds and a scripted run (which
-// takes no lock) may be making one, and not one another program holds open (Windows refuses it; it
-// goes at a later start).
+// Clear interrupted stages left by this and older versions. Leave recent copies
+// alone because a second process may still be writing one.
+bool backup_stage_name(const fs::path& directory) {
+    if (directory.parent_path().extension() != ".history") return false;
+    const std::string name = qilin::utf8_path(directory.filename());
+    constexpr std::string_view prefix = ".qilin-backup-";
+    if (!name.starts_with(prefix)) return false;
+    const auto suffix = std::string_view(name).substr(prefix.size());
+    const auto split = suffix.find('-');
+    return split != suffix.npos && digits(suffix.substr(0, split)) && digits(suffix.substr(split + 1));
+}
 void remove_cut_short_backups(const fs::path& folder) {
     std::error_code ec;
     const fs::path root = folder / "save-backups";
     if (!fs::is_directory(root, ec)) return;
     const auto now = fs::file_time_type::clock::now();
-    std::vector<fs::path> leftovers;
+    const auto old = [&](const fs::path& path) {
+        std::error_code age_error;
+        const auto written = fs::last_write_time(path, age_error);
+        return !age_error && now - written > std::chrono::minutes(10);
+    };
+    std::vector<fs::path> leftovers, stages;
     for (fs::recursive_directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
         const fs::path& path = it->path();
         std::error_code entry_ec;
-        if (path.extension() != ".tmp" || path.stem().extension() != ".bak" || !fs::is_regular_file(it->symlink_status(entry_ec))) continue;
-        const auto written = fs::last_write_time(path, entry_ec);
-        if (!entry_ec && now - written > std::chrono::minutes(10)) leftovers.push_back(path);
+        const auto status = it->symlink_status(entry_ec);
+        if (entry_ec) continue;
+        if (fs::is_directory(status) && backup_stage_name(path)) {
+            it.disable_recursion_pending();
+            if (!old(path)) continue;
+            const auto save = path / "save";
+            const auto partial = fs::symlink_status(save, entry_ec);
+            if (fs::is_regular_file(partial) && old(save)) leftovers.push_back(save);
+            if (fs::is_regular_file(partial) || partial.type() == fs::file_type::not_found) stages.push_back(path);
+        } else if (fs::is_regular_file(status) && path.extension() == ".tmp" && backup_name(path.stem()) && old(path)) {
+            leftovers.push_back(path);
+        }
     }
     for (const fs::path& path : leftovers) fs::remove(path, ec);
+    for (const fs::path& stage : stages) fs::remove(stage, ec);
 }
 // Reserve a distinct name before moving the failed request. The first
 // failure keeps the familiar name; later failures never replace it.
