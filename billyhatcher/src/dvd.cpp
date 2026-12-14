@@ -326,6 +326,7 @@ bool open_entry(uint32_t n, uint32_t fi) {
     if (say) rt::log("DVD: %.2f s: opens %s (%u bytes)", double(time_base() - first) / double(kTimerHz), entries[n].path.c_str(), entries[n].size);
     rt::poke32(fi + kFileStart, entries[n].offset);
     rt::poke32(fi + kFileLength, entries[n].size);
+    rt::poke32(fi + kTransferred, 0);
     rt::poke32(fi + kFileCallback, 0);
     rt::poke32(fi + kState, kEnd);
     return true;
