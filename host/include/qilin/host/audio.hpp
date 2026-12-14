@@ -323,7 +323,7 @@ public:
 
 private:
     void feed(SDL_AudioStream* stream, int bytes);
-    bool open(bool fallback);
+    bool open(bool fallback, bool allow_default = true);
     bool try_preferred_device(uint64_t now);
     SDL_AudioStream* start_shared_stream(uint32_t device, unsigned channels, unsigned rate);
     void adopt_shared_stream(SDL_AudioStream* stream, unsigned channels, unsigned rate);
