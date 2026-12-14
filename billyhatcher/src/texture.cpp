@@ -797,6 +797,8 @@ public:
     void configure(const std::filesystem::path& load, const std::filesystem::path& dump) {
         std::lock_guard l(lock_);
         wanted_load_ = load, wanted_dump_ = dump, ++wanted_;
+        loads_.clear();
+        loaded_.clear();
         cv_.notify_all();
     }
     // The configuration, if it is newer than `have`.
@@ -809,17 +811,15 @@ public:
     // A replacement wanted: the original's size and levels.
     void request(uint64_t generation, const PackId& id, const std::filesystem::path& file, uint32_t width, uint32_t height, uint32_t levels) {
         std::lock_guard l(lock_);
+        if (generation != wanted_) return;
         loads_.push_back({generation, id, file, width, height, levels});
         cv_.notify_all();
     }
-    void take_loaded(std::vector<Loaded>& out) {
+    std::vector<Loaded> take_loaded() {
         std::lock_guard l(lock_);
-        for (Loaded& d : loaded_) out.push_back(std::move(d));
-        loaded_.clear();
-    }
-    bool anything_loaded() {
-        std::lock_guard l(lock_);
-        return !loaded_.empty();
+        std::vector<Loaded> out;
+        out.swap(loaded_);
+        return out;
     }
     // A texture to write (its first level). False if 64 MB are already waiting to be written.
     bool dump(std::filesystem::path file, uint32_t width, uint32_t height, std::vector<uint8_t> rgba) {
@@ -863,14 +863,17 @@ private:
                 Config c = scan(load, dump);
                 c.generation = generation;
                 l.lock();
-                config_ = std::move(c);
+                if (generation == wanted_) {
+                    g_pack_files.store(c.files ? c.files->size() : 0, std::memory_order_relaxed);
+                    config_ = std::move(c);
+                }
             } else if (!loads_.empty()) {  // then replacements, which the game is waiting to draw
                 const Load job = std::move(loads_.front());
                 loads_.pop_front();
                 l.unlock();
                 Loaded done{job.generation, job.id, prepare(job)};
                 l.lock();
-                loaded_.push_back(std::move(done));
+                if (job.generation == wanted_) loaded_.push_back(std::move(done));
             } else {
                 Dump job = std::move(dumps_.front());
                 dumps_.pop_front();
@@ -917,7 +920,6 @@ private:
         if (!files->empty() || others)
             rt::log("texture packs: %zu replacements in %s%s", files->size(), utf8(load).c_str(),
                     others ? (", " + std::to_string(others) + " other files there ignored (not named as a texture's)").c_str() : "");
-        g_pack_files.store(files->size(), std::memory_order_relaxed);
         c.files = std::move(files), c.load = load;
         return c;
     }
@@ -1221,16 +1223,20 @@ void packs_end_frame(Frame& frame) {
 
 // Replacements that have arrived put in the cache's way (packs_end_frame).
 void packs_take_loaded(PackWorker* w, Frame& frame) {
-    if (g_packs.requested.empty() && !w->anything_loaded()) return;
-    std::vector<PackWorker::Loaded> got;
-    w->take_loaded(got);
+    auto got = w->take_loaded();
+    if (got.empty()) return;
+    std::unordered_set<PackId, PackIdHash> completed;
+    completed.reserve(got.size());
     for (PackWorker::Loaded& d : got) {
         if (d.generation != g_packs.generation) continue;  // (asked for before the folders changed)
         g_packs.ready_bytes += d.r.rgba.size();
         g_packs.order.push_back(d.id);
         g_packs.ready[d.id] = std::move(d.r);
+        completed.insert(d.id);
+    }
+    if (!completed.empty()) {
         for (auto it = g_cache.begin(); it != g_cache.end();)
-            if (it->second.waiting && it->second.pack == d.id) {
+            if (it->second.waiting && completed.contains(it->second.pack)) {
                 frame.released.push_back(it->second.id);
                 it = g_cache.erase(it);
             } else {
