@@ -68,16 +68,15 @@ void usable_area(SDL_Window* window, ImVec2& pos, ImVec2& size) {
 // The menu's scale: 1.25x, as the other recomps have it, times the display's own.
 float menu_scale(SDL_Window* window) {
     float dpi = SDL_GetWindowDisplayScale(window);
+    // ImGui's framebuffer scale already accounts for physical pixels per window coordinate.
+    const float density = SDL_GetWindowPixelDensity(window);
+    if (std::isfinite(density) && density > 0.0f) dpi /= density;
+    if (!std::isfinite(dpi) || dpi <= 0.0f) return 1.0f;
 #if defined(QILIN_IOS)
-    // UIKit's window is in points already: the display's scale is mostly
-    // its pixel density, which ImGui's framebuffer scale covers.
-    if (const float density = SDL_GetWindowPixelDensity(window); density > 0.0f) dpi /= density;
-    if (dpi < 1.0f) dpi = 1.0f;
+    dpi = std::max(1.0f, dpi);
 #endif
-    if (!(dpi > 0.0f)) dpi = 1.0f;
     return dpi;
-}
-// The style at that scale, made again from the start (ScaleAllSizes multiplies what is there).
+}// The style at that scale, made again from the start (ScaleAllSizes multiplies what is there).
 void scale_style(float dpi) {
     ImGuiStyle style;
     ImGui::StyleColorsDark(&style);
@@ -394,6 +393,7 @@ void Menu::tick() {
     if (opening_ && game_parked()) {
         opening_ = false, open_ = true, hint_until_ = 0;
         ImGui::GetIO().ClearInputKeys();
+        ImGui::GetIO().ClearInputMouse();
     }
     ImGuiIO& io = ImGui::GetIO();
     if (open_ && capture_ >= 0 && capture_ready()) {
@@ -571,13 +571,14 @@ void Menu::draw_menu() {
     ImGui::TextUnformatted("Billy Hatcher and the Giant Egg - settings (the game is paused)");
     // Close and Quit, top right on every page, as in the other recomps.
     const ImGuiStyle& st = ImGui::GetStyle();
-    const float buttons = ImGui::CalcTextSize("Close (Esc)").x + ImGui::CalcTextSize("Quit the game").x + 4 * st.FramePadding.x + st.ItemSpacing.x;
-    // (Where the title leaves no room for them, on a line of their own: in a narrow window they were
-    // drawn over the title, and in a very narrow one off the window's left edge, out of reach.)
-    const float right = ImGui::GetContentRegionAvail().x - buttons + ImGui::GetCursorPosX();
-    if (right >= ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x + st.ItemSpacing.x) ImGui::SameLine(right);
+    const float buttons = ImGui::CalcTextSize("Close (Esc)").x + ImGui::CalcTextSize("Quit the game").x +
+                          4 * st.FramePadding.x + st.ItemSpacing.x;
+    const float available = ImGui::GetContentRegionAvail().x;
+    const float offset = available - buttons;
+    if (offset >= ImGui::GetItemRectMax().x - ImGui::GetCursorScreenPos().x + st.ItemSpacing.x)
+        ImGui::SameLine(ImGui::GetCursorPosX() + offset);
     if (ImGui::Button("Close (Esc)")) close_asked_ = true;  // tick() closes it, once the frame is built
-    ImGui::SameLine();
+    if (available >= buttons) ImGui::SameLine();
     if (ImGui::Button("Quit the game")) quit_ = true;
     ImGui::Separator();
     ImGui::PushItemWidth(ImGui::GetContentRegionAvail().x * 0.45f);
