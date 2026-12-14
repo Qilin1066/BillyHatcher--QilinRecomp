@@ -256,6 +256,7 @@ struct Display::Impl {
                 SDL_RumbleGamepad(pads[i].pad, 0, 0, 0);
                 SDL_CloseGamepad(pads[i].pad);
                 pads.erase(pads.begin() + static_cast<std::ptrdiff_t>(i));
+                fill_automatic_places();
                 return;
             }
     }
@@ -267,24 +268,35 @@ struct Display::Impl {
         }
     }
     // The controller at a place (display.hpp, set_player_controllers).
-    size_t join_pad(const Pad& pad) {
-        const auto prior = std::find(joined.begin(), joined.end(), pad.key);
-        if (prior != joined.end()) return static_cast<size_t>(prior - joined.begin());
-
-        // A new automatic controller can take a disconnected automatic place.
-        // Keep connected controllers in their current places and honor explicit bindings.
-        if (std::find(selected.begin(), selected.end(), pad.key) == selected.end()) {
-            const auto vacant = std::find_if(joined.begin(), joined.end(), [&](const std::string& key) {
-                return std::find(selected.begin(), selected.end(), key) == selected.end() &&
-                       std::none_of(pads.begin(), pads.end(), [&](const Pad& other) { return other.key == key; });
-            });
-            if (vacant != joined.end()) {
-                *vacant = pad.key;
-                return static_cast<size_t>(vacant - joined.begin());
-            }
+    void fill_automatic_places() {
+        const auto automatic = [&](const std::string& key) {
+            return std::find(selected.begin(), selected.end(), key) == selected.end();
+        };
+        const auto find_pad = [&](const std::string& key) {
+            return std::find_if(pads.begin(), pads.end(), [&](const Pad& pad) { return pad.key == key; });
+        };
+        auto places = std::count(selected.begin(), selected.end(), std::string{});
+        size_t first_waiting = 0;
+        while (first_waiting != joined.size() && places > 0) {
+            if (automatic(joined[first_waiting])) --places;
+            ++first_waiting;
         }
-        joined.push_back(pad.key);
-        return joined.size() - 1;
+        // Keep connected pads in place, and give each hole to the first waiting pad.
+        for (size_t slot = 0; slot < first_waiting; ++slot) {
+            if (!automatic(joined[slot]) || find_pad(joined[slot]) != pads.end()) continue;
+            const auto waiting = std::find_if(joined.begin() + first_waiting, joined.end(), [&](const std::string& key) {
+                return automatic(key) && find_pad(key) != pads.end();
+            });
+            if (waiting == joined.end()) break;
+            joined[slot] = std::move(*waiting);
+            joined.erase(waiting);
+        }
+    }
+
+    size_t join_pad(const Pad& pad) {
+        if (std::find(joined.begin(), joined.end(), pad.key) == joined.end()) joined.push_back(pad.key);
+        fill_automatic_places();
+        return static_cast<size_t>(std::find(joined.begin(), joined.end(), pad.key) - joined.begin());
     }
     Pad* pad_at(int place) {
         if (place < 0 || place >= kPlayerPlaces) return nullptr;
@@ -1019,6 +1031,7 @@ void Display::set_player_controllers(const std::array<std::string, kPlayerPlaces
     if (impl_->selected == identities) return;
     rumble_off();
     impl_->selected = identities;
+    impl_->fill_automatic_places();
 }
 void Display::reset_player_order() { rumble_off(); impl_->joined.clear(); for (auto& pad : impl_->pads) pad.pressed = false; }
 bool Display::pad_connected(int place) const { return impl_->pad_at(place) != nullptr; }
