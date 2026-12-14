@@ -577,6 +577,7 @@ int main(int argc, char** argv) {
         qilin::host::Display::Options o;
         o.title = "Billy Hatcher and the Giant Egg";
         o.headless = offscreen;
+        if (!offscreen) o.controller_history = data / "controller-paths";
         if (offscreen) o.width = 1280, o.height = 960;  // what BILLY_DUMP saves: the picture as shown (4:3, the game's frame filling it), 960 lines
         o.fullscreen = settings.fullscreen;
         o.monitor = settings.monitor;
