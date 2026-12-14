@@ -9,6 +9,7 @@
 #include "recorder.hpp"
 
 #include <algorithm>
+#include <new>
 #include <atomic>
 #include <bit>
 #include <cctype>
@@ -740,10 +741,14 @@ struct Replacement {
 std::atomic<uint32_t> g_largest_texture{0};  // (set_largest_texture)
 
 // Each level from the one before: 2x2 averages (an odd side's last row or column with itself).
-void make_levels(Replacement& r) {
+bool make_levels(Replacement& r) {
     size_t total = 0;
     for (uint32_t l = 0, w = r.width, h = r.height; l < r.levels; ++l, w = std::max(1u, w / 2), h = std::max(1u, h / 2)) total += size_t(w) * h * 4;
-    r.rgba.resize(total);
+    try {
+        r.rgba.resize(total);
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
     size_t from = 0;
     for (uint32_t l = 1, w = r.width, h = r.height; l < r.levels; ++l) {
         const uint32_t nw = std::max(1u, w / 2), nh = std::max(1u, h / 2);
@@ -762,6 +767,7 @@ void make_levels(Replacement& r) {
         from += size_t(w) * h * 4;
         w = nw, h = nh;
     }
+    return true;
 }
 
 std::string utf8(const std::filesystem::path& p) {
@@ -927,7 +933,10 @@ private:
         // Larger than the GPU's textures may be: halved (as its next level would be) until it fits.
         for (const uint32_t most = g_largest_texture.load(std::memory_order_relaxed); most && (r.width > most || r.height > most);) {
             r.levels = 2;
-            make_levels(r);
+            if (!make_levels(r)) {
+                rt::log("texture packs: cannot shrink %s in memory; the game's own texture is drawn", utf8(job.file).c_str());
+                return {};
+            }
             r.rgba.erase(r.rgba.begin(), r.rgba.begin() + std::ptrdiff_t(size_t(r.width) * r.height * 4));
             r.width = std::max(1u, r.width / 2), r.height = std::max(1u, r.height / 2), r.levels = 1;
         }
@@ -938,7 +947,10 @@ private:
             const int most = int(std::bit_width(std::max(r.width, r.height)));
             r.levels = uint32_t(std::clamp(int(job.levels) + shift, 1, most));
             r.lod_shift = int8_t(std::clamp(shift, -15, 15));
-            make_levels(r);
+            if (!make_levels(r)) {
+                r.levels = 1;
+                r.lod_shift = 0;
+            }
         }
         return r;
     }
