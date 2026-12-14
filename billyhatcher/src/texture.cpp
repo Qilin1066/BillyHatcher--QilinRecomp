@@ -9,6 +9,7 @@
 #include "recorder.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <cctype>
@@ -740,7 +741,33 @@ struct Replacement {
 
 std::atomic<uint32_t> g_largest_texture{0};  // (set_largest_texture)
 
-// Each level from the one before: 2x2 averages (an odd side's last row or column with itself).
+// For an odd extent, an output texel covers up to three input texels
+// on each axis. Weigh fractional overlaps so the last row and column count.
+void downsample_odd_level(const uint8_t* src, uint8_t* dst, uint32_t w, uint32_t h, uint32_t nw, uint32_t nh) {
+    const uint64_t area = uint64_t{w} * h;
+    for (uint32_t y = 0; y < nh; ++y) {
+        const uint32_t top = y * h, bottom = top + h;
+        for (uint32_t x = 0; x < nw; ++x) {
+            const uint32_t left = x * w, right = left + w;
+            std::array<uint64_t, 4> rgba{};
+            for (uint32_t sy = top / nh; sy <= (bottom - 1) / nh; ++sy) {
+                const uint32_t height = std::min(bottom, (sy + 1) * nh) - std::max(top, sy * nh);
+                for (uint32_t sx = left / nw; sx <= (right - 1) / nw; ++sx) {
+                    const uint32_t width = std::min(right, (sx + 1) * nw) - std::max(left, sx * nw);
+                    const uint64_t weight = uint64_t{width} * height;
+                    const uint8_t* pixel = src + (size_t(sy) * w + sx) * 4;
+                    for (size_t channel = 0; channel < rgba.size(); ++channel)
+                        rgba[channel] += weight * pixel[channel];
+                }
+            }
+            uint8_t* pixel = dst + (size_t(y) * nw + x) * 4;
+            for (size_t channel = 0; channel < rgba.size(); ++channel)
+                pixel[channel] = static_cast<uint8_t>((rgba[channel] + area / 2) / area);
+        }
+    }
+}
+
+// Each level is sized as the GPU expects, halving each extent down to one.
 void make_levels(Replacement& r) {
     size_t total = 0;
     for (uint32_t l = 0, w = r.width, h = r.height; l < r.levels; ++l, w = std::max(1u, w / 2), h = std::max(1u, h / 2)) total += size_t(w) * h * 4;
@@ -750,16 +777,20 @@ void make_levels(Replacement& r) {
         const uint32_t nw = std::max(1u, w / 2), nh = std::max(1u, h / 2);
         const uint8_t* src = r.rgba.data() + from;
         uint8_t* dst = r.rgba.data() + from + size_t(w) * h * 4;
-        for (uint32_t y = 0; y < nh; ++y)
-            for (uint32_t x = 0; x < nw; ++x) {
-                const uint32_t x0 = std::min(2 * x, w - 1), x1 = std::min(2 * x + 1, w - 1);
-                const uint32_t y0 = std::min(2 * y, h - 1), y1 = std::min(2 * y + 1, h - 1);
-                for (unsigned k = 0; k < 4; ++k) {
-                    const unsigned sum = src[(size_t(y0) * w + x0) * 4 + k] + src[(size_t(y0) * w + x1) * 4 + k] +
-                                         src[(size_t(y1) * w + x0) * 4 + k] + src[(size_t(y1) * w + x1) * 4 + k];
-                    dst[(size_t(y) * nw + x) * 4 + k] = uint8_t((sum + 2) / 4);
+        if ((w > 1 && w % 2) || (h > 1 && h % 2)) {
+            downsample_odd_level(src, dst, w, h, nw, nh);
+        } else {
+            for (uint32_t y = 0; y < nh; ++y)
+                for (uint32_t x = 0; x < nw; ++x) {
+                    const uint32_t x0 = std::min(2 * x, w - 1), x1 = std::min(2 * x + 1, w - 1);
+                    const uint32_t y0 = std::min(2 * y, h - 1), y1 = std::min(2 * y + 1, h - 1);
+                    for (unsigned k = 0; k < 4; ++k) {
+                        const unsigned sum = src[(size_t(y0) * w + x0) * 4 + k] + src[(size_t(y0) * w + x1) * 4 + k] +
+                                             src[(size_t(y1) * w + x0) * 4 + k] + src[(size_t(y1) * w + x1) * 4 + k];
+                        dst[(size_t(y) * nw + x) * 4 + k] = uint8_t((sum + 2) / 4);
+                    }
                 }
-            }
+        }
         from += size_t(w) * h * 4;
         w = nw, h = nh;
     }
