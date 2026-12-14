@@ -122,6 +122,9 @@ int main() {
             check(read(live) == "current save before refused restore" &&
                   read(selected) == prefix + "0" && billy::save_backups(home).size() == 5,
                   "a failed restore preserves the live save and all previous restore points");
+            check(billy::save_restore_pending(home), "the interrupted restore remains pending");
+            check(billy::apply_save_restore(home, error) && read(live) == prefix + "0" &&
+                  !billy::save_restore_pending(home), "unlocking the live save lets the pending restore finish");
         }
 #endif
     };

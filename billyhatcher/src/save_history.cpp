@@ -129,6 +129,8 @@ bool is_backup_entry(const fs::directory_entry& entry) {
 struct RestorePreparation {
     std::string stage;
     bool had_save = false;
+    bool has_expected = false;
+    bool committed = false;
 };
 
 bool read_restore_backup(const fs::path& folder, const fs::path& request, fs::path& backup, std::string& error,
@@ -151,7 +153,11 @@ bool read_restore_backup(const fs::path& folder, const fs::path& request, fs::pa
     if (name.find('\0') != std::string::npos) return fail(error, "invalid restore request");
     if (const auto split = name.find('\n'); split != std::string::npos) {
         constexpr std::string_view prefix = "prepared ";
-        const std::string_view record(name.data() + split + 1, name.size() - split - 1);
+        std::string_view record(name.data() + split + 1, name.size() - split - 1);
+        constexpr std::string_view commit_suffix = " committed", image_suffix = " image";
+        const bool committed = record.ends_with(commit_suffix);
+        const bool has_expected = committed || record.ends_with(image_suffix);
+        if (has_expected) record.remove_suffix(committed ? commit_suffix.size() : image_suffix.size());
         if (!applying || !record.starts_with(prefix) || record.size() < prefix.size() + 3 ||
             record[record.size() - 2] != ' ' || (record.back() != '0' && record.back() != '1'))
             return fail(error, "invalid prepared restore request");
@@ -162,7 +168,7 @@ bool read_restore_backup(const fs::path& folder, const fs::path& request, fs::pa
         const auto dash = suffix.find('-');
         if (dash == suffix.npos || !digits(suffix.substr(0, dash)) || !digits(suffix.substr(dash + 1)))
             return fail(error, "invalid prepared restore stage");
-        if (preparation) *preparation = {std::string(stage), record.back() == '1'};
+        if (preparation) *preparation = {std::string(stage), record.back() == '1', has_expected, committed};
         name.resize(split);
     }
     if (name.empty() || name.size() > kRestoreRequestBytes || name.find('\r') != std::string::npos)
@@ -293,6 +299,7 @@ struct SaveStage {
         if (!fs::is_directory(fs::symlink_status(directory, ec))) return;
         fs::remove(directory / "save", ec);
         fs::remove(directory / "before", ec);
+        fs::remove(directory / "expected", ec);
         fs::remove(directory, ec);
     }
 };
@@ -300,7 +307,6 @@ struct SaveStage {
 struct Snapshot {
     fs::path directory;
     fs::path created;
-    fs::path saved;
 };
 
 bool make_snapshot(const fs::path& folder, const fs::path& file, Snapshot& snapshot, std::string& error) {
@@ -331,7 +337,6 @@ bool make_snapshot(const fs::path& folder, const fs::path& file, Snapshot& snaps
     if (ec) return fail(error, "cannot list the save's backups", ec);
     snapshot.directory = dir;
     if (!latest.empty() && same_save(file, latest)) {
-        snapshot.saved = latest;
         return true;
     }
     auto stage = reserve_stage(dir, "backup", error);
@@ -345,7 +350,7 @@ bool make_snapshot(const fs::path& folder, const fs::path& file, Snapshot& snaps
         const auto destination = dir / name;
         rename_save_exclusively(temporary, destination, ec);
         if (!ec) {
-            snapshot.created = snapshot.saved = destination;
+            snapshot.created = destination;
             return true;
         }
         if (ec != std::errc::file_exists) return fail(error, "cannot commit save backup", ec);
@@ -391,6 +396,12 @@ std::vector<SaveBackup> save_backups(const fs::path& folder) {
 }
 
 bool request_save_restore(const fs::path& folder, const fs::path& backup, std::string& error) {
+    std::error_code inspection;
+    const auto applying = fs::symlink_status(folder / "restore-save.applying.txt", inspection);
+    if (applying.type() != fs::file_type::not_found) {
+        if (inspection) return fail(error, "Cannot inspect the previous restore request", inspection);
+        return fail(error, "Cancel the unfinished restore before choosing another backup.");
+    }
     fs::path relative, target;
     if (!backup_paths(folder, backup, relative, target, error)) return false;
     const std::u8string line = relative.generic_u8string();
@@ -431,7 +442,7 @@ bool active_restore(const fs::path& folder, RestorePreparation& preparation, std
     return read_restore_backup(folder, folder / "restore-save.applying.txt", backup, error, &preparation);
 }
 
-bool apply_request(const fs::path& folder, const fs::path& request, bool& restored, fs::path& stage, std::string& error) {
+bool apply_request(const fs::path& folder, const fs::path& request, bool& restored, bool& retry, fs::path& stage, std::string& error) {
     std::error_code ec;
     fs::path backup, relative, target;
     RestorePreparation preparation;
@@ -452,7 +463,14 @@ bool apply_request(const fs::path& folder, const fs::path& request, bool& restor
 
     if (!resuming && same_save(backup, target)) return finish_request();
 
-    Snapshot snapshot;
+    const auto write_record = [&](const fs::path& directory, std::string_view state) {
+        const auto source = relative.generic_u8string();
+        const std::string record = std::string(source.begin(), source.end()) + "\nprepared " +
+                                   qilin::utf8_path(directory.filename()) +
+                                   (preparation.had_save ? " 1 " : " 0 ") + std::string(state) + "\n";
+        return qilin::settings_io::write_settings(request, record, qilin::rt::rename_file);
+    };
+
     if (resuming) {
         const auto candidate = target.parent_path() / preparation.stage;
         if (!fs::is_directory(fs::symlink_status(candidate, ec)))
@@ -463,32 +481,33 @@ bool apply_request(const fs::path& folder, const fs::path& request, bool& restor
         if (ec) return fail(error, "cannot create restore destination", ec);
         SaveStage cleanup{reserve_stage(target.parent_path(), "restore", error)};
         if (cleanup.directory.empty()) return false;
-        if (!copy_flushed(backup, cleanup.directory / "save", error)) return false;
+        if (!copy_flushed(backup, cleanup.directory / "save", error) ||
+            !copy_flushed(cleanup.directory / "save", cleanup.directory / "expected", error)) return false;
         preparation.had_save = fs::exists(target, ec);
         if (ec) return fail(error, "cannot inspect the current save", ec);
-        if (preparation.had_save) {
-            if (!make_snapshot(folder, target, snapshot, error)) return false;
-            const auto before = cleanup.directory / "before";
-            fs::create_hard_link(snapshot.saved, before, ec);
-            if (ec && !copy_flushed(snapshot.saved, before, error)) return false;
-        }
-        const auto source = relative.generic_u8string();
-        const std::string record = std::string(source.begin(), source.end()) + "\nprepared " +
-                                   qilin::utf8_path(cleanup.directory.filename()) +
-                                   (preparation.had_save ? " 1\n" : " 0\n");
-        if (!qilin::settings_io::write_settings(request, record, qilin::rt::rename_file))
-            return fail(error, "cannot prepare restore request");
+        if (preparation.had_save && !copy_flushed(target, cleanup.directory / "before", error)) return false;
+        preparation.has_expected = true;
+        if (!write_record(cleanup.directory, "image")) return fail(error, "cannot prepare restore request");
         stage.swap(cleanup.directory);
     }
 
+    if (preparation.committed) return finish_request();
+
     const auto temporary = stage / "save";
+    const auto expected = stage / "expected";
     const auto staged = fs::symlink_status(temporary, ec);
+    const auto plain_file = [](const fs::path& file) {
+        std::error_code status_error;
+        return fs::is_regular_file(fs::symlink_status(file, status_error));
+    };
     if (staged.type() == fs::file_type::not_found && resuming) {
-        // The staged file disappears only when the replacement commits. A
-        // later game save must survive even if deleting the request failed.
-        return finish_request();
+        const auto& proof = preparation.has_expected ? expected : backup;
+        if (plain_file(proof) && plain_file(target) && same_save(proof, target)) return finish_request();
+        return fail(error, "the staged save is missing and the live save doesn't match the restore");
     }
     if (!fs::is_regular_file(staged) || ec) return fail(error, "the prepared save is missing or invalid", ec);
+    if (preparation.has_expected && (!plain_file(expected) || !same_save(expected, temporary)))
+        return fail(error, "the staged save no longer matches the selected backup");
 
     const bool target_exists = fs::exists(target, ec);
     if (ec) return fail(error, "cannot inspect the current save", ec);
@@ -500,12 +519,19 @@ bool apply_request(const fs::path& folder, const fs::path& request, bool& restor
         return fail(error, "a new save appeared before the restore could commit");
     }
 
+    Snapshot snapshot;
+    if (preparation.had_save && !make_snapshot(folder, target, snapshot, error))
+        return false;
     qilin::rt::rename_file(temporary, target, ec);
     if (ec) {
         const auto replacement_error = ec;
         if (!snapshot.created.empty()) fs::remove(snapshot.created, ec);
+        retry = true;
         return fail(error, "cannot restore save", replacement_error);
     }
+    // Keep proof of the rename if the request can't be removed. If recording
+    // it fails too, recovery can still compare the live save with the copy.
+    (void)write_record(stage, "committed");
     return finish_request();
 }
 // Clear interrupted stages left by this and older versions. Leave recent copies
@@ -538,7 +564,7 @@ void remove_cut_short_stages(const fs::path& root, bool backup_history, std::str
             stage_name(path, prefix)) {
             it.disable_recursion_pending();
             if (!old(path) || (!active.empty() && qilin::utf8_path(path.filename()) == active)) continue;
-            for (const char* name : {"save", "before"}) {
+            for (const char* name : {"save", "before", "expected"}) {
                 const auto file = path / name;
                 if (fs::is_regular_file(fs::symlink_status(file, entry_ec)) && old(file)) leftovers.push_back(file);
             }
@@ -569,18 +595,30 @@ std::string quarantine_request(const fs::path& request) {
 
 bool save_restore_pending(const fs::path& folder) {
     std::error_code ec;
-    return fs::is_regular_file(fs::symlink_status(folder / "restore-save.txt", ec));
+    return fs::is_regular_file(fs::symlink_status(folder / "restore-save.txt", ec)) ||
+           fs::is_regular_file(fs::symlink_status(folder / "restore-save.applying.txt", ec));
 }
 
 bool cancel_save_restore(const fs::path& folder, std::string& error) {
-    const auto request = folder / "restore-save.txt";
     std::error_code ec;
-    const auto status = fs::symlink_status(request, ec);
-    if (status.type() != fs::file_type::not_found) {
+    for (const char* filename : {"restore-save.txt", "restore-save.applying.txt"}) {
+        const auto request = folder / filename;
+        const auto status = fs::symlink_status(request, ec);
+        if (status.type() == fs::file_type::not_found) continue;
         if (ec) return fail(error, "Cannot inspect the restore request", ec);
         if (!fs::is_regular_file(status)) return fail(error, "The restore request is not a regular file.");
+        fs::path stage;
+        if (request.filename() == "restore-save.applying.txt") {
+            fs::path backup, relative, target;
+            RestorePreparation preparation;
+            std::string inspection;
+            if (read_restore_backup(folder, request, backup, inspection, &preparation) && !preparation.stage.empty() &&
+                backup_paths(folder, backup, relative, target, inspection, false))
+                stage = target.parent_path() / preparation.stage;
+        }
         fs::remove(request, ec);
         if (ec) return fail(error, "Cannot cancel the restore request", ec);
+        const SaveStage cleanup{std::move(stage)};
     }
     error.clear();
     return true;
@@ -589,18 +627,21 @@ bool cancel_save_restore(const fs::path& folder, std::string& error) {
 bool apply_save_restore(const fs::path& folder, std::string& error) {
     RestorePreparation preparation;
     std::string inspection;
-    active_restore(folder, preparation, inspection);
+    std::error_code request_error;
+    const auto active = fs::symlink_status(folder / "restore-save.applying.txt", request_error);
+    const bool can_clean = active.type() == fs::file_type::not_found ||
+                           active_restore(folder, preparation, inspection);
     remove_cut_short_stages(folder / "save-backups", true);
-    remove_cut_short_stages(folder / "card-a", false, preparation.stage);
-    remove_cut_short_stages(folder / "card-b", false, preparation.stage);
+    if (can_clean) remove_cut_short_stages(folder / "card-a", false, preparation.stage);
+    if (can_clean) remove_cut_short_stages(folder / "card-b", false, preparation.stage);
     fs::path request, stage;
-    bool restored = false;
+    bool restored = false, retry = false;
     if (claim_restore(folder, request, error)) {
-        if (request.empty() || apply_request(folder, request, restored, stage, error)) {
+        if (request.empty() || apply_request(folder, request, restored, retry, stage, error)) {
             error.clear();
             return true;
         }
-        if (!restored) {
+        if (!restored && !retry) {
             const auto saved = quarantine_request(request);
             if (!saved.empty()) {
                 const SaveStage cleanup{std::move(stage)};
