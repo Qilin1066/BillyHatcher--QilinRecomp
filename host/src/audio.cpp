@@ -41,7 +41,8 @@ std::vector<std::string> AudioOut::playback_devices() {
     int n = 0;
     if (SDL_AudioDeviceID* ids = started ? SDL_GetAudioPlaybackDevices(&n) : nullptr) {
         for (int i = 0; i < n; ++i)
-            if (const char* name = SDL_GetAudioDeviceName(ids[i])) out.push_back(name);
+            if (const char* name = SDL_GetAudioDeviceName(ids[i]); name && *name &&
+                std::ranges::find(out, name) == out.end()) out.push_back(name);
         SDL_free(ids);
     }
     if (started) SDL_QuitSubSystem(SDL_INIT_AUDIO);
@@ -76,15 +77,15 @@ AudioOut::AudioOut(const Options& options) : options_(options) {
 // The stream on the device the options name (or, `fallback`, the system's
 // default whatever they name), at the current rate. Under device_lock_ once
 // running.
-static SDL_AudioDeviceID find_playback_device(const std::string& wanted) {
-    SDL_AudioDeviceID id = SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
+static std::vector<SDL_AudioDeviceID> playback_candidates(const std::string& wanted) {
+    std::vector<SDL_AudioDeviceID> candidates;
     int n = 0;
     if (SDL_AudioDeviceID* ids = SDL_GetAudioPlaybackDevices(&n)) {
-        for (int i = 0; i < n && id == SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK; ++i)
-            if (const char* name = SDL_GetAudioDeviceName(ids[i]); name && wanted == name) id = ids[i];
+        for (int i = 0; i < n; ++i)
+            if (const char* name = SDL_GetAudioDeviceName(ids[i]); name && wanted == name) candidates.push_back(ids[i]);
         SDL_free(ids);
     }
-    return id;
+    return candidates;
 }
 
 SDL_AudioStream* AudioOut::start_shared_stream(uint32_t on, unsigned channels, unsigned rate) {
@@ -150,39 +151,41 @@ bool AudioOut::try_preferred_device(uint64_t now) {
     if (options_.exclusive) return false;
 #endif
     preferred_probe_ns_ = now + 1'000'000'000;
-    const auto id = find_playback_device(options_.device);
-    if (id == SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK) return false;
-    unsigned channels = options_.output == SoundOutput::surround ? 6 : 2;
-    if (options_.output == SoundOutput::device) {
-        SDL_AudioSpec own{};
-        if (SDL_GetAudioDeviceFormat(id, &own, nullptr) && own.channels >= 6) channels = 6;
+    for (const auto id : playback_candidates(options_.device)) {
+        const unsigned channels = output_channels(id);
+        if (SDL_AudioStream* candidate = start_shared_stream(id, channels, requested_rate_)) {
+            device_name_ = options_.device;
+            adopt_shared_stream(candidate, channels, requested_rate_);
+            return true;
+        }
     }
-    SDL_AudioStream* candidate = start_shared_stream(id, channels, requested_rate_);
-    if (!candidate) return false;
-    device_name_ = options_.device;
-    adopt_shared_stream(candidate, channels, requested_rate_);
-    return true;
+    return false;
+}
+
+unsigned AudioOut::output_channels(uint32_t id) const {
+    if (options_.output == SoundOutput::surround) return 6;
+    SDL_AudioSpec output{};
+    return options_.output == SoundOutput::device &&
+           SDL_GetAudioDeviceFormat(id, &output, nullptr) && output.channels >= 6 ? 6 : 2;
 }
 
 bool AudioOut::open(bool fallback, bool allow_default) {
     rate_ = requested_rate_;
     // The device asked for, if it's there; else the system's default, which SDL
     // moves to the new default device when the system's changes.
-    SDL_AudioDeviceID id = SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
+    auto choices = fallback || options_.device.empty() ? std::vector<SDL_AudioDeviceID>{} : playback_candidates(options_.device);
     device_name_ = "the system's default device";
-    if (!options_.device.empty() && !fallback) {
-        id = find_playback_device(options_.device);
-        if (!allow_default && id == SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK) return false;
-        if (id != SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK) device_name_ = options_.device;
-        if (id == SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK)
+    if (choices.empty()) {
+        if (!fallback && !options_.device.empty()) {
+            if (!allow_default) return false;
             std::fprintf(stderr, "billy: the settings' sound device \"%s\" isn't connected: using the system's default\n", options_.device.c_str());
+        }
+        choices.push_back(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK);
+    } else {
+        device_name_ = options_.device;
     }
-    // Surround where it's asked for, or where it's left to a device that has six channels or more.
-    channels_ = options_.output == SoundOutput::surround ? 6 : 2;
-    if (options_.output == SoundOutput::device) {
-        SDL_AudioSpec own{};
-        if (SDL_GetAudioDeviceFormat(id, &own, nullptr) && own.channels >= 6) channels_ = 6;
-    }
+    const auto id = choices.front();
+    channels_ = output_channels(id);
     const SDL_AudioSpec spec{SDL_AUDIO_S16, static_cast<int>(channels_), static_cast<int>(rate_)};
     surround_.set_rate(rate_);
     transitions_.set_rate(rate_);
@@ -222,10 +225,14 @@ bool AudioOut::open(bool fallback, bool allow_default) {
         exclusive_refused_ = why;
     }
 #endif
-    SDL_AudioStream* stream = start_shared_stream(id, channels_, rate_);
-    if (!stream) return false;
-    adopt_shared_stream(stream, channels_, rate_);
-    return true;
+    for (const auto candidate : choices) {
+        const unsigned channels = output_channels(candidate);
+        if (SDL_AudioStream* stream = start_shared_stream(candidate, channels, rate_)) {
+            adopt_shared_stream(stream, channels, rate_);
+            return true;
+        }
+    }
+    return false;
 }
 
 AudioOut::~AudioOut() {
