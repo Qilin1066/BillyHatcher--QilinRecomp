@@ -32,6 +32,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -41,6 +42,9 @@
 #include "recorder.hpp"
 #include "texture.hpp"
 #include "video.hpp"
+#include "qilin/path.hpp"
+#include "qilin/rt/file.hpp"
+#include "qilin/rt/options.hpp"
 #include "qilin/rt/report.hpp"
 
 namespace billy {
@@ -388,20 +392,36 @@ struct DffCapture {
     std::string prims;  // <file>.prims: each primitive's serial and where it is, for tools/analysis/dff_cut.py
 };
 DffCapture* g_dff = [] () -> DffCapture* {
-    const char* e = std::getenv("BILLY_DFF");
-    if (!e || !*e) return nullptr;
-    auto* d = new DffCapture;
-    const std::string spec = e;
+    const std::string spec = qilin::utf8_path(rt::environment_path("BILLY_DFF"));
+    if (spec.empty()) return nullptr;
+    const auto invalid = []() -> DffCapture* {
+        std::fprintf(stderr, "BILLY_DFF: invalid capture path or schedule\n");
+        return nullptr;
+    };
     const size_t atsign = spec.rfind('@');
+    if (atsign == 0) return invalid();
+    auto d = std::make_unique<DffCapture>();
     d->path = spec.substr(0, atsign);
-    if (atsign != std::string::npos) d->at = std::atof(spec.c_str() + atsign + 1);
-    if (const size_t eq = spec.find('=', atsign); atsign != std::string::npos && eq != std::string::npos) {
-        d->when_address = uint32_t(std::strtoul(spec.c_str() + atsign + 1, nullptr, 16));
-        d->when_value = uint32_t(std::strtoul(spec.c_str() + eq + 1, nullptr, 16));
-        const size_t plus = spec.find('+', eq);
-        d->at = plus == std::string::npos ? 0.0 : std::atof(spec.c_str() + plus + 1);
+    if (atsign == spec.npos) return d.release();
+    const std::string_view schedule = std::string_view(spec).substr(atsign + 1);
+    const auto equal = schedule.find('=');
+    if (equal != schedule.npos) {
+        const auto address = rt::parse_integer<uint32_t>(schedule.substr(0, equal), 16);
+        const auto value_and_delay = schedule.substr(equal + 1);
+        const auto plus = value_and_delay.find('+');
+        const auto value = rt::parse_integer<uint32_t>(value_and_delay.substr(0, plus), 16);
+        const auto delay = plus == value_and_delay.npos ? std::optional<double>(0.0)
+                                                       : rt::parse_finite_real(value_and_delay.substr(plus + 1));
+        if (!address || !*address || !value || !delay || *delay < 0.0) return invalid();
+        d->when_address = *address;
+        d->when_value = *value;
+        d->at = *delay;
+    } else {
+        const auto seconds = rt::parse_finite_real(schedule);
+        if (!seconds || *seconds < 0.0) return invalid();
+        d->at = *seconds;
     }
-    return d;
+    return d.release();
 }();
 
 }  // namespace
@@ -421,11 +441,12 @@ struct LoadedDff {
 LoadedDff load_dff(const char* dff_path) {
     LoadedDff out;
     std::vector<uint8_t>& file = out.file;
-    if (FILE* f = std::fopen(dff_path, "rb")) {
-        uint8_t buf[1 << 16];
-        for (size_t n; (n = std::fread(buf, 1, sizeof buf, f)) > 0;) file.insert(file.end(), buf, buf + n);
-        std::fclose(f);
-    }
+    FILE* f = qilin::rt::open_file(qilin::native_path(dff_path), "rb");
+    if (!f) rt::fatal(nullptr, "cannot open FIFO log %s", dff_path);
+    uint8_t buf[1 << 16];
+    for (size_t n; (n = std::fread(buf, 1, sizeof buf, f)) > 0;) file.insert(file.end(), buf, buf + n);
+    const bool complete = std::feof(f) && !std::ferror(f);
+    if (std::fclose(f) != 0 || !complete) rt::fatal(nullptr, "cannot finish reading FIFO log %s", dff_path);
     const auto u32 = [&](uint64_t at) { uint32_t v = 0; if (at + 4 <= file.size()) std::memcpy(&v, file.data() + at, 4); return v; };
     const auto u64 = [&](uint64_t at) { uint64_t v = 0; if (at + 8 <= file.size()) std::memcpy(&v, file.data() + at, 8); return v; };
     if (file.size() < 128 || u32(0) != 0x0d01f1f0u) rt::fatal(nullptr, "%s isn't a FIFO log", dff_path);
@@ -536,7 +557,7 @@ int bench_recording(const char* dff_path, unsigned times) {
 namespace {
 
 void dff_write(const DffCapture& d) {
-    FILE* f = std::fopen(d.path.c_str(), "wb");
+    FILE* f = rt::open_file(qilin::native_path(d.path), "wb");
     if (!f) rt::fatal(nullptr, "BILLY_DFF: can't write %s", d.path.c_str());
     auto u32le = [&](uint32_t v) { std::fwrite(&v, 4, 1, f); };
     auto u64le = [&](uint64_t v) { std::fwrite(&v, 8, 1, f); };
@@ -575,7 +596,8 @@ void dff_write(const DffCapture& d) {
     }
     std::fwrite(d.mem1.data(), 1, kMem1, f);
     for (const auto& u : d.updates) std::fwrite(u.bytes.data(), 1, u.bytes.size(), f);
-    std::fclose(f);
+    const bool complete = !std::ferror(f);
+    if (std::fclose(f) != 0 || !complete) rt::fatal(nullptr, "BILLY_DFF: can't finish writing %s", d.path.c_str());
     size_t updated = 0;
     for (const auto& u : d.updates) updated += u.bytes.size();
     rt::log("BILLY_DFF: wrote %s (%llu bytes of commands; %llu memory updates, %llu bytes)", d.path.c_str(),

@@ -5,17 +5,16 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
-#include <fstream>
 #include <initializer_list>
 #include <locale>
 #include <set>
 #include <span>
-#include <sstream>
 #include <system_error>
 
 #include "qilin/host/cache_file.hpp"
 #include "qilin/host/pad.hpp"
 #include "qilin/path.hpp"
+#include "qilin/rt/file.hpp"
 #include "qilin/rt/system.hpp"
 
 namespace billy {
@@ -236,6 +235,7 @@ void set_original_display(Settings& s, bool original) {
     if (original == bool(s.enhanced_display)) return;
     if (original) {
         s.enhanced_display = std::make_shared<Settings>(s);
+        if (s.scaling == host::Scaling::stretch) s.scaling = host::Scaling::fit;
         s.anisotropy = 1;
         s.smaa = false;
         s.fsr = false;
@@ -255,6 +255,7 @@ void set_original_display(Settings& s, bool original) {
         return;
     }
     const auto enhanced = std::move(s.enhanced_display);
+    s.scaling = enhanced->scaling;
     s.anisotropy = enhanced->anisotropy;
     s.smaa = enhanced->smaa;
     s.fsr = enhanced->fsr;
@@ -361,6 +362,8 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
     std::string line, section;
     std::set<std::string> seen;
     for (int n = 1; std::getline(in, line); ++n) {
+        if (section == "?" && !trim(line).starts_with('[')) continue;
+        auto new_key = seen.end();
       const auto one = [&]() -> bool {
         const auto fail = [&](const std::string& why) {
             errors.push_back("line " + std::to_string(n) + ": " + why);
@@ -404,8 +407,9 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
         if (eq == std::string::npos) return fail("expected name = value");
         const std::string name = lower(trim(line.substr(0, eq)));
         if (section.empty()) return fail("'" + name + "' comes before any [section]");
-        if (section == "?") return true;  // under a section that isn't one (said once, at its line)
-        if (!seen.insert(section + "." + name).second) return fail("'" + name + "' is set twice");
+        const auto [key, inserted] = seen.insert(section + "." + name);
+        if (!inserted) return fail("'" + name + "' is set twice");
+        new_key = key;
         const std::string v = lower(value);
         bool ok = true;
         const auto boolean = [&](bool& to) {
@@ -639,8 +643,9 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
       };
         if (!one()) {
             if (!keep_going) return false;
+            if (new_key != seen.end()) seen.erase(new_key);  // a failed value does not block a valid later line
             // (A section that isn't one: what follows it belongs to none, until the next.)
-            if (!line.empty() && line.front() == '[') section = "?";
+            if (trim(line).starts_with('[')) section = "?";
         }
     }
     for (unsigned a = 0; a < kPlayers; ++a)
@@ -870,17 +875,7 @@ bool save_settings(const std::filesystem::path& folder, const Settings& s) {
 Settings load_settings(const std::filesystem::path& folder, std::vector<std::string>* problems) {
     const std::filesystem::path file = settings_file(folder);
     std::string text;
-    bool read = false;
-    {
-        std::ifstream in(file, std::ios::binary);
-        if (in) {
-            std::stringstream buf;
-            buf << in.rdbuf();
-            text = buf.str();
-            read = !in.bad() && !buf.bad();
-        }
-    }
-    if (read) {
+    if (qilin::rt::read_file(file, text)) {
         Settings s;
         std::string error;
         if (parse_settings(text, s, error)) {
@@ -894,15 +889,15 @@ Settings load_settings(const std::filesystem::path& folder, std::vector<std::str
         s = parse_settings_keeping_going(text, errors);
         std::filesystem::path bad = file;
         bad += ".bad";
-        std::error_code ec;
-        std::filesystem::copy_file(file, bad, std::filesystem::copy_options::overwrite_existing, ec);
+        const bool backed_up = qilin::rt::write_file_atomically(bad, text);
         for (const std::string& e : errors) qilin::rt::log("settings: %s, %s: left at its default", qilin::utf8_path(file).c_str(), e.c_str());
-        const bool kept = !ec && save_settings(folder, s);
+        const bool kept = backed_up && save_settings(folder, s);
         qilin::rt::log("settings: %zu line%s of %s didn't read%s", errors.size(), errors.size() == 1 ? "" : "s", qilin::utf8_path(file).c_str(),
                        kept ? " (the file as it was is billy.ini.bad; the rest is kept)" : "");
         if (problems) {
             problems->push_back("billy.ini: " + std::to_string(errors.size()) + (errors.size() == 1 ? " line" : " lines") +
-                                " didn't read and went back to the default" + (kept ? " (the old file is billy.ini.bad)" : "") + ":");
+                                " didn't read and went back to the default" + (backed_up ? " (the old file is billy.ini.bad)" : "") + ":");
+            if (!kept) problems->push_back("  The settings file could not be repaired on disk.");
             for (size_t i = 0; i < errors.size() && i < 3; ++i) problems->push_back("  " + errors[i]);
             if (errors.size() > 3) problems->push_back("  ... (the log has the rest)");
         }

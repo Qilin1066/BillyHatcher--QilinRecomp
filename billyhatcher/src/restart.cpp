@@ -19,6 +19,7 @@
 #endif
 
 #include "os.hpp"
+#include "qilin/path.hpp"
 #include "qilin/rt/system.hpp"
 #if defined(QILIN_IOS)
 #include "qilin/host/ios.hpp"
@@ -34,7 +35,7 @@ void set_command_line(int argc, char** argv) {
     // A relative path to the program would break if anything changed folder;
     // a bare name is found on PATH again.
     if (!g_args.empty() && g_args[0].find_first_of("/\\") != std::string::npos)
-        g_args[0] = std::filesystem::absolute(g_args[0]).string();
+        g_args[0] = qilin::utf8_path(std::filesystem::absolute(qilin::native_path(g_args[0])));
 }
 
 void restart_program() {

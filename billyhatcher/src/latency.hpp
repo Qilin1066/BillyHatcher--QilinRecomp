@@ -20,6 +20,7 @@
 #pragma once
 
 #include <cstdint>
+#include <span>
 #include <vector>
 
 #include "input.hpp"
@@ -44,7 +45,7 @@ uint64_t pictures();
 // read back and which of its 8x8 cells changed is logged, to see which first shows the
 // press (the timings are then not the game's: read-backs take milliseconds).
 bool checking();
-void check_picture(const uint8_t* rgba, uint32_t width, uint32_t height);
+void check_picture(std::span<const uint8_t> rgba, uint32_t width, uint32_t height);
 // BILLY_PICTURE_HASHES=1 (offscreen): every picture presented, read back and hashed into the log,
 // to compare two runs' pictures byte for byte (slow: a read-back a picture).
 bool hashing();

@@ -628,9 +628,9 @@ QILIN_RARE double load_single_nan(uint32_t x) {
 // manual's double (a denormal comes out normalised, as the manual has it).
 // Only a NaN must keep its bits, where the host would quiet a signalling one.
 QILIN_INLINE double load_single(uint32_t x) {
-    const float f = std::bit_cast<float>(x);
-    if (f != f) [[unlikely]] return load_single_nan(x);
-    return static_cast<double>(f);
+    // Floating-point comparison of a signaling NaN can raise host FE_INVALID.
+    if ((x & 0x7FFFFFFFu) > 0x7F800000u) [[unlikely]] return load_single_nan(x);
+    return static_cast<double>(std::bit_cast<float>(x));
 }
 QILIN_INLINE uint32_t store_single(double d) {
     const uint64_t x = bits(d);
@@ -775,10 +775,7 @@ inline uint32_t quantize(unsigned type, unsigned scale, double value) {
 QILIN_INLINE uint32_t fbits(float f) { return std::bit_cast<uint32_t>(f); }
 QILIN_INLINE float ffrom(uint32_t b) { return std::bit_cast<float>(b); }
 QILIN_INLINE double to_d(float f) {
-    // Test the original bits: a floating-point comparison can quiet a signaling NaN.
-    const uint32_t b = fbits(f);
-    if ((b & 0x7FFFFFFFu) > 0x7F800000u) [[unlikely]] return load_single_nan(b);
-    return static_cast<double>(f);
+    return load_single(fbits(f));
 }
 QILIN_INLINE float to_f(double d) { return ffrom(store_single(d)); }
 // A register's double as a float, and whether that loses nothing (it holds a single-precision value).
