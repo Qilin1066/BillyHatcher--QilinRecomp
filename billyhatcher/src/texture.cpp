@@ -630,7 +630,7 @@ struct Entry {
     uint64_t hash;
     uint64_t used;
     PackId pack{};         // its identity, when texture packs are on
-    bool waiting = false;  // its replacement is being read: made again when it's ready
+    bool waiting = false;  // its replacement is pending or deferred
     size_t bytes = 0;      // decoded (RGBA8, every level)
 };
 std::map<Key, Entry> g_cache;
@@ -808,12 +808,17 @@ public:
         out = config_;
         return true;
     }
-    // A replacement wanted: the original's size and levels.
-    void request(uint64_t generation, const PackId& id, const std::filesystem::path& file, uint32_t width, uint32_t height, uint32_t levels) {
+    // A replacement wanted: the original's size and levels. False if it must be retried later.
+    bool request(uint64_t generation, const PackId& id, const std::filesystem::path& file, uint32_t width, uint32_t height, uint32_t levels) {
         std::lock_guard l(lock_);
-        if (generation != wanted_) return;
+        if (!can_request_locked(generation)) return false;
         loads_.push_back({generation, id, file, width, height, levels});
         cv_.notify_all();
+        return true;
+    }
+    bool can_request(uint64_t generation) {
+        std::lock_guard l(lock_);
+        return can_request_locked(generation);
     }
     std::vector<Loaded> take_loaded() {
         std::lock_guard l(lock_);
@@ -837,6 +842,13 @@ public:
 
 private:
     static constexpr size_t kDumpBacklog = size_t{64} << 20;
+    static constexpr size_t kPendingLoads = 8;
+    static constexpr unsigned kLoadsBeforeDump = 4;
+
+    bool can_request_locked(uint64_t generation) const {
+        return generation == wanted_ && loads_.size() + loaded_.size() + size_t(loading_) < kPendingLoads;
+    }
+
     struct Load {
         uint64_t generation;
         PackId id;
@@ -851,6 +863,7 @@ private:
 
     void run() {
         set_this_thread_priority(Priority::background);  // (never ahead of a frame)
+        unsigned loads_before_dump = 0;
         std::unique_lock l(lock_);
         for (;;) {
             idle_cv_.notify_all();
@@ -867,14 +880,18 @@ private:
                     g_pack_files.store(c.files ? c.files->size() : 0, std::memory_order_relaxed);
                     config_ = std::move(c);
                 }
-            } else if (!loads_.empty()) {  // then replacements, which the game is waiting to draw
+            } else if (!loads_.empty() && (dumps_.empty() || loads_before_dump < kLoadsBeforeDump)) {
+                if (!dumps_.empty()) ++loads_before_dump;
                 const Load job = std::move(loads_.front());
                 loads_.pop_front();
+                loading_ = true;
                 l.unlock();
                 Loaded done{job.generation, job.id, prepare(job)};
                 l.lock();
+                loading_ = false;
                 if (job.generation == wanted_) loaded_.push_back(std::move(done));
             } else {
+                loads_before_dump = 0;
                 Dump job = std::move(dumps_.front());
                 dumps_.pop_front();
                 l.unlock();
@@ -986,6 +1003,7 @@ private:
     size_t dump_bytes_ = 0;
     std::vector<Loaded> loaded_;
     bool busy_ = false;
+    bool loading_ = false;
 };
 
 std::atomic<PackWorker*> g_worker{nullptr};
@@ -998,6 +1016,7 @@ struct Packs {
     std::filesystem::path load, dump;
     bool active = false;  // files to replace, or dumping: textures are hashed for their identity
     std::unordered_set<PackId, PackIdHash> dumped, requested;
+    bool deferred_loads = false;
     // The replacements read, up to kReady bytes (the oldest let go first, read again if wanted again).
     static constexpr size_t kReady = size_t{256} << 20;
     std::unordered_map<PackId, Replacement, PackIdHash> ready;
@@ -1040,7 +1059,7 @@ void dump_texture(const Texture& t, const PackId& id, unsigned format, uint32_t 
 }
 
 // A texture just decoded (t, from `data`): dumped if dumping, its replacement put in its place if
-// one is ready. True if one is on its way: the cache's entry is to go when it arrives (packs_end_frame).
+// one is ready. True if one is pending or deferred: the cache entry is removed when it arrives.
 bool pack_texture(Texture& t, PackId& id, unsigned format, uint32_t address, const uint8_t* data, size_t bytes, const uint8_t* palette,
                   size_t palette_bytes, unsigned palette_format) {
     const uint64_t t0 = now_ns();
@@ -1058,8 +1077,13 @@ bool pack_texture(Texture& t, PackId& id, unsigned format, uint32_t address, con
         g_pack_replaced.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
-    if (g_packs.requested.insert(id).second)
-        g_worker.load(std::memory_order_acquire)->request(g_packs.generation, id, file->second.path, t.width, t.height, t.levels);
+    if (!g_packs.requested.contains(id)) {
+        auto* worker = g_worker.load(std::memory_order_acquire);
+        if (worker->request(g_packs.generation, id, file->second.path, t.width, t.height, t.levels))
+            g_packs.requested.insert(id);
+        else
+            g_packs.deferred_loads = true;
+    }
     return true;
 }
 
@@ -1158,6 +1182,23 @@ PackStats texture_pack_stats() {
 namespace {
 void packs_take_loaded(PackWorker* w, Frame& frame);
 
+void packs_retry_deferred(PackWorker* w) {
+    if (!g_packs.deferred_loads || !g_packs.files || !w->can_request(g_packs.generation)) return;
+    g_packs.deferred_loads = false;
+    // The original remains cached while the worker is full. Reuse its recorded dimensions and pack ID.
+    for (const auto& [key, entry] : g_cache) {
+        if (!entry.waiting || g_packs.requested.contains(entry.pack)) continue;
+        const auto file = g_packs.files->find(entry.pack);
+        if (file == g_packs.files->end()) continue;
+        const auto& [address, format, width, height, levels, palette] = key;
+        if (!w->request(g_packs.generation, entry.pack, file->second.path, width, height, levels)) {
+            g_packs.deferred_loads = true;
+            return;
+        }
+        g_packs.requested.insert(entry.pack);
+    }
+}
+
 // The same folders read again (the menu's Reload): only the textures whose file is new, edited or
 // gone are made again, and those whose replacement was still being read (asked again under the new
 // generation); the replacements read and the textures drawn from them stay.
@@ -1206,6 +1247,7 @@ void packs_end_frame(Frame& frame) {
                 g_cache.clear();
             }
             packs_take_loaded(w, frame);
+            packs_retry_deferred(w);
             return;
         }
         g_packs.generation = c.generation;
@@ -1213,12 +1255,14 @@ void packs_end_frame(Frame& frame) {
         g_packs.active = (g_packs.files && !g_packs.files->empty()) || !g_packs.dump.empty();
         g_packs.dumped.clear(), g_packs.requested.clear(), g_packs.ready.clear(), g_packs.order.clear(), g_packs.places.clear();
         g_packs.ready_bytes = 0;
+        g_packs.deferred_loads = false;
         if (was || g_packs.active) {
             for (const auto& [key, e] : g_cache) frame.released.push_back(e.id);
             g_cache.clear();
         }
     }
     packs_take_loaded(w, frame);
+    packs_retry_deferred(w);
 }
 
 // Replacements that have arrived put in the cache's way (packs_end_frame).
