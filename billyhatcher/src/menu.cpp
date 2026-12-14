@@ -110,6 +110,7 @@ std::string input_label(const Binding& b) {
 
 Menu::Menu(host::Display& display, Settings& settings, std::filesystem::path folder)
     : display_(display), s_(settings), folder_(std::move(folder)) {
+    restore_pending_ = save_restore_pending(folder_);
     auto* window = static_cast<SDL_Window*>(display.sdl_window());
     if (!window) return;
     IMGUI_CHECKVERSION();
@@ -1105,11 +1106,19 @@ void Menu::game_page() {
             if (ImGui::Button("Restore and restart")) {
                 s_.fullscreen = display_.fullscreen();
                 if (!save_settings(folder_, s_)) restore_note_ = "Settings could not be saved; restore was not queued.";
-                else if (request_save_restore(folder_, backups[i].file, restore_note_)) restart_program();
+                else if (request_save_restore(folder_, backups[i].file, restore_note_)) {
+                    restore_pending_ = true;
+                    restart_program();
+                }
             }
             ImGui::PopID();
         }
         ImGui::TreePop();
+    }
+    if (restore_pending_) {
+        ImGui::TextUnformatted("A save restore is queued for the next start.");
+        if (ImGui::Button("Cancel queued restore") && cancel_save_restore(folder_, restore_note_))
+            restore_pending_ = false;
     }
     if (!restore_note_.empty()) ImGui::TextWrapped("%s", restore_note_.c_str());
 

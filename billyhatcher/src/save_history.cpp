@@ -442,19 +442,17 @@ bool apply_request(const fs::path& folder, const fs::path& request, bool& restor
 }
 // Clear interrupted stages left by this and older versions. Leave recent copies
 // alone because a second process may still be writing one.
-bool backup_stage_name(const fs::path& directory) {
-    if (directory.parent_path().extension() != ".history") return false;
+bool stage_name(const fs::path& directory, std::string_view prefix) {
     const std::string name = qilin::utf8_path(directory.filename());
-    constexpr std::string_view prefix = ".qilin-backup-";
     if (!name.starts_with(prefix)) return false;
     const auto suffix = std::string_view(name).substr(prefix.size());
     const auto split = suffix.find('-');
     return split != suffix.npos && digits(suffix.substr(0, split)) && digits(suffix.substr(split + 1));
 }
-void remove_cut_short_backups(const fs::path& folder) {
+void remove_cut_short_stages(const fs::path& root, bool backup_history) {
     std::error_code ec;
-    const fs::path root = folder / "save-backups";
-    if (!fs::is_directory(root, ec)) return;
+    if (!fs::is_directory(fs::symlink_status(root, ec))) return;
+    const std::string_view prefix = backup_history ? ".qilin-backup-" : ".qilin-restore-";
     const auto now = fs::file_time_type::clock::now();
     const auto old = [&](const fs::path& path) {
         std::error_code age_error;
@@ -462,19 +460,22 @@ void remove_cut_short_backups(const fs::path& folder) {
         return !age_error && now - written > std::chrono::minutes(10);
     };
     std::vector<fs::path> leftovers, stages;
-    for (fs::recursive_directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
+    for (fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, ec), end;
+         !ec && it != end; it.increment(ec)) {
         const fs::path& path = it->path();
         std::error_code entry_ec;
         const auto status = it->symlink_status(entry_ec);
         if (entry_ec) continue;
-        if (fs::is_directory(status) && backup_stage_name(path)) {
+        if (fs::is_directory(status) && (!backup_history || path.parent_path().extension() == ".history") &&
+            stage_name(path, prefix)) {
             it.disable_recursion_pending();
             if (!old(path)) continue;
             const auto save = path / "save";
             const auto partial = fs::symlink_status(save, entry_ec);
             if (fs::is_regular_file(partial) && old(save)) leftovers.push_back(save);
             if (fs::is_regular_file(partial) || partial.type() == fs::file_type::not_found) stages.push_back(path);
-        } else if (fs::is_regular_file(status) && path.extension() == ".tmp" && backup_name(path.stem()) && old(path)) {
+        } else if (backup_history && fs::is_regular_file(status) && path.extension() == ".tmp" &&
+                   backup_name(path.stem()) && old(path)) {
             leftovers.push_back(path);
         }
     }
@@ -497,8 +498,29 @@ std::string quarantine_request(const fs::path& request) {
 
 }  // namespace
 
+bool save_restore_pending(const fs::path& folder) {
+    std::error_code ec;
+    return fs::is_regular_file(fs::symlink_status(folder / "restore-save.txt", ec));
+}
+
+bool cancel_save_restore(const fs::path& folder, std::string& error) {
+    const auto request = folder / "restore-save.txt";
+    std::error_code ec;
+    const auto status = fs::symlink_status(request, ec);
+    if (status.type() != fs::file_type::not_found) {
+        if (ec) return fail(error, "Cannot inspect the restore request", ec);
+        if (!fs::is_regular_file(status)) return fail(error, "The restore request is not a regular file.");
+        fs::remove(request, ec);
+        if (ec) return fail(error, "Cannot cancel the restore request", ec);
+    }
+    error.clear();
+    return true;
+}
+
 bool apply_save_restore(const fs::path& folder, std::string& error) {
-    remove_cut_short_backups(folder);
+    remove_cut_short_stages(folder / "save-backups", true);
+    remove_cut_short_stages(folder / "card-a", false);
+    remove_cut_short_stages(folder / "card-b", false);
     fs::path request;
     bool restored = false;
     if (claim_restore(folder, request, error)) {

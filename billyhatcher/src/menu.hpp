@@ -107,6 +107,7 @@ private:
     uint32_t capture_held_ = 0;  // held inputs to ignore during capture, or wait for after it
     bool wait_release_ = false;  // after a pad button was taken: gamepad navigation back once it's let go
     std::string note_;           // said under the table (what moved where)
+    bool restore_pending_ = false;
     std::string restore_note_;   // why a save couldn't be restored (the Game page's own)
     bool history_loaded_ = false;
     std::vector<SaveBackup> save_history_;
