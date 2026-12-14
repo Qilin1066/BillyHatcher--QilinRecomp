@@ -19,7 +19,8 @@ def main():
     version = re.search(r"project\(BillyHatcherQilinRecomp VERSION ([0-9.]+)", (root / "CMakeLists.txt").read_text())[1]
     with tempfile.TemporaryDirectory() as temporary:
         kit = Path(temporary) / f"BillyHatcher--QilinRecomp-{version}-android-arm64"
-        shutil.copytree(root / "tools/player-kit/android", kit, ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copytree(root / "tools/player-kit/android", kit, ignore=shutil.ignore_patterns(
+            "__pycache__", ".gradle", "build", "generated", "local.properties", "*.apk", "*.aab", "*.keystore", "*.jks"))
         (kit / "lib").mkdir()
         shutil.copy2(a.build / "android-kit/lib/libbilly_android_kit.a", kit / "lib")
         shutil.copytree(root / "runtime/include", kit / "include")
@@ -38,10 +39,13 @@ def main():
         shutil.copy2(root / "LICENSE", kit / "LICENSE.txt")
         (kit / "VERSION").write_text(version + "\n")
         a.output.parent.mkdir(parents=True, exist_ok=True)
-        with zipfile.ZipFile(a.output, "w", compression=zipfile.ZIP_DEFLATED) as z:
-            for path in sorted(kit.rglob("*")):
-                if path.is_file():
-                    z.write(path, path.relative_to(kit.parent))
+        with tempfile.TemporaryDirectory(prefix=".qilin-package-", dir=a.output.parent) as archive_dir:
+            archive = Path(archive_dir) / "package.zip"
+            with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as z:
+                for path in sorted(kit.rglob("*")):
+                    if path.is_file():
+                        z.write(path, path.relative_to(kit.parent))
+            archive.replace(a.output)
     print(a.output)
 
 

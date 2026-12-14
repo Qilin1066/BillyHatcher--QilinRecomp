@@ -179,6 +179,12 @@ int main() {
     }
     // Without --build, any known build is right.
     CHECK(identify(scratch / "right.iso", "", builds).code == 0);
+    {
+        const Identity wrong_id = run(at("mixed-id.iso", disc_image("ZZZZ01", 0, 1)));
+        const Identity wrong_revision = run(at("mixed-revision.iso", disc_image("GEZE8P", 2, 1)));
+        CHECK(wrong_id.code == 3 && wrong_id.id == "ZZZZ01" && has(wrong_id.message, "but main.dol belongs to"));
+        CHECK(wrong_revision.code == 3 && wrong_revision.version == "2" && has(wrong_revision.message, "but main.dol belongs to"));
+    }
     // A known build, but not the one this download wants.
     {
         const Identity i = run(at("rev1.iso", rev1));

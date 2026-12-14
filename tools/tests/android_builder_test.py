@@ -58,7 +58,35 @@ class InstallerTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "could not be verified"):
                     setup.download(dict(url="https://example.test/tool.zip", sha256="0" * 64), target)
             self.assertFalse(target.exists())
-            self.assertFalse(target.with_suffix(".zip.part").exists())
+            self.assertEqual(list(target.parent.iterdir()), [])
+
+    def test_two_downloads_use_separate_partial_files(self):
+        data = b"complete dependency"
+        spec = dict(url="https://example.test/tool.zip", sha256=hashlib.sha256(data).hexdigest())
+        with tempfile.TemporaryDirectory() as temporary:
+            target = Path(temporary) / "tool.zip"
+
+            def finish_other_download(*args, **kwargs):
+                with patch.object(setup.urllib.request, "urlopen", return_value=response(data)):
+                    setup.download(spec, target, lambda *a, **k: None)
+
+            with patch.object(setup.urllib.request, "urlopen", return_value=response(data)):
+                setup.download(spec, target, finish_other_download)
+            self.assertEqual(target.read_bytes(), data)
+            self.assertEqual(list(target.parent.iterdir()), [target])
+
+    def test_download_with_invalid_length_still_reports_progress(self):
+        data = b"complete dependency"
+        spec = dict(url="https://example.test/tool.zip", sha256=hashlib.sha256(data).hexdigest())
+        stream = response(data)
+        stream.headers["Content-Length"] = "unknown"
+        with tempfile.TemporaryDirectory() as temporary:
+            target = Path(temporary) / "tool.zip"
+            events = []
+            with patch.object(setup.urllib.request, "urlopen", return_value=stream):
+                setup.download(spec, target, lambda event, **fields: events.append((event, fields)))
+            self.assertEqual(target.read_bytes(), data)
+            self.assertEqual(events, [("download", dict(received=len(data), total=0))])
 
     def test_archives_cannot_escape_tools_directory(self):
         for name in ("../outside", "/outside", "C:/outside", "..\\outside"):
@@ -109,6 +137,35 @@ class InstallerTests(unittest.TestCase):
                 _, sdk = setup.choose_paths(root / "managed")
                 self.assertEqual(sdk, root / "managed/sdk")
 
+    def test_complete_sdk_root_is_reused_when_android_home_is_partial(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            complete = root / "complete"
+            with patch.dict(os.environ, {"ANDROID_HOME": str(root / "partial"), "ANDROID_SDK_ROOT": str(complete)}), \
+                 patch.object(setup, "java17", return_value=False), \
+                 patch.object(setup, "sdk_missing", side_effect=lambda sdk: [] if sdk == complete else ["SDK"]):
+                _, sdk = setup.choose_paths(root / "managed")
+                self.assertEqual(sdk, complete)
+
+    def test_blank_version_files_do_not_match(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            kit, tools = root / "kit", root / "tools"
+            kit.mkdir()
+            tools.mkdir()
+            (kit / "VERSION").write_text("  \n", encoding="utf-8")
+            (tools / "VERSION").write_text("  \n", encoding="utf-8")
+            with patch.object(setup, "KIT", kit):
+                self.assertIn("desktop tools matching this kit's version", setup.check(root, tools)["missing"])
+
+    def test_missing_device_list_does_not_select_startup_output(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            result = subprocess.CompletedProcess([], 0, "*\nstartup-message\tdevice\n", "")
+            with patch.object(setup.subprocess, "run", return_value=result), patch.object(setup, "stream_command") as install:
+                with self.assertRaisesRegex(RuntimeError, "device list"):
+                    setup.install_apk(Path(temporary), Path(temporary) / "personal.apk")
+                install.assert_not_called()
+
     def test_no_random_phone_is_selected(self):
         with tempfile.TemporaryDirectory() as temporary:
             result = subprocess.CompletedProcess([], 0, "List of devices attached\na\tdevice\nb\tdevice\n", "")
@@ -126,7 +183,9 @@ class InstallerTests(unittest.TestCase):
 
     def test_install_targets_the_single_authorised_phone(self):
         with tempfile.TemporaryDirectory() as temporary:
-            result = subprocess.CompletedProcess([], 0, "List of devices attached\nphone-serial\tdevice\n", "")
+            result = subprocess.CompletedProcess(
+                [], 0, "startup-message\tdevice\nList of devices attached\nphone-serial\tdevice\n", ""
+            )
             with patch.object(setup.subprocess, "run", return_value=result), patch.object(setup, "stream_command") as install, contextlib.redirect_stdout(io.StringIO()):
                 setup.install_apk(Path(temporary), Path(temporary) / "personal.apk")
                 args = install.call_args.args[0]

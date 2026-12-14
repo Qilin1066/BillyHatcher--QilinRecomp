@@ -5,11 +5,13 @@
 #include <atomic>
 #include <cmath>
 #include <cstdlib>
+#include <utility>
 #include <iterator>
 
 #include "input_map.hpp"
 #include "qilin/host/analog.hpp"
 #include "qilin/host/script_timing.hpp"
+#include "qilin/rt/options.hpp"
 
 namespace billy {
 namespace host = qilin::host;
@@ -173,6 +175,7 @@ bool parse_input_script(const std::string& text, std::vector<ScriptStep>& out, s
             repeats = unsigned(n);
         }
         if (*rest) return fail("unexpected text after the time");
+        if (!std::isfinite(step.at + (repeats - 1) * gap + step.duration)) return fail("the last press must end at a finite time");
         const std::string what = item.substr(0, sep);
         // A whole number in a range, from `from` up to a ':' or the end.
         const auto number = [&](size_t from, long lo, long hi, long& value, size_t& next) {
@@ -185,24 +188,29 @@ bool parse_input_script(const std::string& text, std::vector<ScriptStep>& out, s
         const size_t colon = what.find(':');
         const std::string head = what.substr(0, colon);
         if (head == "Mark" || head == "Poke") {
-            const std::string rest_text = what.substr(colon == std::string::npos ? what.size() : colon + 1);
+            const std::string_view rest_text = std::string_view(what).substr(colon == what.npos ? what.size() : colon + 1);
             const size_t eq = rest_text.find('=');
-            const bool unequal = head == "Mark" && eq != std::string::npos && eq > 0 && rest_text[eq - 1] == '!';
-            char* stop = nullptr;
-            const std::string address = eq == std::string::npos ? "" : rest_text.substr(0, unequal ? eq - 1 : eq);
-            const std::string value = eq == std::string::npos ? "" : rest_text.substr(eq + 1);
-            if (address.empty() || value.empty()) return fail("a mark is Mark:address=value or Mark:address!=value, a poke Poke:address=value, in hexadecimal");
-            step.mark_address = uint32_t(std::strtoul(address.c_str(), &stop, 16));
+            constexpr auto syntax = "a mark is Mark:address=value or Mark:address!=value, a poke Poke:address=value, in hexadecimal";
+            if (eq == rest_text.npos) return fail(syntax);
+            const bool unequal = head == "Mark" && eq > 0 && rest_text[eq - 1] == '!';
+            auto path = rest_text.substr(0, unequal ? eq - 1 : eq);
+            auto next = path.find('>');
+            const auto address = qilin::rt::parse_integer<uint32_t>(path.substr(0, next), 16);
+            const auto value = qilin::rt::parse_hex_offset(rest_text.substr(eq + 1));
+            if (!address || !value) return fail(syntax);
+            step.mark_address = *address;
             // A mark's address may go on through pointers (as BILLY_WATCH): 807372F8>10 is the word 0x10
             // past where the word at 807372F8 points.
-            while (head == "Mark" && *stop == '>' && step.mark_depth < std::size(step.mark_offsets)) {
-                const char* offset = stop + 1;
-                step.mark_offsets[step.mark_depth++] = uint32_t(std::strtoul(offset, &stop, 16));
-                if (stop == offset) break;
+            while (next != path.npos) {
+                if (head != "Mark" || step.mark_depth == std::size(step.mark_offsets))
+                    return fail("only a mark can follow pointers with >offset, up to 3");
+                path.remove_prefix(next + 1);
+                next = path.find('>');
+                const auto offset = qilin::rt::parse_hex_offset(path.substr(0, next));
+                if (!offset) return fail("a mark's pointer offsets must be hexadecimal");
+                step.mark_offsets[step.mark_depth++] = *offset;
             }
-            if (*stop) return fail("a mark is Mark:address=value or Mark:address!=value (the address may go on >offset through pointers, up to 3), a poke Poke:address=value, in hexadecimal");
-            step.mark_value = uint32_t(std::strtoul(value.c_str(), &stop, 16));
-            if (*stop) return fail("a mark is Mark:address=value or Mark:address!=value, a poke Poke:address=value, in hexadecimal");
+            step.mark_value = *value;
             (head == "Mark" ? step.mark : step.poke) = true;
             step.mark_unequal = unequal;
             step.duration = 0;
@@ -272,18 +280,21 @@ namespace {
 // When a step starts, its Mark's time added; false while its Mark hasn't come.
 bool step_start(const std::vector<ScriptStep>& script, const ScriptStep& s, double& start) {
     start = s.at;
-    if (s.after < 0) return true;
-    const double came = script[size_t(s.after)].came;
+    if (s.after < 0) return std::isfinite(start);
+    const size_t index = static_cast<size_t>(s.after);
+    if (index >= script.size() || !script[index].mark) return false;
+    const double came = script[index].came;
     start += came;
-    return came >= 0;
+    return came >= 0 && std::isfinite(start);
 }
 }  // namespace
 
 bool update_script_marks(std::vector<ScriptStep>& script, double now, uint32_t (*peek)(uint32_t), void (*poke)(uint32_t, uint32_t)) {
+    if (!std::isfinite(now)) return false;
     bool any = false;
     for (ScriptStep& s : script) {
         double start;
-        if (!(s.mark || (s.poke && poke)) || s.came >= 0 || !step_start(script, s, start) || now < start) continue;
+        if (!(s.mark ? peek != nullptr : s.poke && poke) || s.came >= 0 || !step_start(script, s, start) || now < start) continue;
         if (s.poke) poke(s.mark_address, s.mark_value), s.came = now, any = true;
         else {
             uint32_t a = s.mark_address;
@@ -300,6 +311,7 @@ void apply_input_script(const std::vector<ScriptStep>& script, double now, GcPad
     const auto steer = [&](float dx, float dz, float how_far) {
         const float* h = world->heading;
         const float ahead = dx * h[0] + dz * h[1], right = dz * h[0] - dx * h[1];
+        if (!std::isfinite(ahead) || !std::isfinite(right)) return;
         pad.stick_x = int8_t(std::lround(std::clamp(right * how_far, -128.0f, 127.0f)));
         pad.stick_y = int8_t(std::lround(std::clamp(ahead * how_far, -128.0f, 127.0f)));
     };
@@ -311,8 +323,10 @@ void apply_input_script(const std::vector<ScriptStep>& script, double now, GcPad
         if (s.stick) pad.stick_x = s.x, pad.stick_y = s.y;
         if (s.walk && world && world->camera) steer(std::sin(s.yaw), std::cos(s.yaw), float(s.x));
         if (s.go && world && world->camera && world->player) {
-            const float dx = s.to[0] - world->at[0], dz = s.to[1] - world->at[1], d = std::sqrt(dx * dx + dz * dz);
-            if (d > s.near) steer(dx / d, dz / d, 100.0f);
+            const double dx = double{s.to[0]} - world->at[0], dz = double{s.to[1]} - world->at[1];
+            const double d = std::hypot(dx, dz);
+            if (std::isfinite(d) && d > std::max(0.0f, s.near))
+                steer(static_cast<float>(dx / d), static_cast<float>(dz / d), 100.0f);
         }
         if (s.c) pad.c_x = s.x, pad.c_y = s.y;
         if (s.lt) pad.l = s.trigger;

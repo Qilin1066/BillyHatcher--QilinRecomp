@@ -129,7 +129,8 @@ uint64_t g_ai_counter_t0 = 0;
 // took from the AI DMA interrupt to sending the DSP the next frame's command list.
 uint64_t g_last_poll = 0, g_poll_gap_worst = 0, g_dma_late_worst = 0, g_aid_raised = 0, g_request_worst = 0;
 
-uint64_t dma_end() { return g_dma_t0 + uint64_t(g_dma_blocks) * 8 * kTimerHz / g_dma_rate; }
+uint64_t dma_duration() { return uint64_t(g_dma_blocks) * 8 * kTimerHz / g_dma_rate; }
+uint64_t dma_end() { return g_dma_t0 + dma_duration(); }
 unsigned ai_stream_rate() { return (g_ai_control & 2) ? 48000 : 32000; }
 
 // --- interrupts ---
@@ -618,7 +619,9 @@ uint16_t dsp_read16(Cpu& c, uint32_t off) {
         case 0x3A: {
             if (!dma_on()) return 0;
             const uint64_t now = time_base();
-            const uint64_t played = now <= g_dma_t0 ? 0 : (now - g_dma_t0) * g_dma_rate / (8 * kTimerHz);
+            const uint64_t elapsed = now <= g_dma_t0 ? 0 : now - g_dma_t0;
+            if (elapsed >= dma_duration()) return 0;
+            const uint64_t played = elapsed * g_dma_rate / (8 * kTimerHz);
             const uint64_t left = played >= g_dma_blocks ? 0 : g_dma_blocks - played;
             return static_cast<uint16_t>(left > 0 ? left - 1 : 0);
         }
@@ -654,6 +657,7 @@ void dsp_write16(Cpu& c, uint32_t off, uint16_t v) {
                 g_dma_blocks = v & 0x7FFF;
                 if (!g_dma_blocks) rt::fatal(&c, "the audio DMA was started with 0 blocks");
                 g_dma_t0 = time_base();
+                g_last_poll = g_dma_t0;
                 note_deadline(dma_end());  // the poll clock: set by the game's code, not an interrupt
                 if (g_trace) dsp::trace::event("audio DMA started: source", g_dma_source), dsp::trace::event("audio DMA started: blocks", g_dma_blocks);
                 raise_flag(kAid);
@@ -692,7 +696,12 @@ void dsp_write(Cpu& c, uint32_t a, uint32_t v, unsigned size) {
 
 uint32_t ai_counter() {
     uint32_t n = g_ai_counter;
-    if (g_ai_control & 1) n += static_cast<uint32_t>((time_base() - g_ai_counter_t0) * ai_stream_rate() / kTimerHz);
+    if (g_ai_control & 1) {
+        const uint64_t ticks = time_base() - g_ai_counter_t0;
+        const unsigned rate = ai_stream_rate();
+        const uint64_t frames = ticks / kTimerHz * rate + ticks % kTimerHz * rate / kTimerHz;
+        n += static_cast<uint32_t>(frames);
+    }
     return n;
 }
 void ai_counter_restart(uint32_t value) {
@@ -741,15 +750,19 @@ void ai_write(Cpu& c, uint32_t a, uint32_t v, unsigned size) {
 namespace dsp {
 uint8_t* physical(Cpu* c, uint32_t address, uint32_t size) {
     const uint32_t a = address & 0x1FFFFFFFu;  // the DSP's DMA ignores the cached/uncached segment bits
-    const uint32_t end = a + size;
-    if (a < 0x01800000u && end <= 0x01800000u) return rt::guest_ptr(0x80000000u | a);
+    constexpr uint32_t main_size = 0x01800000u;
+    if (a < main_size && size <= main_size - a) return rt::guest_ptr(0x80000000u | a);
     rt::fatal(c, "the DSP reached %u bytes at %08X: outside main memory", size, address);
 }
 }  // namespace dsp
 
 namespace dsp::trace {
 Lateness take_lateness() {
-    const auto us = [](uint64_t ticks) { return static_cast<uint32_t>(ticks * 1000000 / kTimerHz); };
+    const auto us = [](uint64_t ticks) {
+        constexpr uint64_t max_ticks = uint64_t{UINT32_MAX} * kTimerHz / 1'000'000;
+        if (ticks > max_ticks) return UINT32_MAX;
+        return static_cast<uint32_t>(ticks * 1'000'000 / kTimerHz);
+    };
     return {us(std::exchange(g_poll_gap_worst, 0)), us(std::exchange(g_dma_late_worst, 0)), us(std::exchange(g_request_worst, 0))};
 }
 }  // namespace dsp::trace

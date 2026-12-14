@@ -204,8 +204,23 @@ Identity identify(const fs::path& input, std::string_view want, std::span<const 
     const std::string id = printable(h.game_id), title = printable(h.title);
 
     const KnownBuild* build = nullptr;
-    for (const KnownBuild& b : builds)
-        if (b.sha256 == sha) build = &b;
+    const KnownBuild* known_dol = nullptr;
+    for (const KnownBuild& b : builds) {
+        if (b.sha256 != sha) continue;
+        known_dol = &b;
+        if (id == b.disc_id && h.revision == b.revision) {
+            build = &b;
+            if (build == wanted) break;
+        }
+    }
+    if (!build && known_dol) {
+        Identity i = answer(3, std::format("The disc header says {} revision {}, but main.dol belongs to {}. Make the image from your disc again.",
+                                           id, h.revision, describe(*known_dol)));
+        i.title = title;
+        i.id = id;
+        i.version = std::to_string(h.revision);
+        return i;
+    }
     if (!build) {
         Identity i = answer(3, "");
         i.title = title;

@@ -50,6 +50,7 @@
 #include "qilin/host/paths.hpp"
 #include "qilin/path.hpp"
 #include "qilin/rt/file.hpp"
+#include "qilin/rt/options.hpp"
 
 namespace billy {
 namespace rt = qilin::rt;
@@ -339,7 +340,25 @@ Entry* entry_at(uint32_t slot, uint32_t no) {
 // card-a.pulled (or card-b.pulled) so that what it holds can be looked at;
 // with seconds, it goes back in (renamed back) that long after.
 uint32_t g_pull_at = 0, g_writes = 0;
-double g_pulled_for = 0;
+std::optional<uint64_t> g_reinsert_ticks;
+
+void configure_card_pull(const char* option) {
+    g_pull_at = g_writes = 0;
+    g_reinsert_ticks.reset();
+    if (!option) return;
+    const std::string_view text(option);
+    const size_t colon = text.find(':');
+    const auto at = rt::parse_integer<uint32_t>(text.substr(0, colon));
+    const auto seconds = colon == text.npos ? std::optional{0.0} : rt::parse_finite_real(text.substr(colon + 1));
+    // ticks_from_us multiplies the microseconds by the clock rate.
+    constexpr auto max_us = UINT64_MAX / kTimerHz;
+    if (!at || !seconds || *seconds < 0.0 || *seconds > double(max_us) / 1e6) {
+        rt::log("BILLY_CARD_PULL_AT: expected a write count and an optional nonnegative delay in seconds");
+        return;
+    }
+    g_pull_at = *at;
+    if (*seconds > 0.0) g_reinsert_ticks = ticks_from_us(static_cast<uint64_t>(*seconds * 1e6));
+}
 void pull_card(uint32_t slot) {
     fs::path to = card_folder(slot);
     to += ".pulled";
@@ -348,8 +367,8 @@ void pull_card(uint32_t slot) {
     fs::rename(card_folder(slot), to, ec);
     rt::log("card: slot %c pulled out mid-write (BILLY_CARD_PULL_AT): it is now %s%s", 'A' + slot, qilin::utf8_path(to).c_str(),
             ec ? (": " + ec.message()).c_str() : "");
-    if (ec || g_pulled_for <= 0) return;
-    run_after(ticks_from_us(static_cast<uint64_t>(g_pulled_for * 1e6)), [slot, to](Cpu&) {
+    if (ec || !g_reinsert_ticks) return;
+    run_after(*g_reinsert_ticks, [slot, to](Cpu&) {
         std::error_code back;
         fs::rename(to, card_folder(slot), back);
         rt::log("card: slot %c put back in%s", 'A' + slot, back ? (": " + back.message()).c_str() : "");
@@ -746,11 +765,7 @@ uint32_t info_slot(uint32_t info) { return std::min(rt::peek32(info + kInfoChan)
 
 // ---- the API
 void CARDInit(Cpu&) {
-    if (const char* n = std::getenv("BILLY_CARD_PULL_AT")) {
-        char* rest = nullptr;
-        g_pull_at = static_cast<uint32_t>(std::strtoul(n, &rest, 10)), g_writes = 0;
-        if (*rest == ':') g_pulled_for = std::strtod(rest + 1, nullptr);
-    }
+    configure_card_pull(std::getenv("BILLY_CARD_PULL_AT"));
     std::error_code ec;
     fs::create_directories(card_folder(0), ec);
     if (ec) rt::fatal(nullptr, "can't create the memory card's folder %s: %s", qilin::utf8_path(card_folder(0)).c_str(), ec.message().c_str());
