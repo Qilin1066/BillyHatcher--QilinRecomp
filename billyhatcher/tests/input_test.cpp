@@ -2,6 +2,7 @@
 // a controller and the keyboard give the GameCube controller expected, the
 // ports hold what is put in them, and scripts read and play back.
 #include <cstdio>
+#include <limits>
 #include <set>
 #include <string>
 #include <vector>
@@ -189,6 +190,24 @@ int main() {
         check(drift.stick_x == -100 && drift.stick_y == 50 && (drift.buttons & billy::kGcR) && drift.r == 255 && at(23.0).stick_x == 0,
               "a stick and a trigger held for a duration");
         check(at(1.1).c_y == -128 && at(2.2).l == 200 && !(at(2.2).buttons & billy::kGcL), "the C-stick, and a trigger without its click");
+        check(billy::parse_input_script("L@2+1,LT:70@2+2,RT:90@2+2,R@2+1", script, e),
+              "overlapping analogue pulls and clicks parse");
+        const GcPad overlap = at(2.5);
+        check(overlap.l == 255 && overlap.r == 255 &&
+                  (overlap.buttons & (billy::kGcL | billy::kGcR)) == (billy::kGcL | billy::kGcR),
+              "scripted trigger clicks take priority over overlapping pulls in either order");
+        const GcPad partial = at(3.5);
+        check(partial.l == 70 && partial.r == 90 && partial.buttons == 0,
+              "the partial pull resumes when the overlapping click ends");
+        GcPad live{};
+        live.buttons = billy::kGcL;
+        live.l = 180;
+        billy::apply_input_script(script, 3.5, live);
+        check(live.l == 70 && live.buttons == billy::kGcL,
+              "an analogue-only script can still override live trigger travel");
+        const GcPad invalid_clock = at(std::numeric_limits<double>::quiet_NaN());
+        check(invalid_clock.buttons == 0 && invalid_clock.l == 0 && invalid_clock.r == 0,
+              "an invalid clock sample cannot activate scripted input");
 
         check(!billy::parse_input_script("A@1e20+0.01", script, e),
               "a press whose end rounds to its start is rejected");

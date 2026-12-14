@@ -303,12 +303,11 @@ void apply_input_script(const std::vector<ScriptStep>& script, double now, GcPad
         pad.stick_x = int8_t(std::lround(std::clamp(right * how_far, -128.0f, 127.0f)));
         pad.stick_y = int8_t(std::lround(std::clamp(ahead * how_far, -128.0f, 127.0f)));
     };
+    uint16_t scripted_buttons = 0;
     for (const ScriptStep& s : script) {
         double start;
-        if (!step_start(script, s, start) || now < start || now >= start + s.duration) continue;
-        pad.buttons |= s.buttons;
-        if (s.buttons & kGcL) pad.l = 255;
-        if (s.buttons & kGcR) pad.r = 255;
+        if (!step_start(script, s, start) || !(now >= start && now < start + s.duration)) continue;
+        scripted_buttons |= s.buttons;
         if (s.stick) pad.stick_x = s.x, pad.stick_y = s.y;
         if (s.walk && world && world->camera) steer(std::sin(s.yaw), std::cos(s.yaw), float(s.x));
         if (s.go && world && world->camera && world->player) {
@@ -319,6 +318,10 @@ void apply_input_script(const std::vector<ScriptStep>& script, double now, GcPad
         if (s.lt) pad.l = s.trigger;
         if (s.rt) pad.r = s.trigger;
     }
+    pad.buttons |= scripted_buttons;
+    // A scripted trigger click uses full travel even when a partial pull overlaps it.
+    if (scripted_buttons & kGcL) pad.l = 255;
+    if (scripted_buttons & kGcR) pad.r = 255;
 }
 
 bool script_reset(const std::vector<ScriptStep>& script, double now) {
