@@ -111,6 +111,35 @@ int main() {
         std::printf("(gaps %lld, %.3f s left out)\n", static_cast<long long>(g_gaps), double(c.left_out_ns()) / 1e9);
         check(g_gaps == 1 && c.left_out_ns() > 99 * s, "the jump is left out once");
     }
+    {
+        GuestClock c;
+        c.read_at(10 * ms);
+        const int64_t observed = c.read([&] {
+            c.freeze(10 * ms);
+            return 10 * ms + GuestClock::kNote / 2;
+        });
+        check(observed == 10 * ms, "a clock read interrupted by freeze observes the frozen time");
+    }
+    {
+        GuestClock c;
+        c.read_at(10 * ms);
+        const int64_t observed = c.read([&] {
+            c.freeze(10 * ms);
+            c.thaw(510 * ms);
+            return 515 * ms;
+        });
+        check(observed == 15 * ms && c.read_at(516 * ms) == 16 * ms,
+              "a clock read spanning a pause uses the resumed clock");
+    }
+    {
+        GuestClock c;
+        c.read_at(10 * ms);
+        const int64_t sample = 9 * ms;
+        c.freeze(sample);
+        check(c.read_at(11 * ms) == 10 * ms, "a delayed pause request cannot rewind a published sample");
+        c.thaw(12 * ms);
+        check(c.read_at(13 * ms) == 11 * ms, "a delayed pause still resumes from the frozen time");
+    }
     std::printf(g_failures ? "%d FAILED\n" : "all passed\n", g_failures);
     return g_failures ? 1 : 0;
 }
