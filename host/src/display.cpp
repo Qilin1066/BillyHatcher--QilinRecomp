@@ -410,6 +410,7 @@ struct Display::Impl {
     uint32_t last_w = 0, last_h = 0, last_lines = 0;
     float last_aspect = 4.0f / 3.0f;
     bool shown_any = false;
+    bool headless_pixels_ready = false;
     FrameTimes times;
     std::string mode_note;  // what fullscreen chose, and why (even_mode)
     std::chrono::steady_clock::time_point last_new{};  // when the last new picture was presented
@@ -728,7 +729,7 @@ struct Display::Impl {
 
     // Record: the source ready to sample (uploading the frame if it's ours),
     // the passes on it, then the drawing into dst, left in final_layout.
-    void record(VkImage dst, VkImageView dst_view, VkExtent2D dst_size, VkImageLayout final_layout, float aspect, uint32_t lines,
+    VkRect2D record(VkImage dst, VkImageView dst_view, VkExtent2D dst_size, VkImageLayout final_layout, float aspect, uint32_t lines,
                 VkImage src, const VkPipeline* looks, bool with_overlay) {
         if (src == VK_NULL_HANDLE) {
             transition(cmd, frame.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -755,14 +756,13 @@ struct Display::Impl {
         ri.pColorAttachments = &color;
         vkCmdBeginRendering(cmd, &ri);
         const VkRect2D r = place(dst_size, aspect, lines);
-        pic_x = float(r.offset.x), pic_y = float(r.offset.y), pic_w = float(r.extent.width), pic_h = float(r.extent.height);
-        const VkViewport vp{pic_x, pic_y, pic_w, pic_h, 0, 1};
+        const VkViewport vp{float(r.offset.x), float(r.offset.y), float(r.extent.width), float(r.extent.height), 0, 1};
         const VkRect2D whole{{0, 0}, dst_size};
         vkCmdSetViewport(cmd, 0, 1, &vp);
         vkCmdSetScissor(cmd, 0, 1, &whole);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, looks[picture.look == Look::crt ? 1 : 0]);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, nullptr);
-        const Push p{{lines ? static_cast<float>(std::clamp(rounded_raster_width(lines, aspect), 1.0, double{UINT32_MAX})) : pic_w, lines ? float(lines) : pic_h}, picture.scanlines, picture.mask};
+        const Push p{{lines ? static_cast<float>(std::clamp(rounded_raster_width(lines, aspect), 1.0, double{UINT32_MAX})) : vp.width, lines ? float(lines) : vp.height}, picture.scanlines, picture.mask};
         vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof p, &p);
         vkCmdDraw(cmd, 3, 1, 0, 0);
         if (overlay && with_overlay) {
@@ -774,6 +774,7 @@ struct Display::Impl {
         transition(cmd, dst, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, final_layout);
         if (src != VK_NULL_HANDLE)  // back as the caller gave it
             transition(cmd, src, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        return r;
     }
 };
 
@@ -1324,7 +1325,7 @@ bool Display::Impl::show(VkImage src, VkImageView view, uint32_t sw, uint32_t sh
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     check(vkBeginCommandBuffer(d.cmd, &bi), "vkBeginCommandBuffer");
-    d.record(dst, dst_view, dst_size, d.window ? VK_IMAGE_LAYOUT_PRESENT_SRC_KHR : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, aspect,
+    const auto picture_rect = d.record(dst, dst_view, dst_size, d.window ? VK_IMAGE_LAYOUT_PRESENT_SRC_KHR : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, aspect,
              lines, src, d.pipelines, true);
     check(vkEndCommandBuffer(d.cmd), "vkEndCommandBuffer");
 
@@ -1345,6 +1346,7 @@ bool Display::Impl::show(VkImage src, VkImageView view, uint32_t sw, uint32_t sh
         si.pSignalSemaphoreInfos = &signal;
     }
     check(vkQueueSubmit2(d.gpu.queue, 1, &si, d.done), "vkQueueSubmit2");
+    if (!d.window) d.headless_pixels_ready = true;
     if (d.window) {
         VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
         pi.waitSemaphoreCount = 1;
@@ -1383,6 +1385,8 @@ bool Display::Impl::show(VkImage src, VkImageView view, uint32_t sw, uint32_t sh
         d.hidden_next = {};
         ++d.present_stats.presents;
     }
+    d.pic_x = float(picture_rect.offset.x), d.pic_y = float(picture_rect.offset.y);
+    d.pic_w = float(picture_rect.extent.width), d.pic_h = float(picture_rect.extent.height);
     return true;
 }
 
@@ -1493,7 +1497,7 @@ static std::vector<uint8_t> read_image(const Gpu& gpu, VkCommandBuffer cmd, VkFe
 std::vector<uint8_t> Display::read_back() {
     Impl& d = *impl_;
     if (d.window) die("read_back is for headless displays");
-    if (!d.shown_any) return {};
+    if (!d.headless_pixels_ready) return {};
     check(vkWaitForFences(d.gpu.device, 1, &d.done, VK_TRUE, UINT64_MAX), "vkWaitForFences");
     return read_image(d.gpu, d.cmd, d.done, d.target);
 }
