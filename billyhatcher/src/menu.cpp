@@ -211,6 +211,11 @@ void Menu::save() {
 bool Menu::handle(const void* event) {
     const SDL_Event& e = *static_cast<const SDL_Event*>(event);
     if (!ok_) return false;
+    if (capture_ >= 0 && (e.type == SDL_EVENT_WINDOW_FOCUS_LOST || e.type == SDL_EVENT_WILL_ENTER_BACKGROUND ||
+                          e.type == SDL_EVENT_DID_ENTER_BACKGROUND)) {
+        end_capture(0);
+        note_ = "Binding cancelled: the window lost focus.";
+    }
     if (!display_.focused() && (e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_KEY_UP ||
         e.type == SDL_EVENT_MOUSE_BUTTON_DOWN || e.type == SDL_EVENT_MOUSE_BUTTON_UP ||
         e.type == SDL_EVENT_MOUSE_MOTION || e.type == SDL_EVENT_MOUSE_WHEEL ||
@@ -223,10 +228,12 @@ bool Menu::handle(const void* event) {
     }
     // Setting a control: the key pressed (pad inputs and clicks are read in tick).
     if (capture_ >= 0 && e.type == SDL_EVENT_KEY_DOWN) {
+        if (!capture_ready()) return true;
         if (!e.key.repeat) {
             const char* name = SDL_GetScancodeName(e.key.scancode);
             if (e.key.scancode == SDL_SCANCODE_ESCAPE) {
-                capture_ = -1, wait_release_ = true, note_.clear();
+                end_capture(0);
+                note_.clear();
             } else if (name && *name && !key_reserved(name)) {
                 bind({Binding::kKey, 0, name});
             }
@@ -254,7 +261,7 @@ bool Menu::handle(const void* event) {
             }
             break;
         case SDL_EVENT_GAMEPAD_BUTTON_DOWN: {
-            if (capture_ >= 0) break;
+            if (capture_ >= 0 || wait_release_) break;
             // Back and Start together (alone, Start is the game's); with the
             // menu open, Start alone closes it too.
             SDL_Gamepad* pad = SDL_GetGamepadFromID(e.gbutton.which);
@@ -311,6 +318,48 @@ void Menu::close() {
 // An input presses one control: a key or the mouse one in all (the keyboard
 // is everybody's), a pad's input one of its player's. The reset button's pad
 // inputs are any controller's, so they leave every player's controls.
+void Menu::begin_capture(int control) {
+    capture_ = control;
+    capture_until_ = SDL_GetTicks() + kCaptureMs;
+    capture_pad_ = -1;
+    if (control != kCaptureReset) {
+        const auto& controller = s_.players[player_].controller;
+        if (!controller.empty() && controller != "none") capture_pad_ = static_cast<int>(player_);
+    }
+    capture_held_ = capture_buttons();
+    wait_release_ = false;
+    note_.clear();
+    auto& io = ImGui::GetIO();
+    io.ConfigFlags = (io.ConfigFlags & ~ImGuiConfigFlags_NavEnableGamepad) | ImGuiConfigFlags_NoMouse;
+}
+
+void Menu::end_capture(uint32_t release_buttons) {
+    capture_ = -1;
+    capture_held_ = release_buttons;
+    wait_release_ = true;
+}
+
+bool Menu::capture_ready() {
+    if (!display_.focused()) {
+        end_capture(0);
+        note_ = "Binding cancelled: the window lost focus.";
+        return false;
+    }
+    if (SDL_GetTicks() >= capture_until_) {
+        end_capture(0);
+        note_ = "Nothing was pressed: unchanged.";
+        return false;
+    }
+    return true;
+}
+
+uint32_t Menu::capture_buttons() const {
+    const uint32_t all = display_.buttons();
+    if (capture_pad_ < 0) return all;
+    // The mouse is shared. A pad explicitly assigned to this player supplies the rest.
+    return (all & host::kPadClick) | display_.pad_state(capture_pad_).buttons;
+}
+
 void Menu::bind(const Binding& b) {
     note_.clear();
     const bool reset = capture_ == kCaptureReset;
@@ -318,24 +367,23 @@ void Menu::bind(const Binding& b) {
         if (b.kind == Binding::kPad && p != player_ && !reset) continue;
         for (unsigned c = 0; c < kControlCount; ++c) {
             auto& list = s_.players[p].controls[c];
-            const auto it = std::find(list.begin(), list.end(), b);
-            if (it == list.end()) continue;
+            if (!std::erase(list, b)) continue;
             if (p != player_ || int(c) != capture_) {
                 note_ = input_label(b) + " moved here from " + control_label(Control(c));
                 if (p != player_) note_ += " (player " + std::to_string(p + 1) + ")";
                 note_ += ".";
             }
-            list.erase(it);
         }
     }
-    if (const auto it = std::find(s_.reset.begin(), s_.reset.end(), b); it != s_.reset.end()) {
+    if (std::erase(s_.reset, b)) {
         if (!reset) note_ = input_label(b) + " moved here from Reset (console button).";
-        s_.reset.erase(it);
     }
     (reset ? s_.reset : s_.players[player_].controls[capture_]).push_back(b);
     controls_changed_ = true;
-    capture_ = -1;
-    wait_release_ = true;
+    uint32_t release_buttons = 0;
+    if (b.kind == Binding::kPad) release_buttons = b.pad;
+    if (b.kind == Binding::kMouse) release_buttons = b.pad ? b.pad : host::kPadClick;
+    end_capture(release_buttons);
 }
 
 void Menu::tick() {
@@ -345,21 +393,18 @@ void Menu::tick() {
         ImGui::GetIO().ClearInputKeys();
     }
     ImGuiIO& io = ImGui::GetIO();
-    if (open_ && capture_ >= 0) {
+    if (open_ && capture_ >= 0 && capture_ready()) {
         // A pad's button, stick or trigger, or a click, pressed since it began sets the control.
-        const uint32_t held = display_.buttons();
+        const uint32_t held = capture_buttons();
         const uint32_t fresh = held & ~capture_held_;
         capture_held_ &= held;  // let go, a button counts again
         if (fresh) {
             const uint32_t bit = lowest_bit(fresh);
             bind(bit == host::kPadClick ? Binding{Binding::kMouse, 0, {}} : Binding{Binding::kPad, bit, {}});
-        } else if (SDL_GetTicks() >= capture_until_) {
-            capture_ = -1, wait_release_ = true;
-            note_ = "Nothing was pressed: unchanged.";
         }
     }
     // The mouse and the pad's navigation come back once the press that set a control is let go.
-    if (wait_release_ && display_.buttons() == 0) {
+    if (wait_release_ && (capture_buttons() & capture_held_) == 0) {
         io.ConfigFlags = (io.ConfigFlags | ImGuiConfigFlags_NavEnableGamepad) & ~ImGuiConfigFlags_NoMouse;
         wait_release_ = false;
     }
@@ -631,7 +676,6 @@ void Menu::controls_page() {
         if (ImGui::RadioButton(label, player_ == p)) player_ = p, note_.clear();
         ImGui::EndDisabled();
     }
-    ImGuiIO& io = ImGui::GetIO();
     auto& controls = s_.players[player_].controls;
     if (ImGui::BeginTable("bindings", 3, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
         ImGui::TableSetupColumn("Control", ImGuiTableColumnFlags_WidthStretch, 0.28f);
@@ -668,12 +712,7 @@ void Menu::controls_page() {
             ImGui::TableNextColumn();
             ImGui::BeginDisabled(capture_ >= 0);
             if (ImGui::SmallButton("Add")) {
-                capture_ = int(c);
-                capture_until_ = SDL_GetTicks() + kCaptureMs;
-                capture_held_ = display_.buttons();
-                note_.clear();
-                // The mouse and the pad's navigation are the control's to take until it's set.
-                io.ConfigFlags = (io.ConfigFlags & ~ImGuiConfigFlags_NavEnableGamepad) | ImGuiConfigFlags_NoMouse;
+                begin_capture(int(c));
             }
             ImGui::EndDisabled();
             ImGui::PopID();
@@ -711,11 +750,7 @@ void Menu::controls_page() {
         ImGui::TableNextColumn();
         ImGui::BeginDisabled(capture_ >= 0);
         if (ImGui::SmallButton("Add##reset")) {
-            capture_ = kCaptureReset;
-            capture_until_ = SDL_GetTicks() + kCaptureMs;
-            capture_held_ = display_.buttons();
-            note_.clear();
-            io.ConfigFlags = (io.ConfigFlags & ~ImGuiConfigFlags_NavEnableGamepad) | ImGuiConfigFlags_NoMouse;
+            begin_capture(kCaptureReset);
         }
         ImGui::EndDisabled();
         ImGui::EndTable();
