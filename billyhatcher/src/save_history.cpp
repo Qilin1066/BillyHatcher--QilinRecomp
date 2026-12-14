@@ -108,7 +108,7 @@ bool backup_name(const fs::path& path, int64_t* saved_at = nullptr) {
     return true;
 }
 
-bool backup_paths(const fs::path& folder, const fs::path& backup, fs::path& relative, fs::path& target, std::string& error) {
+bool backup_paths(const fs::path& folder, const fs::path& backup, fs::path& relative, fs::path& target, std::string& error, bool require_file = true) {
     const fs::path history = folder / "save-backups";
     relative = backup.lexically_relative(history);
     if (!plain_path(history, relative) || !backup_name(backup)) return fail(error, "invalid backup path");
@@ -119,32 +119,54 @@ bool backup_paths(const fs::path& folder, const fs::path& backup, fs::path& rela
     if (!on_a_card(destination) || !plain_path(folder, destination)) return fail(error, "invalid save destination");
     target = folder / destination;
     std::error_code ec;
-    if (!fs::is_regular_file(backup, ec)) return fail(error, "backup is missing", ec);
+    if (require_file && !fs::is_regular_file(backup, ec)) return fail(error, "backup is missing", ec);
     return true;
 }
 bool is_backup_entry(const fs::directory_entry& entry) {
     std::error_code ec;
     return backup_name(entry.path()) && fs::is_regular_file(entry.symlink_status(ec));
 }
-bool read_restore_backup(const fs::path& folder, const fs::path& request, fs::path& backup, std::string& error) {
+struct RestorePreparation {
+    std::string stage;
+    bool had_save = false;
+};
+
+bool read_restore_backup(const fs::path& folder, const fs::path& request, fs::path& backup, std::string& error,
+                         RestorePreparation* preparation = nullptr) {
+    const bool applying = request.filename() == "restore-save.applying.txt";
+    const size_t limit = kRestoreRequestBytes + (applying ? 96 : 0);
     std::string name;
     {
-        // Closed before the request is removed at the end: Windows won't
-        // delete a file that is still open. A request is one line of at most
-        // 1024 bytes; one saved by a Windows editor may start with a UTF-8
-        // byte-order mark and end with CR LF.
-        std::ifstream in(request, std::ios::binary);
-        if (!in) return fail(error, "cannot open the restore request");
-        name.resize(kRestoreRequestBytes + 1);
-        in.read(name.data(), std::streamsize(name.size()));
-        if (in.bad()) return fail(error, "cannot read the restore request");
-        name.resize(static_cast<size_t>(in.gcount()));
-        if (name.size() > kRestoreRequestBytes) return fail(error, "the restore request is longer than 1024 bytes");
+        std::ifstream input(request, std::ios::binary);
+        if (!input) return fail(error, "cannot open the restore request");
+        name.resize(limit + 1);
+        input.read(name.data(), std::streamsize(name.size()));
+        if (input.bad() || (!input && !input.eof())) return fail(error, "cannot read the restore request");
+        name.resize(static_cast<size_t>(input.gcount()));
+        if (name.size() > limit) return fail(error, "the restore request is too long");
     }
     if (name.starts_with("\xEF\xBB\xBF")) name.erase(0, 3);
     if (name.ends_with('\n')) name.pop_back();
     if (name.ends_with('\r')) name.pop_back();
-    if (name.empty() || name.find_first_of(std::string_view("\r\n\0", 3)) != std::string::npos) return fail(error, "invalid restore request");
+    if (name.find('\0') != std::string::npos) return fail(error, "invalid restore request");
+    if (const auto split = name.find('\n'); split != std::string::npos) {
+        constexpr std::string_view prefix = "prepared ";
+        const std::string_view record(name.data() + split + 1, name.size() - split - 1);
+        if (!applying || !record.starts_with(prefix) || record.size() < prefix.size() + 3 ||
+            record[record.size() - 2] != ' ' || (record.back() != '0' && record.back() != '1'))
+            return fail(error, "invalid prepared restore request");
+        const auto stage = record.substr(prefix.size(), record.size() - prefix.size() - 2);
+        constexpr std::string_view stage_prefix = ".qilin-restore-";
+        if (!stage.starts_with(stage_prefix)) return fail(error, "invalid prepared restore stage");
+        const auto suffix = stage.substr(stage_prefix.size());
+        const auto dash = suffix.find('-');
+        if (dash == suffix.npos || !digits(suffix.substr(0, dash)) || !digits(suffix.substr(dash + 1)))
+            return fail(error, "invalid prepared restore stage");
+        if (preparation) *preparation = {std::string(stage), record.back() == '1'};
+        name.resize(split);
+    }
+    if (name.empty() || name.size() > kRestoreRequestBytes || name.find('\r') != std::string::npos)
+        return fail(error, "invalid restore request");
     try {
         backup = folder / "save-backups" / qilin::native_path(name);
     } catch (const std::system_error& e) {
@@ -266,8 +288,11 @@ fs::path reserve_stage(const fs::path& parent, std::string_view kind, std::strin
 struct SaveStage {
     fs::path directory;
     ~SaveStage() {
+        if (directory.empty()) return;
         std::error_code ec;
+        if (!fs::is_directory(fs::symlink_status(directory, ec))) return;
         fs::remove(directory / "save", ec);
+        fs::remove(directory / "before", ec);
         fs::remove(directory, ec);
     }
 };
@@ -275,6 +300,7 @@ struct SaveStage {
 struct Snapshot {
     fs::path directory;
     fs::path created;
+    fs::path saved;
 };
 
 bool make_snapshot(const fs::path& folder, const fs::path& file, Snapshot& snapshot, std::string& error) {
@@ -304,7 +330,10 @@ bool make_snapshot(const fs::path& folder, const fs::path& file, Snapshot& snaps
     }
     if (ec) return fail(error, "cannot list the save's backups", ec);
     snapshot.directory = dir;
-    if (!latest.empty() && same_save(file, latest)) return true;
+    if (!latest.empty() && same_save(file, latest)) {
+        snapshot.saved = latest;
+        return true;
+    }
     auto stage = reserve_stage(dir, "backup", error);
     if (stage.empty()) return false;
     const SaveStage staged{std::move(stage)};
@@ -316,7 +345,7 @@ bool make_snapshot(const fs::path& folder, const fs::path& file, Snapshot& snaps
         const auto destination = dir / name;
         rename_save_exclusively(temporary, destination, ec);
         if (!ec) {
-            snapshot.created = destination;
+            snapshot.created = snapshot.saved = destination;
             return true;
         }
         if (ec != std::errc::file_exists) return fail(error, "cannot commit save backup", ec);
@@ -397,48 +426,87 @@ bool claim_restore(const fs::path& folder, fs::path& request, std::string& error
     return !ec || fail(error, "cannot claim restore request", ec);
 }
 
-bool apply_request(const fs::path& folder, const fs::path& request, bool& restored, std::string& error) {
+bool active_restore(const fs::path& folder, RestorePreparation& preparation, std::string& error) {
+    fs::path backup;
+    return read_restore_backup(folder, folder / "restore-save.applying.txt", backup, error, &preparation);
+}
+
+bool apply_request(const fs::path& folder, const fs::path& request, bool& restored, fs::path& stage, std::string& error) {
     std::error_code ec;
     fs::path backup, relative, target;
-    if (!read_restore_backup(folder, request, backup, error)) return false;
-    if (!backup_paths(folder, backup, relative, target, error)) return false;
+    RestorePreparation preparation;
+    if (!read_restore_backup(folder, request, backup, error, &preparation)) return false;
+    const bool resuming = !preparation.stage.empty();
+    if (!backup_paths(folder, backup, relative, target, error, !resuming)) return false;
+
     const auto finish_request = [&] {
         restored = true;
         fs::remove(request, ec);
-        return !ec || fail(error, "save restored but restore request cannot be removed", ec);
-    };
-    // A crash after replacing the save may have left the active request.
-    if (same_save(backup, target)) {
-        if (!finish_request()) return false;
-        prune(folder, backup.parent_path(), error);
+        if (ec) return fail(error, "save restored but restore request cannot be removed", ec);
+        const SaveStage cleanup{std::move(stage)};
+        stage.clear();
+        if (fs::is_directory(backup.parent_path(), ec)) prune(folder, backup.parent_path(), error);
+        error.clear();
         return true;
-    }
-    // Stage the selected backup before snapshotting the present save: retention
-    // may remove the selected old backup when the present copy is added.
-    fs::create_directories(target.parent_path(), ec);
-    if (ec) return fail(error, "cannot create restore destination", ec);
-    fs::path stage = reserve_stage(target.parent_path(), "restore", error);
-    if (stage.empty()) return false;
-    const SaveStage cleanup{std::move(stage)};
-    const fs::path temporary = cleanup.directory / "save";
-    if (!copy_flushed(backup, temporary, error)) return false;
+    };
+
+    if (!resuming && same_save(backup, target)) return finish_request();
+
     Snapshot snapshot;
+    if (resuming) {
+        const auto candidate = target.parent_path() / preparation.stage;
+        if (!fs::is_directory(fs::symlink_status(candidate, ec)))
+            return fail(error, "the prepared restore stage is missing or invalid", ec);
+        stage = candidate;
+    } else {
+        fs::create_directories(target.parent_path(), ec);
+        if (ec) return fail(error, "cannot create restore destination", ec);
+        SaveStage cleanup{reserve_stage(target.parent_path(), "restore", error)};
+        if (cleanup.directory.empty()) return false;
+        if (!copy_flushed(backup, cleanup.directory / "save", error)) return false;
+        preparation.had_save = fs::exists(target, ec);
+        if (ec) return fail(error, "cannot inspect the current save", ec);
+        if (preparation.had_save) {
+            if (!make_snapshot(folder, target, snapshot, error)) return false;
+            const auto before = cleanup.directory / "before";
+            fs::create_hard_link(snapshot.saved, before, ec);
+            if (ec && !copy_flushed(snapshot.saved, before, error)) return false;
+        }
+        const auto source = relative.generic_u8string();
+        const std::string record = std::string(source.begin(), source.end()) + "\nprepared " +
+                                   qilin::utf8_path(cleanup.directory.filename()) +
+                                   (preparation.had_save ? " 1\n" : " 0\n");
+        if (!qilin::settings_io::write_settings(request, record, qilin::rt::rename_file))
+            return fail(error, "cannot prepare restore request");
+        stage.swap(cleanup.directory);
+    }
+
+    const auto temporary = stage / "save";
+    const auto staged = fs::symlink_status(temporary, ec);
+    if (staged.type() == fs::file_type::not_found && resuming) {
+        // The staged file disappears only when the replacement commits. A
+        // later game save must survive even if deleting the request failed.
+        return finish_request();
+    }
+    if (!fs::is_regular_file(staged) || ec) return fail(error, "the prepared save is missing or invalid", ec);
+
     const bool target_exists = fs::exists(target, ec);
     if (ec) return fail(error, "cannot inspect the current save", ec);
-    if (target_exists && !make_snapshot(folder, target, snapshot, error)) return false;
-    // A restarted child can reach this before the old process has finished closing its handles:
-    // rename_file waits up to a second for a save held open. (A loop here retried it 25 times
-    // more, which with that wait could hold the start for 26 s over a save another program keeps.)
+    if (preparation.had_save) {
+        const auto before = stage / "before";
+        if (!fs::is_regular_file(fs::symlink_status(before, ec)) || ec || !same_save(before, target))
+            return fail(error, "the current save changed before the restore could commit");
+    } else if (target_exists) {
+        return fail(error, "a new save appeared before the restore could commit");
+    }
+
     qilin::rt::rename_file(temporary, target, ec);
     if (ec) {
         const auto replacement_error = ec;
         if (!snapshot.created.empty()) fs::remove(snapshot.created, ec);
         return fail(error, "cannot restore save", replacement_error);
     }
-    // Consume the active request before retention can remove its source backup.
-    if (!finish_request()) return false;
-    if (!snapshot.directory.empty()) prune(folder, snapshot.directory, error);
-    error.clear(); return true;
+    return finish_request();
 }
 // Clear interrupted stages left by this and older versions. Leave recent copies
 // alone because a second process may still be writing one.
@@ -449,7 +517,7 @@ bool stage_name(const fs::path& directory, std::string_view prefix) {
     const auto split = suffix.find('-');
     return split != suffix.npos && digits(suffix.substr(0, split)) && digits(suffix.substr(split + 1));
 }
-void remove_cut_short_stages(const fs::path& root, bool backup_history) {
+void remove_cut_short_stages(const fs::path& root, bool backup_history, std::string_view active = {}) {
     std::error_code ec;
     if (!fs::is_directory(fs::symlink_status(root, ec))) return;
     const std::string_view prefix = backup_history ? ".qilin-backup-" : ".qilin-restore-";
@@ -469,11 +537,12 @@ void remove_cut_short_stages(const fs::path& root, bool backup_history) {
         if (fs::is_directory(status) && (!backup_history || path.parent_path().extension() == ".history") &&
             stage_name(path, prefix)) {
             it.disable_recursion_pending();
-            if (!old(path)) continue;
-            const auto save = path / "save";
-            const auto partial = fs::symlink_status(save, entry_ec);
-            if (fs::is_regular_file(partial) && old(save)) leftovers.push_back(save);
-            if (fs::is_regular_file(partial) || partial.type() == fs::file_type::not_found) stages.push_back(path);
+            if (!old(path) || (!active.empty() && qilin::utf8_path(path.filename()) == active)) continue;
+            for (const char* name : {"save", "before"}) {
+                const auto file = path / name;
+                if (fs::is_regular_file(fs::symlink_status(file, entry_ec)) && old(file)) leftovers.push_back(file);
+            }
+            stages.push_back(path);
         } else if (backup_history && fs::is_regular_file(status) && path.extension() == ".tmp" &&
                    backup_name(path.stem()) && old(path)) {
             leftovers.push_back(path);
@@ -518,19 +587,25 @@ bool cancel_save_restore(const fs::path& folder, std::string& error) {
 }
 
 bool apply_save_restore(const fs::path& folder, std::string& error) {
+    RestorePreparation preparation;
+    std::string inspection;
+    active_restore(folder, preparation, inspection);
     remove_cut_short_stages(folder / "save-backups", true);
-    remove_cut_short_stages(folder / "card-a", false);
-    remove_cut_short_stages(folder / "card-b", false);
-    fs::path request;
+    remove_cut_short_stages(folder / "card-a", false, preparation.stage);
+    remove_cut_short_stages(folder / "card-b", false, preparation.stage);
+    fs::path request, stage;
     bool restored = false;
     if (claim_restore(folder, request, error)) {
-        if (request.empty() || apply_request(folder, request, restored, error)) {
+        if (request.empty() || apply_request(folder, request, restored, stage, error)) {
             error.clear();
             return true;
         }
         if (!restored) {
             const auto saved = quarantine_request(request);
-            if (!saved.empty()) error += " (the request was set aside as " + saved + ")";
+            if (!saved.empty()) {
+                const SaveStage cleanup{std::move(stage)};
+                error += " (the request was set aside as " + saved + ")";
+            }
         }
     }
     return false;
