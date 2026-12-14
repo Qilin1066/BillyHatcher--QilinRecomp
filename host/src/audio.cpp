@@ -283,7 +283,7 @@ std::string AudioOut::keep_playing() {
         // A long time since the last look: this thread didn't run either (the PC asleep): not the device's fault.
         if (moved || (stream_ && since > 2'000'000'000)) {
             silent_ = 0;
-            return moved ? follow_device_period() : std::string();
+            return moved ? follow_device_format() : std::string();
         }
         if (stream_ && ++silent_ < 2) return {};
         if (!stream_ && now - retry_ns_ < 3'000'000'000) return {};
@@ -315,20 +315,46 @@ std::string AudioOut::keep_playing() {
 // open (a short one for a low latency) isn't asked of it. The queue's target follows the period
 // read again while the device plays, so a longer one doesn't run it dry until a restart; what is
 // queued stays. Returns what changed, for the log. (The period was read only at open.)
-std::string AudioOut::follow_device_period() {
+std::string AudioOut::follow_device_format() {
 #if defined(_WIN32)
     if (exclusive_) return {};  // (its own device, never moved)
 #endif
     SDL_AudioSpec device{};
     int piece = 0;
-    if (!stream_ || !SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(stream_), &device, &piece) || device.freq <= 0 || piece <= 0)
+    if (!stream_ || !SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(stream_), &device, &piece))
         return {};
+
+    std::string layout_note;
+    if (options_.output == SoundOutput::device && device.channels > 0) {
+        const unsigned channels = device.channels >= 6 ? 6u : 2u;
+        if (channels != channels_) {
+            const StreamLock stream_lock(stream_);
+            if (!stream_lock) {
+                lose(lost_, "cannot lock the audio stream");
+                return {};
+            }
+            // SDL queued frames use the old layout. The producer queue is still stereo.
+            const SDL_AudioSpec spec{SDL_AUDIO_S16, static_cast<int>(channels), static_cast<int>(rate_)};
+            if (!SDL_ClearAudioStream(stream_) || !SDL_SetAudioStreamFormat(stream_, &spec, nullptr)) {
+                lose(lost_, "the sound output layout can't change");
+                return {};
+            }
+            channels_ = channels;
+            surround_.set_rate(rate_);
+            transitions_.set_rate(rate_);
+            discontinuity_ = false;
+            layout_note = channels_ == 6 ? "sound: output layout is now 5.1" : "sound: output layout is now stereo";
+        }
+    }
+
+    if (device.freq <= 0 || piece <= 0) return layout_note;
     const double period = double(piece) * 1000.0 / double(device.freq), was = device_period_ms_;
-    if (std::fabs(period - was) < 0.5) return {};
+    if (std::fabs(period - was) < 0.5) return layout_note;
     set_device_period(period);
     char note[160];
     std::snprintf(note, sizeof note, "sound: the device's period is now %.1f ms (was %.1f): aiming for %.1f ms queued", period, was, target_ms_);
-    return note;
+    if (layout_note.empty()) return note;
+    return layout_note + ". " + note;
 }
 
 // The queue's target and cap for a device period, without emptying it.
@@ -477,7 +503,7 @@ void AudioOut::set_paused(bool paused) {
     feeds_seen_ = feeds_.load(std::memory_order_relaxed);
     if (!stream_ || (!paused && lost_.load(std::memory_order_acquire))) return;
     if (!paused) {
-        (void)follow_device_period();
+        (void)follow_device_format();
         if (lost_.load(std::memory_order_acquire)) return;
     }
 #if defined(_WIN32)

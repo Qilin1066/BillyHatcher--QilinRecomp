@@ -222,7 +222,7 @@ class SurroundDecoder {
 public:
     void set_rate(unsigned rate) {
         rate_ = rate ? rate : 32000;
-        delay_.assign(size_t(rate_) / 100, 0.0f);  // 10 ms
+        delay_.assign(std::max(size_t{1}, size_t(rate_) / 100), 0.0f);  // 10 ms, at least one sample
         at_ = 0, low_ = 0.0f;
         // One pole at 7 kHz.
         const double x = 2.0 * 3.14159265358979323846 * 7000.0 / double(rate_);
@@ -328,7 +328,7 @@ private:
     SDL_AudioStream* start_shared_stream(uint32_t device, unsigned channels, unsigned rate);
     void adopt_shared_stream(SDL_AudioStream* stream, unsigned channels, unsigned rate);
     void set_target();
-    std::string follow_device_period();
+    std::string follow_device_format();
     void set_device_period(double period_ms);
     void close();
 
