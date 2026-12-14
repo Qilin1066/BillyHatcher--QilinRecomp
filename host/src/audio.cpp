@@ -338,6 +338,7 @@ void AudioOut::push(const int16_t* lr, size_t frames, unsigned rate) {
     const std::lock_guard device_lock(device_lock_);  // (before the stream's: keep_playing takes them in this order)
     // No device for now, or a lost one until keep_playing opens another: the sound goes nowhere.
     requested_rate_ = rate;
+    if (paused_) return;
     if (!stream_ || lost_.load(std::memory_order_acquire)) return;
     const StreamLock stream_lock(stream_);
     if (!stream_lock) {
@@ -408,17 +409,37 @@ void AudioOut::set_volume(unsigned percent, bool muted) {
 void AudioOut::set_paused(bool paused) {
     const std::lock_guard device_lock(device_lock_);
     if (paused == paused_) return;
-    paused_ = paused;
-    // Resumed: keep_playing's look for a device that stopped starts again from now (as Mario Kart:
-    // Double Dash!! QilinRecomp's), so a device slow to start again (an iPad's audio session back
-    // in front) isn't taken for an unplugged one by a look whose count began while it was paused.
-    if (!paused) silent_ = 0, checked_ns_ = SDL_GetTicksNS(), feeds_seen_ = feeds_.load(std::memory_order_relaxed);
-    if (!stream_) return;  // (a device opened later takes it: open)
+    paused_ = paused;  // a replacement opens in the same state
+    silent_ = 0;
+    checked_ns_ = SDL_GetTicksNS();
+    feeds_seen_ = feeds_.load(std::memory_order_relaxed);
+    if (!stream_ || (!paused && lost_.load(std::memory_order_acquire))) return;
 #if defined(_WIN32)
-    if (exclusive_) return exclusive_->set_paused(paused);
+    if (exclusive_) exclusive_->set_paused(paused);
+    else
 #endif
-    if (!(paused ? SDL_PauseAudioStreamDevice(stream_) : SDL_ResumeAudioStreamDevice(stream_)))
-        lose(lost_, paused ? "cannot pause the device" : "cannot resume the device");
+    if (!(paused ? SDL_PauseAudioStreamDevice(stream_) : SDL_ResumeAudioStreamDevice(stream_))) {
+        if (paused) lose(lost_, "cannot pause the device");
+        else lose(lost_, "cannot resume the device");
+    }
+    if (!paused) return;
+
+    const StreamLock stream_lock(stream_);
+    if (!stream_lock) {
+        lose(lost_, "cannot lock the audio stream");
+        return;
+    }
+    // A resumed game starts with fresh samples, including the SDL buffer.
+    queue_.clear();
+    smoothed_ms_ = target_ms_;
+    ratio_ = 1.0;
+    ratio_ppm_.store(1000000, std::memory_order_relaxed);
+    transitions_.set_rate(rate_);
+    gain_ramp_.jump(gain_);
+    discontinuity_ = false;
+    surround_.set_rate(rate_);
+    if (!SDL_ClearAudioStream(stream_)) lose(lost_, "cannot clear audio on pause");
+    if (!SDL_SetAudioStreamFrequencyRatio(stream_, 1.0f)) lose(lost_, "cannot reset playback speed on pause");
 }
 
 AudioOut::Stats AudioOut::take_stats() {
