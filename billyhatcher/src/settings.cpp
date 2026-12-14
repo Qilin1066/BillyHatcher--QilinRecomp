@@ -1,5 +1,6 @@
 #include "settings.hpp"
 #include "qilin/host/settings_storage.hpp"
+#include "qilin/host/settings_save.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -865,23 +866,8 @@ std::string settings_text(const Settings& s) {
 std::filesystem::path settings_file(const std::filesystem::path& folder) { return folder / "billy.ini"; }
 
 bool save_settings(const std::filesystem::path& folder, const Settings& s) {
-    const std::filesystem::path file = settings_file(folder);
-    std::filesystem::path tmp = file;
-    tmp += ".tmp";  // (not through string(): a name outside the code page would throw there without the manifest)
-    // Flush and close before replacement; either failure leaves the old file intact.
-    FILE* out = qilin::rt::open_file(tmp, "wb");
-    if (!out) return false;
-    const std::string text = settings_text(s);
-    bool ok = std::fwrite(text.data(), 1, text.size(), out) == text.size();
-    ok = qilin::rt::sync_file(out) && ok;
-    ok = std::fclose(out) == 0 && ok;
-    std::error_code ec;
-    if (ok) {
-        qilin::rt::rename_file(tmp, file, ec);
-        ok = !ec;
-    }
-    if (!ok) std::filesystem::remove(tmp, ec);
-    return ok;
+    if (!s.save_allowed) return false;
+    return qilin::settings_io::write_settings(settings_file(folder), settings_text(s), qilin::rt::rename_file);
 }
 
 Settings load_settings(const std::filesystem::path& folder, std::vector<std::string>* problems) {
@@ -903,7 +889,8 @@ Settings load_settings(const std::filesystem::path& folder, std::vector<std::str
         const auto bad = qilin::settings_io::keep_bad_copy(file, text);
         const bool backed_up = !bad.empty();
         for (const std::string& e : errors) qilin::rt::log("settings: %s, %s: left at its default", qilin::utf8_path(file).c_str(), e.c_str());
-        const bool kept = backed_up && save_settings(folder, s);
+        s.save_allowed = backed_up;
+        const bool kept = save_settings(folder, s);
         qilin::rt::log("settings: %zu line%s of %s didn't read%s", errors.size(), errors.size() == 1 ? "" : "s", qilin::utf8_path(file).c_str(),
                        kept ? " (the original is kept beside it; the rest is kept)" : "");
         if (problems) {
@@ -911,6 +898,7 @@ Settings load_settings(const std::filesystem::path& folder, std::vector<std::str
                                 " didn't read and went back to the default" + (backed_up ? " (the old file is " + qilin::utf8_path(bad.filename()) + ")" : "") + ":");
             for (size_t i = 0; i < errors.size() && i < 3; ++i) problems->push_back("  " + errors[i]);
             if (errors.size() > 3) problems->push_back("  ... (the log has the rest)");
+            if (!s.save_allowed) problems->push_back("  Settings changes won't be saved this run.");
         }
         return s;
     }

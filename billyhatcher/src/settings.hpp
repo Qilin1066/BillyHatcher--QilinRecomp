@@ -147,6 +147,10 @@ struct Settings {
     unsigned language = 0;            // OS_LANG_*: 0 English, the only one offered
     unsigned sound = 1;               // OSGetSoundMode: 0 mono, 1 stereo
     bool eu_rgb60 = false;            // OSGetEuRgb60Mode: PAL consoles only; never set for this disc, and not in the file
+
+    // Session state, never written to the INI. A failed recovery must not
+    // let a later menu save or autosave discard the original file.
+    bool save_allowed = true;
 };
 
 Settings default_settings();
