@@ -782,6 +782,7 @@ public:
     // What the game's thread takes at a frame's end once the load folder has been read.
     struct Config {
         uint64_t generation = 0;
+        uint64_t dump_generation = 0;
         std::shared_ptr<const PackFiles> files;  // null: loading off
         std::filesystem::path load;              // the folder they were read from
         std::filesystem::path dump;              // empty: dumping off
@@ -796,6 +797,11 @@ public:
 
     void configure(const std::filesystem::path& load, const std::filesystem::path& dump) {
         std::lock_guard l(lock_);
+        if (dump != wanted_dump_) {
+            ++dump_generation_;
+            for (const Dump& job : dumps_) dump_bytes_ -= job.rgba.capacity();
+            dumps_.clear();
+        }
         wanted_load_ = load, wanted_dump_ = dump, ++wanted_;
         loads_.clear();
         loaded_.clear();
@@ -827,11 +833,13 @@ public:
         return out;
     }
     // A texture to write (its first level). False if 64 MB are already waiting to be written.
-    bool dump(std::filesystem::path file, uint32_t width, uint32_t height, std::vector<uint8_t> rgba) {
+    bool dump(uint64_t generation, std::filesystem::path file, uint32_t width, uint32_t height, std::vector<uint8_t> rgba) {
+        if (!width || !height || rgba.size() % 4 || uint64_t(width) * height != rgba.size() / 4) return false;
         std::lock_guard l(lock_);
-        if (dump_bytes_ + rgba.size() > kDumpBacklog) return false;
-        dump_bytes_ += rgba.size();
+        const size_t bytes = rgba.capacity();
+        if (generation != dump_generation_ || wanted_dump_.empty() || bytes > kDumpBacklog - dump_bytes_) return false;
         dumps_.push_back({std::move(file), width, height, std::move(rgba)});
+        dump_bytes_ += bytes;
         cv_.notify_all();
         return true;
     }
@@ -870,11 +878,11 @@ private:
             cv_.wait(l, [&] { return wanted_ != config_.generation || !loads_.empty() || !dumps_.empty(); });
             busy_ = true;
             if (wanted_ != config_.generation) {  // first: what the rest is for
-                const uint64_t generation = wanted_;
+                const uint64_t generation = wanted_, dump_generation = dump_generation_;
                 const std::filesystem::path load = wanted_load_, dump = wanted_dump_;
                 l.unlock();
                 Config c = scan(load, dump);
-                c.generation = generation;
+                c.generation = generation, c.dump_generation = dump_generation;
                 l.lock();
                 if (generation == wanted_) {
                     g_pack_files.store(c.files ? c.files->size() : 0, std::memory_order_relaxed);
@@ -897,7 +905,7 @@ private:
                 l.unlock();
                 write(job);
                 l.lock();
-                dump_bytes_ -= job.rgba.size();
+                dump_bytes_ -= job.rgba.capacity();
             }
             busy_ = false;
         }
@@ -1017,6 +1025,7 @@ private:
     std::mutex lock_;
     std::condition_variable cv_, idle_cv_;
     uint64_t wanted_ = 0;  // configure's count; config_.generation: the one read
+    uint64_t dump_generation_ = 0;
     std::filesystem::path wanted_load_, wanted_dump_;
     Config config_;
     std::deque<Load> loads_;
@@ -1032,7 +1041,7 @@ std::mutex& g_worker_lock = *new std::mutex;  // (never destroyed, as the worker
 
 // The game's thread's side.
 struct Packs {
-    uint64_t generation = 0;
+    uint64_t generation = 0, dump_generation = 0;
     std::shared_ptr<const PackFiles> files;
     std::filesystem::path load, dump;
     bool active = false;  // files to replace, or dumping: textures are hashed for their identity
@@ -1072,7 +1081,7 @@ void dump_texture(const Texture& t, const PackId& id, unsigned format, uint32_t 
         }
     }
     std::vector<uint8_t> base(t.rgba.begin(), t.rgba.begin() + ptrdiff_t(size_t(t.width) * t.height * 4));
-    if (!g_worker.load(std::memory_order_acquire)->dump(g_packs.dump / pack_name(id, format, t.width, t.height), t.width, t.height, std::move(base))) {
+    if (!g_worker.load(std::memory_order_acquire)->dump(g_packs.dump_generation, g_packs.dump / pack_name(id, format, t.width, t.height), t.width, t.height, std::move(base))) {
         g_pack_dropped.fetch_add(1, std::memory_order_relaxed);  // (not marked dumped: the next decode tries again)
         return;
     }
@@ -1259,7 +1268,8 @@ void packs_end_frame(Frame& frame) {
     PackWorker::Config c;
     if (w->take_config(g_packs.generation, c)) {
         const bool was = g_packs.active;
-        if (was && g_packs.files && c.files && c.load == g_packs.load && c.dump == g_packs.dump) {
+        if (was && g_packs.files && c.files && c.load == g_packs.load &&
+            c.dump_generation == g_packs.dump_generation && c.dump == g_packs.dump) {
             packs_reread(*c.files, frame);
             g_packs.generation = c.generation, g_packs.files = std::move(c.files);
             g_packs.active = !g_packs.files->empty() || !g_packs.dump.empty();
@@ -1271,7 +1281,7 @@ void packs_end_frame(Frame& frame) {
             packs_retry_deferred(w);
             return;
         }
-        g_packs.generation = c.generation;
+        g_packs.generation = c.generation, g_packs.dump_generation = c.dump_generation;
         g_packs.files = std::move(c.files), g_packs.load = std::move(c.load), g_packs.dump = std::move(c.dump);
         g_packs.active = (g_packs.files && !g_packs.files->empty()) || !g_packs.dump.empty();
         g_packs.dumped.clear(), g_packs.requested.clear(), g_packs.ready.clear(), g_packs.order.clear(), g_packs.places.clear();
