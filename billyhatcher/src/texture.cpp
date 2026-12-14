@@ -925,19 +925,40 @@ private:
         auto files = std::make_shared<PackFiles>();
         std::filesystem::create_directories(load, ec);  // (there to be found; nothing in it costs nothing)
         unsigned others = 0;
-        for (auto it = std::filesystem::recursive_directory_iterator(load, std::filesystem::directory_options::follow_directory_symlink, ec);
+        const auto options = std::filesystem::directory_options::follow_directory_symlink |
+                             std::filesystem::directory_options::skip_permission_denied;
+        for (auto it = std::filesystem::recursive_directory_iterator(load, options, ec);
              !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
-            if (!it->is_regular_file(ec)) continue;
+            std::error_code entry_error;
+            if (it->is_directory(entry_error)) {
+                // Directory links may point outside the pack, but revisiting
+                // an ancestor here would recurse into the same tree again.
+                auto parent = it->path().parent_path();
+                for (int depth = it.depth(); depth >= 0; --depth, parent = parent.parent_path()) {
+                    if (std::filesystem::equivalent(it->path(), parent, entry_error)) {
+                        it.disable_recursion_pending();
+                        break;
+                    }
+                }
+                continue;
+            }
+            if (!it->is_regular_file(entry_error)) continue;
             PackId id;
             if (!parse_pack_name(utf8(it->path().filename()), id)) {
                 ++others;
                 continue;
             }
-            const auto [at, added] = files->emplace(id, PackFile{it->path(), it->last_write_time(ec), it->file_size(ec)});
-            ec.clear();  // (a file gone since it was listed: its stamp is left empty, and reading it fails later, said then)
-            if (!added)
-                rt::log("texture packs: two files for one texture: %s and %s (the first is used; remove one)", utf8(at->second.path).c_str(),
-                        utf8(it->path()).c_str());
+            const auto stamp = it->last_write_time(entry_error);
+            if (entry_error) continue;
+            const auto size = it->file_size(entry_error);
+            if (entry_error) continue;
+            PackFile candidate{it->path(), stamp, size};
+            const auto [at, added] = files->emplace(id, candidate);
+            if (!added) {
+                if (candidate.path.lexically_relative(load).generic_u8string() < at->second.path.lexically_relative(load).generic_u8string())
+                    std::swap(candidate, at->second);
+                rt::log("texture packs: using %s; ignoring duplicate %s", utf8(at->second.path).c_str(), utf8(candidate.path).c_str());
+            }
         }
         if (ec) rt::log("texture packs: cannot read all of the folder %s: %s", utf8(load).c_str(), ec.message().c_str());
         if (!files->empty() || others)
