@@ -189,6 +189,29 @@ int main() {
         check(drift.stick_x == -100 && drift.stick_y == 50 && (drift.buttons & billy::kGcR) && drift.r == 255 && at(23.0).stick_x == 0,
               "a stick and a trigger held for a duration");
         check(at(1.1).c_y == -128 && at(2.2).l == 200 && !(at(2.2).buttons & billy::kGcL), "the C-stick, and a trigger without its click");
+
+        check(!billy::parse_input_script("A@1e20+0.01", script, e),
+              "a press whose end rounds to its start is rejected");
+        check(billy::parse_input_script("A@1e16+4", script, e) && script.size() == 1,
+              "a large start time still accepts a representable press");
+
+        check(!billy::parse_input_script("A@nan", script, e) &&
+              !billy::parse_input_script("A@1+inf", script, e) &&
+              !billy::parse_input_script("A@1+0.2*2/inf", script, e),
+              "nonfinite input times, durations and repeat gaps are rejected");
+        check(!billy::parse_input_script(std::string("A@1\0extra", 9), script, e),
+              "an embedded NUL cannot hide trailing input script text");
+        check(billy::parse_input_script("B@2", script, e) &&
+              !billy::parse_input_script("A@1,Unknown@2", script, e) &&
+              script.size() == 1 && script[0].buttons == billy::kGcB,
+              "an invalid tail preserves the previous input script");
+        check(billy::parse_input_script("B@1+0.05*10000/0.1", script, e) &&
+              script.size() == 10000 && script.back().at > 1000.9 - 1e-12 && script.back().at < 1000.9 + 1e-12,
+              "long repeats keep their schedule without cumulative rounding");
+        check(!billy::parse_input_script("A@1e308+1e307*3/5e307", script, e),
+              "a repeat whose later times overflow is rejected");
+        check(!billy::parse_input_script("A@1e16+4*2/0.01", script, e),
+              "a repeat whose consecutive start times collapse is rejected");
         check(billy::parse_input_script("", script, e) && script.empty(), "an empty script is no presses");
         check(!billy::parse_input_script("Jump@3", script, e) && e.find("isn't a button") != std::string::npos, "an unknown button is named");
         check(!billy::parse_input_script("A", script, e) && e.find("what@seconds") != std::string::npos, "a press needs a time");
