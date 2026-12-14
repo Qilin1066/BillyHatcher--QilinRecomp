@@ -324,6 +324,9 @@ public:
 private:
     void feed(SDL_AudioStream* stream, int bytes);
     bool open(bool fallback);
+    bool try_preferred_device(uint64_t now);
+    SDL_AudioStream* start_shared_stream(uint32_t device, unsigned channels, unsigned rate);
+    void adopt_shared_stream(SDL_AudioStream* stream, unsigned channels, unsigned rate);
     void set_target();
     std::string follow_device_period();
     void set_device_period(double period_ms);
@@ -334,6 +337,8 @@ private:
     // keep_playing while it replaces the stream (null: no device for now).
     mutable std::mutex device_lock_;
     SDL_AudioStream* stream_ = nullptr;
+    std::atomic<SDL_AudioStream*> callback_stream_{nullptr};
+    uint64_t preferred_probe_ns_ = 0;
     bool audio_up_ = false;
 #if defined(_WIN32)
     std::unique_ptr<wasapi::Exclusive> exclusive_;  // the device exclusively, which owns stream_ (null: SDL's device stream)

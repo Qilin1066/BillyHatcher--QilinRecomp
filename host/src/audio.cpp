@@ -76,6 +76,92 @@ AudioOut::AudioOut(const Options& options) : options_(options) {
 // The stream on the device the options name (or, `fallback`, the system's
 // default whatever they name), at the current rate. Under device_lock_ once
 // running.
+static SDL_AudioDeviceID find_playback_device(const std::string& wanted) {
+    SDL_AudioDeviceID id = SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
+    int n = 0;
+    if (SDL_AudioDeviceID* ids = SDL_GetAudioPlaybackDevices(&n)) {
+        for (int i = 0; i < n && id == SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK; ++i)
+            if (const char* name = SDL_GetAudioDeviceName(ids[i]); name && wanted == name) id = ids[i];
+        SDL_free(ids);
+    }
+    return id;
+}
+
+SDL_AudioStream* AudioOut::start_shared_stream(uint32_t on, unsigned channels, unsigned rate) {
+    const SDL_AudioSpec spec{SDL_AUDIO_S16, static_cast<int>(channels), static_cast<int>(rate)};
+    const SDL_AudioStreamCallback feed_it = [](void* self, SDL_AudioStream* stream, int additional, int) {
+        static_cast<AudioOut*>(self)->feed(stream, additional);
+    };
+    // A latency under the default needs a device that takes less at a time than the system's usual
+    // 10 ms (the target is at least twice a period and 10 ms: audio_limits): a period that fits the
+    // latency asked for, 2 to 10 ms in whole milliseconds of the device's rate, which WASAPI's shared
+    // mode grants down to its driver's least (IAudioClient3) and the other systems' drivers likewise.
+    // One that refuses it is opened with its own. (SDL_AUDIO_DEVICE_SAMPLE_FRAMES set by hand wins.)
+    SDL_AudioStream* candidate = nullptr;
+    if (options_.latency_ms < kDefaultLatencyMs && !SDL_GetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES)) {
+        SDL_AudioSpec own{};
+        const int freq = SDL_GetAudioDeviceFormat(on, &own, nullptr) && own.freq > 0 ? own.freq : 48000;
+        const int ms = std::clamp((int(options_.latency_ms) - 10) / 2, 2, 10);
+        SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, std::to_string(freq * ms / 1000).c_str());
+        candidate = SDL_OpenAudioDeviceStream(on, &spec, feed_it, this);
+        SDL_ResetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES);
+    }
+    if (!candidate) candidate = SDL_OpenAudioDeviceStream(on, &spec, feed_it, this);
+    if (!candidate || paused_ || SDL_ResumeAudioStreamDevice(candidate)) return candidate;
+    const std::string error = SDL_GetError();
+    SDL_DestroyAudioStream(candidate);
+    SDL_SetError("%s", error.c_str());
+    return nullptr;
+}
+
+void AudioOut::adopt_shared_stream(SDL_AudioStream* stream, unsigned channels, unsigned rate) {
+    // Only the chosen stream can read the queue. Stop the old callback
+    // before resetting it, after the replacement has started successfully.
+    callback_stream_.store(nullptr, std::memory_order_release);
+    if (stream_) SDL_DestroyAudioStream(stream_);
+    stream_ = stream;
+    channels_ = channels;
+    rate_ = rate;
+    lost_.store(false, std::memory_order_release);
+    // A device that takes its sound in large pieces needs more queued than one that takes 10 ms at a time.
+    SDL_AudioSpec device{};
+    int piece = 0;
+    device_period_ms_ = 0;
+    if (SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(stream_), &device, &piece) && device.freq > 0 && piece > 0)
+        device_period_ms_ = double(piece) * 1000.0 / double(device.freq);
+    set_target();
+    surround_.set_rate(rate_);
+    transitions_.set_rate(rate_);
+    gain_ramp_.set_rate(rate_);
+    gain_ramp_.jump(gain_);
+    discontinuity_ = false;
+    silent_ = 0;
+    checked_ns_ = SDL_GetTicksNS();
+    feeds_seen_ = feeds_.load(std::memory_order_relaxed);
+    preferred_probe_ns_ = checked_ns_ + 1'000'000'000;
+    callback_stream_.store(stream_, std::memory_order_release);
+}
+
+bool AudioOut::try_preferred_device(uint64_t now) {
+    if (!stream_ || paused_ || options_.device.empty() || device_name_ != "the system's default device" || now < preferred_probe_ns_) return false;
+#if defined(_WIN32)
+    if (options_.exclusive) return false;
+#endif
+    preferred_probe_ns_ = now + 1'000'000'000;
+    const auto id = find_playback_device(options_.device);
+    if (id == SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK) return false;
+    unsigned channels = options_.output == SoundOutput::surround ? 6 : 2;
+    if (options_.output == SoundOutput::device) {
+        SDL_AudioSpec own{};
+        if (SDL_GetAudioDeviceFormat(id, &own, nullptr) && own.channels >= 6) channels = 6;
+    }
+    SDL_AudioStream* candidate = start_shared_stream(id, channels, requested_rate_);
+    if (!candidate) return false;
+    device_name_ = options_.device;
+    adopt_shared_stream(candidate, channels, requested_rate_);
+    return true;
+}
+
 bool AudioOut::open(bool fallback) {
     rate_ = requested_rate_;
     // The device asked for, if it's there; else the system's default, which SDL
@@ -83,12 +169,8 @@ bool AudioOut::open(bool fallback) {
     SDL_AudioDeviceID id = SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
     device_name_ = "the system's default device";
     if (!options_.device.empty() && !fallback) {
-        int n = 0;
-        if (SDL_AudioDeviceID* ids = SDL_GetAudioPlaybackDevices(&n)) {
-            for (int i = 0; i < n && id == SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK; ++i)
-                if (const char* name = SDL_GetAudioDeviceName(ids[i]); name && options_.device == name) id = ids[i], device_name_ = name;
-            SDL_free(ids);
-        }
+        id = find_playback_device(options_.device);
+        if (id != SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK) device_name_ = options_.device;
         if (id == SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK)
             std::fprintf(stderr, "billy: the settings' sound device \"%s\" isn't connected: using the system's default\n", options_.device.c_str());
     }
@@ -125,6 +207,7 @@ bool AudioOut::open(bool fallback) {
             // calls feed (which reads the queue under the stream's lock) from the moment it is.
             set_target();
             exclusive_->set_paused(paused_);
+            callback_stream_.store(stream_, std::memory_order_release);
             if (SDL_SetAudioStreamGetCallback(stream_, feed_it, this)) return true;
             // Not a reason to stop the game: the device is shared through SDL instead, as for any
             // other refusal of exclusive mode (this ended the game before).
@@ -136,33 +219,9 @@ bool AudioOut::open(bool fallback) {
         exclusive_refused_ = why;
     }
 #endif
-    // A latency under the default needs a device that takes less at a time than the system's usual
-    // 10 ms (the target is at least twice a period and 10 ms: audio_limits): a period that fits the
-    // latency asked for, 2 to 10 ms in whole milliseconds of the device's rate, which WASAPI's shared
-    // mode grants down to its driver's least (IAudioClient3) and the other systems' drivers likewise.
-    // One that refuses it is opened with its own. (SDL_AUDIO_DEVICE_SAMPLE_FRAMES set by hand wins.)
-    if (options_.latency_ms < kDefaultLatencyMs && !SDL_GetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES)) {
-        SDL_AudioSpec own{};
-        const int freq = SDL_GetAudioDeviceFormat(id, &own, nullptr) && own.freq > 0 ? own.freq : 48000;
-        const int ms = std::clamp((int(options_.latency_ms) - 10) / 2, 2, 10);
-        SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, std::to_string(freq * ms / 1000).c_str());
-        stream_ = SDL_OpenAudioDeviceStream(id, &spec, feed_it, this);
-        SDL_ResetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES);
-    }
-    if (!stream_) stream_ = SDL_OpenAudioDeviceStream(id, &spec, feed_it, this);
-    if (!stream_) return false;
-    // A device that takes its sound in large pieces needs more queued than one that takes 10 ms at a time.
-    SDL_AudioSpec device{};
-    int piece = 0;
-    device_period_ms_ = 0;
-    if (SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(stream_), &device, &piece) && device.freq > 0 && piece > 0)
-        device_period_ms_ = double(piece) * 1000.0 / double(device.freq);
-    set_target();
-    if (!paused_ && !SDL_ResumeAudioStreamDevice(stream_)) {
-        SDL_DestroyAudioStream(stream_);
-        stream_ = nullptr;
-        return false;
-    }
+    SDL_AudioStream* stream = start_shared_stream(id, channels_, rate_);
+    if (!stream) return false;
+    adopt_shared_stream(stream, channels_, rate_);
     return true;
 }
 
@@ -173,6 +232,7 @@ AudioOut::~AudioOut() {
 
 // The stream and its device gone (exclusive: its thread stopped first, which owns the stream).
 void AudioOut::close() {
+    callback_stream_.store(nullptr, std::memory_order_release);
 #if defined(_WIN32)
     if (exclusive_) {
         exclusive_.reset();
@@ -207,6 +267,7 @@ std::string AudioOut::keep_playing() {
     if (now - checked_ns_ < 500'000'000) return {};
     // A stream SDL failed on (lose): opened again now, paused or not.
     const bool lost = lost_.load(std::memory_order_acquire);
+    if (!lost && try_preferred_device(now)) return "sound: returned to the preferred output " + device_name_;
     if (lost) {
         checked_ns_ = now, feeds_seen_ = feeds_.load(std::memory_order_relaxed);
     } else {
@@ -308,6 +369,7 @@ void AudioOut::stop_device_for_test() {
 
 // The device's thread: SDL needs `bytes` more of the stream's own format.
 void AudioOut::feed(SDL_AudioStream* stream, int bytes) {
+    if (callback_stream_.load(std::memory_order_acquire) != stream) return;
     feeds_.fetch_add(1, std::memory_order_relaxed);  // (alive: keep_playing)
     if (bytes <= 0) return;
     const size_t frame_bytes = size_t{2} * channels_;
