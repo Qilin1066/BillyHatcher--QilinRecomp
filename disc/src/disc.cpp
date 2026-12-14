@@ -416,7 +416,7 @@ Result<Disc> Opener::image(const fs::path& path) {
 Result<Disc> Opener::folder(const fs::path& path) {
     const auto bad = [&](const std::string& message) { return fail(show(path) + ": " + message); };
     std::error_code ec;
-    if (!fs::is_directory(path / "sys", ec))
+    if (!fs::is_directory(native_path(path / "sys"), ec))
         return bad("not an extracted disc: it has no sys folder (expected sys/boot.bin, bi2.bin, apploader.img, "
                    "main.dol, fst.bin and files/)");
     // A whole small file; `size` if it must be exactly that long.
@@ -508,7 +508,7 @@ Result<Disc> Opener::folder(const fs::path& path) {
             ends.push_back(e.end);
             continue;
         }
-        const uint64_t size = fs::file_size(file, ec);
+        const uint64_t size = fs::file_size(native_path(file), ec);
         if (ec) return fail(show(file) + ": missing or unreadable (" + ec.message() + "), though the file system table lists it");
         if (size != e.size)
             return fail(show(file) + ": is " + std::to_string(size) + " bytes, not the " + std::to_string(e.size) +
@@ -532,7 +532,7 @@ Result<Disc> Opener::folder(const fs::path& path) {
 
 Result<Disc> Disc::open(const fs::path& path) {
     std::error_code ec;
-    const fs::file_status status = fs::status(path, ec);
+    const fs::file_status status = fs::status(native_path(path), ec);
     if (!fs::exists(status)) return fail(show(path) + ": no such file or folder");
     return fs::is_directory(status) ? Opener::folder(path) : Opener::image(path);
 }

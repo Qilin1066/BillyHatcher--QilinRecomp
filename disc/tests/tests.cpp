@@ -577,6 +577,25 @@ int main() {
     CHECK(fs::file_size(dir / "disc.ciso") <= 0x8000 + (18 - 5) * kBlock);
     write_folder(dir / "folder", image, root);
 
+#if defined(_WIN32)
+    // Create the fixture using native paths, then open it with the ordinary
+    // paths a player or installer would pass to the disc reader.
+    const fs::path long_root = dir / "long input fixture";
+    fs::path deep = long_root;
+    while (deep.native().size() <= 280) deep /= L"disc files in a nested folder";
+    const fs::path extended = fs::path(L"\\\\?\\" + deep.native());
+    fs::create_directories(extended);
+    write(extended / "disc.iso", image);
+    write_folder(extended / "folder", image, root);
+    {
+        const auto long_iso = Disc::open(deep / "disc.iso");
+        const auto long_folder = Disc::open(deep / "folder");
+        CHECK(long_iso && reads(*long_iso, image, 0x4000, 100));
+        CHECK(long_folder && reads(*long_folder, image, 0x4000, 100));
+    }
+    fs::remove_all(fs::path(L"\\\\?\\" + long_root.native()));
+#endif
+
     {
         auto iso = Disc::open(dir / "disc.iso");
         auto ciso = Disc::open(dir / "disc.ciso");

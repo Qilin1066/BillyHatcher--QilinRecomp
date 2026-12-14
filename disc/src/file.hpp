@@ -12,6 +12,7 @@
 
 namespace qilin::disc {
 
+std::filesystem::path native_path(const std::filesystem::path& path);
 std::string show(const std::filesystem::path& path);  // UTF-8, for messages
 std::string hex(uint64_t value);                      // "0x1F700"
 std::unexpected<std::string> fail(std::string message);
