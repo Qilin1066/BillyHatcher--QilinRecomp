@@ -16,6 +16,7 @@
 #include <limits>
 #include <sstream>
 #include <string_view>
+#include <stdexcept>
 #include <system_error>
 #include <ctime>
 
@@ -278,6 +279,8 @@ bool apply_request(const fs::path& folder, std::string& error) {
         backup = folder / "save-backups" / qilin::native_path(name);
     } catch (const std::system_error& e) {
         return fail(error, "invalid UTF-8 in restore request", e.code());
+    } catch (const std::runtime_error&) {
+        return fail(error, "invalid UTF-8 in restore request");
     }
     if (!backup_paths(folder, backup, relative, target, error)) return false;
     // Stage the selected backup before snapshotting the present save: retention
