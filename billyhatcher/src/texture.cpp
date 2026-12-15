@@ -236,8 +236,10 @@ struct Memo {
     bool valid;
 };
 Memo g_memo[8];
+uint64_t g_epoch = 0;  // textures_epoch
 void forget_memo() {
     for (Memo& m : g_memo) m.valid = false;
+    ++g_epoch;
 }
 int32_t g_next_id = 1;
 uint64_t g_frame = 0;
@@ -370,6 +372,7 @@ int32_t texture_from_copy(uint32_t address, uint32_t w, uint32_t h, uint32_t for
     return e.id;
 }
 
+uint64_t textures_epoch() { return g_epoch; }
 void textures_invalidated() { g_hashed.clear(), forget_memo(); }
 
 // ---- copies the CPU reads (texture.hpp)
