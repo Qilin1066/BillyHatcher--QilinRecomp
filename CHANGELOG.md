@@ -2,7 +2,7 @@
 
 ## [Unreleased]
 
-## [0.4.6] - 2026-12-15
+## [0.4.7] - 2026-12-15
 
 - Format file timestamps portably in the Windows launcher and iOS transfers.
 - Keep DVD transfer counts in sync with file opens and reads.

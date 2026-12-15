@@ -108,8 +108,8 @@ std::expected<std::string, std::string> build_identity(const Kit& kit) {
 }
 
 // Built from the remembered disc, at this commit (a build made by the script alone counts).
-bool up_to_date(const Kit& kit, const std::string& identity) {
-    const fs::path disc = remembered_disc(kit);
+bool up_to_date(const Kit& kit, const std::string& identity, const fs::path& input) {
+    const fs::path disc = input.empty() ? remembered_disc(kit) : input;
     const auto recorded = read_file(kit.work / "source-revision.txt");
     return !disc.empty() && !built_game(disc).empty() && (!recorded || trim(*recorded) == identity);
 }
@@ -176,10 +176,9 @@ void clean_after_update(const Kit&) {}
 
 // The relaunch after an update: build-billy.ps1 waits for this launcher to
 // close, builds the launcher again from the new code and opens it.
-bool start_detached(const fs::path& launcher, const fs::path& cwd) {
+bool start_detached(const fs::path& launcher) {
     auto command = build_script({"-Launcher", "-WaitFor", std::to_string(GetCurrentProcessId())},
                                 launcher.parent_path() / "launcher-update.log");
-    command.cwd = cwd;
     command.build_tool = false;
     return Process::start(command).has_value();
 }
