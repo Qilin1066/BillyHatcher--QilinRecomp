@@ -148,12 +148,11 @@ jobs:
           path: ${{ env.TARBALL }}
           retention-days: 14
 
-  # The iOS kit (iPadOS and iOS): built for a device, which the Mac download
-  # carries, and for the Simulator; an app linked from each by the kit's Xcode
-  # project (unsigned), and the Simulator's run there in its self test.
-  ios-kit:
+  # Build and test the iPad kit, then package the universal Mac app on the
+  # same Apple silicon runner.
+  macos:
     runs-on: ${{ startsWith(github.ref, 'refs/tags/') && 'macos-26' || 'macos-15' }} # Apple silicon
-    timeout-minutes: 45
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v5
         with:
@@ -175,26 +174,13 @@ jobs:
       - name: Build the iOS kit (device and Simulator)
         run: |
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then version="${GITHUB_REF_NAME#v}"; else version="$(git describe --tags --always --match 'v*')"; version="${version#v}"; fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-path
-          tools/player-kit/package-ios-kit.sh "$version" "$PWD/ios-kit" device
-          tools/player-kit/package-ios-kit.sh "$version" "$PWD/ios-kit-simulator" simulator
+          tools/player-kit/package-ios-kit.sh "$version" "$RUNNER_TEMP/ios-kit" device
+          tools/player-kit/package-ios-kit.sh "$version" "$RUNNER_TEMP/ios-kit-simulator" simulator
       - name: Check (an app for a device and for the Simulator, run there)
-        run: tools/player-kit/check-ios-kit.sh "$PWD/ios-kit" "$PWD/ios-kit-simulator"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ${{ env.PACKAGE }}-ios-kit
-          path: ios-kit
-          retention-days: 14
-
-  macos:
-    needs: ios-kit
-    runs-on: ${{ startsWith(github.ref, 'refs/tags/') && 'macos-26' || 'macos-15' }} # Apple silicon
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          fetch-depth: 0
+        run: tools/player-kit/check-ios-kit.sh "$RUNNER_TEMP/ios-kit" "$RUNNER_TEMP/ios-kit-simulator"
       - name: Get MoltenVK and the licences (pinned, checked)
         run: |
           set -eu
@@ -213,17 +199,11 @@ jobs:
           get cereal "$raw/USCiLab/cereal/$CEREAL_REV/LICENSE" "$CEREAL_LICENSE_SHA256"
           echo "MOLTENVK=$PWD/moltenvk" >> "$GITHUB_ENV"
           echo "MOLTENVK_NOTICES=$PWD/notices" >> "$GITHUB_ENV"
-      - uses: actions/download-artifact@v4
-        with:
-          name: ${{ env.PACKAGE }}-ios-kit
-          path: ${{ runner.temp }}/ios-kit
       - name: Package
         run: |
           export IOS_KIT="$RUNNER_TEMP/ios-kit"
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then version="${GITHUB_REF_NAME#v}"; else version="$(git describe --tags --always --match 'v*')"; version="${version#v}"; fi
-          echo "VERSION=$version" >> "$GITHUB_ENV"
           clang++ --version
-          tools/player-kit/package-macos.sh "$version" "$PWD/$PACKAGE-$version-macos.dmg"
+          tools/player-kit/package-macos.sh "$VERSION" "$PWD/$PACKAGE-$VERSION-macos.dmg"
       - name: Check (Apple silicon)
         run: tools/player-kit/check-macos.sh "$PWD/$PACKAGE-$VERSION-macos.dmg"
       - uses: actions/upload-artifact@v4

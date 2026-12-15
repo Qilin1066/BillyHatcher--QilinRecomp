@@ -9,6 +9,7 @@
 #include <locale>
 #include <set>
 #include <span>
+#include <sstream>
 #include <system_error>
 
 #include "qilin/host/cache_file.hpp"
