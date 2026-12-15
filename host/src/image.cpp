@@ -96,7 +96,11 @@ bool load_png(const std::filesystem::path& file, uint32_t& width, uint32_t& heig
         return uint32_t{header[i]} << 24 | uint32_t{header[i + 1]} << 16 | uint32_t{header[i + 2]} << 8 | header[i + 3];
     };
     const auto w = be32(16), h = be32(20);
-    if (!w || !h || w > kLargest || h > kLargest) return error = "an empty or too large picture", false;
+    if (!w || !h || w > kLargest || h > kLargest) {
+        error = "an empty or too large picture (" + std::to_string(w) + "x" + std::to_string(h) +
+                "; at most " + std::to_string(kLargest) + " pixels each way)";
+        return false;
+    }
     if (w > static_cast<uint32_t>(std::numeric_limits<int>::max() / 4) ||
         h > static_cast<uint32_t>(std::numeric_limits<int>::max()) || uint64_t{w} * h * 4 > rgba.max_size())
         return error = "PNG dimensions exceed the pixel buffer limits", false;
