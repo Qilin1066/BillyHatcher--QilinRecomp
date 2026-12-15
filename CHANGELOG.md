@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [0.4.3] - 2026-12-15
+
+- Format file timestamps portably in the Windows launcher and iOS transfers.
+- Keep DVD transfer counts in sync with file opens and reads.
+
 ### Added
 
 - **AMD FSR 3** (FidelityFX Super Resolution 3.1.6, from AMD's FidelityFX SDK v2.4.0, MIT): temporal anti-aliasing and upscaling of the 3D scene, before the effects that copy the EFB and the HUD (`fsr3 = native | quality | balanced | performance` and the settings menu's AMD FSR 3 list; off by default), and frame generation (`fsr3_frame_generation = on`: a frame made between each two, for a display of 120 Hz). A mode is offered only where the scene it is given has twice the console's resolution or more: render resolution 2x for native, 3x for quality, 4x for balanced and performance; below that the menu greys it and says how far to raise the render resolution, and MSAA is used. FSR 3 takes MSAA's place and works at the game's own frame rate. The projection comes from GX's projection registers; the motion vectors from the position matrices, which hold the camera's view: each draw of the scene that writes depth is drawn again with this frame's matrices and last frame's, paired as for the pictures between frames (`billyhatcher/src/fsr3/`, docs/design.md, "FSR 3"). The shaders are AMD's HLSL compiled once with DXC by `tools/fsr3_sdk.py`; the `.inc` files are committed.
