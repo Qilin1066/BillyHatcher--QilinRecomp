@@ -2,9 +2,21 @@
 
 ## [Unreleased]
 
+## [0.4.8] - 2026-12-16
+
+### Changed
+
+- **The build's version and platform are now the first line of every log and crash report**, and come before command-line errors and the 'already running' message.
+- **Clearer errors.** The wrong disc and a modified `main.dol` say what to do, a failed reset says why and what to do, `billy.sh` stops early with a clear message when the compiler is too old for C++23, and the DVD log notes a read that recovered on retry.
+
 ### Fixed
 
 - **A Switch Pro controller's or Joy-Cons' A, B, X and Y are the GameCube's buttons of the same letter.** SDL3 names a controller's buttons by position only, and the defaults put the GameCube's buttons by position on an Xbox pad, so a Switch controller's B (bottom) was A, Y (left) was B, A (right) was X and X (top) was Y. The host now reads the letters SDL says are printed on each controller (`SDL_GetGamepadButtonLabel`, again when the controller is remapped) and, on a controller with Nintendo's letters elsewhere than an Xbox pad's, takes each lettered button as the GameCube's button of that letter (`face_buttons` in `host/include/qilin/host/pad.hpp`). Xbox and PlayStation controllers, and GameCube controllers on an adapter (whose letters already sit where the defaults put them), are unchanged. `billy.ini` keeps its names (an Xbox pad's) and isn't changed: a Switch controller's B shows as pad X, its X as pad B. Anyone who swapped A, B, X or Y by hand in `billy.ini` or the Controls page for a Switch controller should set them back (Controls page: back to the defaults).
+- **A memory-card folder that can't be listed no longer makes every save disappear**, and one unreadable entry no longer ends the listing.
+- **A disc or checkout in a folder with brackets in its name (such as `Billy [GC]`) is found**, so Play works.
+- **Windows: a disc image or extracted folder at a path over 260 characters opens.**
+- **An extracted-folder disc opened with a relative path keeps working** after the working folder changes.
+- **Disc extraction refuses entries named after Windows devices** (NUL, CON, COM1, LPT1...), no longer silently overwrites files whose names differ only by case, and notices a target folder that already exists or is in use.
 
 ## [0.4.7] - 2026-12-15
 
