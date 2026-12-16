@@ -170,6 +170,23 @@ static constexpr Map kGamepadButtons[] = {
     {SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, kPadRB},  {SDL_GAMEPAD_BUTTON_LEFT_STICK, kPadL3},
     {SDL_GAMEPAD_BUTTON_RIGHT_STICK, kPadR3},
 };
+
+// The face buttons' inputs on this controller, by the letters SDL says are printed on them
+// (pad.hpp, face_buttons): a Switch Pro controller's A is east, an Xbox pad's south.
+std::array<uint32_t, 4> pad_faces(SDL_Gamepad* pad) {
+    const auto label = [pad](SDL_GamepadButton b) {
+        switch (SDL_GetGamepadButtonLabel(pad, b)) {
+        case SDL_GAMEPAD_BUTTON_LABEL_A: return FaceLabel::a;
+        case SDL_GAMEPAD_BUTTON_LABEL_B: return FaceLabel::b;
+        case SDL_GAMEPAD_BUTTON_LABEL_X: return FaceLabel::x;
+        case SDL_GAMEPAD_BUTTON_LABEL_Y: return FaceLabel::y;
+        case SDL_GAMEPAD_BUTTON_LABEL_UNKNOWN: return FaceLabel::unknown;
+        default: return FaceLabel::other;
+        }
+    };
+    return face_buttons({label(SDL_GAMEPAD_BUTTON_SOUTH), label(SDL_GAMEPAD_BUTTON_EAST), label(SDL_GAMEPAD_BUTTON_WEST),
+                         label(SDL_GAMEPAD_BUTTON_NORTH)});
+}
 }  // namespace
 
 struct Display::Impl {
@@ -233,7 +250,20 @@ struct Display::Impl {
         bool rumbling = false;
         bool pressed = false;  // a button seen since it was opened (said once; it has joined)
         uint32_t consumed_buttons = 0, menu_tapped = 0;
+        std::array<uint32_t, 4> faces{kPadA, kPadB, kPadX, kPadY};  // south, east, west, north (pad_faces)
     };
+    // A button's input on this controller: the face buttons by its letters (pad_faces), the rest
+    // as kGamepadButtons has them. Every reading of the buttons goes through here, so that the
+    // menu's and the game's agree.
+    static uint32_t bit_for(const Pad& pad, SDL_GamepadButton button, uint32_t positional) {
+        switch (button) {
+        case SDL_GAMEPAD_BUTTON_SOUTH: return pad.faces[0];
+        case SDL_GAMEPAD_BUTTON_EAST: return pad.faces[1];
+        case SDL_GAMEPAD_BUTTON_WEST: return pad.faces[2];
+        case SDL_GAMEPAD_BUTTON_NORTH: return pad.faces[3];
+        default: return positional;
+        }
+    }
     std::vector<Pad> pads;                // every controller, as opened
     unsigned stick_threshold = 50, trigger_threshold = 50, rumble_strength = 100;
     std::array<std::string, kPlayerPlaces> selected;
@@ -268,9 +298,15 @@ struct Display::Impl {
         if (path && *path) last_paths[key] = path;
         Pad entry;
         entry.pad = pad; entry.id = id; entry.key = key;
+        entry.faces = pad_faces(pad);
         pads.push_back(std::move(entry));
         const char* name = SDL_GetGamepadName(pad);
         say("controllers: \"%s\" connected (press a button to check it)", name ? name : "a controller");
+    }
+    // A new mapping can bring other labels.
+    void remap_pad(SDL_JoystickID id) {
+        for (Pad& p : pads)
+            if (p.id == id) p.faces = pad_faces(p.pad);
     }
     void close_pad(SDL_JoystickID id) {
         for (size_t i = 0; i < pads.size(); ++i)
@@ -890,6 +926,7 @@ bool Display::poll() {
         if (e.type == SDL_EVENT_JOYSTICK_ADDED && !SDL_IsGamepad(e.jdevice.which)) list_controllers();  // say why it isn't used
         if (e.type == SDL_EVENT_GAMEPAD_ADDED) d.open_pad(e.gdevice.which);
         if (e.type == SDL_EVENT_GAMEPAD_REMOVED) d.close_pad(e.gdevice.which);
+        if (e.type == SDL_EVENT_GAMEPAD_REMAPPED) d.remap_pad(e.gdevice.which);
         const bool local_key = (e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_KEY_UP) &&
             e.key.windowID == keyboard_window && e.key.scancode > SDL_SCANCODE_UNKNOWN && e.key.scancode < SDL_SCANCODE_COUNT;
         // A non-repeating down starts a new press even if focus changes hid
@@ -924,10 +961,11 @@ bool Display::poll() {
                 if (pad.id != e.gbutton.which) continue;
                 for (const auto& mapping : kGamepadButtons) {
                     if (mapping.sdl != e.gbutton.button) continue;
-                    pad.consumed_buttons &= ~mapping.bit;
+                    const uint32_t bit = Impl::bit_for(pad, mapping.sdl, mapping.bit);
+                    pad.consumed_buttons &= ~bit;
                     if (handled && e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
-                        pad.consumed_buttons |= mapping.bit;
-                        if (accepts_keys) pad.menu_tapped |= mapping.bit;
+                        pad.consumed_buttons |= bit;
+                        if (accepts_keys) pad.menu_tapped |= bit;
                     }
                 }
                 break;
@@ -960,7 +998,7 @@ bool Display::poll() {
         uint32_t held = 0;
         uint32_t physical_buttons = 0;
         for (const auto& m : kGamepadButtons)
-            if (SDL_GetGamepadButton(p, m.sdl)) physical_buttons |= m.bit;
+            if (SDL_GetGamepadButton(p, m.sdl)) physical_buttons |= Impl::bit_for(pad, m.sdl, m.bit);
         pad.consumed_buttons &= physical_buttons;
         d.menu_pad_buttons |= pad.menu_tapped | pad.consumed_buttons;
         held |= physical_buttons & ~pad.consumed_buttons;

@@ -19,14 +19,14 @@ void check(bool ok, const char* what) {
     if (!ok) ++g_failures;
 }
 
-SDL_JoystickID attach_pad(const char* name) {
+SDL_JoystickID attach_pad(const char* name, Uint16 vendor = 0x045e /* Microsoft */, Uint16 product = 0x0b12 /* Xbox Series controller */) {
     SDL_VirtualJoystickDesc desc;
     SDL_INIT_INTERFACE(&desc);
     desc.type = SDL_JOYSTICK_TYPE_GAMEPAD;
     desc.naxes = SDL_GAMEPAD_AXIS_COUNT;
     desc.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
-    desc.vendor_id = 0x045e;  // Microsoft
-    desc.product_id = 0x0b12; // Xbox Series controller
+    desc.vendor_id = vendor;
+    desc.product_id = product;
     desc.name = name;
     const auto id = SDL_AttachVirtualJoystick(&desc);
     if (SDL_Joystick* joystick = SDL_OpenJoystick(id)) {
@@ -139,6 +139,28 @@ int main() {
     check(reaches(d, 0), "hysteresis releases at centre");
     SDL_CloseJoystick(j); SDL_DetachVirtualJoystick(returned);
     SDL_CloseJoystick(j2); SDL_DetachVirtualJoystick(second);
+
+    // A Switch Pro controller: SDL labels its south button B and its east A (pad.hpp, face_buttons),
+    // and each lettered button is the GameCube's of that letter.
+    d.set_player_controllers({});
+    const SDL_JoystickID nintendo = attach_pad("Virtual Switch Pro controller", 0x057e, 0x2009);
+    SDL_Joystick* jn = SDL_OpenJoystick(nintendo);
+    SDL_Gamepad* labels = SDL_OpenGamepad(nintendo);
+    const bool bayx = labels && SDL_GetGamepadButtonLabel(labels, SDL_GAMEPAD_BUTTON_SOUTH) == SDL_GAMEPAD_BUTTON_LABEL_B &&
+                      SDL_GetGamepadButtonLabel(labels, SDL_GAMEPAD_BUTTON_EAST) == SDL_GAMEPAD_BUTTON_LABEL_A;
+    if (labels) SDL_CloseGamepad(labels);
+    if (!bayx) {
+        std::printf("padtest: SDL doesn't label this virtual controller as a Switch one: its check skipped\n");
+    } else {
+        SDL_SetJoystickVirtualButton(jn, SDL_GAMEPAD_BUTTON_EAST, true);
+        check(reaches(d, h::kPadA), "a Switch controller's A (east) is the GameCube's A");
+        SDL_SetJoystickVirtualButton(jn, SDL_GAMEPAD_BUTTON_EAST, false);
+        SDL_SetJoystickVirtualButton(jn, SDL_GAMEPAD_BUTTON_SOUTH, true);
+        check(reaches(d, h::kPadX), "its B (south) is the input the GameCube's B is by default (pad X)");
+        SDL_SetJoystickVirtualButton(jn, SDL_GAMEPAD_BUTTON_SOUTH, false);
+        check(reaches(d, 0), "and let go");
+    }
+    SDL_CloseJoystick(jn); SDL_DetachVirtualJoystick(nintendo);
 
     std::printf("padtest: %s\n", g_failures ? "FAILED" : "passed");
     return g_failures ? 1 : 0;

@@ -741,7 +741,8 @@ void Menu::controls_page() {
         note_.clear();
     }
     ImGui::TextWrapped("Pad inputs are the player's own controller's, by an Xbox pad's names; by default its buttons are the GameCube's by "
-                       "position (pad X is B, pad B is X), a shoulder button is Z and the triggers are L and R. A stick or trigger on the "
+                       "position (pad X is B, pad B is X); a Switch controller's lettered buttons are the GameCube's of the same letter. "
+                       "A shoulder button is Z and the triggers are L and R. A stick or trigger on the "
                        "sticks, L or R is analogue; a key or button there presses all the way. A key presses one control.");
     ImGui::TextWrapped("Reset is the console's button: held while pressed, and the game's own reset follows (back to its start; anything "
                        "not yet saved is lost). Unused by default for that reason.");

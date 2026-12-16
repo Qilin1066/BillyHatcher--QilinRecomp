@@ -195,7 +195,9 @@ std::string binding_label(const Binding& b) {
 // The pad by where its buttons are, not by their letters: the GameCube's A is
 // the large button under the thumb (an Xbox pad's A), B below and to its left
 // (X), X to its right (B), Y above (Y); Z is a shoulder button, L and R the
-// triggers. The keyboard plays the first port.
+// triggers. A Nintendo controller with other letters (Switch Pro, Joy-Cons) is read by its
+// letters instead, so its A is A and its B is B (pad.hpp, face_buttons). The keyboard plays the
+// first port.
 void default_controls(Settings& s, unsigned player) {
     auto& c = s.players[player].controls;
     const bool keys = player == 0;
@@ -835,7 +837,8 @@ std::string settings_text(const Settings& s) {
         "# Each of the GameCube controller's controls takes a list of inputs, separated by commas; an empty\n"
         "# list leaves it unused. The settings menu's Controls page sets them by pressing them.\n"
         "#   pad:<input>   the port's controller, by an Xbox pad's names: A B X Y (by position: bottom, right,\n"
-        "#                 left, top) Start Back Guide LB RB LT RT L3 R3, the D-pad Up Down Left Right, the left\n"
+        "#                 left, top; on a Switch controller by the GameCube's letters: its A is A, B is X,\n"
+        "#                 X is B, Y is Y) Start Back Guide LB RB LT RT L3 R3, the D-pad Up Down Left Right, the left\n"
         "#                 stick LSUp LSDown LSLeft LSRight and the right stick RSUp RSDown RSLeft RSRight\n"
         "#   key:<name>    a key, as SDL names it: A-Z, 0-9, Up, Down, Left, Right, Space, Return, Backspace,\n"
         "#                 Tab, Left Shift, Right Ctrl, F2 ... (not Escape, F1, F3, F9 or F11: the program's)\n"

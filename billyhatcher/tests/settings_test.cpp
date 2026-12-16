@@ -1,5 +1,6 @@
 // The settings file (billyhatcher/src/settings.cpp): what it writes reads back
 // the same, edits are read, and mistakes are reported with their line.
+#include <array>
 #include <chrono>
 #include <clocale>
 #include <cstdio>
@@ -637,6 +638,31 @@ int main() {
               }(),
               "and billy.ini is written back clean");
         std::filesystem::remove_all(dir);
+    }
+    {
+        // A controller's face buttons by the letters printed on them (pad.hpp, face_buttons; given
+        // south, east, west, north). SDL's buttons are by position only.
+        using L = host::FaceLabel;
+        using Faces = std::array<uint32_t, 4>;
+        const Faces by_position{host::kPadA, host::kPadB, host::kPadX, host::kPadY};
+        check(host::face_buttons({L::a, L::b, L::x, L::y}) == by_position, "an Xbox pad's buttons are by position");
+        check(host::face_buttons({L::b, L::a, L::y, L::x}) == Faces{host::kPadX, host::kPadA, host::kPadY, host::kPadB},
+              "a Switch controller's by their letters: B (south) is the GameCube's B, A (east) its A");
+        check(host::face_buttons({L::a, L::x, L::b, L::y}) == by_position,
+              "a GameCube controller's letters are where the defaults put them: by position, unchanged");
+        check(host::face_buttons({L::other, L::other, L::other, L::other}) == by_position &&
+                  host::face_buttons({L::unknown, L::unknown, L::unknown, L::unknown}) == by_position &&
+                  host::face_buttons({L::a, L::b, L::x, L::unknown}) == by_position,
+              "a PlayStation pad's shapes, or letters not known, are by position");
+        check(host::face_buttons({L::b, L::a, L::a, L::x}) == by_position, "a letter twice: by position");
+        // The defaults on a Switch controller: each GameCube letter on the button with that letter.
+        billy::Settings s = billy::default_settings();
+        billy::default_controls(s, 1);
+        const auto& c = s.players[1].controls;
+        const Faces sw = host::face_buttons({L::b, L::a, L::y, L::x});  // south, east, west, north
+        const auto on = [&](billy::Control k, std::size_t face) { return !c[k].empty() && c[k][0].kind == Binding::kPad && c[k][0].pad == sw[face]; };
+        check(on(billy::kCtlA, 1) && on(billy::kCtlB, 0) && on(billy::kCtlX, 3) && on(billy::kCtlY, 2),
+              "the defaults put the GameCube's A on a Switch controller's A (east), B on B (south), X on X (north), Y on Y (west)");
     }
     std::printf("%s\n", g_failures ? "FAILED" : "all passed");
     return g_failures ? 1 : 0;

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- **A Switch Pro controller's or Joy-Cons' A, B, X and Y are the GameCube's buttons of the same letter.** SDL3 names a controller's buttons by position only, and the defaults put the GameCube's buttons by position on an Xbox pad, so a Switch controller's B (bottom) was A, Y (left) was B, A (right) was X and X (top) was Y. The host now reads the letters SDL says are printed on each controller (`SDL_GetGamepadButtonLabel`, again when the controller is remapped) and, on a controller with Nintendo's letters elsewhere than an Xbox pad's, takes each lettered button as the GameCube's button of that letter (`face_buttons` in `host/include/qilin/host/pad.hpp`). Xbox and PlayStation controllers, and GameCube controllers on an adapter (whose letters already sit where the defaults put them), are unchanged. `billy.ini` keeps its names (an Xbox pad's) and isn't changed: a Switch controller's B shows as pad X, its X as pad B. Anyone who swapped A, B, X or Y by hand in `billy.ini` or the Controls page for a Switch controller should set them back (Controls page: back to the defaults).
+
 ## [0.4.7] - 2026-12-15
 
 - Format file timestamps portably in the Windows launcher and iOS transfers.

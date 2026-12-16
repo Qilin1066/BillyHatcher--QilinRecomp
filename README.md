@@ -127,7 +127,7 @@ For controller or performance trouble on Windows, **`Check controls and performa
 
 ### Keys and the settings menu
 
-The keyboard plays the first port (X is A, Z is B, Enter is Start, the arrow keys the stick); controllers take the ports in the order each first has a button pressed. Everything can be rebound.
+The keyboard plays the first port (X is A, Z is B, Enter is Start, the arrow keys the stick); controllers take the ports in the order each first has a button pressed. Everything can be rebound. A controller's buttons are the GameCube's by position (an Xbox pad's A is A, its X is B, its B is X); a Nintendo controller with Switch letters (Switch Pro, Joy-Cons) is read by its letters instead, so its A is A, B is B, X is X and Y is Y. In `billy.ini` and the Controls page the inputs keep an Xbox pad's names, so a Switch controller's B shows as pad X and its X as pad B.
 
 | Key | What |
 |---|---|
