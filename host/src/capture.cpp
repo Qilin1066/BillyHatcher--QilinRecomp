@@ -79,6 +79,8 @@ std::FILE* open_staged_tar(const std::filesystem::path& file, std::filesystem::p
         auto* out = _wfopen(stage.c_str(), L"wbx");
 #else
         auto* out = std::fopen(stage.c_str(), "wbx");
+        // Not kept across an exec, as qilin::rt::open_file's: a reset starts the game again in this process.
+        if (out) (void)fcntl(fileno(out), F_SETFD, FD_CLOEXEC);
 #endif
         if (out || errno != EEXIST) return out;
     }

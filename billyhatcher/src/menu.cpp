@@ -22,6 +22,7 @@
 #include "qilin/host/capture.hpp"
 #include "qilin/host/pacing.hpp"
 #include "qilin/path.hpp"
+#include "qilin/rt/report.hpp"
 #include "qilin/rt/system.hpp"
 
 #ifndef BILLY_VERSION
@@ -440,7 +441,7 @@ void Menu::finish_capture() {
     const std::string settings = settings_text(s_);
     tar.add(name + "/billy.ini", settings.data(), settings.size());
     tar.add_file(name + "/billy.log", folder_ / "billy.log");  // (a run with BILLY_SAVE_DIR elsewhere has none here: left out)
-    std::string info = std::string("Billy Hatcher and the Giant Egg QilinRecomp ") + BILLY_VERSION + "\n";
+    std::string info = std::string("Billy Hatcher and the Giant Egg QilinRecomp ") + BILLY_VERSION + " (" + qilin::rt::platform() + ")\n";
     info += "graphics device: " + display_.device_name() + "\n";
     info += "render resolution: " + std::to_string(running_scale_) + "x\n";
     char line[160];

@@ -28,7 +28,7 @@ while [ $# -gt 0 ]; do
         build) mode=build ;;
         play) mode=play ;;
         --disc) [ $# -ge 2 ] || { echo "--disc needs the disc image" >&2; exit 2; }; disc=$2; shift ;;
-        -h|--help) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "unknown argument: $1 (see ./billy.sh --help)" >&2; exit 2 ;;
     esac
     shift
@@ -62,6 +62,20 @@ if [ -z "${CXX:-}" ]; then
     done
 fi
 [ -n "${CXX:-}" ] || stop "no C++ compiler: sudo apt install g++-14 (GCC 14 or newer, or Clang 19 or newer)"
+# A plain g++ or clang++ may be too old for C++23 (Debian 12 and Raspberry Pi OS 12 have GCC 12):
+# said now, not as pages of errors deep in the first build.
+cxx_major=$("$CXX" -dumpversion 2>/dev/null | cut -d. -f1) || cxx_major=""
+case "$cxx_major" in
+    ''|*[!0-9]*) ;;  # (unknown: let CMake judge it)
+    *)
+        hint="install one (Debian, Ubuntu, Raspberry Pi OS: sudo apt install g++-14, or clang-19), or name it: CXX=g++-14 ./billy.sh"
+        if "$CXX" --version 2>/dev/null | grep -q "Apple clang"; then
+            need=16; what="Apple Clang"; hint="update Xcode, or its Command Line Tools (Software Update)"
+        elif "$CXX" --version 2>/dev/null | grep -q clang; then need=19; what=Clang
+        else need=14; what=GCC; fi
+        [ "$cxx_major" -ge "$need" ] || stop "$CXX is $what $cxx_major, and the game needs $what $need or newer (C++23): $hint"
+        ;;
+esac
 if [ -z "${CC:-}" ]; then
 case "$CXX" in
     *clang++*) CC=$(echo "$CXX" | sed 's/clang++/clang/') ;;

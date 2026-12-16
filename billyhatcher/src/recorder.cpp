@@ -1029,7 +1029,7 @@ constexpr uint32_t derived_of(unsigned reg) {
     if (reg >= 0xE0 && reg <= 0xE7) return kDerTev;
     if (reg >= 0x06 && reg <= 0x0E) return kDerInd;
     if (reg >= 0xE8 && reg <= 0xF2) return kDerFog;  // (and the viewport's width, XF 0x101A)
-    return reg == 0xF4 ? kDerZtex : 0;
+    return reg == 0xF4 ? uint32_t{kDerZtex} : 0u;
 }
 void build_bp_derived(const Registers& r, State& s, uint32_t groups = ~0u);
 void build_whole(const Registers& r, State& s) {

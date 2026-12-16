@@ -54,13 +54,24 @@ def nm_resolver():
     syms, starts = symbols(exe, False)
     lib_syms = {}
 
+    # Which mappings are the executable's, and which files exist, asked once each: asked for every
+    # address (two or three file system calls per mapping each time) they took most of a report's time.
+    exists = {path: os.path.exists(path) for _, _, _, path in maps}
+    exe_maps = [(lo, hi) for lo, hi, _, path in maps if exists[path] and os.path.samefile(path, exe)]
+    cache = {}
+
     def name_of(a):
+        if a not in cache:
+            cache[a] = resolve(a)
+        return cache[a]
+
+    def resolve(a):
         r = a - base
         i = bisect.bisect_right(starts, r) - 1
-        if i >= 0 and r >= 0 and r - starts[i] < 1 << 20 and (not maps or any(m[0] <= a < m[1] and os.path.samefile(m[3], exe) for m in maps if os.path.exists(m[3]))):
+        if i >= 0 and r >= 0 and r - starts[i] < 1 << 20 and (not maps or any(lo <= a < hi for lo, hi in exe_maps)):
             return syms[i][1]
         for lo, hi, off, path in maps:
-            if lo <= a < hi and os.path.exists(path):
+            if lo <= a < hi and exists[path]:
                 if path not in lib_syms:
                     lib_syms[path] = symbols(path, True)
                 s, st = lib_syms[path]

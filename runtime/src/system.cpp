@@ -35,7 +35,8 @@ std::atomic<void (*)(const char*)> g_show_fatal{nullptr};  // on_fatal
 thread_local Cpu* tl_cpu = nullptr;
 thread_local const char* tl_role = nullptr;  // set_thread_role
 std::string g_log_path;
-std::atomic<const char*> g_build{nullptr};  // set_build
+std::atomic<const char*> g_build{nullptr};  // set_build: g_build_text, once written
+char g_build_text[256];
 // The log file stops taking ordinary lines at 64 MiB (said there once), so that a message repeated
 // without end can't fill the disk; a fatal error or a crash is still written (tl_last_words).
 constexpr uint64_t kLogMost = uint64_t{64} << 20;
@@ -328,7 +329,11 @@ void set_log_file(std::FILE* file) {
 void set_thread_cpu(Cpu* c) { tl_cpu = c; }
 Cpu* thread_cpu() { return tl_cpu; }
 void set_log_path(const char* path) { g_log_path = path ? path : ""; }
-void set_build(const char* text) { g_build.store(text, std::memory_order_release); }
+void set_build(const char* text) {
+    std::snprintf(g_build_text, sizeof g_build_text, "%s (%s)", text, platform());
+    g_build.store(g_build_text, std::memory_order_release);
+}
+const char* build() { return g_build.load(std::memory_order_acquire); }
 
 void set_thread_role(const char* role) {
     tl_role = role;

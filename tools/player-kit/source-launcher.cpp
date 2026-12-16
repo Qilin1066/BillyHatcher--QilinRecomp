@@ -149,6 +149,13 @@ std::string show_bytes(std::uintmax_t bytes) {
     return std::to_string(bytes / (1024 * 1024)) + " MB";
 }
 
+// A disc image's identity, for disc_image.cpp's extraction (from launcher 20 on): its contents'
+// digest, as launcher/build.cpp's for an image file. Defined here, or that build.cpp would come
+// into the link with it and clash with the definitions above.
+std::expected<std::string, std::string> build_input_identity(const fs::path& input, const std::atomic<bool>* cancel, FileDigests*) {
+    return sha256_file(input, cancel);
+}
+
 std::expected<UpdateCheck, std::string> check_for_update(const Kit& kit) {
     if (const auto fetched = git(kit, {"fetch", "--quiet"}); !fetched) return std::unexpected(fetched.error());
     const auto head = git(kit, {"rev-parse", "HEAD"});

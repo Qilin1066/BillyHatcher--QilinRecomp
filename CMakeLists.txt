@@ -250,7 +250,7 @@ if(BUILD_TESTING)
         target_link_libraries(qilin_crash_report_test PRIVATE qilin_rt qilin_warnings)
         add_test(NAME qilin_crash_report_test_fault COMMAND qilin_crash_report_test fault)
         set_tests_properties(qilin_crash_report_test_fault PROPERTIES TIMEOUT 30
-            PASS_REGULAR_EXPRESSION "crashed: (an access violation|a segmentation fault|a bus error)[^\n]*\n  .not on a guest thread: on the test's thread[^\n]*\n  build: the test's build 1.2.3")
+            PASS_REGULAR_EXPRESSION "crashed: (an access violation|a segmentation fault|a bus error)[^\n]*\n  .not on a guest thread: on the test's thread[^\n]*\n  build: the test's build 1.2.3 \\((Windows|Linux|macOS) (x86-64|ARM64)\\)")
         add_test(NAME qilin_crash_report_test_overflow COMMAND qilin_crash_report_test overflow)
         set_tests_properties(qilin_crash_report_test_overflow PROPERTIES TIMEOUT 30
             PASS_REGULAR_EXPRESSION "crashed: (a stack overflow|a segmentation fault|a bus error)[^\n]*\n  .not on a guest thread: on the test's thread")
@@ -357,6 +357,10 @@ if(BUILD_TESTING)
             get_filename_component(name ${script} NAME_WE)
             add_test(NAME billyhatcher_sh_syntax_test_${name} COMMAND ${QILIN_SH} -n ${CMAKE_CURRENT_SOURCE_DIR}/${script})
         endforeach()
+        # ./billy.sh --help prints its header comment, and only that (not the script's first line of code).
+        add_test(NAME billyhatcher_sh_help_test COMMAND ${QILIN_SH} ${CMAKE_CURRENT_SOURCE_DIR}/billy.sh --help)
+        set_tests_properties(billyhatcher_sh_help_test PROPERTIES PASS_REGULAR_EXPRESSION "hour on a Pi 4"
+                             FAIL_REGULAR_EXPRESSION "set -eu")
     endif()
 endif()
 

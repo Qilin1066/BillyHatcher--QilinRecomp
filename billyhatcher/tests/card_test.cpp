@@ -13,6 +13,9 @@
 #include <optional>
 #include <random>
 #include <string>
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 
 #include "boot.hpp"
 #include "card.hpp"
@@ -352,6 +355,21 @@ int main() {
     check(wait(call("CARDDeleteAsync", 0, name2, done), 0) == 0 && call("CARDOpen", 0, name2, info) == -4 &&
               fs::exists(folder / "card-a" / "Copied (download).gci"),
           "deleting the save deletes it once; the copy left out stays in the folder");
+
+#if !defined(_WIN32)
+    // ---- a card folder that can't be listed (its permissions changed, a network share's hiccup): the
+    // saves stay as last seen, rather than the card reading as empty and the game offering a new save.
+    // (Not as root, whom permissions don't stop.)
+    if (geteuid() != 0) {
+        call("CARDUnmount", 0);
+        check(mount(0) == 0 && call("CARDOpen", 0, name2, info) == 0, "mounted again: the copy left out is now the save");
+        call("CARDUnmount", 0);
+        fs::permissions(folder / "card-a", fs::perms::none);
+        const bool mounted = mount(0) == 0, opened = call("CARDOpen", 0, name2, info) == 0;
+        fs::permissions(folder / "card-a", fs::perms::owner_all);
+        check(mounted && opened, "a card folder that can't be listed keeps the saves it was last seen with");
+    }
+#endif
 
     fs::remove_all(folder);
     std::printf("%s\n", failures ? "FAILED" : "all passed");

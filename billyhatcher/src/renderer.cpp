@@ -1642,7 +1642,7 @@ struct Renderer::Impl {
                 k.small_vertices >= gx::kLayouts || k.no_clip > 1)
                 return;
             k = base_key(k);
-            const auto src1 = [](uint8_t factor) { return factor >= VK_BLEND_FACTOR_SRC1_COLOR && factor <= VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA; };
+            const auto src1 = [](uint8_t f) { return f >= VK_BLEND_FACTOR_SRC1_COLOR && f <= VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA; };
             if (!dual && (src1(k.src) || src1(k.dst))) k.src = k.dst = VK_BLEND_FACTOR_ONE;  // (remembered on a GPU with dual-source blending: not buildable here)
             if (kind == 0) {
                 if (uber_requested.insert({k, samples}).second) uber.push_back({true, {k, 0, 0, samples}});
@@ -3115,8 +3115,8 @@ struct Renderer::Impl {
         // nothing (most draws share their neighbours' textures and state).
         // Copies bind pipelines of their own: everything is set again after one.
         bool same_valid = false;
-        int32_t last_textures[8];
-        gx::Sampler last_samplers[8];
+        int32_t last_textures[8]{};  // (read only once same_valid is set; zeroed so GCC sees no uninitialised read)
+        gx::Sampler last_samplers[8]{};
         VkViewport last_viewport{};
         VkRect2D last_scissor{};
         uint8_t last_cull = 0, last_depth_test = 0, last_depth_write = 0, last_depth_func = 0;

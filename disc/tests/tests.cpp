@@ -452,8 +452,27 @@ void test_malformed(const fs::path& dir, const Bytes& good, const Node& root, co
     CHECK(problems([](Bytes& d) { put32(d, kDolAt + 0x48, 0x81800000); }).contains("text0 loads at 0x81800000"));
     CHECK(problems([](Bytes& d) { put32(d, kDolAt + 0x1C, 0x110); }).contains("overlap in the file"));
     CHECK(problems([](Bytes& d) { put32(d, kDolAt + 0x00, 0x80); }).contains("inside the header"));
+    CHECK(problems([](Bytes& d) {
+        put32(d, kDolAt + 0x04, 0x108);
+        put32(d, kDolAt + 0x94, 4);
+        put32(d, kDolAt + 0x1C, 0x110);
+    }).contains("main.dol's text0 (0x100 to 0x120) and main.dol's data0"));
+    with([](Bytes& d) {
+        put32(d, kDolAt, 0xE0);
+        put32(d, kDolAt + 0x1C, 0xF0);
+    });
+    REFUSED(iso, "no sections beyond its header");
     CHECK(problems([](Bytes& d) { put32(d, 0x42C, 16); }).contains("more than the maximum"));
     CHECK(problems([&](Bytes& d) { d[kFstAt + 12 * count + (get32(d, entry("b.bin")) & 0xFFFFFF)] = 'A'; }).contains("two entries are named"));
+    {
+        const auto disc = Disc::open(iso);
+        const auto output = dir / "case collision";
+        CHECK(disc);
+        if (disc) {
+            const auto done = extract(*disc, output);
+            CHECK(!done && done.error().contains("without regard to case") && !fs::exists(output));
+        }
+    }
     // A file past a disc's end can only be told in a CISO (a plain image would have to be that long),
     // and one with blocks large enough for its map to reach there.
     {
@@ -544,12 +563,50 @@ void test_malformed(const fs::path& dir, const Bytes& good, const Node& root, co
         const auto done = disc ? extract(*disc, dir / "never") : Result<void>{};
         CHECK(!done && done.error().contains("cannot be a file's name") && !fs::exists(dir / "never"));
     }
+    // Device names have the same restriction as other nonportable names.
+    with([&](Bytes& d) {
+        const size_t name = kFstAt + 12 * count + (get32(d, entry("a.bin")) & 0xFFFFFF);
+        put(d, name, "NuL.x");
+    });
+    {
+        const auto disc = Disc::open(iso);
+        const auto output = dir / "device destination";
+        CHECK(disc && disc->find("nul.x"));
+        if (disc) {
+            const auto done = extract(*disc, output);
+            CHECK(!done && done.error().contains("cannot be a file's name") && !fs::exists(output));
+        }
+    }
+    // Lazy file opens are rooted at the original directory.
+    folder_with([] {});
+    {
+        const auto original = fs::current_path();
+        fs::current_path(dir);
+        const auto disc = Disc::open(bad.filename());
+        fs::current_path(original);
+        CHECK(disc && reads(*disc, good, 0x4000, 100) && reads(*disc, good, kDolAt, 32));
+    }
+    // Concurrent attempts to use the same empty folder must have one owner.
+    {
+        const auto output = dir / "parallel extraction";
+        fs::create_directory(output);
+        bool first = false, second = false;
+        std::thread left([&] { first = extract(reference, output).has_value(); });
+        std::thread right([&] { second = extract(reference, output).has_value(); });
+        left.join();
+        right.join();
+        CHECK(first != second);
+        const auto disc = Disc::open(output);
+        CHECK(disc && reads(*disc, good, 0x4000, 100));
+    }
     // A file that changes under an open folder is an error when read, not zeros.
     folder_with([] {});
     {
         const auto disc = Disc::open(bad);
         CHECK(disc);
         write(bad / "files" / "a.bin", Bytes(10));
+        CHECK(disc && disc->read(0x4001, {}) && disc->read(disc->size(), {}) &&
+              !disc->read(disc->size() + 1, {}));
         uint8_t bytes[100];
         const auto r = disc ? disc->read(0x4000, bytes) : Result<void>{};
         CHECK(!r && r.error().contains("a.bin"));
@@ -576,6 +633,25 @@ int main() {
     CHECK(write_ciso(dir / "disc.ciso", image) >= 5);  // zero.dat's blocks and the gaps
     CHECK(fs::file_size(dir / "disc.ciso") <= 0x8000 + (18 - 5) * kBlock);
     write_folder(dir / "folder", image, root);
+
+#if defined(_WIN32)
+    // Create the fixture using native paths, then open it with the ordinary
+    // paths a player or installer would pass to the disc reader.
+    const fs::path long_root = dir / "long input fixture";
+    fs::path deep = long_root;
+    while (deep.native().size() <= 280) deep /= L"disc files in a nested folder";
+    const fs::path extended = fs::path(L"\\\\?\\" + deep.native());
+    fs::create_directories(extended);
+    write(extended / "disc.iso", image);
+    write_folder(extended / "folder", image, root);
+    {
+        const auto long_iso = Disc::open(deep / "disc.iso");
+        const auto long_folder = Disc::open(deep / "folder");
+        CHECK(long_iso && reads(*long_iso, image, 0x4000, 100));
+        CHECK(long_folder && reads(*long_folder, image, 0x4000, 100));
+    }
+    fs::remove_all(fs::path(L"\\\\?\\" + long_root.native()));
+#endif
 
     {
         auto iso = Disc::open(dir / "disc.iso");

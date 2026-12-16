@@ -188,7 +188,8 @@ void scan(uint32_t slot) {
     std::error_code ec;
     std::vector<fs::path> found;
     for (fs::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec)) {
-        if (!it->is_regular_file(ec)) continue;
+        std::error_code entry;  // (one entry that can't be looked at mustn't end the listing: the saves after it would vanish)
+        if (!it->is_regular_file(entry)) continue;
         if (it->path().extension() == kTempSuffix) {
             rt::log("saves: a write to %s was cut short last time: the file before it is kept",
                     qilin::utf8_path(it->path().stem()).c_str());
@@ -197,6 +198,13 @@ void scan(uint32_t slot) {
         } else if (it->path().extension() == kSuffix) {
             found.push_back(it->path());
         }
+    }
+    if (ec) {
+        // The card would read as empty (or as missing the saves listed after the error), and the
+        // game would offer a new save in place of the ones it can't see: the card is kept as last seen.
+        rt::log("saves: the card folder %s can't be listed (%s): its saves are kept as last seen", qilin::utf8_path(folder).c_str(),
+                ec.message().c_str());
+        return;
     }
     std::sort(found.begin(), found.end());
     for (auto& f : k.dir)

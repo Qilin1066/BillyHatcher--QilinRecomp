@@ -138,13 +138,19 @@ Reader& reader() {
                 if (!f->dropped.load(std::memory_order_relaxed)) {
                     f->data.resize(f->length);
                     auto read = game_disc().read(f->offset, std::span(f->data));
-                    for (unsigned attempt = 0; !read && attempt < 6 && !f->dropped.load(std::memory_order_relaxed); ++attempt) {
+                    unsigned retries = 0;
+                    for (; !read && retries < 6 && !f->dropped.load(std::memory_order_relaxed); ++retries) {
                         rt::log("DVD read of %u bytes at %08llX failed (%s): trying again", f->length,
                                 static_cast<unsigned long long>(f->offset), read.error().c_str());
-                        std::this_thread::sleep_for(std::chrono::milliseconds(100u << attempt));  // 0.1 s, then twice as long: 6.3 s in all
+                        std::this_thread::sleep_for(std::chrono::milliseconds(100u << retries));  // 0.1 s, then twice as long: 6.3 s in all
                         read = game_disc().read(f->offset, std::span(f->data));
                     }
                     if (!read) f->error = read.error();
+                    // Said too when a retry got the bytes: the log then shows a passing hiccup (the drive
+                    // the image is on), not only the failures, which read as if the game had stopped there.
+                    else if (retries)
+                        rt::log("DVD read of %u bytes at %08llX read on retry %u: the game carries on", f->length,
+                                static_cast<unsigned long long>(f->offset), retries);
                 }
                 {
                     std::lock_guard l(f->lock);
@@ -345,6 +351,7 @@ void DVDOpen(Cpu& c) {  // (path, fileInfo) -> TRUE, or FALSE if there's no such
     const char* path = reinterpret_cast<const char*>(rt::guest_ptr(c.r[3]));
     const int32_t n = path_to_entry(path);
     if (n < 0) rt::log("DVDOpen: there's no %s on the disc", path);
+    else if (fst()[static_cast<uint32_t>(n)].directory) rt::log("DVDOpen: %s is a folder on the disc, not a file", path);
     c.r[3] = n >= 0 && open_entry(static_cast<uint32_t>(n), c.r[4]);
 }
 

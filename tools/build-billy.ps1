@@ -57,7 +57,7 @@ $otherBuild = Join-Path $root "build-game"
 $useClang = $onWindows -and $Compiler -ne "msvc"
 $build = if ($useClang) { $clangBuild } else { $otherBuild }
 function Find-Game([string]$dir) {
-    return @((Join-Path $dir "Release/billyhatcher$exe"), (Join-Path $dir "billyhatcher$exe")) | Where-Object { Test-Path $_ -PathType Leaf } | Select-Object -First 1
+    return @((Join-Path $dir "Release/billyhatcher$exe"), (Join-Path $dir "billyhatcher$exe")) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
 }
 
 if ($Play -and -not $Disc -and -not $ChooseDisc -and -not $Pull) {
@@ -66,8 +66,8 @@ if ($Play -and -not $Disc -and -not $ChooseDisc -and -not $Pull) {
     foreach ($dir in $folders) {
         $built = Find-Game $dir
         $remembered = Join-Path $dir "disc-image.txt"
-        if ($built -and (Test-Path $remembered -PathType Leaf)) {
-            $last = (Get-Content $remembered -Raw).Trim()
+        if ($built -and (Test-Path -LiteralPath $remembered -PathType Leaf)) {
+            $last = (Get-Content -LiteralPath $remembered -Raw).Trim()
             if (-not (Test-Path -LiteralPath $last)) { throw "The remembered disc has moved ($last): use -ChooseDisc to select it again." }
             Start-Process -FilePath $built -ArgumentList "`"$last`"" -WorkingDirectory (Split-Path -Parent $built)
             exit 0
@@ -87,7 +87,7 @@ function Invoke-Step([string]$what, [string]$program, [string[]]$arguments) {
 function Add-Tool([string]$name, [string[]]$folders) {
     if (Get-Command $name -ErrorAction SilentlyContinue) { return $true }
     foreach ($f in $folders) {
-        if ($f -and (Test-Path (Join-Path $f "$name.exe"))) {
+        if ($f -and (Test-Path -LiteralPath (Join-Path $f "$name.exe"))) {
             $env:PATH = "$f;$env:PATH"
             return $true
         }
@@ -97,7 +97,7 @@ function Add-Tool([string]$name, [string[]]$folders) {
 if ($onWindows) {
     $vs = ""
     $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
-    if (Test-Path $vswhere) { $vs = & $vswhere -latest -products * -property installationPath | Select-Object -First 1 }
+    if (Test-Path -LiteralPath $vswhere) { $vs = & $vswhere -latest -products * -property installationPath | Select-Object -First 1 }
     $ide = if ($vs) { Join-Path $vs "Common7\IDE\CommonExtensions\Microsoft" } else { "" }
     $haveCmake = Add-Tool "cmake" @($(if ($ide) { Join-Path $ide "CMake\CMake\bin" }), (Join-Path $env:ProgramFiles "CMake\bin"))
     $haveGit = Add-Tool "git" @((Join-Path $env:ProgramFiles "Git\cmd"), $(if ($ide) { Join-Path $ide "TeamFoundation\Team Explorer\Git\cmd" }))
@@ -119,7 +119,7 @@ function Get-LlvmMingw {
     $name = "llvm-mingw-$llvmMingw-ucrt-x86_64"
     $folder = Join-Path $clangBuild "toolchain"
     $bin = Join-Path $folder "$name\bin"
-    if (Test-Path (Join-Path $bin "x86_64-w64-mingw32-clang++.exe")) { return $bin }
+    if (Test-Path -LiteralPath (Join-Path $bin "x86_64-w64-mingw32-clang++.exe")) { return $bin }
     Write-Host "== Getting Clang (LLVM-MinGW $llvmMingw from GitHub, about 180 MB, once)" -ForegroundColor Cyan
     $zip = Join-Path $folder "$name.zip"
     $unpack = Join-Path $folder "unpacking"
@@ -133,7 +133,7 @@ function Get-LlvmMingw {
         } finally { $ProgressPreference = $progress }
         $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLowerInvariant()
         if ($hash -ne $llvmMingwSha256) { throw "the download isn't the release expected (its SHA-256 is $hash)" }
-        if (Test-Path $unpack) { Remove-Item -Recurse -Force $unpack }
+        if (Test-Path -LiteralPath $unpack) { Remove-Item -Recurse -Force -LiteralPath $unpack }
         Add-Type -AssemblyName System.IO.Compression.FileSystem
         [System.IO.Compression.ZipFile]::ExtractToDirectory($zip, $unpack)   # (not Expand-Archive: much slower)
         # Only x86_64 Windows programs are built: the other targets' libraries stay out (about 400 MB).
@@ -147,13 +147,13 @@ function Get-LlvmMingw {
         Remove-Item -Force -LiteralPath $zip -ErrorAction SilentlyContinue
         Remove-Item -Recurse -Force -LiteralPath $unpack -ErrorAction SilentlyContinue
     }
-    if (Test-Path (Join-Path $bin "x86_64-w64-mingw32-clang++.exe")) { return $bin }
+    if (Test-Path -LiteralPath (Join-Path $bin "x86_64-w64-mingw32-clang++.exe")) { return $bin }
     Write-Host "LLVM-MinGW was unpacked, but it has no x86_64-w64-mingw32-clang++.exe." -ForegroundColor Yellow
     return ""
 }
 $clang = ""
 if ($useClang) {
-    if (-not $ninja -or -not (Test-Path $ninja)) {
+    if (-not $ninja -or -not (Test-Path -LiteralPath $ninja)) {
         Write-Host "Ninja wasn't found (Visual Studio's 'C++ CMake tools for Windows' bring it)." -ForegroundColor Yellow
     } else {
         $clang = Get-LlvmMingw
@@ -202,14 +202,14 @@ function Test-Disc([string]$tool, [string]$path) {
 # crashes in qilin_seqtest (2026-12-02, LLVM-MinGW 20261104), so x86-64's baseline there.
 $native = if ($useClang) { "OFF" } else { "ON" }
 $configure = @("-S", $root, "-B", $build, "-DQILIN_NATIVE=$native")
-if ($useClang -and -not (Test-Path (Join-Path $build "CMakeCache.txt"))) {
+if ($useClang -and -not (Test-Path -LiteralPath (Join-Path $build "CMakeCache.txt"))) {
     # Programs linked statically (no LLVM-MinGW DLLs needed beside them), as the download's.
     $tool = $clang.Replace("\", "/")
     $make = $ninja.Replace("\", "/")
     $configure += @("-G", "Ninja", "-DCMAKE_MAKE_PROGRAM=$make", "-DCMAKE_BUILD_TYPE=Release",
         "-DCMAKE_C_COMPILER=$tool/x86_64-w64-mingw32-clang.exe", "-DCMAKE_CXX_COMPILER=$tool/x86_64-w64-mingw32-clang++.exe",
         "-DCMAKE_RC_COMPILER=$tool/x86_64-w64-mingw32-windres.exe", "-DCMAKE_EXE_LINKER_FLAGS=-static")
-} elseif ($onWindows -and -not (Test-Path (Join-Path $build "CMakeCache.txt"))) {
+} elseif ($onWindows -and -not (Test-Path -LiteralPath (Join-Path $build "CMakeCache.txt"))) {
     $configure += @("-G", "Visual Studio 17 2022", "-A", "x64")
 }
 if (-not $onWindows) { $configure += "-DCMAKE_BUILD_TYPE=Release" }
@@ -236,10 +236,10 @@ if ($Launcher) {
         Invoke-Step "Building the launcher" "cmake" (@("--build", $build, "--config", "Release", "--target", "billyhatcher_launcher") + $parallel)
     } catch {
         # After an update, the launcher from before it rather than none.
-        if ($WaitFor -gt 0 -and (Test-Path $launcherExe)) { Start-Process -FilePath $launcherExe -WorkingDirectory (Split-Path -Parent $launcherExe) }
+        if ($WaitFor -gt 0 -and (Test-Path -LiteralPath $launcherExe)) { Start-Process -FilePath $launcherExe -WorkingDirectory (Split-Path -Parent $launcherExe) }
         throw
     }
-    if (-not (Test-Path $launcherExe)) { throw "built, but $launcherExe isn't there" }
+    if (-not (Test-Path -LiteralPath $launcherExe)) { throw "built, but $launcherExe isn't there" }
     if ($NoStart) { Write-Host "Built: $launcherExe" -ForegroundColor Green; exit 0 }
     Write-Host "Opening $launcherExe"
     Start-Process -FilePath $launcherExe -WorkingDirectory (Split-Path -Parent $launcherExe)
@@ -247,13 +247,13 @@ if ($Launcher) {
 }
 Invoke-Step "Configuring" "cmake" $configure
 Invoke-Step "Building the recompiler" "cmake" (@("--build", $build, "--config", "Release", "--target", "qilin") + $parallel)
-$qilin = @((Join-Path $build "Release/qilin$exe"), (Join-Path $build "qilin$exe")) | Where-Object { Test-Path $_ } | Select-Object -First 1
+$qilin = @((Join-Path $build "Release/qilin$exe"), (Join-Path $build "qilin$exe")) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
 if (-not $qilin) { throw "built, but qilin$exe isn't where it should be" }
 
 # The disc: the one used last (by either build), else ask (until one is the supported game).
 if (-not $Disc -and -not $ChooseDisc) {
     foreach ($remembered in @($discFile, (Join-Path $clangBuild "disc-image.txt"), (Join-Path $otherBuild "disc-image.txt"))) {
-        if (Test-Path $remembered -PathType Leaf) { $Disc = (Get-Content $remembered -Raw).Trim(); break }
+        if (Test-Path -LiteralPath $remembered -PathType Leaf) { $Disc = (Get-Content -LiteralPath $remembered -Raw).Trim(); break }
     }
 }
 while ($true) {

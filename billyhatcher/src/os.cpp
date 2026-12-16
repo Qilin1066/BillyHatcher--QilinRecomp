@@ -795,6 +795,7 @@ namespace {
 std::atomic<uint64_t> g_poll_points{0}, g_clock_sets{0};
 std::atomic<uint64_t> g_due_at{UINT64_MAX};  // the next deadline, as the guest's thread last published it
 std::atomic<uint64_t> g_published_at{0};     // when (time base)
+std::atomic<uint64_t> g_clock_until{0};      // what the clock waits for
 std::atomic<bool> g_clock_running{false};
 #if defined(_WIN32)
 HANDLE clock_event() {
@@ -819,10 +820,13 @@ void wake_clock() {
 }
 #endif
 void publish_deadline(uint64_t t, uint64_t now) {
-    const uint64_t was = g_due_at.exchange(t, std::memory_order_relaxed);
+    // Woken only for a deadline sooner than its wait. The clock stores its wait and then reads
+    // the deadline again, this exchanges the deadline and then reads the wait (all four
+    // sequentially consistent): one of the two sees the other's, so no sooner deadline is
+    // missed. A wake made before the clock's wait starts stays set.
+    const uint64_t was = g_due_at.exchange(t);
     g_published_at.store(now, std::memory_order_relaxed);
-    // The wake stays set even if the clock is about to start an older wait.
-    if (t < was && g_clock_running.load(std::memory_order_relaxed)) wake_clock();
+    if (t < was && t < g_clock_until.load() && g_clock_running.load(std::memory_order_relaxed)) wake_clock();
 }
 }  // namespace
 
@@ -990,6 +994,10 @@ void clock_main() {
         } else {
             until = flagged_stale == published ? due : std::min(due, published + kStale);
         }
+        g_clock_until.store(until);
+        // A deadline published meanwhile that ends the wait sooner (publish_deadline). Against
+        // `until`, not `due`: when already due the wait runs past it.
+        if (const uint64_t d = g_due_at.load(); d != due && d < until) continue;
         clock_wait(until);
     }
 }

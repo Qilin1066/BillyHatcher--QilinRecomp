@@ -384,6 +384,10 @@ static int run(int argc, char** argv) {  // (main is at the end: iOS's disc from
 int main(int argc, char** argv) {
 #endif
     namespace rt = qilin::rt;
+    // The build (rt::build: the game, its version and the platform), first in the log and on a
+    // command-line error, and named in a fatal error's or a crash's report from here on (which may be
+    // sent on its own, or be all that is left of a log past its 64 MiB).
+    rt::set_build("Billy Hatcher and the Giant Egg QilinRecomp " BILLY_VERSION);
     billy::set_command_line(argc, argv);  // for the game's reset
     billy::start_profiler();              // BILLY_PROFILE, for development
 #if defined(_WIN32)
@@ -405,7 +409,7 @@ int main(int argc, char** argv) {
         if (argc >= 4) {
             const auto times = rt::parse_integer<int>(argv[3]);
             if (!times) {
-                std::fprintf(stderr, "--bench-record: invalid count: %s\n", argv[3]);
+                std::fprintf(stderr, "%s\n--bench-record: invalid count: %s\n", rt::build(), argv[3]);
                 return 2;
             }
             bench_times = static_cast<unsigned>(std::max(1, *times));
@@ -422,7 +426,7 @@ int main(int argc, char** argv) {
         if (argc >= 5) {
             const auto loops = rt::parse_integer<int>(argv[4]);
             if (!loops) {
-                std::fprintf(stderr, "--render-dff: invalid count: %s\n", argv[4]);
+                std::fprintf(stderr, "%s\n--render-dff: invalid count: %s\n", rt::build(), argv[4]);
                 return 2;
             }
             render_loops = static_cast<unsigned>(std::max(1, *loops));
@@ -437,6 +441,7 @@ int main(int argc, char** argv) {
         else folder = nullptr, i = argc;  // too many: usage
     }
     if (!folder) {
+        std::fprintf(stderr, "%s\n", rt::build());
         std::fprintf(stderr, "usage: billyhatcher [--headless | --offscreen] <the disc: an image (.iso, .gcm, .ciso) or an extracted folder (sys/, files/)>\n"
                              "       billyhatcher --bench-record <file.dff> [times] | --render-dff <file.dff> <out.ppm> [loops]\n");
         return 2;
@@ -448,7 +453,7 @@ int main(int argc, char** argv) {
     if (!bench_dff && !render_dff && !qilin::host::lock_user_folder(3000)) {
         const std::string text = "Billy Hatcher is already running with the data folder " + qilin::utf8_path(qilin::host::user_folder()) +
                                  ". Close it first: two copies would overwrite each other's saves and settings.";
-        std::fprintf(stderr, "billyhatcher: %s\n", text.c_str());
+        std::fprintf(stderr, "%s\nbillyhatcher: %s\n", rt::build(), text.c_str());
         if (!headless && !offscreen) SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_WARNING, "Billy Hatcher", text.c_str(), nullptr);
         return 3;
     }
@@ -484,10 +489,7 @@ int main(int argc, char** argv) {
         }
     }
 #endif
-    // The build, first in the log and named again in a fatal error's or a crash's report (which may
-    // be sent on its own, or be all that is left of a log past its 64 MiB).
-    rt::set_build("Billy Hatcher and the Giant Egg QilinRecomp " BILLY_VERSION);
-    rt::log("Billy Hatcher and the Giant Egg QilinRecomp %s", BILLY_VERSION);
+    rt::log("%s", rt::build());  // (the build, first in the log)
     rt::init({std::span(qilin::gen::kFunctions, qilin::gen::kFunctionCount),
               std::span(qilin::gen::kReplaced, qilin::gen::kReplacedCount),
               std::span(qilin::gen::kWrapped, qilin::gen::kWrappedCount)});
@@ -727,6 +729,12 @@ int main(int argc, char** argv) {
     double shown_phase = 1.0;
     uint8_t trigger_clicks[billy::kPlayers] = {};
     bool wait_control_release = false;
+    // Every button let go but a stick or trigger still off centre after the menu: whether so, and since
+    // when. One that rests there (drift past the threshold, a trigger resting at mid-range) stops
+    // holding the gate after a moment. (A flag and a time, not a std::optional: GCC's
+    // -Wmaybe-uninitialized can't follow an optional's value across the loop's passes.)
+    bool analog_waiting = false;
+    std::chrono::steady_clock::time_point analog_wait_since{};
     uint64_t sequence = 0, shown = 0;
     // The wait for a frame to draw ends at VI's next retrace too, which is then shown at once: a
     // retrace while the main thread waited showed its picture only when a frame came or the wait
@@ -826,6 +834,7 @@ int main(int argc, char** argv) {
             if (menu->take_reload_textures()) apply_texture_packs(true);  // (read now; drawn from once the menu closes)
             if (menu->is_open()) {  // the game is parked: the last picture, with the menu over it
                 wait_control_release = true;
+                analog_waiting = false;
                 billy::g_reset_button.store(false, std::memory_order_relaxed);
                 // Every controller at rest (and still plugged in: the game mustn't see them go).
                 for (unsigned p = 0; p < billy::kPlayers; ++p) {
@@ -872,12 +881,31 @@ int main(int argc, char** argv) {
             const double now = billy::frame_count() / 60.0;  // game time: see the top
             billy::GcPad pads[billy::kPlayers];
             qilin::host::PadState states[billy::kPlayers];
-            bool any = false;
+            bool any = false, analog = false;
+            // Held, for the gate after the menu, means past the player's own press thresholds (analog.hpp's
+            // axis_pressed), as for a stick's direction or a trigger bound to a button: a stick drifting just
+            // past its dead zone or a trigger resting a little in never reads as pressed. In the console's
+            // units: a stick's travel past its dead zone (gc_stick), a trigger's from 0 (map_gc_pad).
+            const float stick_zone = float(std::min(settings.stick_deadzone, 95u)) / 100.0f;
+            const float stick_press = float(std::clamp(settings.stick_threshold, 5u, 95u)) / 100.0f;
+            const float stick_held = std::max(0.0f, (stick_press - stick_zone) / (1.0f - stick_zone));
+            const float trigger_held = float(std::clamp(settings.trigger_threshold, 5u, 95u)) / 100.0f;
+            const auto stick_moved = [&](int8_t x, int8_t y) {
+                const float r = std::hypot(float(x), float(y));
+                if (r <= 0.0f) return false;
+                const float travel = (r - float(billy::kGcStickDead)) / float(billy::kGcStickFull - billy::kGcStickDead);
+                return std::max(std::fabs(float(x)), std::fabs(float(y))) / r * travel > stick_held;  // (its longer axis)
+            };
+            const auto trigger_moved = [&](uint8_t v) {
+                return v && float(v - billy::kGcTriggerDead) / float(billy::kGcTriggerFull - billy::kGcTriggerDead) > trigger_held;
+            };
             for (unsigned p = 0; p < billy::kPlayers; ++p) {
                 const qilin::host::PadState pad = states[p] = display ? display->pad_state(int(p)) : qilin::host::PadState{};
                 pads[p] = billy::map_gc_pad(bound[p], pad, keys, settings.stick_deadzone, settings.trigger_threshold, trigger_clicks[p]);
                 pads[p].connected = p == 0 || pad.connected || bound[p].has_keys || scripted[p];
-                any = any || pads[p].buttons || pads[p].stick_x || pads[p].stick_y || pads[p].c_x || pads[p].c_y || pads[p].l || pads[p].r;
+                any = any || pads[p].buttons;
+                analog = analog || stick_moved(pads[p].stick_x, pads[p].stick_y) || stick_moved(pads[p].c_x, pads[p].c_y) ||
+                         trigger_moved(pads[p].l) || trigger_moved(pads[p].r);
             }
 #if defined(QILIN_ANDROID)
             any = any || billy::android_touch::manual_held();  // (added to the first port at PADRead)
@@ -895,7 +923,23 @@ int main(int argc, char** argv) {
             }
             any = any || reset;
             // After the menu: nothing reaches the game until everything is let go (the press that closed it).
-            if (wait_control_release && !any) wait_control_release = false;
+            // A stick or trigger still off centre holds the gate too, but only for 1.5 s of wall time after
+            // the last button is let go: one that rests off centre (drift past the threshold, a trigger
+            // resting at mid-range) would otherwise keep every control from the game until the menu reopened.
+            if (wait_control_release) {
+                using clock = std::chrono::steady_clock;
+                constexpr auto kAnalogWait = std::chrono::milliseconds(1500);
+                bool open = !any;
+                if (!open || !analog) {
+                    analog_waiting = false;
+                } else {
+                    const clock::time_point at = clock::now();
+                    if (!analog_waiting) analog_waiting = true, analog_wait_since = at;
+                    open = at - analog_wait_since >= kAnalogWait;
+                    if (open) rt::log("controls: a stick or trigger still rests off centre after the menu: the game reads it again");
+                }
+                if (open) wait_control_release = false, analog_waiting = false;
+            }
             if (wait_control_release) reset = false;
             if (billy::g_reset_button.exchange(reset, std::memory_order_relaxed) != reset)
                 rt::log("the reset button %s", reset ? "pressed" : "let go");

@@ -84,7 +84,11 @@ bool write_ppm(const std::filesystem::path& path, std::span<const uint8_t> rgba,
 }
 
 bool read_file(const std::filesystem::path& path, std::string& bytes) {
-    std::unique_ptr<std::FILE, decltype(&std::fclose)> in(open_file(path, "rb"), std::fclose);
+    // A deleter of our own: decltype(&std::fclose) drops glibc's attributes (GCC's -Wignored-attributes).
+    struct Close {
+        void operator()(std::FILE* file) const { std::fclose(file); }
+    };
+    std::unique_ptr<std::FILE, Close> in(open_file(path, "rb"));
     if (!in) return false;
     std::string text;
     char buffer[4096];

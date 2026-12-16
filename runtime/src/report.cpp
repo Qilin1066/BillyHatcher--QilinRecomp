@@ -21,6 +21,9 @@
 #include <csignal>
 #include <cstring>
 #endif
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
 
 namespace qilin::rt {
 
@@ -118,6 +121,32 @@ void prepare_crash_stack() {
     thread_local AltStack stack;
     (void)stack;
 #endif
+}
+
+// (Compiled into each platform's kit, and once for each architecture of the macOS one: the
+// player's own build of the game says what it runs on.)
+const char* platform() {
+#if defined(_WIN32)
+#define QILIN_PLATFORM_OS "Windows"
+#elif defined(__ANDROID__)
+#define QILIN_PLATFORM_OS "Android"
+#elif defined(__APPLE__) && TARGET_OS_IPHONE
+#define QILIN_PLATFORM_OS "iOS"
+#elif defined(__APPLE__)
+#define QILIN_PLATFORM_OS "macOS"
+#else
+#define QILIN_PLATFORM_OS "Linux"
+#endif
+#if defined(__x86_64__) || defined(_M_X64)
+#define QILIN_PLATFORM_ARCH "x86-64"
+#elif defined(__aarch64__) || defined(_M_ARM64)
+#define QILIN_PLATFORM_ARCH "ARM64"
+#else
+#define QILIN_PLATFORM_ARCH "(another CPU)"
+#endif
+    return QILIN_PLATFORM_OS " " QILIN_PLATFORM_ARCH;
+#undef QILIN_PLATFORM_OS
+#undef QILIN_PLATFORM_ARCH
 }
 
 }  // namespace qilin::rt

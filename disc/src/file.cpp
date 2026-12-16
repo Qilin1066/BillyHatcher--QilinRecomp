@@ -37,6 +37,20 @@ std::string show(const std::filesystem::path& path) {
     }
 }
 
+std::filesystem::path native_path(const std::filesystem::path& path) {
+#if defined(_WIN32)
+    std::error_code ec;
+    const std::wstring text = std::filesystem::absolute(path, ec).lexically_normal().make_preferred().wstring();
+    if (ec || text.starts_with(L"\\\\?\\") || text.starts_with(L"\\\\.\\")) return path;
+    // Always prefixed, not only when long: a short folder can still hold a
+    // file whose whole path passes the limit.
+    if (text.starts_with(L"\\\\")) return std::filesystem::path(L"\\\\?\\UNC\\" + text.substr(2));  // \\server\share\...
+    return std::filesystem::path(L"\\\\?\\" + text);
+#else
+    return path;
+#endif
+}
+
 std::string hex(uint64_t value) {
     static constexpr char kDigits[] = "0123456789ABCDEF";
     std::string digits;
@@ -73,7 +87,8 @@ std::string last_error() { return std::error_code(static_cast<int>(GetLastError(
 Result<File> File::open(const std::filesystem::path& path) {
     File file;
     file.name_ = show(path);
-    const HANDLE handle = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+    const auto native = native_path(path);
+    const HANDLE handle = CreateFileW(native.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                                       FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
     if (handle == INVALID_HANDLE_VALUE) return fail(file.name_ + ": cannot open: " + last_error());
     file.handle_ = reinterpret_cast<intptr_t>(handle);

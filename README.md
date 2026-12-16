@@ -43,7 +43,7 @@ The game boots and gets as far as the start of the first stage:
 
 The project also checks itself with runs with `--headless` (no window, GPU or sound) or `--offscreen` (drawn, but not shown), with the controller played by a script, read from logs and frame dumps.
 
-**Enhancements.** Wider pictures (Hor+, with the HUD, menus and movies kept in proportion) and frame rates above the game's own (pictures made between the game's frames: its logic is a fixed 1/60 s step, so it isn't run faster). The **Original** checkbox previews the console?s 4:3 picture at its original frame rate.
+**Enhancements.** Wider pictures (Hor+, with the HUD, menus and movies kept in proportion) and frame rates above the game's own (pictures made between the game's frames: its logic is a fixed 1/60 s step, so it isn't run faster). The **Original** checkbox previews the console's 4:3 picture at its original frame rate.
 
 CI builds and tests everything except the game's own code (which needs the disc) on Windows, Linux and macOS.
 
@@ -117,7 +117,7 @@ billyhatcher [--headless | --offscreen] <disc image or extracted folder>
 
 ### Where things are kept
 
-Everything lives in `qilin/billy` in your per-user application data (Windows: `%LOCALAPPDATA%\qilin\billy`):
+Everything lives in `qilin/billy` in your per-user application data: on Windows `%LOCALAPPDATA%\qilin\billy`, on macOS `~/Library/Application Support/qilin/billy`, on Linux `~/.local/share/qilin/billy` (or under `$XDG_DATA_HOME` when that is set), on an iPad or iPhone `qilin/billy` in the app's Documents (which the Files app shows). To keep it somewhere else (a USB stick, a second set of saves), set `QILIN_SAVE_DIR` to that folder before starting (the launcher follows it too, and keeps its disc choice and build cache there), or `BILLY_SAVE_DIR` for the game alone; the folder is made if it isn't there. It holds:
 
 - `billy.ini`: the settings, written with every key and its comments the first time the game runs. The settings menu changes it; any text editor works too.
 - `card-a/`: the memory card in slot A, one `.gci` file per save. Slot B holds a card while a `card-b/` folder exists. `save-backups/` keeps the previous versions of each save.

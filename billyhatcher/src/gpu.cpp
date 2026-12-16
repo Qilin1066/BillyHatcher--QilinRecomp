@@ -432,7 +432,7 @@ namespace {
 struct LoadedDff {
     std::vector<uint8_t> file, commands;
     uint64_t bp_at = 0, cp_at = 0;
-    uint32_t u32(uint64_t at) const { uint32_t v = 0; if (at + 4 <= file.size()) std::memcpy(&v, file.data() + at, 4); return v; }
+    uint32_t u32(uint64_t at) const { uint32_t v = 0; if (at <= file.size() && file.size() - at >= 4) std::memcpy(&v, file.data() + at, 4); return v; }
     void registers() const {
         for (int b = 0; b < 256; ++b) g_bp[size_t(b)] = u32(bp_at + 4ull * b), g_cpmem[size_t(b)] = u32(cp_at + 4ull * b);
         cp_written();
@@ -447,21 +447,24 @@ LoadedDff load_dff(const char* dff_path) {
     for (size_t n; (n = std::fread(buf, 1, sizeof buf, f)) > 0;) file.insert(file.end(), buf, buf + n);
     const bool complete = std::feof(f) && !std::ferror(f);
     if (std::fclose(f) != 0 || !complete) rt::fatal(nullptr, "cannot finish reading FIFO log %s", dff_path);
-    const auto u32 = [&](uint64_t at) { uint32_t v = 0; if (at + 4 <= file.size()) std::memcpy(&v, file.data() + at, 4); return v; };
-    const auto u64 = [&](uint64_t at) { uint64_t v = 0; if (at + 8 <= file.size()) std::memcpy(&v, file.data() + at, 8); return v; };
+    // Whether `size` bytes at `at` lie in the file: the log's own offsets and sizes are taken as
+    // they come, and a sum of two (a damaged file's) could wrap past 2^64 to a small one.
+    const auto inside = [&](uint64_t at, uint64_t size) { return at <= file.size() && size <= file.size() - at; };
+    const auto u32 = [&](uint64_t at) { uint32_t v = 0; if (inside(at, 4)) std::memcpy(&v, file.data() + at, 4); return v; };
+    const auto u64 = [&](uint64_t at) { uint64_t v = 0; if (inside(at, 8)) std::memcpy(&v, file.data() + at, 8); return v; };
     if (file.size() < 128 || u32(0) != 0x0d01f1f0u) rt::fatal(nullptr, "%s isn't a FIFO log", dff_path);
     const uint64_t bp_at = u64(12), cp_at = u64(24), xfm_at = u64(36), xfr_at = u64(48), frame_at = u64(60);
     out.bp_at = bp_at, out.cp_at = cp_at;
     const uint64_t fifo_at = u64(frame_at), upd_at = u64(frame_at + 20);
     const uint32_t fifo_size = u32(frame_at + 8), updates = u32(frame_at + 28);
-    if (fifo_at + fifo_size > file.size()) rt::fatal(nullptr, "%s is cut short", dff_path);
+    if (!inside(fifo_at, fifo_size) || !inside(upd_at, 24ull * updates)) rt::fatal(nullptr, "%s is cut short", dff_path);
     // The memory as the frame starts, then the later updates (their order in
     // the frame doesn't matter for timing).
     for (uint32_t i = 0; i < updates; ++i) {
         const uint64_t e = upd_at + 24ull * i;
         const uint32_t address = u32(e + 4), size = u32(e + 16);
         const uint64_t data = u64(e + 8);
-        if (data + size > file.size()) rt::fatal(nullptr, "%s is cut short", dff_path);
+        if (!inside(data, size)) rt::fatal(nullptr, "%s is cut short", dff_path);
         if (gx::in_memory(address, size)) std::memcpy(rt::guest_ptr(0x80000000u | address), file.data() + data, size);
     }
     out.registers();

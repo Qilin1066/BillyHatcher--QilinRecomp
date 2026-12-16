@@ -169,6 +169,9 @@ void poll_retrace() {
         g_retrace_pending = true;
         post_interrupt([](Cpu& c) {
             park_if_requested();  // the settings menu's pause: here, between frames
+            // Acknowledged first, as the SDK's handler clears the display interrupt before its
+            // callbacks: a retrace that comes while they run is posted again, not dropped.
+            g_retrace_pending = false;
             ++g_retraces;
             static const std::vector<double> threads_at = [] {  // BILLY_THREADS (threads.hpp): one time, or several with commas
                 std::vector<double> times;
@@ -195,7 +198,6 @@ void poll_retrace() {
             if (g_flush_pending) g_shown = g_flushed, g_flush_pending = false;
             show_frame(g_shown.black ? 0 : g_shown.fb, g_shown.width, g_shown.height);
             if (g_post_cb) guest_callback(c, g_post_cb, g_retraces, 0);
-            g_retrace_pending = false;
             wake_all(c, kRetraceQueue);
         });
     }
