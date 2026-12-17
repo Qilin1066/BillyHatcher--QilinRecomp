@@ -200,10 +200,10 @@ class BuildTests(unittest.TestCase):
         self.kit.mkdir(); self.tools.mkdir()
         self.disc = self.root / "my disc & unicode-\u00e9.iso"; self.disc.write_bytes(b"synthetic disc")
         self.work = self.root / "personal project & build"
-        for folder in ("app/src", "gradle/wrapper", "lib", "include"):
+        for folder in ("app/src", "gradle/wrapper", "lib", "include", "plans/GEZE8P"):
             (self.kit / folder).mkdir(parents=True)
         for name in ("VERSION", "plan.tsv", "build.gradle", "settings.gradle", "gradle.properties",
-                     "gradle/wrapper/gradle-wrapper.jar", "lib/libbilly_android_kit.a", "include/example.hpp"):
+                     "gradle/wrapper/gradle-wrapper.jar", "lib/libbilly_android_kit.a", "include/example.hpp", "plans/GEZE8P/plan.tsv"):
             (self.kit / name).write_text("fixture")
         for name in ("VERSION", "qilin", "qilin-disc", "qilin-dsp"):
             (self.tools / (name + (".exe" if os.name == "nt" and name != "VERSION" else ""))).write_text("fixture")
