@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-17
+
 - The Windows download no longer carries `Check controls and performance.bat` and `kit\check-controls.ps1`: the maintainer's hardware checklist, which players didn't need and which could draw antivirus or SmartScreen prompts. It stays in the project for the maintainer, as APB QilinRecomp's.
 
 ### Fixed
