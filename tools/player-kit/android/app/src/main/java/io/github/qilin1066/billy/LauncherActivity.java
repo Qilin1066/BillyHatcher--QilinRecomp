@@ -49,7 +49,9 @@ public final class LauncherActivity extends Activity {
         status = new TextView(this); status.setTextSize(18);
         status.setTypeface(null, android.graphics.Typeface.BOLD); view.addView(status);
         TextView instruction = new TextView(this);
-        instruction.setText("Choose the same USA game image you used on your PC. It is saved on this phone, so allow space for a full copy.");
+        instruction.setText(DeviceBuild.installed(this)
+            ? "Choose your own USA game image. The app will copy it and build the game on this device."
+            : "Choose the same USA game image you used on your PC. It is saved on this phone, so allow space for a full copy.");
         instruction.setPadding(0, 8, 0, 12); view.addView(instruction);
         choose = new Button(this); choose.setAllCaps(false); view.addView(choose);
         choose.setOnClickListener(v -> {
@@ -57,7 +59,10 @@ public final class LauncherActivity extends Activity {
             startActivityForResult(i, IMPORT);
         });
         play = new Button(this); play.setText("Play"); play.setAllCaps(false); view.addView(play);
-        play.setOnClickListener(v -> startActivity(new Intent(this, GameActivity.class)));
+        play.setOnClickListener(v -> {
+            if (DeviceBuild.ready(this)) startActivity(new Intent(this, GameActivity.class));
+            else buildGame();
+        });
         android.content.SharedPreferences preferences = getSharedPreferences("controls", MODE_PRIVATE);
         CheckBox touch = new CheckBox(this); touch.setText("Use touch controls");
         touch.setChecked(preferences.getBoolean("touch", true)); view.addView(touch);
@@ -71,23 +76,46 @@ public final class LauncherActivity extends Activity {
             + "Reset and restoring a save close the app. Open it again to restart. Device testing is still needed."));
         log = new Button(this); log.setText("Save troubleshooting log"); log.setAllCaps(false); view.addView(log);
         log.setOnClickListener(v -> {
-            if (!logFile().isFile()) { message("No log yet", "Start the game first."); return; }
+            if (!logFile().isFile()) { message("No log yet", "Build or start the game first."); return; }
             startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("text/plain")
-                .addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_TITLE, "billy.log"), EXPORT_LOG);
+                .addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_TITLE, logFile().getName()), EXPORT_LOG);
         });
         android.widget.ScrollView scroll = new android.widget.ScrollView(this);
         scroll.addView(view); setContentView(scroll);
         update();
     }
-    private File logFile() { return new File(getFilesDir(), "qilin/billy/billy.log"); }
+    private File logFile() {
+        File game = new File(getFilesDir(), "qilin/billy/billy.log");
+        return !DeviceBuild.installed(this) || game.isFile() && DeviceBuild.ready(this)
+            ? game : DeviceBuild.log(this);
+    }
     private void update() {
         choose.setEnabled(!copying); log.setEnabled(!copying);
         if (copying) { play.setEnabled(false); return; }
         boolean supported = hasVulkan13();
+        boolean imported = discFile(this).isFile();
+        boolean ready = imported && DeviceBuild.ready(this);
         status.setText(!supported ? "This device needs a Vulkan 1.3 driver to play."
-            : discFile(this).isFile() ? "Ready to play" : "Choose your game to get started");
+            : ready ? "Ready to play" : imported ? "Ready to build your game" : "Choose your game to get started");
         choose.setText(discFile(this).isFile() ? "Change game image" : "Choose game image");
-        play.setEnabled(supported && discFile(this).isFile());
+        play.setText(DeviceBuild.installed(this) && !ready ? "Build game" : "Play");
+        play.setEnabled(supported && imported);
+    }
+    private void buildGame() {
+        copying = true;
+        update();
+        new Thread(() -> {
+            try {
+                DeviceBuild.build(this, value -> runOnUiThread(() -> status.setText(value)));
+                runOnUiThread(() -> { copying = false; update(); });
+            } catch (Exception e) {
+                runOnUiThread(() -> {
+                    copying = false;
+                    update();
+                    message("Could not build the game", e.getMessage());
+                });
+            }
+        }, "device-build").start();
     }
     private void message(String title, String text) {
         new AlertDialog.Builder(this).setTitle(title).setMessage(text).setPositiveButton("OK", null).show();
@@ -116,6 +144,7 @@ public final class LauncherActivity extends Activity {
                             }
                         }
                     }
+                    if (DeviceBuild.installed(this)) DeviceBuild.checkDisc(this, temporary);
                     Files.move(temporary.toPath(), discFile(this).toPath(), StandardCopyOption.REPLACE_EXISTING);
                 } else if (request == EXPORT_LOG) {
                     try (InputStream in = new FileInputStream(logFile());
