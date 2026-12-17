@@ -14,6 +14,7 @@
 #include <thread>
 #include <vector>
 
+#include "compressed_disc_test.hpp"
 #include "qilin/disc/disc.hpp"
 
 using namespace qilin::disc;
@@ -668,6 +669,44 @@ int main() {
         check_same(*iso, *iso, image);
         check_same(*ciso, *iso, image);
         check_same(*folder_disc, *iso, image);
+
+        // The same disc as GCZ, WIA and RVZ images (written by compressed_disc_test.hpp), read
+        // as the others are and extracted to the same folder; the reader's own tests first.
+        {
+            namespace t = qilin::compressed::testing;
+            failures += t::run_compressed_disc_tests();
+            t::Source source;
+            source.iso = image;
+            const std::pair<const char*, Bytes> packed[] = {{"disc.gcz", t::write_gcz(image, 0x4000)},
+                                                            {"disc.wia", t::write_wia(source, {false, t::kLzma2, 0x200000})},
+                                                            {"disc.rvz", t::write_wia(source, {true, t::kZstd, 0x8000})},
+                                                            {"purged.wia", t::write_wia(source, {false, t::kPurge, 0x200000})},
+                                                            {"lzma.rvz", t::write_wia(source, {true, t::kLzma, 0x10000})}};
+            const Format formats[] = {Format::gcz, Format::wia, Format::rvz, Format::wia, Format::rvz};
+            for (size_t k = 0; k < std::size(packed); ++k) {
+                write(dir / packed[k].first, packed[k].second);
+                const auto disc = Disc::open(dir / packed[k].first);
+                if (!disc) {
+                    std::println(stderr, "cannot open {}: {}", packed[k].first, disc.error());
+                    ++failures;
+                    continue;
+                }
+                CHECK(disc->format() == formats[k]);
+                check_same(*disc, *iso, image);
+                const fs::path out = dir / (std::string("extracted ") + packed[k].first);
+                CHECK(extract(*disc, out) && contents(out) == contents(dir / "folder"));
+            }
+            CHECK(name(Format::gcz) == "gcz" && name(Format::wia) == "wia" && name(Format::rvz) == "rvz");
+            // A Wii disc in one is refused, as a Wii ISO is; a bzip2 WIA with advice.
+            write(dir / "wii.rvz", t::write_wia(t::wii_sample(), {true, t::kZstd, 0x8000}));
+            const auto wii = Disc::open(dir / "wii.rvz");
+            CHECK(!wii && wii.error().contains("Wii disc") && wii.error().contains("wii.rvz"));
+            Bytes bzip = t::write_wia(source, {false, t::kNone, 0x200000});
+            t::put32(bzip, 0x48 + 4, t::kBzip2);
+            write(dir / "bzip.wia", bzip);
+            const auto bzip_disc = Disc::open(dir / "bzip.wia");
+            CHECK(!bzip_disc && bzip_disc.error().contains("convert it to RVZ"));
+        }
 
         // Extracted from each, the folder is the one written here; and a disc moved is still a disc.
         const auto original = contents(dir / "folder");

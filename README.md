@@ -4,7 +4,26 @@
 
 A static recompilation of **Billy Hatcher and the Giant Egg** (SEGA, GameCube, 2003) into portable C++23 with a Vulkan 1.3 renderer, for 64-bit Windows, Linux and macOS on x86-64 or ARM64, and for the iPad through the Mac download. The game's own PowerPC code is translated ahead of time; there is no interpreter, JIT or emulator underneath.
 
-> **No game data is included, and none ever will be.** You need your own copy of the game: the USA release, disc `GEZE8P`, revision 0, as an `.iso`, `.gcm` or `.ciso` image or a folder extracted from one. The game's code is generated from it on your own computer and stays in your build folder.
+> **No game data is included, and none ever will be.** You need your own copy of the game: the USA release, disc `GEZE8P`, revision 0, as an `.iso`, `.gcm`, `.ciso`, `.gcz`, `.rvz` or `.wia` image or a folder extracted from one. The game's code is generated from it on your own computer and stays in your build folder.
+
+## Your disc
+
+| Game | Release | Disc ID | Revision | Standing | `main.dol` SHA-256 |
+|---|---|---|---|---|---|
+| Billy Hatcher and the Giant Egg | USA | `GEZE8P` | 0 | **supported**: played and checked | `15bc2615652c19624cf9c4ec9ddf97288f1bb335ed5bcf388cc647db13b7992f` |
+| Billy Hatcher and the Giant Egg | Europe | `GEZP8P` | 0 | **untested, found by shape** | any whose places are found |
+| Giant Egg: Billy Hatcher no Daibouken | Japan | `GEZJ8P` | 0 | **untested, found by shape** | any whose places are found |
+
+The USA release is the one this port is made from and played on. There is no map of the European or Japanese release (the only decompilation is of the USA one), so their addresses are found in their own `main.dol` by the shapes of the USA release's functions: `qilin identify` takes such a disc (`"checked": false`) when every place the port needs is found, says it is untested, and names its `main.dol`'s SHA-256; one with a place missing is refused with the places' names. They have never been run here, and anything found wrong stops with a message: please report how it goes, with that SHA-256, so the release can be pinned. Another revision of any of them is refused with what it is. The download is the same for all three: the build lifts each with its own plan (`kit/plans/<disc ID>/plan.tsv`), or with the USA release's moved to it by shape.
+
+- **Saves are shared:** a release opens another region's save of the game when it has none of its own (`GEZE8P-*.gci`, `GEZP8P-*.gci`, `GEZJ8P-*.gci` in the card folder), so a save carries over; whether the data inside is the same on each release is untested.
+- **The European release:** the settings menu shows a **60 Hz (EuRGB60)** switch instead of the progressive-scan note, and five languages (English, German, French, Spanish, Italian). `billy.ini` has `[console] language = english|german|french|spanish|italian` and `pal60 = true|false`; the USA and Japanese discs read any language as their own.
+- **The Japanese release** needs a Shift JIS console font this download doesn't ship, so its memory card messages stop the game when drawn.
+
+- **File types:** a disc image, `.iso`, `.gcm`, `.ciso`, `.gcz`, `.rvz` or `.wia`, read by this download itself (GameCube discs aren't encrypted): no Dolphin or anything else to install, and nothing is uploaded.
+- **Not read:** an NKit image (convert it back to a full ISO with NKit), a `.wia` compressed with bzip2 (convert it to `.rvz` in Dolphin: right-click the game, Convert File), and a `.wbfs`, which holds a Wii game.
+- **From your own console:** dump your disc as in [Dolphin's guide to ripping games](https://dolphin-emu.org/docs/guides/ripping-games/) (Dolphin's Properties, Info tab, shows the disc's ID and revision).
+- **Checking a dump:** the launcher checks it when you choose it, and so can you, in the download folder: `kit\qilin.exe identify <image> --json --build "Billy Hatcher and the Giant Egg (USA)"` (`kit/qilin` on Linux and macOS). It checks the disc header and `main.dol`'s SHA-256 (above). The right disc says `This is Billy Hatcher and the Giant Egg (USA), disc GEZE8P revision 0: the right disc.`; a European or Japanese disc whose places are all found says `This is Billy Hatcher and the Giant Egg (Europe), disc GEZP8P revision 0: untested. This port has no map of it: every place it needs was found in its main.dol by the shape of GEZE8P's code, ...` with its SHA-256; anything else says what it is and what is needed, for example `This is Billy Hatcher and the Giant Egg for Europe and Australia (GEZP8P revision 1), main.dol SHA-256 ...: a release this port doesn't know. Please report it with its SHA-256. This download is for Billy Hatcher and the Giant Egg (USA), disc GEZE8P revision 0.` `qilin sdk main.dol --game GEZP8P` lists the places found in a `main.dol` copied out of the disc (`kit/qilin-disc dol <image> main.dol`) or names what is missing.
 
 ## Features
 
@@ -51,7 +70,7 @@ CI builds and tests everything except the game's own code (which needs the disc)
 
 The game's code is built on your own computer from your own disc, and never distributed. There are two ways: a download with a launcher, which builds the game for you, or the source.
 
-Your disc must be an image: `.iso`, `.gcm` or `.ciso` (GameCube discs aren't encrypted, so nothing has to be extracted first). The build reads two files from it, `main.dol` and the movie module, and the game reads the rest as it runs. Compressed formats aren't read: convert an `.rvz` or `.gcz` to ISO with Dolphin (right-click the game, Convert File); an NKit image has to be converted back to the original with NKit. The launcher says which it is and what to do.
+Your disc must be an image: `.iso`, `.gcm`, `.ciso`, `.gcz`, `.rvz` or `.wia` (GameCube discs aren't encrypted, so nothing has to be extracted first, and the download reads each itself). The build reads two files from it, `main.dol` and the movie module, and the game reads the rest as it runs. A `.wia` compressed with bzip2 has to be converted to `.rvz` with Dolphin (right-click the game, Convert File); an NKit image has to be converted back to the original with NKit. The launcher says which it is and what to do.
 
 ### Downloads
 
@@ -123,7 +142,7 @@ Everything lives in `qilin/billy` in your per-user application data: on Windows 
 - `card-a/`: the memory card in slot A, one `.gci` file per save. Slot B holds a card while a `card-b/` folder exists. `save-backups/` keeps the previous versions of each save.
 - `billy.log` (and `billy.old.log`, the run before): send it with any bug report.
 
-For controller or performance trouble on Windows, **`Check controls and performance.bat`** (in the download's folder and the project's, once the game is built; as APB QilinRecomp's) starts the game with the disc it remembers, logging every button change and the controllers' ports and rumble (`BILLY_INPUT_LOG`, `BILLY_DEVICES_LOG`), and shows a checklist. When the game ends, a new folder under `Hardware checks` holds the log (with its five-second performance reports), the settings, any F9 captures taken meanwhile, `system.txt` (Windows, the processor, the graphics driver) and `performance.txt` (the reports as a table, and the game's work a retrace, frame rates, late retraces and the sound's late buffers over the run). Nothing is uploaded. `tools/player-kit/check-controls.ps1 -Summarise <log>` makes that table from any log.
+For controller or performance trouble on Windows, the maintainer's **`Check controls and performance.bat`** (in the project's folder, kept out of the downloads as APB QilinRecomp's; copy it and `tools/player-kit/check-controls.ps1` into a download's folder, the script into `kit`, once the game is built) starts the game with the disc it remembers, logging every button change and the controllers' ports and rumble (`BILLY_INPUT_LOG`, `BILLY_DEVICES_LOG`), and shows a checklist. When the game ends, a new folder under `Hardware checks` holds the log (with its five-second performance reports), the settings, any F9 captures taken meanwhile, `system.txt` (Windows, the processor, the graphics driver) and `performance.txt` (the reports as a table, and the game's work a retrace, frame rates, late retraces and the sound's late buffers over the run). Nothing is uploaded. `tools/player-kit/check-controls.ps1 -Summarise <log>` makes that table from any log.
 
 ### Keys and the settings menu
 

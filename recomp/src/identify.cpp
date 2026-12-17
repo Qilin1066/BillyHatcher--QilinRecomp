@@ -9,7 +9,9 @@
 #include <system_error>
 #include <vector>
 
+#include "compressed_disc.hpp"
 #include "qilin/disc/disc.hpp"
+#include "builds.hpp"
 #include "sha256.hpp"
 
 namespace qilin {
@@ -150,13 +152,16 @@ Identity identify(const fs::path& input, std::string_view want, std::span<const 
     if (!want.empty()) {
         for (const KnownBuild& b : builds)
             if (b.title == want) wanted = &b;
+        // Another release's title (builds.hpp: "Billy Hatcher and the Giant Egg (Europe)"): that game's download.
+        for (const Build& r : qilin::builds())
+            for (const KnownBuild& b : builds)
+                if (!wanted && r.title == want && r.disc_id.substr(0, 3) == std::string_view(b.disc_id).substr(0, 3)) wanted = &b;
         if (!wanted) return answer(2, std::format("This recompiler knows no build called {}.", want));
     } else if (builds.size() == 1) {
         wanted = &builds.front();
     }
     const std::string for_text = wanted ? " This download is for " + describe(*wanted) + "." : std::string();
-    const std::string choose = " Choose your disc's .iso, .gcm or .ciso file.";
-    const std::string convert = " Convert it in Dolphin: right-click the game, choose Convert File, and pick ISO or CISO.";
+    const std::string choose = " Choose your disc's .iso, .gcm, .ciso, .gcz, .wia or .rvz file.";
 
     std::error_code ec;
     if (!fs::exists(input, ec)) return answer(2, "Can't find " + shown(input.filename()) + ": it may have been moved or deleted.");
@@ -170,19 +175,37 @@ Identity identify(const fs::path& input, std::string_view want, std::span<const 
     // reader refuses gets a sentence of its own.
     const auto start = read_bytes(input, 0, disc::kBootSize);
     if (!start) return answer(2, "Can't read " + shown(input.filename()) + ": it may be in use, or not yours to read.");
-    if (starts(*start, 0, "RVZ\x01") || starts(*start, 0, "WIA\x01"))
-        return answer(2, "This is an RVZ or WIA image, which is compressed in a way this can't read." + convert);
-    if (starts(*start, 0, "\x01\xC0\x0B\xB1")) return answer(2, "This is a GCZ image, which is compressed in a way this can't read." + convert);
     if (starts(*start, 0, "WBFS")) return answer(3, "This is a WBFS image, which holds a Wii game." + for_text);
-    const bool ciso = starts(*start, 0, "CISO");
-    const auto header = ciso ? read_bytes(input, kCisoHeader, disc::kBootSize) : start;
+    // The disc header: a GCZ, WIA or RVZ image's from the image (a GCZ's
+    // decompressed), a CISO's after its block map, a plain image's at its start.
+    std::optional<std::vector<uint8_t>> header;
+    std::string as;  // ", as an RVZ image" and the like
+    if (const auto format = compressed::detect(*start)) {
+        const std::string kind(compressed::name(*format));
+        as = std::string(", as ") + (kind == "RVZ" ? "an " : "a ") + kind + " image";
+        std::error_code size_ec;
+        const uint64_t size = fs::file_size(input, size_ec);
+        const auto image = compressed::Image::open(
+            [&input](uint64_t offset, std::span<uint8_t> out) {
+                const auto bytes = read_bytes(input, offset, out.size());
+                if (!bytes || bytes->size() != out.size()) return false;
+                std::memcpy(out.data(), bytes->data(), out.size());
+                return true;
+            },
+            size_ec ? 0 : size);
+        if (!image) return answer(2, "This " + kind + " image can't be read: " + image.error() + ".");
+        header.emplace(image->header().begin(), image->header().end());
+    } else {
+        header = starts(*start, 0, "CISO") ? read_bytes(input, kCisoHeader, disc::kBootSize) : start;
+    }
     if (!header) return answer(2, "Can't read " + shown(input.filename()) + ": it may be in use, or not yours to read.");
     if (starts(*header, 0x200, "NKIT"))
         return answer(2, "This is an NKit image, which leaves out and moves parts of the disc: convert it back to a full ISO with NKit, "
                          "or use your original dump.");
     const std::optional<Named> says = named(*header);
     if (says && be32(*header, 0x18) == kWiiMagic) {
-        Identity i = answer(3, std::format("This is {} ({}), a Wii disc.{}", says->title.empty() ? "a game" : says->title, says->id, for_text));
+        Identity i = answer(3, std::format("This is {} ({}), a Wii disc{}.{}", says->title.empty() ? "a game" : says->title, says->id, as,
+                                           for_text));
         i.title = says->title;
         i.id = says->id;
         i.version = std::to_string(says->revision);
@@ -226,6 +249,35 @@ Identity identify(const fs::path& input, std::string_view want, std::span<const 
         i.title = title;
         i.id = id;
         i.version = std::to_string(h.revision);
+        const bool same_game = !wanted || (id.size() == 6 && std::string_view(id).substr(0, 3) == std::string_view(wanted->disc_id).substr(0, 3));
+        // Another release the port describes without a map (builds.hpp): its places are found in its
+        // main.dol by the shape of the pinned build's code, as the lift and the game will find them.
+        const Build* shaped = same_game ? region_for(id, h.revision) : nullptr;
+        if (shaped && !shaped->checked()) {
+            const auto parsed = Dol::parse(*dol);
+            if (!parsed) {
+                i.message = std::format("This is {}, disc {} revision {}, but its main.dol can't be read: {}. Make the image from your disc "
+                                        "again.",
+                                        shaped->title, id, h.revision, parsed.error());
+                return i;
+            }
+            const FoundBuild found = find_by_shape(*shaped, *parsed);
+            i.title = std::string(shaped->title);
+            if (!found.ok()) {
+                i.message = std::format("This is {}, disc {} revision {} (main.dol SHA-256 {}): this port has no map of it, and finds its "
+                                        "places by the shape of {}'s code, but not all of them: {}. It can't be built. Please report it "
+                                        "with its SHA-256.",
+                                        shaped->title, id, h.revision, sha, pinned_build().disc_id, describe_missing(found));
+                return i;
+            }
+            i.code = 0;
+            i.ok = true;
+            i.message = std::format("This is {}, disc {} revision {}: untested. This port has no map of it: every place it needs was "
+                                    "found in its main.dol by the shape of {}'s code, but it has never been run here, and anything found "
+                                    "wrong stops with a message. Please report how it goes, with its main.dol's SHA-256, {}.",
+                                    shaped->title, id, h.revision, pinned_build().disc_id, sha);
+            return i;
+        }
         if (wanted && id == wanted->disc_id) {
             if (h.revision != wanted->revision)
                 i.message = std::format("This is {}, disc {} revision {}. This download is for revision {} of that disc.", wanted->title,
@@ -236,7 +288,9 @@ Identity identify(const fs::path& input, std::string_view want, std::span<const 
                                         id, h.revision, sha);
         } else if (wanted && id.size() == 6 && std::string_view(id).substr(0, 3) == std::string_view(wanted->disc_id).substr(0, 3)) {
             const std::string_view region = region_name(id[3]);
-            i.message = std::format("This is {} for {} ({}).{}", game_name(*wanted), region.empty() ? "another region" : region, id, for_text);
+            i.message = std::format("This is {} for {} ({} revision {}), main.dol SHA-256 {}: a release this port doesn't know. Please report "
+                                    "it with its SHA-256.{}",
+                                    game_name(*wanted), region.empty() ? "another region" : region, id, h.revision, sha, for_text);
         } else {
             i.message = std::format("This is {} ({}), another game.{}", title.empty() ? "a disc" : title, id, for_text);
         }
@@ -244,6 +298,7 @@ Identity identify(const fs::path& input, std::string_view want, std::span<const 
     }
 
     Identity i = answer(0, "This is " + describe(*build) + ": the right disc.");
+    i.checked = true;
     i.title = std::string(build->title);
     i.id = std::string(build->disc_id);
     i.version = std::to_string(build->revision);
@@ -257,7 +312,8 @@ Identity identify(const fs::path& input, std::string_view want, std::span<const 
 
 std::string to_json(const Identity& i) {
     return std::string("{\"ok\": ") + (i.ok ? "true" : "false") + ", \"title\": " + json_string(i.title) + ", \"id\": " + json_string(i.id) +
-           ", \"version\": " + json_string(i.version) + ", \"message\": " + json_string(i.message) + "}\n";
+           ", \"version\": " + json_string(i.version) + ", \"checked\": " + (i.checked ? "true" : "false") + ", \"message\": " +
+           json_string(i.message) + "}\n";
 }
 
 }  // namespace qilin

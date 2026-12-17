@@ -25,7 +25,10 @@ def main():
         shutil.copy2(a.build / "android-kit/lib/libbilly_android_kit.a", kit / "lib")
         shutil.copytree(root / "runtime/include", kit / "include")
         shutil.copy2(root / "host/src/dsp_core.hpp", kit / "include")
-        shutil.copy2(root / "data/GEZE8P/plan.tsv", kit)
+        # Every release's plan, as `qilin lift --plans` takes it (build-apk.py): plans/<disc ID>/plan.tsv.
+        for plan in sorted((root / "data").glob("*/plan.tsv")):
+            (kit / "plans" / plan.parent.name).mkdir(parents=True)
+            shutil.copy2(plan, kit / "plans" / plan.parent.name / "plan.tsv")
         shutil.copytree(a.sdl / "android-project/app/src/main/java/org", kit / "app/src/main/java/org")
         for name in ("gradlew", "gradlew.bat", "gradle"):
             src, dst = a.sdl / "android-project" / name, kit / name

@@ -8,10 +8,11 @@ MoltenVK, which comes with the app).
 The game boots and reaches the start of the first stage. See the project's
 README for what works.
 
-No game data is included. You need your own copy of the game: @RELEASE@,
-as a disc image: .iso, .gcm or .ciso. Compressed images don't work: convert
-an .rvz or .gcz to ISO in Dolphin first (right-click the game, Convert
-File), and an NKit image back to the original with NKit.
+No game data is included. You need your own copy of the game: @RELEASE@, as
+a disc image: .iso, .gcm, .ciso, .gcz, .rvz or .wia, read by this download
+itself (nothing needs installing). A .wia compressed with bzip2 has to be
+converted to .rvz in Dolphin first (right-click the game, Convert File),
+and an NKit image back to the original with NKit.
 
 
 Playing

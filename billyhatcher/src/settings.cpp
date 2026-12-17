@@ -593,8 +593,14 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
         }
         if (section == "console") {
             if (name == "language") {
-                if (v != "english") return fail("language is english (the only one on the USA disc)");
-                s.language = 0;
+                // Any of the European disc's: the file is shared, and a disc without it reads its own
+                // default (os.cpp's set_console: English on the USA and Japanese discs).
+                bool known = false;
+                for (unsigned code = 0; code < kLanguageNames.size(); ++code)
+                    if (v == kLanguageNames[code]) s.language = code, known = true;
+                if (!known) return fail("language is english, german, french, spanish or italian");
+            } else if (name == "pal60") {
+                if (!boolean(s.eu_rgb60)) return false;
             } else if (name == "sound") {
                 if (v == "mono") s.sound = 0;
                 else if (v == "stereo") s.sound = 1;
@@ -602,7 +608,7 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
             } else if (name == "progressive" || name == "component_cable" || name == "ask_progressive") {
                 // (Earlier versions' keys: progressive scan is always on now. Read past, and gone at the next save.)
             } else {
-                return fail("[console] has no '" + name + "' (language sound)");
+                return fail("[console] has no '" + name + "' (language sound pal60)");
             }
             return true;
         }
@@ -736,9 +742,10 @@ std::string settings_text(const Settings& s) {
         "# AMD FSR 3 on the 3D scene, before the effects and the HUD: off; native (temporal anti-aliasing at the\n"
         "# render resolution); quality, balanced or performance (the scene drawn 1.5, 1.7 or 2 times smaller and\n"
         "# upscaled). It needs the scene it's given at twice the console's resolution or more: render_resolution 2\n"
-        "# for native, 3 for quality, 4 for balanced and performance; below that, and with frame_rate other than\n"
-        "# original, msaa is used instead. Its sharpening is sharpness's. fsr3_frame_generation: a frame made\n"
-        "# between each two of the game's, for a display of 120 Hz or more.\n"
+        "# for native, 3 for quality, 4 for balanced and performance; below that, and with pictures between frames\n"
+        "# (frame_rate display above 60 Hz, unlimited or custom), msaa is used instead. Its sharpening is\n"
+        "# sharpness's. fsr3_frame_generation: a frame made between each two of the game's, for a display of\n"
+        "# 120 Hz or more.\n"
         "fsr3 = " + kFsr3Modes[unsigned(s.fsr3)] + "\n"
         "fsr3_frame_generation = " + b(s.fsr3_frame_generation) + "\n"
         "# Its look: plain, or crt (a CRT television: raster lines and phosphor stripes). For crt, how dark the\n"
@@ -862,11 +869,14 @@ std::string settings_text(const Settings& s) {
     t += "\n"
          "[console]\n"
          "# What the game reads as the GameCube's own settings, from the next start.\n"
-         "# language: english (the only one on the USA disc).\n"
-         "language = english\n"
+         "# language: english, german, french, spanish or italian (the European disc's; the USA and\n"
+         "# Japanese discs have one each, and read any other as theirs).\n"
+         "language = " + std::string(kLanguageNames[s.language < kLanguageNames.size() ? s.language : 0]) + "\n"
          "# sound: mono or stereo.\n"
          "sound = " + std::string(s.sound == 0 ? "mono" : "stereo") + "\n"
-         "# (The picture is always progressive scan, 480p: the game never asks.)\n";
+         "# pal60: the European disc's 60 Hz (EuRGB60) rather than 50 Hz: true or false (the game sets it too).\n"
+         "pal60 = " + std::string(s.eu_rgb60 ? "true" : "false") + "\n"
+         "# (The USA disc's picture is always progressive scan, 480p: the game never asks.)\n";
     return t;
 }
 

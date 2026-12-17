@@ -586,7 +586,28 @@ struct Display::Impl {
         sci.imageExtent = extent;
         sci.imageArrayLayers = 1;
         sci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-        sci.preTransform = caps.currentTransform;
+        // Android's compositor turns the picture to the screen (an identity
+        // pre-transform): the game doesn't draw it rotated, and with the
+        // surface's own currentTransform (a phone's 90 degrees in landscape)
+        // it was shown sideways and stretched. The desktops' is identity.
+        sci.preTransform = (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR
+                                                                                               : caps.currentTransform;
+        // A pre-transform other than the surface's own makes Android answer every acquire and
+        // present with VK_SUBOPTIMAL_KHR: it is what is wanted, so that answer asks for no
+        // rebuild (each one waits for the GPU: three hitches after every rotation or resume).
+        if (sci.preTransform != caps.currentTransform) suboptimal_rebuilds = 3;
+        // Android gives a turned surface's size as the screen's own (a phone's
+        // portrait) way round: drawn unturned, the images are the window's way
+        // round (landscape), or the compositor squeezes a portrait picture into
+        // the landscape window. Which way the window is decides, so a system that
+        // already gives it turned is left as it is.
+        constexpr VkSurfaceTransformFlagsKHR kTurned = VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR | VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR |
+                                                       VK_SURFACE_TRANSFORM_HORIZONTAL_MIRROR_ROTATE_90_BIT_KHR |
+                                                       VK_SURFACE_TRANSFORM_HORIZONTAL_MIRROR_ROTATE_270_BIT_KHR;
+        if (sci.preTransform == VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR && (caps.currentTransform & kTurned) && w > 0 && h > 0 &&
+            (w > h) != (extent.width > extent.height) && extent.height <= caps.maxImageExtent.width &&
+            extent.width <= caps.maxImageExtent.height)
+            std::swap(extent.width, extent.height), sci.imageExtent = extent;
         // Opaque, where the surface has it (not every one does: some Android ones only inherit).
         sci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
         if (!(caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR))

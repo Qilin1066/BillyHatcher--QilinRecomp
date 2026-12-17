@@ -1688,7 +1688,23 @@ void textures_end_frame(Frame& frame) {
         }
     };
     expire_unused(g_cache);
-    expire_unused(g_copies);
+    // An EFB copy is only on the GPU: its memory never got what the console's copy writes, so once
+    // dropped it can't be decoded again (a blank texture, or whatever the memory held before). So,
+    // as Dolphin's texture cache, a copy unused that long goes only when its memory no longer holds
+    // what it did (the game wrote over it: it can never be found again); otherwise it stays, and is
+    // looked at again a sweep later.
+    for (auto it = g_copies.begin(); it != g_copies.end();) {
+        const uint64_t age = g_frame - it->second.used;
+        if (age <= kKeep) {
+            until_sweep = std::min(until_sweep, kKeep + 1 - age);
+            ++it;
+        } else if (it->second.ram != ram_hash(it->first, it->second.width, it->second.height, it->second.bits)) {
+            frame.released.push_back(it->second.id);
+            it = g_copies.erase(it);
+        } else {
+            ++it;  // (checked again at the next sweep, at most kKeep + 1 frames on)
+        }
+    }
 }
 
 }  // namespace billy::gx

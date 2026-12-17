@@ -249,6 +249,9 @@ public:
     std::string keep_playing();
     // Tests: the device stops asking for sound, as an unplugged one does.
     void stop_device_for_test();
+    // SDL removed device `which` (its event watch, any thread): if the stream plays on it, keep_playing opens the
+    // system's default (Toy Commander's).
+    void device_removed(uint32_t which);
     // Tests: the queue's limits set for a device that takes `period_ms` at a time, as after SDL moved
     // the stream to another device (keep_playing reads the device's own period again).
     void set_device_period_for_test(double period_ms);
@@ -298,6 +301,10 @@ private:
 #endif
     std::atomic<uint64_t> feeds_{0};  // the device's callbacks so far
     std::atomic<bool> lost_{false};   // SDL failed on the stream (lose): keep_playing opens a device again
+    // The device the stream plays on (SDL's id; 0 with none, or exclusive). A device chosen by name and unplugged goes
+    // on taking the sound and dropping it (SDL's zombie device), so its callback never stops: SDL says so only by an
+    // event (audio.cpp's removal_watch).
+    std::atomic<uint32_t> stream_device_{0};
     uint64_t feeds_seen_ = 0, checked_ns_ = 0, retry_ns_ = 0;  // keep_playing's own
     unsigned silent_ = 0;
     bool paused_ = false;  // set_paused's (the main thread's, as keep_playing)

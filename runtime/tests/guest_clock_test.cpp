@@ -76,8 +76,10 @@ int main() {
         g_gaps = 0;
         c.on_gap = [](int64_t) { ++g_gaps; };
         // In steps: the host's clock moves, then every reader reads (racing the others) and says so
-        // before the next. Nobody spins without yielding, so a runner with fewer cores than threads
-        // (CI's) takes as long as one with many: a test of the reads, not of the scheduler.
+        // before the next. Every wait blocks (atomic wait/notify) instead of spinning: spinners that
+        // yield still hold their cores, and on a runner with fewer free cores than threads (CI's, or
+        // a computer busy with builds) each of the 600 steps waited for time slices, over the test's
+        // timeout. Woken waiters run at once, so this tests the reads, not the scheduler.
         constexpr int kReaders = 4;
         std::atomic<int64_t> host{0};
         std::atomic<int> stage{0};
@@ -88,11 +90,8 @@ int main() {
             readers.emplace_back([&, t] {
                 int64_t last = 0;
                 for (int seen = 0; seen >= 0;) {
+                    stage.wait(seen, std::memory_order_acquire);
                     const int now = stage.load(std::memory_order_acquire);
-                    if (now == seen) {
-                        std::this_thread::yield();
-                        continue;
-                    }
                     for (int k = 0; k < 4; ++k) {  // a few reads a step, the others reading meanwhile
                         const int64_t g = c.read([&] { return host.load(std::memory_order_relaxed); });
                         if (g < last) backwards.store(true);
@@ -100,15 +99,17 @@ int main() {
                     }
                     seen = now;
                     done[t].store(now, std::memory_order_release);
+                    done[t].notify_one();
                 }
             });
         int at = 0;
         const auto step = [&](int64_t by, bool last_step = false) {
             host.fetch_add(by);
             stage.store(last_step ? -1 : ++at, std::memory_order_release);
+            stage.notify_all();
             if (last_step) return;
             for (auto& d : done)
-                while (d.load(std::memory_order_acquire) != at) std::this_thread::yield();
+                for (int now; (now = d.load(std::memory_order_acquire)) != at;) d.wait(now, std::memory_order_acquire);
         };
         for (int i = 0; i < 300; ++i) step(10'000);  // 10 us steps
         step(100 * s);                              // once 100 s

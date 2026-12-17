@@ -67,6 +67,13 @@ public:
     // Lines under the frame-time graph (where the time goes), from the main loop.
     void set_frame_details(std::vector<std::string> lines) { frame_details_ = std::move(lines); }
     bool frame_times_shown() const;
+    // Closes the menu, its settings saved, and lets the game run on (a quit waiting for a save to end).
+    void close_now() { close(); }
+    // Until the game's first picture: "Starting..." in the middle of the black window, with the
+    // seconds so far (the main loop presents it a few times a second). The first start can take
+    // a minute or more on a busy PC, and a window with nothing in it looked like a hang. The
+    // settings hint's seconds count from the first picture.
+    void set_starting(bool starting);
 
 private:
     bool handle(const void* sdl_event);
@@ -78,6 +85,7 @@ private:
     void display_page();
     void game_page();
     void draw_hint();
+    void draw_starting();
     void draw_frame_times();
     void bind(const Binding& b);
     void take_capture_frame();
@@ -92,6 +100,8 @@ private:
     bool drawn_ = false, peek_ = false, controls_changed_ = false, reload_textures_ = false;
     std::vector<std::string> frame_details_;
     uint64_t hint_until_ = 0;    // SDL ticks (ms)
+    bool starting_ = false;      // no picture from the game yet (set_starting)
+    uint64_t starting_since_ = 0;
     std::string banner_;         // said in the hint's place for a while (a capture's file)
     uint64_t banner_until_ = 0;
     // Setting a control by pressing it.

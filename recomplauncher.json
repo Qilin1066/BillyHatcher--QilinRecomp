@@ -6,7 +6,7 @@
   "inputs": [
     {
       "id": "game",
-      "label": "Billy Hatcher and the Giant Egg (GEZE8P, revision 0) — USA",
+      "label": "Billy Hatcher and the Giant Egg (GEZE8P, revision 0) — USA; Europe GEZP8P and Japan GEZJ8P revision 0 untested",
       "help": "Select your GameCube disc image. Keep it for play and updates.",
       "role": "game",
       "formats": [
@@ -15,13 +15,18 @@
           "extensions": [
             "iso",
             "gcm",
-            "ciso"
+            "ciso",
+            "gcz",
+            "rvz",
+            "wia"
           ]
         }
       ],
       "check": {
         "ids": [
-          "GEZE8P"
+          "GEZE8P",
+          "GEZP8P",
+          "GEZJ8P"
         ]
       }
     }

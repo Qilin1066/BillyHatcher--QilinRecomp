@@ -1,5 +1,6 @@
 // The settings menu (menu.hpp). Runtime code: no std::format.
 #include "menu.hpp"
+#include "builds.hpp"
 
 #include <cmath>
 
@@ -206,7 +207,13 @@ void Menu::notify(const std::string& text, uint64_t ms) {
 
 void Menu::save() {
     s_.fullscreen = display_.fullscreen();
-    if (!save_settings(folder_, s_)) qilin::rt::log("the settings can't be saved to %s", qilin::utf8_path(settings_file(folder_)).c_str());
+    if (!save_settings(folder_, s_)) {
+        const std::string where = qilin::utf8_path(settings_file(folder_));
+        qilin::rt::log("the settings can't be saved to %s", where.c_str());
+        // On screen too: a full disk, or the file held by a sync client or a virus scanner, and the player thought the
+        // changes kept (as Toy Commander's).
+        notify("The settings couldn't be saved to " + where + ": they last until the game closes. Change one again to retry.");
+    }
 }
 
 bool Menu::handle(const void* event) {
@@ -237,6 +244,10 @@ bool Menu::handle(const void* event) {
     const bool shown = open_ || opening_;
     switch (e.type) {
         case SDL_EVENT_KEY_DOWN:
+            // Escape with a list open (or text being typed) closes that, not the whole menu (as
+            // Mario Kart: Double Dash!! QilinRecomp's).
+            if (e.key.key == SDLK_ESCAPE && open_ &&
+                (ImGui::GetIO().WantTextInput || ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup))) break;
             if (!e.key.repeat && (e.key.key == SDLK_F1 || e.key.key == SDLK_ESCAPE)) {
                 toggle();
                 return true;
@@ -389,11 +400,12 @@ void Menu::tick() {
         return;
     }
     const bool hint = SDL_GetTicks() < hint_until_ || SDL_GetTicks() < banner_until_;
-    if (hint || s_.performance_overlay) {
+    if (hint || starting_ || s_.performance_overlay) {
         follow_scale(static_cast<SDL_Window*>(display_.sdl_window()), dpi_);
         ImGui_ImplVulkan_NewFrame();
         ImGui_ImplSDL3_NewFrame();
         ImGui::NewFrame();
+        if (starting_) draw_starting();
         if (hint) draw_hint();
         if (s_.performance_overlay) draw_frame_times();
         ImGui::Render();
@@ -512,6 +524,27 @@ void Menu::draw_hint() {
     ImGui::End();
 }
 
+void Menu::set_starting(bool starting) {
+    if (!ok_ || starting == starting_) return;
+    starting_ = starting;
+    if (starting) starting_since_ = SDL_GetTicks();
+    else hint_until_ = SDL_GetTicks() + kHintMs;  // (the hint's seconds from the first picture: before it, nobody saw them)
+}
+
+void Menu::draw_starting() {
+    ImVec2 at, size;
+    usable_area(static_cast<SDL_Window*>(display_.sdl_window()), at, size);
+    ImGui::SetNextWindowPos(ImVec2(at.x + size.x * 0.5f, at.y + size.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowBgAlpha(0.6f);
+    ImGui::Begin("##starting", nullptr,
+                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoInputs |
+                     ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoSavedSettings);
+    const unsigned seconds = static_cast<unsigned>((SDL_GetTicks() - starting_since_) / 1000);
+    ImGui::Text("Starting Billy Hatcher... %u s", seconds);
+    if (seconds >= 10) ImGui::TextUnformatted("This takes longer while the PC is busy with other work.");
+    ImGui::End();
+}
+
 void Menu::draw_menu() {
     ImVec2 at, size;
     usable_area(static_cast<SDL_Window*>(display_.sdl_window()), at, size);
@@ -529,7 +562,23 @@ void Menu::draw_menu() {
     if (right >= ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x + st.ItemSpacing.x) ImGui::SameLine(right);
     if (ImGui::Button("Close (Esc)")) close_asked_ = true;  // tick() closes it, once the frame is built
     ImGui::SameLine();
-    if (ImGui::Button("Quit the game")) quit_ = true;
+    // Asked first: the button sits beside Close, where a controller's press or a slip of the mouse lands, and
+    // quitting loses what the game hasn't saved (as Captain Toad's).
+    if (ImGui::Button("Quit the game")) ImGui::OpenPopup("Quit the game?");
+    if (ImGui::BeginPopupModal("Quit the game?", nullptr,
+                               ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoMove)) {
+        ImGui::TextUnformatted("Quit Billy Hatcher? Progress since the game last saved is lost.");
+        if (ImGui::Button("Keep playing") || ImGui::IsKeyPressed(ImGuiKey_Escape, false) ||
+            ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false))
+            ImGui::CloseCurrentPopup();
+        ImGui::SetItemDefaultFocus();  // (the controller's first press keeps playing)
+        ImGui::SameLine();
+        if (ImGui::Button("Quit")) {
+            quit_ = true;
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
     ImGui::Separator();
     ImGui::PushItemWidth(ImGui::GetContentRegionAvail().x * 0.45f);
     if (ImGui::BeginTabBar("pages")) {
@@ -963,15 +1012,22 @@ void Menu::display_page() {
     {  // AMD FSR 3: each mode where the render resolution gives the scene it takes twice the console's lines
         static constexpr const char* kFsr3[] = {"Off", "Native (anti-aliasing)", "Quality (1.5x upscaling)", "Balanced (1.7x upscaling)",
                                                 "Performance (2x upscaling)"};
+        // The render resolution as set above (taken up as the menu closes), not only the one drawing
+        // now: raised there, the modes it allows are offered at once.
+        const unsigned scale = s_.scale ? std::min(s_.scale, 8u) : running_scale_;
+        // Pictures between frames turn FSR 3 off: as main.cpp has it, at a display above 60 Hz, unlimited or a number.
+        const bool between = enhance::frame_rate_supported() &&
+                             (s_.frame_rate == FrameRate::unlimited || s_.frame_rate == FrameRate::custom ||
+                              (s_.frame_rate == FrameRate::display && g_display_hz.load(std::memory_order_relaxed) > 60.5));
         if (ImGui::BeginCombo("AMD FSR 3", kFsr3[unsigned(s_.fsr3)])) {
             for (unsigned m = 0; m < 5; ++m) {
                 const unsigned need = fsr3_min_scale(Fsr3(m));
-                ImGui::BeginDisabled(running_scale_ < need);
+                ImGui::BeginDisabled(scale < need);
                 if (ImGui::Selectable(kFsr3[m], unsigned(s_.fsr3) == m)) s_.fsr3 = Fsr3(m);
                 ImGui::EndDisabled();
-                if (running_scale_ < need) {
+                if (scale < need) {
                     ImGui::SameLine();
-                    ImGui::TextDisabled("(raise internal resolution to %ux for FSR 3)", need);
+                    ImGui::TextDisabled("(raise Render resolution to %ux for FSR 3)", need);
                 }
             }
             ImGui::EndCombo();
@@ -979,9 +1035,9 @@ void Menu::display_page() {
         const unsigned need = fsr3_min_scale(s_.fsr3);
         if (s_.fsr3 == Fsr3::off)
             ImGui::TextDisabled("Temporal anti-aliasing and upscaling of the 3D scene, before the effects and the HUD.");
-        else if (running_scale_ < need)
-            ImGui::TextDisabled("Raise internal resolution to %ux for FSR 3: until then MSAA is used.", need);
-        else if (s_.frame_rate != FrameRate::original && enhance::frame_rate_supported())
+        else if (scale < need)
+            ImGui::TextDisabled("Raise Render resolution to %ux for FSR 3: until then MSAA is used.", need);
+        else if (between)
             ImGui::TextDisabled("FSR 3 works at the game's own frame rate (60): with pictures between frames, MSAA is used.");
         else
             ImGui::TextDisabled("Temporal anti-aliasing of the 3D scene, before the effects and the HUD, in MSAA's place.");
@@ -1047,16 +1103,27 @@ void Menu::game_page() {
 #if defined(_WIN32)
     ImGui::Checkbox("Exclusive sound: the device for the game alone, less lag (from the next start)", &s_.sound_exclusive);
 #endif
-    if (ImGui::BeginCombo("Language (from the next start)", "English")) {
-        ImGui::Selectable("English", true);  // the only one on the USA disc
-        ImGui::EndCombo();
+    {
+        // The disc's languages (builds.hpp): English alone on the USA disc, five on the European one.
+        static constexpr const char* kShown[] = {"English", "German", "French", "Spanish", "Italian"};
+        const qilin::Build* disc = qilin::running_build();
+        const auto offered = [&](unsigned code) { return disc ? disc->offers_language(code) : code == 0; };
+        const unsigned now = s_.language < kLanguageNames.size() && offered(s_.language) ? s_.language : 0;
+        if (ImGui::BeginCombo("Language (from the next start)", kShown[now])) {
+            for (unsigned code = 0; code < kLanguageNames.size(); ++code)
+                if (offered(code) && ImGui::Selectable(kShown[code], code == now)) s_.language = code;
+            ImGui::EndCombo();
+        }
     }
 
     ImGui::SeparatorText("The GameCube's own settings (read the next time the game starts)");
     static constexpr const char* kSound[] = {"Mono", "Stereo"};
     int sound = std::clamp(int(s_.sound), 0, 1);
     if (ImGui::Combo("Sound", &sound, kSound, 2)) s_.sound = unsigned(sound);
-    ImGui::TextDisabled("The picture is always progressive scan (480p); the game doesn't ask.");
+    if (const qilin::Build* disc = qilin::running_build(); disc && disc->video == qilin::Video::Pal)
+        ImGui::Checkbox("60 Hz (EuRGB60) rather than 50 Hz", &s_.eu_rgb60);
+    else
+        ImGui::TextDisabled("The picture is always progressive scan (480p); the game doesn't ask.");
 
     ImGui::SeparatorText("Save recovery");
     ImGui::TextWrapped("The five latest previous copies of each save are kept. Restore restarts the game; the current save is backed up first.");

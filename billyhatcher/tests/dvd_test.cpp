@@ -17,6 +17,7 @@
 #include "boot.hpp"
 #include "device_harness.hpp"
 #include "qilin/disc/disc.hpp"
+#include "builds.hpp"
 
 namespace rt = qilin::rt;
 using namespace harness;
@@ -91,6 +92,7 @@ bool holds(uint32_t guest, uint32_t disc_offset, uint32_t n) {
 }  // namespace
 
 int main() {
+    qilin::set_running_build(qilin::pinned_build());  // (the places of GEZE8P, the build these tests are written for: builds.cpp)
 #if defined(_WIN32)
     _putenv("BILLY_DVD_SPEED=1");
 #else

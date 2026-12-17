@@ -179,7 +179,8 @@ if(QILIN_DISC_IMAGE AND QILIN_IOS)
     message(FATAL_ERROR "iOS builds make the iOS kit only (QILIN_PLAYER_KIT=ON): the game is linked by its Xcode project (tools/player-kit/ios)")
 elseif(QILIN_DISC_IMAGE)
     # A plan of its own (data/GEZE8P/plan.tsv): the OS, DVD, VI, PAD, CARD, SI and EXI
-    # libraries are replaced by the native code in billyhatcher/src.
+    # libraries are replaced by the native code in billyhatcher/src. --plans takes the disc's
+    # own release's (data/<disc ID>/plan.tsv), or moves GEZE8P's to another release by shape.
     set(game_dir "${CMAKE_CURRENT_BINARY_DIR}/billyhatcher/game")
     set(game_plan "${CMAKE_CURRENT_SOURCE_DIR}/data/GEZE8P/plan.tsv")
     set(game_sources "${game_dir}/table.cpp" "${game_dir}/replaced.cpp")
@@ -192,7 +193,7 @@ elseif(QILIN_DISC_IMAGE)
     endforeach()
     add_custom_command(OUTPUT "${game_dir}/complete.stamp"
         BYPRODUCTS "${game_dir}/functions.hpp" "${game_dir}/movie_rel.hpp" ${game_sources}
-        COMMAND qilin lift "${disc_dol}" -o "${game_dir}" --files 32 --plan "${game_plan}" --movie-disc "${QILIN_DISC_IMAGE}"
+        COMMAND qilin lift "${disc_dol}" -o "${game_dir}" --files 32 --plans "${CMAKE_CURRENT_SOURCE_DIR}/data" --movie-disc "${QILIN_DISC_IMAGE}"
         COMMAND "${CMAKE_COMMAND}" -E touch "${game_dir}/complete.stamp"
         DEPENDS qilin "${disc_dol}" "${game_plan}" "${QILIN_DISC_IMAGE}" VERBATIM)
     add_custom_target(billyhatcher_game_lift DEPENDS "${game_dir}/complete.stamp")
@@ -249,7 +250,7 @@ if(BUILD_TESTING)
                    ${billy_src}/texture.cpp ${billy_src}/renderer.cpp ${billy_src}/priority.cpp ${billy_src}/gpu.cpp
                    ${billy_src}/interp.cpp ${billy_src}/mtxtag.cpp ${billy_src}/hud.cpp ${billy_fsr3_sources})
     target_include_directories(billyhatcher_render_test PRIVATE ${billy_src})
-    target_link_libraries(billyhatcher_render_test PRIVATE qilin_host qilin_rt qilin_warnings)
+    target_link_libraries(billyhatcher_render_test PRIVATE qilin_dol qilin_host qilin_rt qilin_warnings)
     add_test(NAME billyhatcher_render_test COMMAND billyhatcher_render_test)
     set_tests_properties(billyhatcher_render_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1500)
     set(billy_drawing_tests qilin_vktest qilin_padtest billyhatcher_render_test billyhatcher_scaled_copy_test)
@@ -316,9 +317,12 @@ if(BUILD_TESTING)
     add_executable(billyhatcher_threads_test billyhatcher/tests/threads_test.cpp ${billy_src}/threads.cpp ${billy_src}/os.cpp
                    ${billy_src}/restart.cpp ${billy_src}/priority.cpp ${ipl_font_dir}/ipl_font.cpp)  # (os.cpp's __OSReadROM)
     target_include_directories(billyhatcher_threads_test PRIVATE ${billy_src})
-    target_link_libraries(billyhatcher_threads_test PRIVATE qilin_rt qilin_warnings)
+    target_link_libraries(billyhatcher_threads_test PRIVATE qilin_dol qilin_rt qilin_warnings)
     add_test(NAME billyhatcher_threads_test COMMAND billyhatcher_threads_test)
-    set_tests_properties(billyhatcher_threads_test PROPERTIES TIMEOUT 30)
+    # The thread model's tests: 0.3 s on an idle computer, 107 s measured (2026-12-17, Wii Sports) while a
+    # parallel build (-j 32 on 16 cores) loaded every core: each guest thread switch waits for a host thread
+    # to be woken. 300 s leaves room for a slower runner.
+    set_tests_properties(billyhatcher_threads_test PROPERTIES TIMEOUT 300)
 
     foreach(test settings input)
         add_executable(billyhatcher_${test}_test billyhatcher/tests/${test}_test.cpp ${billy_src}/${test}.cpp ${billy_src}/settings.cpp
@@ -331,14 +335,14 @@ if(BUILD_TESTING)
     add_executable(billyhatcher_card_test billyhatcher/tests/card_test.cpp ${billy_src}/card.cpp ${billy_src}/later.cpp
                    ${billy_src}/save_history.cpp)
     target_include_directories(billyhatcher_card_test PRIVATE ${billy_src} host/include)
-    target_link_libraries(billyhatcher_card_test PRIVATE qilin_rt qilin_warnings)
+    target_link_libraries(billyhatcher_card_test PRIVATE qilin_dol qilin_rt qilin_warnings)
     add_test(NAME billyhatcher_card_test COMMAND billyhatcher_card_test)
 
     add_test(NAME billyhatcher_threads_test_shutdown COMMAND billyhatcher_threads_test)
-    set_tests_properties(billyhatcher_threads_test_shutdown PROPERTIES TIMEOUT 30 ENVIRONMENT THREADS_TEST_LEAVE=shutdown
+    set_tests_properties(billyhatcher_threads_test_shutdown PROPERTIES TIMEOUT 300 ENVIRONMENT THREADS_TEST_LEAVE=shutdown
                          PASS_REGULAR_EXPRESSION "the game chose the console's menu: closing" FAIL_REGULAR_EXPRESSION "FAIL")
     add_test(NAME billyhatcher_threads_test_restart COMMAND billyhatcher_threads_test)
-    set_tests_properties(billyhatcher_threads_test_restart PROPERTIES TIMEOUT 30 ENVIRONMENT THREADS_TEST_LEAVE=restart
+    set_tests_properties(billyhatcher_threads_test_restart PROPERTIES TIMEOUT 300 ENVIRONMENT THREADS_TEST_LEAVE=restart
                          PASS_REGULAR_EXPRESSION "OSResetSystem started the program again(.|\n)*all passed")
 
     add_executable(billyhatcher_dsp_dma_test billyhatcher/tests/dsp_dma_test.cpp host/src/dsp_core.cpp)
@@ -357,14 +361,14 @@ if(BUILD_TESTING)
     # The DVD replacements over a small synthetic disc image (later.cpp: DVDCancelAsync's callback).
     add_executable(billyhatcher_dvd_test billyhatcher/tests/dvd_test.cpp ${billy_src}/dvd.cpp ${billy_src}/later.cpp ${billy_src}/priority.cpp)
     target_include_directories(billyhatcher_dvd_test PRIVATE ${billy_src})
-    target_link_libraries(billyhatcher_dvd_test PRIVATE qilin_rt qilin_disc qilin_warnings Threads::Threads)  # (dvd.cpp's reader thread)
+    target_link_libraries(billyhatcher_dvd_test PRIVATE qilin_dol qilin_rt qilin_disc qilin_warnings Threads::Threads)  # (dvd.cpp's reader thread)
     add_test(NAME billyhatcher_dvd_test COMMAND billyhatcher_dvd_test)
 
     # The other devices over synthetic guest memory (tests/device_harness.hpp stands in for the OS).
     add_executable(billyhatcher_pad_test billyhatcher/tests/pad_test.cpp ${billy_src}/pad.cpp ${billy_src}/later.cpp
                    ${billy_src}/latency.cpp)
     target_include_directories(billyhatcher_pad_test PRIVATE ${billy_src})
-    target_link_libraries(billyhatcher_pad_test PRIVATE qilin_rt qilin_warnings)
+    target_link_libraries(billyhatcher_pad_test PRIVATE qilin_dol qilin_rt qilin_warnings)
     add_test(NAME billyhatcher_pad_test COMMAND billyhatcher_pad_test)
     # The Android touch controller's bridge (android_touch.cpp) without Android: what PADRead gets.
     add_executable(billyhatcher_touch_test billyhatcher/tests/touch_test.cpp ${billy_src}/android_touch.cpp)
@@ -375,7 +379,7 @@ if(BUILD_TESTING)
     add_executable(billyhatcher_ar_test billyhatcher/tests/ar_test.cpp ${billy_src}/ar.cpp ${billy_src}/exi.cpp ${billy_src}/later.cpp)
     target_include_directories(billyhatcher_ar_test PRIVATE ${billy_src})
     target_compile_definitions(billyhatcher_ar_test PRIVATE BILLY_DEVICES_STANDALONE)
-    target_link_libraries(billyhatcher_ar_test PRIVATE qilin_rt qilin_warnings)
+    target_link_libraries(billyhatcher_ar_test PRIVATE qilin_dol qilin_rt qilin_warnings)
     add_test(NAME billyhatcher_ar_test COMMAND billyhatcher_ar_test)
     add_test(NAME billyhatcher_ar_free_test COMMAND billyhatcher_ar_test --free-too-many)
     set_tests_properties(billyhatcher_ar_free_test PROPERTIES PASS_REGULAR_EXPRESSION "ARFree with no block allocated" FAIL_REGULAR_EXPRESSION "FAIL")
@@ -408,12 +412,12 @@ if(BUILD_TESTING)
     add_executable(billyhatcher_enhance_test billyhatcher/tests/enhance_test.cpp ${billy_src}/enhance.cpp ${billy_src}/hud.cpp
                    ${billy_src}/recorder.cpp ${billy_src}/latency.cpp ${billy_src}/texture.cpp ${billy_src}/priority.cpp)
     target_include_directories(billyhatcher_enhance_test PRIVATE ${billy_src} host/include)
-    target_link_libraries(billyhatcher_enhance_test PRIVATE qilin_rt qilin_host qilin_warnings)  # (texture.cpp's packs: PNG files)
+    target_link_libraries(billyhatcher_enhance_test PRIVATE qilin_dol qilin_rt qilin_host qilin_warnings)  # (texture.cpp's packs: PNG files)
     add_test(NAME billyhatcher_enhance_test COMMAND billyhatcher_enhance_test)
 
     # Pictures between frames: which older state a state's texture matrices blend from (frames made by hand; no GPU).
     add_executable(billyhatcher_interp_test billyhatcher/tests/interp_test.cpp ${billy_src}/interp.cpp)
     target_include_directories(billyhatcher_interp_test PRIVATE ${billy_src} host/include)
-    target_link_libraries(billyhatcher_interp_test PRIVATE qilin_rt qilin_warnings)
+    target_link_libraries(billyhatcher_interp_test PRIVATE qilin_dol qilin_rt qilin_warnings)
     add_test(NAME billyhatcher_interp_test COMMAND billyhatcher_interp_test)
 endif()

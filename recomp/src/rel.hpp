@@ -23,12 +23,13 @@ struct RelImage {
     static std::expected<RelImage, std::string> link(std::span<const uint8_t> bytes, uint32_t address, uint32_t bss);
 };
 
+// The placement the movie module is lifted for (any build's: the runtime moves it to where the
+// game links it). Its SHA-256 on the disc is the build's (builds.hpp's movie_sha256).
 namespace movie_rel {
 inline constexpr std::string_view path = "movie_module.rel";
-inline constexpr std::string_view disc_sha256 = "975f22daf14337f79133478412659a4f4b5f863c79a33181f3e50d685fbbaf46";
 inline constexpr uint32_t address = 0x80EE2600u;
 inline constexpr uint32_t bss = 0x808BF520u;
-inline constexpr uint32_t prolog = 0x80EE2BA4u;
+inline constexpr uint32_t prolog = 0x80EE2BA4u;  // GEZE8P's module at that placement
 }
 
 } // namespace qilin

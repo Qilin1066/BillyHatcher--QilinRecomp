@@ -122,6 +122,7 @@ uint32_t g_dma_rate = 32000;
 // AI.
 uint32_t g_ai_control = 0, g_ai_volume = 0, g_ai_counter = 0, g_ai_timing = 0;
 uint64_t g_ai_counter_t0 = 0;
+std::atomic<uint64_t> g_ai_counter_read_at{0};  // time base of the last read of the counter (ai_counter_next_step)
 
 // Lateness, to tell a busy host from a fault of ours (time-base ticks; the worst since last asked):
 // the longest stretch without the timers being polled at all (the game's thread not running, or
@@ -713,7 +714,9 @@ uint32_t ai_read(Cpu& c, uint32_t a, unsigned size) {
     switch (a & 0x1F) {
         case 0x00: return g_ai_control;
         case 0x04: return g_ai_volume;
-        case 0x08: return ai_counter();
+        case 0x08:
+            g_ai_counter_read_at.store(time_base(), std::memory_order_relaxed);
+            return ai_counter();
         case 0x0C: return g_ai_timing;
         default: rt::fatal(&c, "load from AI register %08X: not handled", a);
     }
@@ -746,6 +749,16 @@ void ai_write(Cpu& c, uint32_t a, uint32_t v, unsigned size) {
 }
 
 }  // namespace
+
+uint64_t ai_counter_next_step() {
+    if (!(g_ai_control & 1)) return UINT64_MAX;
+    const uint64_t now = time_base(), read = g_ai_counter_read_at.load(std::memory_order_relaxed);
+    if (now - read > kTimerHz / 10000) return UINT64_MAX;  // not read in the last 100 us: no loop is timing it
+    // The tick at which the count (frames since t0 at the stream rate) goes up by one.
+    const uint64_t rate = ai_stream_rate(), since = now - g_ai_counter_t0;
+    const uint64_t frames = since / kTimerHz * rate + since % kTimerHz * rate / kTimerHz + 1;
+    return g_ai_counter_t0 + frames / rate * kTimerHz + (frames % rate * kTimerHz + rate - 1) / rate;
+}
 
 namespace dsp {
 uint8_t* physical(Cpu* c, uint32_t address, uint32_t size) {

@@ -7,6 +7,7 @@
 #include <unordered_map>
 #include <utility>
 
+#include "compressed_disc.hpp"
 #include "file.hpp"
 
 namespace qilin::disc {
@@ -75,6 +76,25 @@ struct CisoSource final : Source {
         return {};
     }
     uint64_t extent() const override { return uint64_t{stored.size()} * block_size; }
+};
+
+// .gcz, .wia, .rvz: decompressed a chunk at a time (compressed_disc.hpp keeps
+// a few recent ones). Past the disc's size the image gives, zeros.
+struct CompressedSource final : Source {
+    CompressedSource(compressed::Image i, std::string n) : image(std::move(i)), name(std::move(n)) {}
+    compressed::Image image;
+    std::string name;  // for messages
+
+    Result<void> read(uint64_t offset, std::span<uint8_t> out) const override {
+        if (offset < image.disc_size()) {
+            const size_t n = static_cast<size_t>(std::min<uint64_t>(out.size(), image.disc_size() - offset));
+            if (auto r = image.read_disc(offset, out.first(n)); !r) return fail(name + ": " + r.error());
+            out = out.subspan(n);
+        }
+        zero(out);
+        return {};
+    }
+    uint64_t extent() const override { return image.disc_size(); }
 };
 
 // An extracted folder: each disc offset mapped to the file that covers it.
@@ -222,6 +242,9 @@ std::string_view name(Format format) {
     case Format::iso: return "iso";
     case Format::ciso: return "ciso";
     case Format::folder: return "folder";
+    case Format::gcz: return "gcz";
+    case Format::wia: return "wia";
+    case Format::rvz: return "rvz";
     }
     return "?";
 }
@@ -331,16 +354,26 @@ Result<Disc> Opener::image(const fs::path& path) {
         if (auto r = opened->read_at(0, magic); !r) return fail(std::move(r.error()));
     const auto is = [&](const char* text) { return std::memcmp(magic, text, 4) == 0; };
 
-    if (is("\x01\xC0\x0B\xB1"))
-        return bad("a GCZ image (compressed with zlib), which is not read here: convert it to ISO or CISO with Dolphin");
-    if (is("RVZ\x01") || is("WIA\x01"))
-        return bad("an RVZ/WIA image (compressed), which is not read here: convert it to ISO or CISO with Dolphin");
     if (is("WBFS")) return bad("a WBFS image, which holds Wii discs: only GameCube discs are read here");
 
     auto impl = std::make_unique<Disc::Impl>();
     impl->path = path;
     uint64_t limit = length;  // where the image's contents must end
-    if (is("CISO")) {
+    if (const auto compressed_format = compressed::detect(std::span(magic, length >= 4 ? 4 : 0))) {
+        // GCZ, WIA, RVZ: read through compressed_disc.hpp, from any thread.
+        const std::string kind(compressed::name(*compressed_format));
+        auto file = std::make_shared<const File>(std::move(*opened));
+        auto image = compressed::Image::open([file](uint64_t offset, std::span<uint8_t> out) { return file->read_at(offset, out).has_value(); },
+                                             length);
+        if (!image) return bad((kind == "RVZ" ? "an " : "a ") + kind + " image that can't be read: " + image.error());
+        if (image->disc_type() == compressed::DiscType::wii)
+            return bad((kind == "RVZ" ? "an " : "a ") + kind + " image of a Wii disc: only GameCube discs are read here");
+        limit = image->disc_size();
+        impl->format = *compressed_format == compressed::Format::gcz   ? Format::gcz
+                       : *compressed_format == compressed::Format::wia ? Format::wia
+                                                                       : Format::rvz;
+        impl->source = std::make_unique<CompressedSource>(std::move(*image), show(path));
+    } else if (is("CISO")) {
         if (length < kCisoHeaderSize)
             return bad("a CISO image of " + std::to_string(length) + " bytes: its block map is cut short (the header is " +
                        std::to_string(kCisoHeaderSize) + ")");
@@ -542,7 +575,10 @@ Result<Disc> Opener::folder(const fs::path& path) {
 Result<Disc> Disc::open(const fs::path& path) {
     std::error_code ec;
     const fs::file_status status = fs::status(native_path(path), ec);
-    if (!fs::exists(status)) return fail(show(path) + ": no such file or folder");
+    if (status.type() == fs::file_type::not_found) return fail(show(path) + ": no such file or folder");
+    // There, perhaps, but not to be looked at (a folder without permission, a drive that doesn't
+    // answer): the system's reason, not "no such file", which would send the player looking for it.
+    if (!fs::exists(status)) return fail(show(path) + ": can't be looked at: " + (ec ? ec.message() : std::string("an unknown error")));
     return fs::is_directory(status) ? Opener::folder(path) : Opener::image(path);
 }
 

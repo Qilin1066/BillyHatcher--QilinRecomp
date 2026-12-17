@@ -1,5 +1,7 @@
 // A GameCube disc, read where it lies: a plain image (.iso, .gcm), a CISO
-// image (.ciso) or a folder extracted in Dolphin's layout (sys/, files/).
+// image (.ciso), a compressed image (.gcz, .wia, .rvz: compressed_disc.hpp,
+// decompressed a chunk at a time as it is read) or a folder extracted in
+// Dolphin's layout (sys/, files/).
 //
 // GameCube discs are not encrypted, so an image is the disc's bytes as they
 // are: a 0x440-byte header (boot.bin), 0x2000 bytes of bi2.bin, the apploader
@@ -75,8 +77,8 @@ struct Entry {
 // beyond their parent's.
 Result<std::vector<Entry>> parse_fst(std::span<const uint8_t> fst);
 
-enum class Format { iso, ciso, folder };
-std::string_view name(Format format);  // "iso", "ciso", "folder"
+enum class Format { iso, ciso, folder, gcz, wia, rvz };
+std::string_view name(Format format);  // "iso", "ciso", "folder", "gcz", "wia", "rvz"
 
 class Disc {
 public:

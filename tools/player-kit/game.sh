@@ -8,9 +8,13 @@ TITLE="Billy Hatcher"
 FULL_TITLE="Billy Hatcher and the Giant Egg"
 PACKAGE="BillyHatcher--QilinRecomp"
 EXE="BillyHatcher.exe"
-BUILD_TITLE="Billy Hatcher and the Giant Egg (USA)"   # recomp/src/dol.cpp's known build, which identify --build checks
+# BUILD_TITLE and PRODUCT name the pinned build (recomp/src/dol.cpp's, which identify --build checks);
+# identify takes the European and Japanese releases (GEZP8P, GEZJ8P revision 0) for this download
+# too, untested, when every place the port needs is found in their main.dol by shape (builds.hpp),
+# and step.2's --plans lifts each with its own plan (kit/plans/<ID>/plan.tsv) or GEZE8P's moved to it.
+BUILD_TITLE="Billy Hatcher and the Giant Egg (USA)"
 PRODUCT="disc GEZE8P revision 0"
-RELEASE="the USA release, disc GEZE8P, revision 0"
+RELEASE="the USA release, disc GEZE8P, revision 0 (the European GEZP8P and Japanese GEZJ8P revision 0 are taken too, untested)"
 STUDIO="Sonic Team / SEGA, GameCube, 2003"
 # Fills a template's @NAME@ places with the game's details.
 fill() {
@@ -24,7 +28,8 @@ fill() {
 # launcher's defaults too, so the file says the whole story. The disc is the
 # image itself (.iso, .gcm or .ciso; identify refuses an extracted folder),
 # because the lift reads two files from it: qilin-disc copies main.dol out
-# into work/, qilin lift lifts it with the plan and links the movie module
+# into work/, qilin lift lifts it with its build's plan (--plans: kit/plans/<disc ID>/plan.tsv,
+# or GEZE8P's moved by shape to another release, the release named by --movie-disc's disc) and links the movie module
 # (movie_module.rel, which it reads from the disc: --movie-disc) at its
 # lifted placement, and qilin-dsp lifts the DSP microcode in main.dol. The
 # runtime reads the rest of the game from the same image as it runs
@@ -39,11 +44,11 @@ write_game_txt() {
         printf 'game=%s\ntitle=%s\nexe=%s\nboot=main.dol\n' "$game" "$TITLE" "$2"
         printf 'build=%s\nproduct=%s\ndisc_version=\nrelease=%s\n' "$BUILD_TITLE" "$PRODUCT" "$RELEASE"
         printf 'package=%s\nrepo=%s\nrelease_tag_prefix=v\nrelease_asset_prefix=%s-\n' "$PACKAGE" "$REPO" "$PACKAGE"
-        printf 'input=file\ninput_extensions=iso;gcm;ciso\ninput_noun=disc\n'
-        printf "input_hint=Choose your disc's .iso, .gcm or .ciso file.\n"
+        printf 'input=file\ninput_extensions=iso;gcm;ciso;gcz;rvz;wia\ninput_noun=disc\n'
+        printf "input_hint=Choose your disc's .iso, .gcm, .ciso, .gcz, .rvz or .wia file.\n"
         printf 'identify={qilin} identify {input} --json --build {game:build}\n'
         printf 'step.1={tool:qilin-disc} dol {input} main.dol\n'
-        printf 'step.2={qilin} lift main.dol --out {gen} --plan {kit}/plan.tsv --files 32 --movie-disc {input}\n'
+        printf 'step.2={qilin} lift main.dol --out {gen} --plans {kit}/plans --files 32 --movie-disc {input}\n'
         printf 'step.3={tool:qilin-dsp} lift main.dol --out {gen}/dsp_ucode.cpp\n'
         printf 'compile_memory_mb=1500\nbuild_space_mb=2048\ncache_mb=2048\nrun_args={input}\n'
         printf 'compiler=%s\n' "$3"

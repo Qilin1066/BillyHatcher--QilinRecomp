@@ -292,7 +292,7 @@ def validate_disc(disc, tools):
     except ValueError:
         raise RuntimeError("The game image could not be read. Choose a complete ISO, GCM or CISO image.") from None
     if result.returncode or not identified.get("ok"):
-        raise RuntimeError(identified.get("message", "Choose the USA GEZE8P revision 0 game image."))
+        raise RuntimeError(identified.get("message", "Choose your GEZE8P revision 0 (USA) game image; the European GEZP8P and Japanese GEZJ8P revision 0 are untested."))
 
 
 def install_apk(root, apk):

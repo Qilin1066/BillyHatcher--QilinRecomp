@@ -13,6 +13,13 @@ inline constexpr uint32_t kCardMegabits = 16, kCardSectorSize = 8192, kCardBlock
 
 // Whether slot 0 (A) or 1 (B) holds a card.
 bool card_present(uint32_t slot);
+// Whether a card is in the middle of a call (a write committed when its time is up): the game's
+// thread's, as the cards are.
+bool card_busy();
+// Whether a call that changes a card (a write, a create, a delete) is under way, or the last one
+// ended less than `quiet_ns` ago, so that more of the same save is likely to follow: any thread
+// (main.cpp's quit lets a save finish first).
+bool card_saving(uint64_t quiet_ns);
 // The folder that is the card in a slot: <user folder>/card-a, card-b.
 std::filesystem::path card_folder(uint32_t slot);
 // The host disk's free bytes where a card's folder is, or none when it can't be told:

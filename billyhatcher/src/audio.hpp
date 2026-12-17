@@ -20,6 +20,14 @@ void init_audio();
 // for interrupts 5, 6 and 7 (AI DMA, ARAM, DSP) to match, as the OS does.
 void dsp_interrupt_enables(uint32_t os_mask);
 
+// A loop reading the AI's sample counter (the SDK's __AI_SRC_INIT in AIInit, which times the
+// counter's next step after a change of rate and tries again until that lands in a window a few
+// microseconds wide): the time base at which the running counter steps next, if it was read in
+// the last 100 microseconds, else UINT64_MAX. poll_loop wakes then, on time: it slept up to a
+// millisecond, so the step was always seen late and the SDK tried again for 30 to 100 s of black
+// window at every start.
+uint64_t ai_counter_next_step();
+
 // Where the audio DMA's samples go: interleaved left, right, host byte
 // order, at `rate` Hz. Called on a guest thread. Without a sink, sound is
 // computed and discarded (headless).

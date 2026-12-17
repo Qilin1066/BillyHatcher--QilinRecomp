@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "audio.hpp"
+#include "builds.hpp"
 #include "gpu.hpp"
 #include "os.hpp"
 
@@ -52,9 +53,12 @@ static void mi_write(Cpu& c, uint32_t a, uint32_t v, unsigned size) {
 
 // The video interface (0xCC002000). VI itself is replaced (vi.cpp); the lifted OSFont reads
 // its DTV status register (+0x6E) as OSGetFontEncode does: bit 1 set would be a Japanese
-// console (Shift JIS), bit 0 a component cable.
+// console (Shift JIS: the Japanese build's, builds.hpp), bit 0 a component cable.
 static uint32_t vi_read(Cpu& c, uint32_t a, unsigned size) {
-    if (size == 2 && a == 0xCC00206Eu) return g_component_cable.load(std::memory_order_relaxed) ? 1u : 0u;
+    if (size == 2 && a == 0xCC00206Eu) {
+        const qilin::Build* b = qilin::running_build();
+        return (g_component_cable.load(std::memory_order_relaxed) ? 1u : 0u) | (b && b->japanese ? 2u : 0u);
+    }
     rt::fatal(&c, "load of %u bytes from the video interface's register %08X (VI is replaced)", size, a);
 }
 static void vi_write(Cpu& c, uint32_t a, uint32_t v, unsigned size) {

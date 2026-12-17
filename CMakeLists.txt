@@ -104,17 +104,64 @@ else()
     endif()
 endif()
 
-add_library(qilin_dol STATIC recomp/src/dol.cpp recomp/src/sha256.cpp)
+add_library(qilin_dol STATIC recomp/src/dol.cpp recomp/src/sha256.cpp recomp/src/builds.cpp recomp/src/sdk_match.cpp)
 target_include_directories(qilin_dol PUBLIC recomp/src)
 target_link_libraries(qilin_dol PRIVATE qilin_warnings)
 
+# ---- Compressed disc images (compressed_disc.hpp): GCZ, WIA and RVZ, read in place ----
+# The decompressors come from libchdr (BSD-3-Clause) v0.3.0, fetched and
+# pinned as in Toy Commander, of which only the libraries it bundles are built:
+# the LZMA SDK's decoder (public domain; LZMA, and LZMA2's chunks on top of
+# it), miniz (Unlicense; zlib, for GCZ) and zstd's decompressor (taken under
+# its BSD licence; RVZ). Its own CMake project is added by hand (SOURCE_SUBDIR
+# points nowhere) so its test programs stay out of the build; its CHD library
+# is never built (nothing links it). Runtime code: no std::format.
+include(FetchContent)
+FetchContent_Declare(libchdr
+    URL https://github.com/rtissera/libchdr/archive/93d8c239ff0d4e8d7722985992649fce12d2463b.tar.gz
+    URL_HASH SHA256=f38fb1b3e907c8927271a57ad6e3c02347eaa2d5803f910880b4b3c3021b3657
+    SOURCE_SUBDIR no-cmake)
+FetchContent_MakeAvailable(libchdr)
+set(qilin_saved_shared ${BUILD_SHARED_LIBS})
+set(BUILD_SHARED_LIBS OFF)
+set(WITH_SYSTEM_ZLIB OFF CACHE BOOL "" FORCE)
+set(WITH_SYSTEM_ZSTD OFF CACHE BOOL "" FORCE)
+set(WITH_LZMA_ASM OFF CACHE BOOL "" FORCE)  # plain C: no assembler needed on any target
+add_subdirectory(${libchdr_SOURCE_DIR} ${libchdr_BINARY_DIR} EXCLUDE_FROM_ALL SYSTEM)
+set(BUILD_SHARED_LIBS ${qilin_saved_shared})
+set(QILIN_DECOMPRESSORS chdr-lzma miniz zstd)
+foreach(library IN LISTS QILIN_DECOMPRESSORS)
+    set_target_properties(${library} PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    if(MSVC)
+        target_compile_options(${library} PRIVATE /W0)  # third-party code: its warnings aren't ours
+    else()
+        target_compile_options(${library} PRIVATE -w)
+    endif()
+endforeach()
+add_library(qilin_compressed STATIC disc/src/compressed_disc.cpp)
+target_include_directories(qilin_compressed PUBLIC disc/src)
+target_include_directories(qilin_compressed SYSTEM PRIVATE ${libchdr_SOURCE_DIR}/deps/lzma-25.01/include
+                           ${libchdr_SOURCE_DIR}/deps/miniz-3.1.1 ${libchdr_SOURCE_DIR}/deps/zstd-1.5.7)
+target_link_libraries(qilin_compressed PRIVATE ${QILIN_DECOMPRESSORS} qilin_warnings)
+set_target_properties(qilin_compressed PROPERTIES POSITION_INDEPENDENT_CODE ON)
+# What the disc library adds to the player kit's archive (its kit_libraries).
+set(QILIN_DISC_LIBRARIES qilin_compressed ${QILIN_DECOMPRESSORS})
+# zstd's licence text, which libchdr's copy of its code doesn't carry: for the
+# downloads' LICENSES folder (libchdr's LICENSE.txt, the LZMA SDK's LICENSE and
+# miniz's notice at the top of miniz.c are in ${libchdr_SOURCE_DIR}).
+set(QILIN_ZSTD_LICENSE "${CMAKE_BINARY_DIR}/_deps/zstd-LICENSE.txt")
+if(NOT EXISTS "${QILIN_ZSTD_LICENSE}")
+    file(DOWNLOAD https://raw.githubusercontent.com/facebook/zstd/v1.5.7/LICENSE "${QILIN_ZSTD_LICENSE}"
+         EXPECTED_HASH SHA256=7055266497633c9025b777c78eb7235af13922117480ed5c674677adc381c9d8)
+endif()
+
 add_library(qilin_disc STATIC disc/src/disc.cpp disc/src/file.cpp disc/src/tools.cpp)
 target_include_directories(qilin_disc PUBLIC disc/include)
-target_link_libraries(qilin_disc PRIVATE qilin_warnings)
+target_link_libraries(qilin_disc PRIVATE qilin_compressed qilin_warnings)
 
 add_library(qilin_identify STATIC recomp/src/identify.cpp)
 target_include_directories(qilin_identify PUBLIC recomp/src)
-target_link_libraries(qilin_identify PUBLIC qilin_dol qilin_disc PRIVATE qilin_warnings)
+target_link_libraries(qilin_identify PUBLIC qilin_dol qilin_disc PRIVATE qilin_compressed qilin_warnings)
 
 add_library(qilin_core STATIC recomp/src/dol_json.cpp recomp/src/decoder.cpp
     recomp/src/cfg.cpp recomp/src/lift.cpp recomp/src/idle.cpp recomp/src/rel.cpp)
@@ -158,6 +205,10 @@ if(QILIN_DISC_IMAGE)
     if(BUILD_TESTING)
         add_test(NAME billyhatcher_identify_usa COMMAND qilin identify "${QILIN_DISC_IMAGE}"
             --json --build "Billy Hatcher and the Giant Egg (USA)")
+        # The shapes find every place of GEZE8P's table where it has it, also as another
+        # release would be found (builds.hpp, sdk_match.hpp; docs/design.md "Builds and regions").
+        add_test(NAME billyhatcher_sdk_usa COMMAND qilin sdk "${disc_dol}" -o "${CMAKE_CURRENT_BINARY_DIR}/billyhatcher/sdk-places.txt")
+        add_test(NAME qilin_build_test_usa COMMAND qilin_build_test "${disc_dol}")
     endif()
 endif()
 
@@ -260,12 +311,18 @@ if(BUILD_TESTING)
     endif()
 
     add_executable(qilin_disc_tests disc/tests/tests.cpp)
-    target_link_libraries(qilin_disc_tests PRIVATE qilin_disc qilin_warnings Threads::Threads)
+    target_link_libraries(qilin_disc_tests PRIVATE qilin_disc qilin_compressed qilin_warnings Threads::Threads)
     add_test(NAME qilin_disc_tests COMMAND qilin_disc_tests)
 
     add_executable(qilin_identify_test recomp/tests/identify_test.cpp)
-    target_link_libraries(qilin_identify_test PRIVATE qilin_identify qilin_warnings)
+    target_link_libraries(qilin_identify_test PRIVATE qilin_identify qilin_compressed qilin_warnings)
+    target_include_directories(qilin_identify_test PRIVATE disc/tests)  # compressed_disc_test.hpp's image writers
     add_test(NAME qilin_identify_test COMMAND qilin_identify_test)
+
+    # The builds' descriptions: the pinned table, the releases found by shape, shared card files.
+    add_executable(qilin_build_test recomp/tests/build_test.cpp)
+    target_link_libraries(qilin_build_test PRIVATE qilin_dol qilin_warnings)
+    add_test(NAME qilin_build_test COMMAND qilin_build_test)
 
     add_executable(qilin_tests recomp/tests/tests.cpp)
     target_link_libraries(qilin_tests PRIVATE qilin_core qilin_rt qilin_warnings)

@@ -7,6 +7,7 @@
 #include "boot.hpp"
 #include "input.hpp"
 #include "device_harness.hpp"
+#include "builds.hpp"
 
 namespace rt = qilin::rt;
 using namespace harness;
@@ -21,6 +22,7 @@ void gc_rumble(int port, bool on) { rumble[port] = on; }
 }
 
 int main() {
+    qilin::set_running_build(qilin::pinned_build());  // (the places of GEZE8P, the build these tests are written for: builds.cpp)
     rt::init({{}, {}});
     auto cpu = rt::new_cpu();
     constexpr uint32_t status = 0x80100000;

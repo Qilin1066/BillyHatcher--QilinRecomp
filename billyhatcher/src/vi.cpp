@@ -2,10 +2,12 @@
 // interrupt from the host clock, and the frame buffer the game hands over each
 // frame, which the renderer presents.
 //
-// The console is NTSC: 59.94 fields a second, interlaced (480i), or the same
-// number of whole frames with progressive scan (480p), which is what it always
-// is here: the game's question about it is answered yes at start-up, unasked
-// (ask_progressive, below).
+// The console is the build's (builds.hpp). NTSC: 59.94 fields a second,
+// interlaced (480i), or the same number of whole frames with progressive scan
+// (480p), which is what it always is here: the game's question about it is
+// answered yes at start-up, unasked (ask_progressive, below). PAL (the
+// European release, found by shape): 50 fields a second (PAL 576i, TV format
+// 1), or EuRGB60's 59.94 (TV format 5), as the game configures it.
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -13,6 +15,7 @@
 #include <vector>
 #include <atomic>
 
+#include "build.hpp"
 #include "boot.hpp"
 #include "recorder.hpp"
 #include "audio.hpp"
@@ -25,6 +28,8 @@
 namespace billy {
 namespace rt = qilin::rt;
 using rt::Cpu;
+
+void set_pal50(bool on);  // (below: the field rate of a PAL console showing PAL)
 
 namespace {
 
@@ -46,6 +51,7 @@ struct Picture {
     bool black = true;    // VISetBlack
     uint32_t width = 0, height = 0;  // the frame buffer's size (VIConfigure)
     bool progressive = false;
+    uint32_t tv = 0;      // the TV format: 0 NTSC, 1 PAL (50 Hz), 5 EuRGB60
 };
 Picture g_set, g_flushed, g_shown;
 bool g_flush_pending = false;
@@ -195,7 +201,10 @@ void poll_retrace() {
                                 rt::peek32(at + 4 * i + 12));
             }
             if (g_retraces % 300 == 0) report();
-            if (g_flush_pending) g_shown = g_flushed, g_flush_pending = false;
+            if (g_flush_pending) {
+                if (g_flushed.tv != g_shown.tv) set_pal50(g_flushed.tv == 1);  // the field rate changes with the mode shown
+                g_shown = g_flushed, g_flush_pending = false;
+            }
             show_frame(g_shown.black ? 0 : g_shown.fb, g_shown.width, g_shown.height);
             if (g_post_cb) guest_callback(c, g_post_cb, g_retraces, 0);
             wake_all(c, kRetraceQueue);
@@ -224,13 +233,19 @@ void VIWaitForRetrace(Cpu& c) {
 
 // VIConfigure(GXRenderModeObj*): the TV mode at +0 (format in the bits above
 // the two of the scan mode: 0 interlaced, 1 double-strike, 2 progressive), the
-// frame buffer's width at +4 and height at +8.
+// frame buffer's width at +4 and height at +8. An NTSC console takes format 0;
+// a PAL one 1 (PAL, 50 Hz) and 5 (EuRGB60).
 void VIConfigure(Cpu& c) {
-    const uint32_t mode = c.r[3], tv = rt::peek32(mode);
-    if (tv >> 2 != 0) rt::fatal(&c, "VIConfigure for TV format %u: this is an NTSC console (0)", tv >> 2);
+    const uint32_t mode = c.r[3], tv = rt::peek32(mode), format = tv >> 2;
+    if (build::current().video == qilin::Video::Ntsc) {
+        if (format != 0) rt::fatal(&c, "VIConfigure for TV format %u: this is an NTSC console (0)", format);
+    } else if (format != 1 && format != 5) {
+        rt::fatal(&c, "VIConfigure for TV format %u: this is a PAL console (1, or 5 for EuRGB60)", format);
+    }
     g_set.width = rt::peek16(mode + 4);
     g_set.height = rt::peek16(mode + 8);
     g_set.progressive = (tv & 3) == 2;
+    g_set.tv = format;
 }
 void VIFlush(Cpu&) {
     g_flushed = g_set;
@@ -257,10 +272,13 @@ void VIGetNextField(Cpu& c) { c.r[3] = (g_retraces & 1) ^ 1; }
 void VIGetCurrentLine(Cpu& c) {
     const uint64_t period = g_period.load(std::memory_order_relaxed), now = time_base();
     const uint64_t since = g_next_retrace > now ? period - std::min(period, g_next_retrace - now) : period - 1;
-    const uint64_t half_lines = g_shown.progressive ? 1050 : 525;
+    const uint64_t half_lines = g_shown.progressive ? 1050 : g_shown.tv == 1 ? 625 : 525;  // (PAL: 625 lines, 312.5 a field)
     c.r[3] = static_cast<uint32_t>(since * half_lines / period / 2);
 }
-void VIGetTvFormat(Cpu& c) { c.r[3] = 0; }  // VI_NTSC
+// VI_NTSC 0, VI_PAL 1, VI_EURGB60 5: the mode last configured, else the console's own.
+void VIGetTvFormat(Cpu& c) {
+    c.r[3] = g_set.width ? g_set.tv : build::current().video == qilin::Video::Pal ? 1u : 0u;
+}
 void VIGetDTVStatus(Cpu& c) { c.r[3] = g_component_cable.load(std::memory_order_relaxed); }
 
 // The game's "ask about progressive scan?" (8000F59C, the plan's wrap; called once at start-up,
@@ -272,41 +290,44 @@ void VIGetDTVStatus(Cpu& c) { c.r[3] = g_component_cable.load(std::memory_order_
 // its yes is taken now and the answer is false, so neither the question nor the confirmation after
 // it ever comes up.
 void ask_progressive(Cpu& c) {
-    rt::wrapped(0x8000F59Cu)(c);
-    constexpr uint32_t kYes = 0x8016C1F0u;
+    rt::wrapped(build::at("game_AskProgressive"))(c);
     rt::log("vi: progressive scan (480p), without the game's question");
-    rt::call(c, kYes);
+    rt::call(c, build::at("game_ProgressiveYes"));
     c.r[3] = 0;
 }
 
-const rt::Provided kReplacements[] = {
-    {0x801DF71Cu, "VISetPostRetraceCallback", VISetPostRetraceCallback},
-    {0x801DFA00u, "VIInit", VIInit},
-    {0x801DFEB0u, "VIWaitForRetrace", VIWaitForRetrace},
-    {0x801E0378u, "VIConfigure", VIConfigure},
-    {0x801E0BA0u, "VIFlush", VIFlush},
-    {0x801E0CD0u, "VISetNextFrameBuffer", VISetNextFrameBuffer},
-    {0x801E0D3Cu, "VISetBlack", VISetBlack},
-    {0x801E0DB8u, "VIGetRetraceCount", VIGetRetraceCount},
-    {0x801E0E64u, "VIGetNextField", VIGetNextField},
-    {0x801E0F00u, "VIGetCurrentLine", VIGetCurrentLine},
-    {0x801E0F98u, "VIGetTvFormat", VIGetTvFormat},
-    {0x801E1000u, "VIGetDTVStatus", VIGetDTVStatus},
-    {0x8000F59Cu, "the progressive-scan question's test (wrapped: 480p, never asked)", ask_progressive},
+const build::Native kReplacements[] = {
+    {"VISetPostRetraceCallback", VISetPostRetraceCallback},
+    {"VIInit", VIInit},
+    {"VIWaitForRetrace", VIWaitForRetrace},
+    {"VIConfigure", VIConfigure},
+    {"VIFlush", VIFlush},
+    {"VISetNextFrameBuffer", VISetNextFrameBuffer},
+    {"VISetBlack", VISetBlack},
+    {"VIGetRetraceCount", VIGetRetraceCount},
+    {"VIGetNextField", VIGetNextField},
+    {"VIGetCurrentLine", VIGetCurrentLine},
+    {"VIGetTvFormat", VIGetTvFormat},
+    {"VIGetDTVStatus", VIGetDTVStatus, nullptr, true},  // (NTSC's SDK)
+    {"game_AskProgressive", ask_progressive, "the progressive-scan question's test (wrapped: 480p, never asked)", true},
 };
 
 }  // namespace
 
-std::span<const rt::Provided> vi_replacements() { return kReplacements; }
+std::span<const rt::Provided> vi_replacements() {
+    static std::vector<rt::Provided> at;  // (the running build's addresses)
+    return build::resolve(kReplacements, at);
+}
 
 uint32_t frame_count() { return g_frames_seen.load(std::memory_order_relaxed); }
 
 namespace {
 std::atomic<double> g_base_period{double(kRetraceTicks)};  // the rate's period, before set_retrace_speed
 std::atomic<double> g_speed{1.0};
+std::atomic<bool> g_pal50{false};  // a PAL console showing PAL (50 Hz): its own rate, whatever the display's
 void apply_period() {
-    g_period.store(uint64_t(g_base_period.load(std::memory_order_relaxed) / g_speed.load(std::memory_order_relaxed) + 0.5),
-                   std::memory_order_relaxed);
+    const double base = g_pal50.load(std::memory_order_relaxed) ? double(kTimerHz) / 50.0 : g_base_period.load(std::memory_order_relaxed);
+    g_period.store(uint64_t(base / g_speed.load(std::memory_order_relaxed) + 0.5), std::memory_order_relaxed);
 }
 }  // namespace
 
@@ -318,6 +339,11 @@ void set_retrace_rate(uint32_t num, uint32_t den) {
 uint64_t next_retrace_ns() {
     const uint64_t t = g_next_retrace_seen.load(std::memory_order_relaxed);
     return t ? steady_ns_at(t) : 0;
+}
+void set_pal50(bool on) {
+    if (g_pal50.exchange(on, std::memory_order_relaxed) == on) return;
+    rt::log("VI: %s", on ? "PAL, 50 fields a second" : "60 fields a second (59.94)");
+    apply_period();
 }
 void set_retrace_speed(double speed) {
     g_speed.store(std::clamp(speed, 0.99, 1.01), std::memory_order_relaxed);

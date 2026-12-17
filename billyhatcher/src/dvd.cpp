@@ -26,6 +26,7 @@
 #include <thread>
 #include <vector>
 
+#include "build.hpp"
 #include "boot.hpp"
 #include "qilin/disc/disc.hpp"
 #include "qilin/rt/options.hpp"
@@ -474,26 +475,29 @@ void DVDGetDriveStatus(Cpu& c) {
 void DVDCheckDisk(Cpu& c) { c.r[3] = 1; }  // the game's disc is in the drive
 void DVDGetCurrentDiskID(Cpu& c) { c.r[3] = 0x80000000u; }  // where the boot ROM read it to
 
-const rt::Provided kReplacements[] = {
+const build::Native kReplacements[] = {
     // dvdfs.c
-    {0x801DBE18u, "DVDConvertPathToEntrynum", DVDConvertPathToEntrynum},
-    {0x801DC10Cu, "DVDOpen", DVDOpen},
-    {0x801DC1D4u, "DVDClose", DVDClose},
-    {0x801DC41Cu, "DVDReadAsyncPrio", DVDReadAsyncPrio},
-    {0x801DC50Cu, "DVDReadPrio", DVDReadPrio},
+    {"DVDConvertPathToEntrynum", DVDConvertPathToEntrynum},
+    {"DVDOpen", DVDOpen},
+    {"DVDClose", DVDClose},
+    {"DVDReadAsyncPrio", DVDReadAsyncPrio},
+    {"DVDReadPrio", DVDReadPrio},
     // dvd.c
-    {0x801DC6B8u, "DVDInit", DVDInit},
-    {0x801DE6F0u, "DVDGetCommandBlockStatus", DVDGetCommandBlockStatus},
-    {0x801DE73Cu, "DVDGetDriveStatus", DVDGetDriveStatus},
-    {0x801DEAC4u, "DVDCancel", DVDCancel},
-    {0x801DE848u, "DVDCancelAsync", DVDCancelAsync},
-    {0x801DC648u, "DVDGetTransferredSize", DVDGetTransferredSize},
-    {0x801DEB94u, "DVDGetCurrentDiskID", DVDGetCurrentDiskID},
-    {0x801DEB9Cu, "DVDCheckDisk", DVDCheckDisk},
+    {"DVDInit", DVDInit},
+    {"DVDGetCommandBlockStatus", DVDGetCommandBlockStatus},
+    {"DVDGetDriveStatus", DVDGetDriveStatus},
+    {"DVDCancel", DVDCancel},
+    {"DVDCancelAsync", DVDCancelAsync},
+    {"DVDGetTransferredSize", DVDGetTransferredSize},
+    {"DVDGetCurrentDiskID", DVDGetCurrentDiskID},
+    {"DVDCheckDisk", DVDCheckDisk},
 };
 
 }  // namespace
 
-std::span<const rt::Provided> dvd_replacements() { return kReplacements; }
+std::span<const rt::Provided> dvd_replacements() {
+    static std::vector<rt::Provided> at;  // (the running build's addresses)
+    return build::resolve(kReplacements, at);
+}
 
 }  // namespace billy

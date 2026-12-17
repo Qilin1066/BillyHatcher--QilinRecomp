@@ -54,8 +54,10 @@ constexpr uint32_t kCameraTangent = 0x48, kCameraAspect = 0x4C;
 // The tangent the visibility test sees, `widening` times wider than 4:3.
 float widened_tangent(float tangent, float widening);
 // Where the cameras' block and the render mode (a GXRenderModeObj, its frame buffer's width a
-// halfword at +4) are kept: pointers in the small data.
-constexpr uint32_t kCameraBlock = 0x802C4B40u, kRenderMode = 0x802C61BCu;
+// halfword at +4) are kept: pointers in the small data (the running build's game_Cameras and
+// game_RenderMode; GEZE8P: 802C4B40 and 802C61BC).
+uint32_t camera_block();
+uint32_t render_mode();
 // The frame buffer width a life bar is placed in while the picture is `widening` times wider:
 // `width` times that, to a whole pixel (0 if that doesn't fit the halfword).
 uint32_t widened_width(uint32_t width, float widening);

@@ -30,6 +30,8 @@
 // files stay as they were (a real card would hold the sectors written so far).
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -37,10 +39,12 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <utility>
 #include <vector>
 
+#include "build.hpp"
 #include "boot.hpp"
 #include "card.hpp"
 #include "later.hpp"
@@ -63,7 +67,6 @@ namespace {
 constexpr int32_t kReady = 0, kBusy = -1, kNoCard = -3, kNoFile = -4, kIoError = -5, kExist = -7, kNoEnt = -8,
                   kInsSpace = -9, kNoPerm = -10, kLimit = -11, kNameTooLong = -12, kFatal = -128;
 constexpr uint32_t kSlots = 2, kMaxFiles = 127, kNameLength = 32, kSegment = 512;
-constexpr uint32_t kOSGetTime = 0x801D98B8u;
 constexpr uint32_t kDiscId = 0x80000000u;  // the disc's game code (4 bytes) and maker code (2)
 constexpr uint32_t kWaitKey = 0x00CA4D00u;  // + slot: where a synchronous call's thread sleeps (threads.hpp)
 
@@ -106,6 +109,21 @@ struct Card {
 };
 std::array<Card, kSlots> g_cards;
 fs::path g_user;
+// For the main thread's quit (card_saving): the calls that change a card under way, and the
+// steady clock's ns when the last of them ended.
+std::atomic<unsigned> g_changes_under_way{0};
+std::atomic<int64_t> g_last_change_ns{-(int64_t{1} << 62)};  // (long ago)
+int64_t steady_now_ns() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+void change_begins(const std::function<int32_t()>& commit) {
+    if (commit) g_changes_under_way.fetch_add(1);
+}
+void change_ends(const std::function<int32_t()>& commit) {
+    if (!commit) return;
+    g_last_change_ns.store(steady_now_ns());
+    g_changes_under_way.fetch_sub(1);
+}
 
 uint16_t get16(const Entry& f, size_t at) { return static_cast<uint16_t>(f.e[at] << 8 | f.e[at + 1]); }
 uint32_t get32(const Entry& f, size_t at) { return uint32_t{get16(f, at)} << 16 | get16(f, at + 2); }
@@ -153,8 +171,16 @@ bool replace_file(const fs::path& target, const std::vector<uint8_t>& image) {
     return true;
 }
 
-// The disc's game and maker codes: the files that are this game's.
-bool own(const Entry& f) { return std::memcmp(f.e.data(), rt::guest_ptr(kDiscId), 6) == 0; }
+// The files that are this game's: the disc's game and maker codes, or another region's release
+// of the same game (the build's card_game_codes: GEZE, GEZP, GEZJ), so one save serves every
+// release; a file of the disc's own region is preferred where both are there (find). The game
+// sees such a file as its own (CARDGetStatus), and it keeps its code when written to.
+bool own_region(const Entry& f) { return std::memcmp(f.e.data(), rt::guest_ptr(kDiscId), 6) == 0; }
+bool own(const Entry& f) {
+    if (own_region(f)) return true;
+    const auto* disc = reinterpret_cast<const char*>(rt::guest_ptr(kDiscId));
+    return build::current().shares_card_file(f.e.data(), std::string_view(disc + 4, 2));
+}
 bool name_is(const Entry& f, const std::string& name) {
     char padded[kNameLength] = {};
     std::memcpy(padded, name.data(), std::min<size_t>(name.size(), kNameLength));
@@ -285,7 +311,7 @@ uint32_t free_blocks(const Card& k) {
 
 // The OS's clock in seconds, as the card stamps its files (from 2000).
 uint32_t now_seconds(Cpu& c) {
-    rt::call(c, kOSGetTime);
+    rt::call(c, build::at("OSGetTime"));
     return static_cast<uint32_t>((uint64_t{c.r[3]} << 32 | c.r[4]) / kTimerHz);
 }
 
@@ -413,9 +439,13 @@ std::optional<Outcome> file_for(uint32_t info, Card*& k, Entry*& f) {
 int32_t readable(const Entry& f) { return own(f) || (f.e[kPermission] & kPublic) ? kReady : kNoPerm; }
 int32_t writable(const Entry& f) { return own(f) ? kReady : kNoPerm; }
 int32_t find(Card& k, const std::string& name) {
-    for (uint32_t i = 0; i < kMaxFiles; ++i)
-        if (k.dir[i] && own(*k.dir[i]) && name_is(*k.dir[i], name)) return static_cast<int32_t>(i);
-    return -1;
+    int32_t shared = -1;  // another region's, if the disc's own region has none
+    for (uint32_t i = 0; i < kMaxFiles; ++i) {
+        if (!k.dir[i] || !own(*k.dir[i]) || !name_is(*k.dir[i], name)) continue;
+        if (own_region(*k.dir[i])) return static_cast<int32_t>(i);
+        if (shared < 0) shared = static_cast<int32_t>(i);
+    }
+    return shared;
 }
 void fill_info(uint32_t info, uint32_t slot, uint32_t no, const Entry& f) {
     rt::poke32(info + kInfoChan, slot);
@@ -675,7 +705,7 @@ Outcome do_get_status(uint32_t slot, uint32_t no, uint32_t stat) {
     std::memcpy(rt::guest_ptr(stat), f.e.data() + kName, kNameLength);
     rt::poke32(stat + kStatLength, blocks_of(f) * kCardSectorSize);
     rt::poke32(stat + kStatTime, get32(f, kTime));
-    std::memcpy(rt::guest_ptr(stat + kStatGame), f.e.data(), 6);
+    std::memcpy(rt::guest_ptr(stat + kStatGame), own(f) ? rt::guest_ptr(kDiscId) : f.e.data(), 6);  // (a shared file: as the game's own)
     rt::poke8(stat + kStatBannerFormat, f.e[kBannerFormat]);
     rt::poke32(stat + kStatIconAddr, get32(f, kIconAddr));
     rt::poke16(stat + kStatIconFormat, get16(f, kIconFormat));
@@ -728,6 +758,7 @@ void finish(Cpu& c, uint32_t slot, const Outcome& o, const char* who) {
         if (in_interrupt()) rt::fatal(&c, "%s from an interrupt: it would wait for the card there for ever", who);
         Card& k = g_cards[slot];
         k.busy = true;
+        change_begins(o.commit);
         run_after(o.ticks, [slot](Cpu& cc) {
             g_cards[slot].busy = false;
             wake_all(cc, kWaitKey + slot);
@@ -735,6 +766,7 @@ void finish(Cpu& c, uint32_t slot, const Outcome& o, const char* who) {
         while (k.busy) wait_on(c, kWaitKey + slot);
     }
     if (o.transfer) result = settle(slot, o);
+    if (o.transfer && o.ticks) change_ends(o.commit);
     // CARDGetResultCode's answer: what the SDK keeps in the control block, which CARDProbeEx leaves alone.
     if (slot < kSlots && o.held && std::strcmp(who, "CARDProbeEx") != 0) g_cards[slot].result = result;
     if (devices_log()) {
@@ -758,10 +790,12 @@ void finish_async(Cpu& c, uint32_t slot, Outcome o, uint32_t callback) {
     }
     g_cards[slot].busy = true;
     g_cards[slot].result = kBusy;
+    change_begins(o.commit);
     const uint64_t ticks = o.ticks;
     run_after(ticks, [slot, o = std::move(o), callback](Cpu& cc) {
         g_cards[slot].busy = false;
         const int32_t result = settle(slot, o);
+        change_ends(o.commit);
         g_cards[slot].result = result;
         if (devices_log()) rt::log("card: an asynchronous call (slot %u) = %d, by callback", slot, result);
         wake_all(cc, kWaitKey + slot);
@@ -818,25 +852,25 @@ void CARDSetStatusAsync(Cpu& c) {  // (slot, fileNo, stat, cb)
     finish_async(c, slot, do_set_status(c, slot, c.r[4], c.r[5]), cb);
 }
 
-const rt::Provided kReplacements[] = {
-    {0x801EA1A0u, "CARDInit", CARDInit},
-    {0x801EA3D8u, "CARDFreeBlocks", CARDFreeBlocks},
-    {0x801ECA44u, "CARDCheckExAsync", CARDCheckExAsync},
-    {0x801ECFD4u, "CARDCheckAsync", CARDCheckAsync},
-    {0x801EA3A8u, "CARDGetResultCode", CARDGetResultCode},
-    {0x801ED0C8u, "CARDProbeEx", CARDProbeEx},
-    {0x801ED78Cu, "CARDMountAsync", CARDMountAsync},
-    {0x801ED9C8u, "CARDUnmount", CARDUnmount},
-    {0x801EDBB8u, "__CARDFormatRegionAsync", CARDFormatRegionAsync},
-    {0x801EE210u, "CARDFormatAsync", CARDFormatAsync},
-    {0x801EE6CCu, "CARDOpen", CARDOpen},
-    {0x801EE7E8u, "CARDClose", CARDClose},
-    {0x801EE974u, "CARDCreateAsync", CARDCreateAsync},
-    {0x801EEE7Cu, "CARDReadAsync", CARDReadAsync},
-    {0x801EF1E0u, "CARDWriteAsync", CARDWriteAsync},
-    {0x801EF398u, "CARDDeleteAsync", CARDDeleteAsync},
-    {0x801EF6A0u, "CARDGetStatus", CARDGetStatus},
-    {0x801EF7B4u, "CARDSetStatusAsync", CARDSetStatusAsync},
+const build::Native kReplacements[] = {
+    {"CARDInit", CARDInit},
+    {"CARDFreeBlocks", CARDFreeBlocks},
+    {"CARDCheckExAsync", CARDCheckExAsync},
+    {"CARDCheckAsync", CARDCheckAsync},
+    {"CARDGetResultCode", CARDGetResultCode},
+    {"CARDProbeEx", CARDProbeEx},
+    {"CARDMountAsync", CARDMountAsync},
+    {"CARDUnmount", CARDUnmount},
+    {"__CARDFormatRegionAsync", CARDFormatRegionAsync},
+    {"CARDFormatAsync", CARDFormatAsync},
+    {"CARDOpen", CARDOpen},
+    {"CARDClose", CARDClose},
+    {"CARDCreateAsync", CARDCreateAsync},
+    {"CARDReadAsync", CARDReadAsync},
+    {"CARDWriteAsync", CARDWriteAsync},
+    {"CARDDeleteAsync", CARDDeleteAsync},
+    {"CARDGetStatus", CARDGetStatus},
+    {"CARDSetStatusAsync", CARDSetStatusAsync},
 };
 
 }  // namespace
@@ -847,7 +881,17 @@ bool card_present(uint32_t slot) {
     std::error_code ec;
     return slot < kSlots && fs::is_directory(card_folder(slot), ec);
 }
+bool card_busy() {
+    return std::any_of(g_cards.begin(), g_cards.end(), [](const Card& k) { return k.busy; });
+}
 
-std::span<const rt::Provided> card_replacements() { return kReplacements; }
+bool card_saving(uint64_t quiet_ns) {
+    return g_changes_under_way.load() != 0 || steady_now_ns() - g_last_change_ns.load() < int64_t(quiet_ns);
+}
+
+std::span<const rt::Provided> card_replacements() {
+    static std::vector<rt::Provided> at;  // (the running build's addresses)
+    return build::resolve(kReplacements, at);
+}
 
 }  // namespace billy

@@ -9,7 +9,7 @@
 #                       Frameworks/libMoltenVK.dylib  Vulkan over Metal
 #                       Resources/AppIcon.icns, LICENSES/
 #                       Resources/kit/  qilin, qilin-disc, qilin-dsp,
-#                                       lib/libbilly_kit.a, include/, plan.tsv,
+#                                       lib/libbilly_kit.a, include/, plan.tsv, plans/GEZE8P/plan.tsv,
 #                                       build-flags.txt, game.txt, files.txt, VERSION
 #                       Resources/ios-kit/  the iOS kit, for the launcher's "Play on
 #                                       iPad" (package-ios-kit.sh, README-ios.txt)
@@ -55,7 +55,7 @@ cmake -S "$root" -B "$build" -DCMAKE_BUILD_TYPE=Release "-DCMAKE_OSX_ARCHITECTUR
 cmake --build "$build" --target qilin qilin_disc_tool qilin-dsp qilin_launcher billy_kit billy_kit_link_check --parallel
 mkdir -p "$contents/MacOS" "$contents/Frameworks" "$contents/Resources"
 cmake --install "$build" --component player --prefix "$contents/Resources"
-for f in qilin qilin-disc qilin-dsp lib/libbilly_kit.a build-flags.txt plan.tsv include/dsp_core.hpp include/qilin/rt/system.hpp; do
+for f in qilin qilin-disc qilin-dsp lib/libbilly_kit.a build-flags.txt plan.tsv plans/GEZE8P/plan.tsv include/dsp_core.hpp include/qilin/rt/system.hpp; do
     [ -f "$kit/$f" ] || { echo "package-macos.sh: kit/$f is missing" >&2; exit 1; }
 done
 # The iOS kit: built for iPadOS and iOS (a CMake build of its own), as it is.

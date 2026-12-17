@@ -49,6 +49,7 @@
 #include "qilin/host/image.hpp"
 #include "qilin/host/vulkan.hpp"
 #include "qilin/rt/system.hpp"
+#include "builds.hpp"
 
 namespace rt = qilin::rt;
 namespace host = qilin::host;
@@ -1299,6 +1300,24 @@ void indexed_matrices(Target& t, Stream& st) {
           "a position matrix loaded by index from an array moves the quad: " + std::to_string(lit(px, 200, 100, 300, 200)) + " lit of 10000");
 }
 
+// The matrix indices of vertices without their own: XF's registers 0x1018 and 0x1019 set them as
+// the CP's 0x30 and 0x40 do, the last written of either counting (as Dolphin's XF state has it).
+void xf_matrix_indices(Target& t, Stream& st) {
+    stream_begin(st);
+    st.xff(3 * 4, {1, 0, 0, 200, 0, 1, 0, 0, 0, 0, 1, 0});          // the position matrix at row 3: 200 to the right
+    st.xf(0x1018, {3u | (30u << 6)});                               // XF: the position matrix at row 3
+    stream_quad(st, 0, 100, 100, 200, -0.5f, 0xFFFFFFFFu);
+    st.cp(0x30, 30u << 6);                                          // the CP's again: matrix 0
+    stream_quad(st, 0, 300, 100, 400, -0.5f, 0xFFFFFFFFu);
+    st.end_frame();
+    st.send();
+    const auto px = t.shown();
+    const int moved = lit(px, 200, 100, 300, 200), stayed = lit(px, 0, 300, 100, 400);
+    check(moved == 10000 && lit(px, 0, 100, 200, 200) == 0 && stayed == 10000 && lit(px, 200, 300, 300, 400) == 0,
+          "matrix indices written to XF's registers, then to the CP's: the last written is the vertices' (" + std::to_string(moved) + " and " +
+              std::to_string(stayed) + " lit of 10000)");
+}
+
 // GXSetZCompLoc: with Z compared before texturing a pixel the alpha test drops
 // has written its depth all the same (24 of Mario Kart's alpha-tested materials
 // are set so); compared after, it hasn't. A green quad that fails its alpha
@@ -1327,12 +1346,13 @@ void z_before_alpha_test(Target& t, Stream& st) {
 void lod_bias(Target& t, Stream& st) {
     constexpr uint32_t kMip = 0x00960000u;
     std::memset(guest(kMip), 0xFF, 256), std::memset(guest(kMip + 256), 0x00, 64);  // I8 16x16, then 8x8
+    std::memset(guest(kMip + 320), 0x80, 32);                                       // and 4x4 (one 8x4 tile)
     int got[2] = {};
     for (int biased = 0; biased < 2; ++biased) {
         stream_begin(st);
         st.texture(kMip, 16, 16, 1);
         st.bp(0x80, 1u | (1u << 2) | (1u << 5) | (biased ? 32u << 9 : 0u));  // repeat; the nearest level, nearest texel
-        st.bp(0x84, 16u << 8);                                            // levels 0 to 1
+        st.bp(0x84, 32u << 8);                                            // levels 0 to 2
         st.bp(0xC0, 8u | (15u << 4) | (15u << 8) | (15u << 12) | (1u << 19));
         stream_quad(st, 0, 0, 320, 320, -0.5f, 0xFFFFFFFFu, true, 20.0f, 20.0f);
         st.end_frame();
@@ -1342,7 +1362,7 @@ void lod_bias(Target& t, Stream& st) {
         // level of detail there; one texel a pixel is just where a slip picks the next level.)
         got[biased] = at(t.shown(), 80, 240)[0];
     }
-    check(got[0] == 255 && got[1] == 0, "a LOD bias of +1 samples the next mip level: " + std::to_string(got[0]) + " without, " +
+    check(got[0] == 255 && got[1] == 0, "a LOD bias of +1 samples the next mip level (once, not the third): " + std::to_string(got[0]) + " without, " +
                                             std::to_string(got[1]) + " with");
 }
 
@@ -1541,7 +1561,7 @@ void between_copies_and_screen(Target& t, Stream& st) {
         const Mat left = model_at(n ? -1.8f : -2.0f, 2.0f), right = model_at(n ? 2.2f : 2.0f, 2.0f);
         object(st, cam, n ? right : left, 0x80300000u);
         object(st, cam, n ? left : right, 0x80300000u);
-        object(st, cam, model_at(n ? 0.6f : 0.0f, -3.0f), billy::mtxtag::kScreenSpaceTag);  // (on the screen: no camera to take off)
+        object(st, cam, model_at(n ? 0.6f : 0.0f, -3.0f), billy::mtxtag::screen_space_tag());  // (on the screen: no camera to take off)
         st.end_frame();
         st.send();
         return t.shown(true);
@@ -3386,6 +3406,7 @@ int pe_interrupts() {
 }
 
 int main(int argc, char** argv) {
+    qilin::set_running_build(qilin::pinned_build());  // (the places of GEZE8P, the build these tests are written for: builds.cpp)
     if (argc >= 2 && std::strcmp(argv[1], "--watch-test") == 0) return watch_test();  // (no GPU needed)
     rt::init({kNoFunctions, {}, kWrapped});  // guest memory, for textures
     // (These need no GPU either.)
@@ -3508,6 +3529,7 @@ int main(int argc, char** argv) {
         split_screen(t, st);
         wild_viewports(t, st);
         indexed_matrices(t, st);
+        xf_matrix_indices(t, st);
         lod_bias(t, st);
         z_before_alpha_test(t, st);
         address_bits(t, st);

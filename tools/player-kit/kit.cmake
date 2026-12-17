@@ -39,7 +39,7 @@ add_library(billy_kit_main OBJECT ${billy_runtime_sources})
 target_include_directories(billy_kit_main PRIVATE ${billy_src} ${CMAKE_SOURCE_DIR}/host/src ${CMAKE_SOURCE_DIR}/recomp/src)
 target_link_libraries(billy_kit_main PRIVATE qilin_rt qilin_dol qilin_disc qilin_host qilin_imgui SDL3::SDL3-static qilin_warnings)
 target_compile_definitions(billy_kit_main PRIVATE BILLY_VERSION="${PROJECT_VERSION}")
-set(kit_libraries qilin_rt qilin_dol qilin_disc qilin_host qilin_imgui qilin_volk SDL3-static)
+set(kit_libraries qilin_rt qilin_dol qilin_disc ${QILIN_DISC_LIBRARIES} qilin_host qilin_imgui qilin_volk SDL3-static)
 set(kit_dir "${CMAKE_BINARY_DIR}/kit")
 set(kit_archive "${kit_dir}/libbilly_kit.a")
 # How the lifted code is compiled: the guest's fused multiply-adds are explicit,
@@ -157,6 +157,13 @@ endif()
 install(TARGETS qilin qilin_disc_tool qilin-dsp RUNTIME DESTINATION kit COMPONENT player)
 install(FILES "${kit_archive}" DESTINATION kit/lib COMPONENT player)
 install(FILES "${kit_dir}/build-flags.txt" ${CMAKE_SOURCE_DIR}/data/GEZE8P/plan.tsv DESTINATION kit COMPONENT player)
+# Every release's plan, as `qilin lift --plans {kit}/plans` takes it (game.sh's step.2):
+# kit/plans/<disc ID>/plan.tsv. Only GEZE8P has one; the others' are moved from it by shape.
+file(GLOB kit_plans RELATIVE ${CMAKE_SOURCE_DIR}/data ${CMAKE_SOURCE_DIR}/data/*/plan.tsv)
+foreach(plan IN LISTS kit_plans)
+    get_filename_component(plan_dir "${plan}" DIRECTORY)
+    install(FILES ${CMAKE_SOURCE_DIR}/data/${plan} DESTINATION kit/plans/${plan_dir} COMPONENT player)
+endforeach()
 # What the lifted code includes: the runtime's headers (qilin lift's output) and
 # the DSP core's (qilin-dsp's).
 file(GLOB kit_headers ${CMAKE_SOURCE_DIR}/runtime/include/qilin/rt/*.hpp)

@@ -3,7 +3,8 @@ Billy Hatcher for Android — setup guide
 
 START HERE: ON YOUR WINDOWS PC
 Requires a 64-bit Intel/AMD Windows PC, an internet connection, several GB
-of free storage, and your own USA game image (GEZE8P, revision 0).
+of free storage, and your own USA game image (GEZE8P, revision 0); the European
+(GEZP8P) and Japanese (GEZJ8P) revision 0 images are taken too, untested.
 Your phone needs Android 13+, ARM64 and a Vulkan 1.3 GPU driver.
 This is an experimental Android build; physical-device testing is needed.
 

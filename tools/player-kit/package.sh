@@ -3,10 +3,9 @@
 #   tools/player-kit/package.sh <version> <out.zip>
 #
 # Cross-compiles on Linux with llvm-mingw, then lays out:
-#   BillyHatcher--QilinRecomp/Play Billy Hatcher.exe, README.txt, LICENSES/,
-#                   Check controls and performance.bat
-#   BillyHatcher--QilinRecomp/kit/  qilin.exe, qilin-disc.exe, qilin-dsp.exe, check-controls.ps1,
-#                   lib/libbilly_kit.a, lib/game.o, include/, plan.tsv,
+#   BillyHatcher--QilinRecomp/Play Billy Hatcher.exe, README.txt, LICENSES/
+#   BillyHatcher--QilinRecomp/kit/  qilin.exe, qilin-disc.exe, qilin-dsp.exe,
+#                   lib/libbilly_kit.a, lib/game.o, include/, plan.tsv, plans/GEZE8P/plan.tsv,
 #                   build-flags.txt, game.txt, files.txt, VERSION,
 #                   toolchain/ (llvm-mingw, trimmed)
 # Nothing in it is made from the game: the player's PC reads main.dol and the
@@ -37,16 +36,15 @@ cmake --build "$build" --target qilin qilin_disc_tool qilin-dsp qilin_launcher b
 cmake --install "$build" --component player --prefix "$pkg"
 # What the launcher will look for: fail here, not on a player's PC.
 for f in kit/qilin.exe kit/qilin-disc.exe kit/qilin-dsp.exe kit/lib/libbilly_kit.a kit/lib/game.o kit/build-flags.txt \
-         kit/plan.tsv kit/include/dsp_core.hpp kit/include/qilin/rt/system.hpp; do
+         kit/plan.tsv kit/plans/GEZE8P/plan.tsv kit/include/dsp_core.hpp kit/include/qilin/rt/system.hpp; do
     [ -f "$pkg/$f" ] || { echo "package.sh: $f is missing from the kit" >&2; exit 1; }
 done
 
 "$here/trim-toolchain.sh" "$LLVM_MINGW_WINDOWS" "$pkg/kit/toolchain"
 cp "$build/qilin_launcher.exe" "$pkg/Play $TITLE.exe"
 cp "$root/recomplauncher.json" "$pkg/recomplauncher.json"
-# The hardware check: the .bat beside the launcher, its script in the kit.
-cp "$root/Check controls and performance.bat" "$pkg/"
-cp "$here/check-controls.ps1" "$pkg/kit/"
+# (Not Check controls and performance.bat or check-controls.ps1: the maintainer's
+# hardware checklist, run from a download folder by hand, isn't the players'; as APB's.)
 # What the launcher needs to know about the game (game.sh), and the compiler:
 # the bundled llvm-mingw.
 GAME_TXT_CRLF=1 write_game_txt "$pkg/kit/game.txt" "$EXE" "toolchain/bin/x86_64-w64-mingw32-clang++.exe"

@@ -37,7 +37,7 @@ ios_kit="$contents/Resources/ios-kit"
 # The layout.
 for f in "$mnt/README.txt" "$contents/Info.plist" "$contents/MacOS/Play $TITLE" "$contents/Frameworks/libMoltenVK.dylib" \
          "$contents/Resources/AppIcon.icns" "$kit/qilin" "$kit/qilin-disc" "$kit/qilin-dsp" "$kit/lib/libbilly_kit.a" \
-         "$kit/include/qilin/rt/system.hpp" "$kit/include/dsp_core.hpp" "$kit/plan.tsv" \
+         "$kit/include/qilin/rt/system.hpp" "$kit/include/dsp_core.hpp" "$kit/plan.tsv" "$kit/plans/GEZE8P/plan.tsv" \
          "$kit/build-flags.txt" "$kit/game.txt" "$kit/files.txt" "$kit/VERSION" \
          "$contents/Resources/LICENSES/$PACKAGE/LICENSE.txt" "$contents/Resources/LICENSES/SDL3/LICENSE.txt" \
          "$contents/Resources/LICENSES/Western font/font-licenses.txt" \

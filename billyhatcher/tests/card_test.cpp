@@ -13,6 +13,7 @@
 #include <optional>
 #include <random>
 #include <string>
+#include <vector>
 #if !defined(_WIN32)
 #include <unistd.h>
 #endif
@@ -21,6 +22,7 @@
 #include "card.hpp"
 #include "save_history.hpp"
 #include "device_harness.hpp"
+#include "builds.hpp"
 
 namespace rt = qilin::rt;
 namespace fs = std::filesystem;
@@ -41,6 +43,7 @@ fs::path user_folder() { return folder; }
 }
 
 int main() {
+    qilin::set_running_build(qilin::pinned_build());  // (the places of GEZE8P, the build these tests are written for: builds.cpp)
     // A data folder named outside the system's code page (Japanese, accents), as a player's own
     // %LOCALAPPDATA% can be, and no UTF-8 manifest in this test: every card file and message goes
     // through it.
@@ -253,7 +256,9 @@ int main() {
     callbacks.clear();
     uint64_t t = now;
     check(call("CARDReadAsync", info, buffer2, 0x200, 0x100, cb) == -128 && callbacks.empty(), "a refused call returns its error and never calls back");
+    check(!billy::card_saving(0), "no save under way before the write");
     check(call("CARDWriteAsync", info, buffer, 0x2000, 0, cb) == 0 && now == t && callbacks.empty(), "an accepted one returns READY at once");
+    check(billy::card_saving(0), "a save is under way while it writes (a quit waits for it)");
     check(call("CARDFreeBlocks", 0, out, out + 4) == -1 && call("CARDReadAsync", info, buffer2, 0x200, 0, cb) == -1, "the card is busy meanwhile");
     fs::create_directories(folder / "card-b");
     check(call("CARDProbeEx", 1, out, out + 4) == 0 && call("CARDMountAsync", 1, buffer, detach_cb, cb2) == 0, "a card put in slot B mounts while A writes");
@@ -262,6 +267,7 @@ int main() {
     advance(cpu, ms(2));
     check(callbacks.size() == 2 && callbacks[0] == Callback{cb, 0, 0, t + ms(300)} && callbacks[1] == Callback{cb2, 1, 0, t + ms(300)},
           "both finish at 300 ms, in the order they began");
+    check(!billy::card_saving(0) && billy::card_saving(60'000'000'000), "after it, nothing under way, but it ended just now");
     callbacks.clear();
     t = now;
     set(name, "ghost");
@@ -326,11 +332,18 @@ int main() {
     check(callbacks.size() == 1 && callbacks[0] == Callback{detach_cb, 1, 0xFFFFFFFDu, t}, "and its detach callback says so");
     callbacks.clear();
     check(call("CARDFormatAsync", 1, done) == -3 && call("__CARDFormatRegionAsync", 1, 0, done) == -3, "there's no formatting an empty slot");
-    const size_t kept = billy::save_backups(folder).size();
+    std::vector<std::string> held;  // (a file the same as its newest backup already is in the history)
+    for (const auto& e : fs::directory_iterator(folder / "card-a"))
+        if (e.path().extension() == ".gci" && e.path().filename() != "broken.gci") held.push_back(bytes(e.path()));
     check(wait(call("CARDFormatAsync", 0, done), 0) == 0 && took == ms(750) && free_bytes() == 251 * 8192 && free_files() == 127 &&
           !fs::exists(folder / "card-a" / "public.gci") && !fs::exists(save), "formatting empties the card");
-    check(billy::save_backups(folder).size() == kept + 3 && fs::exists(folder / "card-a" / "broken.gci"),
-          "each file it held is in the history; what wasn't a card file is left alone");
+    bool all_kept = !held.empty();
+    for (const std::string& file : held) {
+        bool found = false;
+        for (const auto& b : billy::save_backups(folder)) found |= bytes(b.file) == file;
+        all_kept &= found;
+    }
+    check(all_kept && fs::exists(folder / "card-a" / "broken.gci"), "each file it held is in the history; what wasn't a card file is left alone");
     check(create(0, name, 0x2000, info) == 0 && wait(call("__CARDFormatRegionAsync", 0, 0, done), 0) == 0 && took == ms(750) &&
               free_bytes() == 251 * 8192,
           "__CARDFormatRegionAsync (with the encoding) formats as well");

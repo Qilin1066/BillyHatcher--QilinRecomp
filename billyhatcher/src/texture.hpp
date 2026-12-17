@@ -31,7 +31,8 @@ uint64_t textures_epoch();
 // get the copy, until the game writes that memory.
 int32_t texture_from_copy(uint32_t address, uint32_t width, uint32_t height, uint32_t format, Frame& frame);
 
-// Once per frame: forget what hasn't been used for a while (ten seconds), and past kCacheEntries
+// Once per frame: forget what hasn't been used for a while (ten seconds; an EFB copy only once its
+// memory has changed as well, as it can't be made again), and past kCacheEntries
 // textures or kCacheBytes of them decoded, what was used least recently. Without that bound a
 // palette changed every frame (a fade) makes a texture a frame, each kept ten seconds: 600 of them,
 // gigabytes for a large one, and an image (one memory allocation) each, where some drivers allow

@@ -9,7 +9,7 @@ build=$2
 lic=$3
 . "$(cd "$(dirname "$0")" && pwd)/game.sh"
 mkdir -p "$lic/$PACKAGE" "$lic/SDL3" "$lic/Dear ImGui" "$lic/Vulkan-Headers" "$lic/volk" "$lic/SMAA" "$lic/FidelityFX-FSR" \
-         "$lic/FidelityFX-SDK" "$lic/Western font"
+         "$lic/FidelityFX-SDK" "$lic/Western font" "$lic/libchdr"
 if [ "${4:-}" = crlf ]; then sed 's/$/\r/' "$root/LICENSE" > "$lic/$PACKAGE/LICENSE.txt"; else cp "$root/LICENSE" "$lic/$PACKAGE/LICENSE.txt"; fi  # GPL-3.0
 cp "$build/_deps/sdl3-src/LICENSE.txt" "$lic/SDL3/"
 imgui=$(sed -n 's/^FETCHCONTENT_SOURCE_DIR_IMGUI:PATH=//p' "$build/CMakeCache.txt")
@@ -22,6 +22,14 @@ cp "$build/_deps/qilin_post/smaa/LICENSE.txt" "$lic/SMAA/"
 cp "$build/_deps/qilin_post/fsr1/license.txt" "$lic/FidelityFX-FSR/"
 # Compiled in: FSR 3's shaders (AMD FidelityFX SDK v2.4.0, MIT).
 cp "$root/third_party/fsr3/LICENSE.txt" "$lic/FidelityFX-SDK/"
+# libchdr's bundled decompressors (GCZ, WIA, RVZ images: disc/src/compressed_disc.cpp): libchdr's
+# licence, the LZMA SDK's, miniz's (from miniz.c) and zstd's (downloaded by CMake: libchdr lacks it).
+chdr=$(sed -n 's/^FETCHCONTENT_SOURCE_DIR_LIBCHDR:PATH=//p' "$build/CMakeCache.txt")
+[ -n "$chdr" ] || chdr="$build/_deps/libchdr-src"
+cp "$chdr/LICENSE.txt" "$lic/libchdr/LICENSE.txt"
+cp "$chdr"/deps/lzma-*/LICENSE "$lic/libchdr/LZMA-LICENSE.txt"
+sed -n '/This is free and unencumbered/,/unlicense.org/p' "$chdr"/deps/miniz-*/miniz.c > "$lic/libchdr/miniz-LICENSE.txt"
+cp "$build/_deps/zstd-LICENSE.txt" "$lic/libchdr/zstd-LICENSE.txt"
 # Compiled in as bytes: Dolphin's replacement for the console's Western ROM font,
 # which the game draws its memory card messages with (billyhatcher.cmake).
 cp "$build/_deps/ipl_font/font-licenses.txt" "$lic/Western font/"

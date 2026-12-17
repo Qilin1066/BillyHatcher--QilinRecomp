@@ -26,12 +26,12 @@ def file_path(path):
 def fingerprint(kit, disc, tools):
     kit = file_path(kit)
     h = hashlib.sha256()
-    for name in ("app", "gradle", "lib", "include"):
+    for name in ("app", "gradle", "lib", "include", "plans"):
         for path in sorted((kit / name).rglob("*")):
             if path.is_file():
                 h.update(path.relative_to(kit).as_posix().encode("utf-8"))
                 h.update(path.read_bytes())
-    for name in ("VERSION", "plan.tsv", "build.gradle", "settings.gradle", "gradle.properties"):
+    for name in ("VERSION", "build.gradle", "settings.gradle", "gradle.properties"):
         h.update((kit / name).read_bytes())
     stat = disc.stat()
     return dict(schema=1, kit=h.hexdigest(), disc=str(disc), size=stat.st_size,
@@ -58,7 +58,7 @@ def remove_generated(folder, work):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("disc", type=Path, help="your USA GEZE8P revision 0 .iso/.gcm/.ciso")
+    p.add_argument("disc", type=Path, help="your GEZE8P revision 0 (USA) .iso/.gcm/.ciso; GEZP8P or GEZJ8P revision 0 untested")
     p.add_argument("--tools", required=True, type=Path, help="kit/ from the matching desktop download")
     p.add_argument("--work", required=True, type=Path, help="a new, writable folder for the Android project")
     p.add_argument("--jobs", type=int, default=2, help="parallel compiles (about 1.5 GB RAM each; default 2)")
@@ -110,7 +110,7 @@ def main():
         work.mkdir(parents=True, exist_ok=True)
         marker.write_text(json.dumps(identity, sort_keys=True), encoding="utf-8")
     # Retry repairs a cancelled copy, without overwriting another kit's build.
-    for name in ("app", "gradle", "lib", "include", "plan.tsv", "VERSION", "build.gradle",
+    for name in ("app", "gradle", "lib", "include", "plans", "VERSION", "build.gradle",
                  "settings.gradle", "gradle.properties"):
         src, dst = kit / name, work / name
         if not dst.resolve().is_relative_to(work):
@@ -128,7 +128,8 @@ def main():
             stage = Path(temporary)
             # As the desktop kit's steps (tools/player-kit/game.sh): main.dol, with the movie
             # module read from the disc and linked at its lifted placement, and the DSP's microcode.
-            run([executables[0], "lift", dol, "-o", stage, "--plan", work / "plan.tsv", "--files", "32",
+            # --plans: the disc's own release's plan, or GEZE8P's moved to it by shape (builds.hpp).
+            run([executables[0], "lift", dol, "-o", stage, "--plans", work / "plans", "--files", "32",
                  "--movie-disc", disc])
             run([executables[2], "lift", dol, "-o", stage / "dsp_ucode.cpp"])
             if not (stage / "dsp_ucode.cpp").is_file() or not list(stage.glob("*.hpp")):

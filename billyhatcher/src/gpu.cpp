@@ -717,6 +717,13 @@ void decode(Cpu& c, const uint8_t* data, size_t size, size_t& used, bool in_disp
                     g_xf[addr + i] = v;
                 }
             if (addr + count > g_xf.size()) [[unlikely]] xf_past_end(addr, count);
+            // The matrix indices, XF's 0x1018 and 0x1019, are the CP's 0x30 and 0x40 as well: a vertex
+            // without indices of its own takes the last written of either (as Dolphin's XF state has it).
+            for (uint32_t i = 0; i < count; ++i)
+                if (addr + i == 0x1018 || addr + i == 0x1019) {
+                    const uint32_t reg = addr + i == 0x1018 ? 0x30 : 0x40;
+                    if (g_cpmem[reg] != g_xf[addr + i]) g_cpmem[reg] = g_xf[addr + i], cp_register_written(reg);
+                }
             // (The same values again change nothing, but for a position matrix's: whose they are changes.)
             if (changed || addr < 120) gx::xf_changed(addr, count);
             if (addr < 120 && count == 12) {  // a position matrix: with its tag, if the loader gave one

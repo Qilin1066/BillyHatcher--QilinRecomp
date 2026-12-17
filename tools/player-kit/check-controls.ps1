@@ -43,7 +43,7 @@ function Get-Summary([string]$log) {
             $row = [ordered]@{ retraces = [int]$Matches[1]; shown = [int]$Matches[2]; fps = $null; low1 = $null; worst = $null;
                                work = $null; late4 = $null; behind = $null; sound_late = $null }
         } elseif (-not $row) {
-        } elseif ($text -match "frame times \(last 5 s\): ([\d.]+) fps \(([\d.]+) ms\), 1% low ([\d.]+) fps, 0\.1% low ([\d.]+) fps, worst ([\d.]+) ms") {
+        } elseif ($text -match "frame times \(last [\d.]+ s\): ([\d.]+) fps \(([\d.]+) ms\), 1% low ([\d.]+) fps, 0\.1% low ([\d.]+) fps, worst ([\d.]+) ms") {
             $row.fps = [double]::Parse($Matches[1], $culture); $row.low1 = [double]::Parse($Matches[3], $culture); $row.worst = [double]::Parse($Matches[5], $culture)
         } elseif ($text -match "the game's threads: ([\d.]+) ms of work a retrace") {
             $row.work = [double]::Parse($Matches[1], $culture)
@@ -135,7 +135,7 @@ if (-not (Test-Path -LiteralPath $Disc -PathType Leaf)) { Stop-Check "The disc r
 # The folder for this check.
 if (-not $Reports) { $Reports = Join-Path $top ("Hardware checks\" + (Get-Date -Format "yyyyMMdd-HHmmss")) }
 New-Item -ItemType Directory -Force -Path $Reports | Out-Null
-$Reports = (Resolve-Path -LiteralPath $Reports).Path
+$Reports = (Resolve-Path -LiteralPath $Reports).ProviderPath   # (.Path of a network share is "Microsoft.PowerShell.Core\FileSystem::\\server\...")
 $version = "unknown"
 if ($download -and (Test-Path -LiteralPath (Join-Path $here "VERSION"))) {
     $version = (Get-Content -LiteralPath (Join-Path $here "VERSION") | Select-Object -First 1).Trim()

@@ -911,7 +911,8 @@ uint32_t ector_hash(const std::vector<uint8_t>& data) {
     return h;
 }
 std::vector<Known> known() {
-    // Billy Hatcher USA revision 0. This signature identifies the image in the local DOL.
+    // Billy Hatcher USA revision 0 (at axDspSlave there). This signature identifies the image in the
+    // local DOL; another release's is looked for by it in its data (the same SDK's AX microcode).
     // IRAM tables for mailbox commands, voice mixing, and voice decoding.
     return {{0xE2136399u, "billyhatcher-usa", 0x8026E900u, 0x1EC0u,
              {{0x0C8B, 20}, {0x0EF3, 4}, {0x0C9F, 112}, {0x0D0F, 3}}, {}}};
@@ -1047,11 +1048,22 @@ int main(int raw_argc, char** raw_argv) {
         auto dol = qilin::Dol::load(qilin::native_path(input));
         if (!dol) fail(dol.error());
         unsigned found = 0;
-        for (const Known& k : known()) {
-            if (!dol->mapped(k.dol_address, k.bytes)) continue;
-            const auto image = dol->image().subspan(k.dol_address - dol->base(), k.bytes);
-            const std::vector<uint8_t> bytes(image.begin(), image.end());
-            if (ector_hash(bytes) != k.hash) continue;
+        for (Known k : known()) {
+            // At its place in GEZE8P (builds.cpp's axDspSlave), else wherever another release's
+            // main.dol has it: the same image at any 32-byte boundary of its data.
+            const auto image_at = [&](uint32_t at) {
+                const auto image = dol->image().subspan(at - dol->base(), k.bytes);
+                return std::vector<uint8_t>(image.begin(), image.end());
+            };
+            if (!dol->mapped(k.dol_address, k.bytes) || ector_hash(image_at(k.dol_address)) != k.hash) {
+                uint32_t found_at = 0;
+                for (const qilin::DolSection& s : dol->sections)
+                    for (uint32_t at = (s.address + 31) & ~31u; !s.text && !found_at && at + k.bytes <= s.end(); at += 32)
+                        if (ector_hash(image_at(at)) == k.hash) found_at = at;
+                if (!found_at) continue;
+                k.dol_address = found_at;
+            }
+            const std::vector<uint8_t> bytes = image_at(k.dol_address);
             std::vector<uint16_t> words(k.bytes / 2);
             for (size_t i = 0; i < words.size(); ++i) words[i] = static_cast<uint16_t>((bytes[2 * i] << 8) | bytes[2 * i + 1]);
             char fn[32];

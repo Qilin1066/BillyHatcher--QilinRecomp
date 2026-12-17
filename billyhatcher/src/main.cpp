@@ -1,6 +1,6 @@
 // billyhatcher: the recompiled game.
 //
-//   billyhatcher [--headless | --offscreen] <the disc: an image (.iso, .gcm, .ciso) or an extracted folder (sys/, files/)>
+//   billyhatcher [--headless | --offscreen] <the disc: an image (.iso, .gcm, .ciso, .gcz, .wia, .rvz) or an extracted folder (sys/, files/)>
 //
 // The guest runs on threads of its own (threads.cpp); this thread owns the
 // window and the GPU: it handles the window's events, draws the frames the
@@ -19,6 +19,7 @@
 // shift them); input_map.hpp has the whole of it.
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -27,9 +28,11 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <optional>
 #include <span>
 #include <thread>
 #include <string>
+#include <system_error>
 #include <unordered_map>
 #include <vector>
 
@@ -44,6 +47,7 @@
 #include "input.hpp"
 #include "input_map.hpp"
 #include "latency.hpp"
+#include "card.hpp"
 #include "menu.hpp"
 #include "os.hpp"
 #include "priority.hpp"
@@ -146,7 +150,9 @@ void steer_to_vblank() {
     double since = std::fmod(double(int64_t(now - vblank)), p);
     if (since < 0) since += p;
     const double slack = p - since;  // to the next vblank
-    g_vbl.target = std::clamp(1e6 + 4.0 * std::sqrt(g_vbl.var), 3.0e6, p / 2);
+    // (Above 166 Hz half a refresh is under the 3 ms floor: half a refresh then. std::clamp with
+    // its floor above its ceiling is undefined.)
+    g_vbl.target = std::clamp(1e6 + 4.0 * std::sqrt(g_vbl.var), std::min(3.0e6, p / 2), p / 2);
     double e = slack - g_vbl.target;
     if (e > p / 2) e -= p;
     if (e < -p / 2) e += p;
@@ -442,7 +448,7 @@ int main(int argc, char** argv) {
     }
     if (!folder) {
         std::fprintf(stderr, "%s\n", rt::build());
-        std::fprintf(stderr, "usage: billyhatcher [--headless | --offscreen] <the disc: an image (.iso, .gcm, .ciso) or an extracted folder (sys/, files/)>\n"
+        std::fprintf(stderr, "usage: billyhatcher [--headless | --offscreen] <the disc: an image (.iso, .gcm, .ciso, .gcz, .wia, .rvz) or an extracted folder (sys/, files/)>\n"
                              "       billyhatcher --bench-record <file.dff> [times] | --render-dff <file.dff> <out.ppm> [loops]\n");
         return 2;
     }
@@ -480,12 +486,22 @@ int main(int argc, char** argv) {
         // is open (SHARING_VIOLATION), so the "w" below emptied the old run's log, the reset's
         // reason with it. rename_file waits up to a second for it to be let go.
         qilin::rt::rename_file(log, dir / "billy.old.log", ec);
+        // Held longer than that (a log viewer, a virus scanner), the old log is added to rather than
+        // emptied: it may be the crash report the player is about to send. (Not a large one.)
+        std::error_code size_ec;
+        const bool append = ec && std::filesystem::file_size(log, size_ec) < (uint64_t{32} << 20) && !size_ec;
         static const std::string log_path = qilin::utf8_path(log);
-        if (std::FILE* f = qilin::rt::open_file(log, "w")) {
+        errno = 0;
+        if (std::FILE* f = qilin::rt::open_file(log, append ? "a" : "w")) {
             rt::set_log_file(f);  // open until the process ends
             rt::set_log_path(log_path.c_str());
+            if (append)
+                std::fputs("\n---- the run before's log (above) couldn't be kept as billy.old.log (held by another program); "
+                           "this run's follows\n\n", f);
         } else {
-            std::fprintf(stderr, "billyhatcher: the log %s can't be written: only here\n", log_path.c_str());
+            const int error = errno ? errno : EIO;
+            std::fprintf(stderr, "billyhatcher: the log %s can't be written (%s): only here\n", log_path.c_str(),
+                         std::generic_category().message(error).c_str());
         }
     }
 #endif
@@ -493,21 +509,13 @@ int main(int argc, char** argv) {
     rt::init({std::span(qilin::gen::kFunctions, qilin::gen::kFunctionCount),
               std::span(qilin::gen::kReplaced, qilin::gen::kReplacedCount),
               std::span(qilin::gen::kWrapped, qilin::gen::kWrappedCount)});
-    rt::provide(billy::os_replacements());
-    rt::provide(billy::dvd_replacements());
-    rt::provide(billy::vi_replacements());
-    rt::provide(billy::thread_replacements());
-    rt::provide(billy::pad_replacements());
-    rt::provide(billy::card_replacements());
-    rt::provide(billy::exi_replacements());
-    rt::provide(billy::ar_replacements());
-    rt::provide(billy::rel_replacements());  // the movie module, wherever the game links it
-    rt::provide(billy::enhance::replacements());  // the cameras' aspect (a wider picture)
-    rt::provide(billy::mtxtag::replacements());   // tagged matrix loads (pictures between frames)
     // BILLY_SPEED=n: the game's clock at n times the host's, for scripted test runs (os.hpp); never with a window or sound.
     if (const auto speed = rt::env_finite_real("BILLY_SPEED"); speed && (headless || offscreen) && !std::getenv("BILLY_AUDIO"))
         billy::set_clock_speed(*speed);
     billy::init_hardware();
+    // A recording replayed with no game (--bench-dff) is read with GEZE8P's places (its matrix
+    // tags name them); a game's build is chosen by its main.dol (load_game).
+    if (bench_dff) qilin::set_running_build(qilin::pinned_build());
     if (bench_dff) {  // then out at once: the GPU thread is waiting, and exit's destructors would wait for it
         const int code = billy::bench_recording(bench_dff, bench_times);
         std::fflush(nullptr);
@@ -563,12 +571,25 @@ int main(int argc, char** argv) {
     if (!billy::apply_save_restore(qilin::host::user_folder(), restore_error))
         rt::fatal(nullptr, "save recovery: %s", restore_error.c_str());
     billy::load_game(folder);
+    // The natives, at the places of the build main.dol has chosen (load_game; build.hpp).
+    rt::provide(billy::os_replacements());
+    rt::provide(billy::dvd_replacements());
+    rt::provide(billy::vi_replacements());
+    rt::provide(billy::thread_replacements());
+    rt::provide(billy::pad_replacements());
+    rt::provide(billy::card_replacements());
+    rt::provide(billy::exi_replacements());
+    rt::provide(billy::ar_replacements());
+    rt::provide(billy::rel_replacements());  // the movie module, wherever the game links it
+    rt::provide(billy::enhance::replacements());  // the cameras' aspect (a wider picture)
+    rt::provide(billy::mtxtag::replacements());   // tagged matrix loads (pictures between frames)
 
     const std::filesystem::path data = qilin::host::user_folder();
     std::vector<std::string> settings_problems;  // (billy.ini's lines that didn't read: said on screen once the menu is there)
     billy::Settings settings = billy::load_settings(data, &settings_problems);
-    // SRAM's language and sound mode; progressive scan always (its flag on, a component cable in: vi.cpp takes the yes).
-    billy::set_console(settings.language, settings.sound != 0, true);
+    // SRAM's language and sound mode; progressive scan always on an NTSC build (its flag on, a component
+    // cable in: vi.cpp takes the yes), the saved 50 or 60 Hz on a PAL one.
+    billy::set_console(settings.language, settings.sound != 0, true, settings.eu_rgb60);
     // The picture's shape (enhance.hpp: the cameras' aspect widened); 4:3 by default.
     float aspect = 4.0f / 3.0f;
     std::unique_ptr<qilin::host::Display> display;
@@ -752,6 +773,29 @@ int main(int argc, char** argv) {
     uint32_t pending_xfb = 0, pending_w = 0, pending_h = 0;
     uint64_t confirm_by = 0;
     bool window_closed = false;                        // (seen by a look at the input between passes)
+    // Quitting (the window closed, the menu's Quit) while the game writes to a memory card: the
+    // write is committed when the card's time is up, in game time, which stands still while the game
+    // is parked or once the program has ended, so leaving at once dropped the save. The game runs on
+    // (the menu closed, frames shown) until the card has been quiet a moment, a few seconds at most.
+    std::optional<std::chrono::steady_clock::time_point> quit_by;
+    constexpr uint64_t kCardQuietNs = 500'000'000;
+    const auto leave = [&](const char* why) {
+        if (!quit_by && billy::card_saving(kCardQuietNs)) {
+            rt::log("%s while the game is saving: it finishes first", why);
+            quit_by = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            if (menu && menu->is_open()) menu->close_now();
+            return;
+        }
+        if (quit_by && billy::card_saving(kCardQuietNs) && std::chrono::steady_clock::now() < *quit_by) return;
+        if (quit_by) rt::log(billy::card_saving(kCardQuietNs) ? "the save didn't finish in time: leaving anyway" : "the save is done");
+        else rt::log("%s", why);
+        // The menu's changes saved, as its own Close saves them: the menu's Quit and the window
+        // closed with the menu open lost them.
+        if (menu && menu->is_open()) menu->close_now();
+        billy::before_exit();
+        std::fflush(nullptr);
+        std::_Exit(0);  // guest threads are parked on host threads: no static destructors
+    };
     const uint64_t input_lead_ns = [] {
         return uint64_t(std::max(0, rt::env_integer<int>("BILLY_INPUT_LEAD_US").value_or(2000))) * 1000;
     }();
@@ -770,6 +814,12 @@ int main(int argc, char** argv) {
                 rt::log("the game changed the console's sound mode: %s (saved)", settings.sound ? "stereo" : "mono");
                 if (!billy::save_settings(data, settings)) rt::log("the settings can't be saved");
             }
+            const int pal60 = billy::g_game_set_eurgb60.exchange(-1, std::memory_order_relaxed);  // (a PAL build's 50 or 60 Hz)
+            if (pal60 >= 0 && settings.eu_rgb60 != (pal60 != 0)) {
+                settings.eu_rgb60 = pal60 != 0;
+                rt::log("the game changed the console's video mode: %s (saved)", settings.eu_rgb60 ? "60 Hz (EuRGB60)" : "50 Hz");
+                if (!billy::save_settings(data, settings)) rt::log("the settings can't be saved");
+            }
         }
         if (display) {
             std::array<std::string, qilin::host::kPlayerPlaces> chosen;
@@ -782,11 +832,10 @@ int main(int argc, char** argv) {
         if (audio)  // a sound device unplugged: on to the default one
             if (const std::string note = audio->keep_playing(); !note.empty()) rt::log("%s", note.c_str());
         if (display && (window_closed || !display->poll())) {
-            rt::log("window closed");
-            billy::before_exit();
-            std::fflush(nullptr);
-            std::_Exit(0);  // guest threads are parked on host threads: no static destructors
+            window_closed = false;
+            if (!quit_by) leave("window closed");
         }
+        if (quit_by) leave("");  // (gone once the save is)
 #if defined(QILIN_IOS) || defined(QILIN_ANDROID)
         // The app in the background (the display saw it at its poll): the
         // game parks at its next retrace with its time stopped (os.hpp), its
@@ -819,17 +868,14 @@ int main(int argc, char** argv) {
 #if defined(QILIN_ANDROID)
             if (billy::android_touch::take_menu_request()) menu->request_toggle();  // (its Settings button)
 #endif
+            // No picture from the game yet: "Starting..." over the black (presented below).
+            menu->set_starting(g_pictures_shown.load(std::memory_order_relaxed) == 0);
             menu->tick();
 #if defined(QILIN_ANDROID)
             // The touch controller gives the game nothing while the menu is up, nor until it is let go after.
             billy::android_touch::update_ui(menu->is_active(), menu->is_active() || wait_control_release);
 #endif
-            if (menu->quit_requested()) {
-                rt::log("quit from the settings menu");
-                billy::before_exit();
-                std::fflush(nullptr);
-                std::_Exit(0);
-            }
+            if (menu->quit_requested() && !quit_by) leave("quit from the settings menu");
             if (menu->take_controls_changed()) look_up_controls();
             if (menu->take_reload_textures()) apply_texture_packs(true);  // (read now; drawn from once the menu closes)
             if (menu->is_open()) {  // the game is parked: the last picture, with the menu over it
@@ -1018,7 +1064,7 @@ int main(int argc, char** argv) {
             display->set_picture(billy::picture_of(settings));
             was_unlimited = false;
         }
-        bool frame_came = false;
+        bool frame_came = false, frame_drawn = false;
         billy::gx::set_copy_kept(!between);  // (the game's own rate: the picture shown is always the real copy's)
         // Draw what the guest recorded, then show what VI shows.
         for (int i = 0; i < 2; ++i)  // what's queued (two at most), then on to showing
@@ -1030,6 +1076,7 @@ int main(int argc, char** argv) {
                     return input_due > now && input_due - now < 4'000'000 ? (input_due - now) / 1000 : 4000;
                 }() : 0, vi_ahead)) {
                 if (!f->confirming) ++taken;  // (BILLY_LATENCY numbers the passes' frames)
+                frame_drawn = true;
                 billy::enhance::frame_taken(f->serial);  // (its shape: 4:3, or wide with a scene in it)
                 for (const auto& c : f->copies)
                     if (c.to_xfb) xfb_frame[c.dest & 0x1FFFFFFFu] = taken, newest_xfb = c.dest, newest_foretold = f->foretold;
@@ -1068,6 +1115,16 @@ int main(int argc, char** argv) {
                 renderer->keep_for_motion(std::move(f));  // (FSR 3 pairs the next frame's matrices with its; else recycled)
             }
             else break;
+        // Until the game's first picture, the window isn't left empty: the menu's "Starting..."
+        // with its seconds, over black, four times a second. (The game's start-up can take a
+        // minute or more before it draws anything, and a black window looked like a hang.)
+        if (menu && menu->ok() && !frame_drawn && g_pictures_shown.load(std::memory_order_relaxed) == 0) {
+            static uint64_t next_starting_ms = 0;
+            if (const uint64_t now_ms = SDL_GetTicks(); now_ms >= next_starting_ms) {
+                next_starting_ms = now_ms + 250;
+                display->present_again();
+            }
+        }
         // Every second: the retrace rate follows the display (it may have moved, or changed mode).
         if (display) {
             static auto next_match = std::chrono::steady_clock::time_point{};
@@ -1260,7 +1317,7 @@ int main(int argc, char** argv) {
 namespace {
 
 // The disc: on iPadOS there's no command line, so it's the one disc image
-// (.iso, .gcm or .ciso, by its name) in the app's Documents, where the Mac
+// (.iso, .gcm, .ciso, .gcz, .wia or .rvz, by its name) in the app's Documents, where the Mac
 // app's "Play on iPad" copies it and the Files app shows it (On My iPad,
 // Billy Hatcher). The game reads it as it plays, so it stays there. None, or
 // more than one: a message saying what to do, and "Check again". Empty in
@@ -1276,7 +1333,7 @@ std::string disc_in_documents() {
             std::string ext = it->path().extension().string();
             std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char ch) { return char(std::tolower(ch)); });
             // (Not "._" files: the Mac's resource forks, made by some copies.)
-            if (!name.empty() && name[0] != '.' && it->is_regular_file(ec) && (ext == ".iso" || ext == ".gcm" || ext == ".ciso"))
+            if (!name.empty() && name[0] != '.' && it->is_regular_file(ec) && (ext == ".iso" || ext == ".gcm" || ext == ".ciso" || ext == ".gcz" || ext == ".wia" || ext == ".rvz"))
                 found.push_back(it->path());
         }
         std::sort(found.begin(), found.end());
@@ -1284,7 +1341,7 @@ std::string disc_in_documents() {
         std::string text;
         if (found.empty()) {
             text = "No disc image here yet. Billy Hatcher is built from your own disc: put its image in this app's folder, "
-                   "as an .iso, .gcm or .ciso file. The Mac app's \"Play on iPad\" copies it there; or use the Files app "
+                   "as an .iso, .gcm, .ciso, .gcz, .wia or .rvz file. The Mac app's \"Play on iPad\" copies it there; or use the Files app "
                    "(On My iPad, Billy Hatcher). Then press Check again.";
         } else {
             text = "There's more than one disc image in this app's folder:";

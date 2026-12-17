@@ -1,5 +1,6 @@
 // Flush a complete write to the backing file before replacing the previous copy.
 #pragma once
+#include <cerrno>
 #include <cstdio>
 #include <cstdint>
 #include <filesystem>
@@ -61,10 +62,16 @@ bool write_file_atomically(const std::filesystem::path& path, std::string_view b
 // own cache can still lose it at a power cut (Apple's fsync(2)); F_FULLFSYNC has the drive write it
 // out. A file system that doesn't take it (some network or FAT ones) gets the fsync.
 inline bool sync_descriptor(int fd) {
+// A signal arriving meanwhile (EINTR: on NFS or FUSE a sync can wait long enough) is tried again,
+// not taken for a failed save (as cache_file's).
 #if defined(__APPLE__) && defined(F_FULLFSYNC)
-    if (fcntl(fd, F_FULLFSYNC) == 0) return true;
+    int full;
+    do full = fcntl(fd, F_FULLFSYNC); while (full == -1 && errno == EINTR);
+    if (full == 0) return true;
 #endif
-    return fsync(fd) == 0;
+    int result;
+    do result = fsync(fd); while (result == -1 && errno == EINTR);
+    return result == 0;
 }
 #endif
 inline bool sync_file(FILE* file) {

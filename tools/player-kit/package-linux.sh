@@ -12,7 +12,7 @@
 # (-mcpu=baseline), not this computer's. Then lays out:
 #   BillyHatcher--QilinRecomp/Play Billy Hatcher, README.txt, LICENSES/
 #   BillyHatcher--QilinRecomp/kit/  qilin, qilin-disc, qilin-dsp,
-#                   lib/libbilly_kit.a, include/, plan.tsv, build-flags.txt,
+#                   lib/libbilly_kit.a, include/, plan.tsv, plans/GEZE8P/plan.tsv, build-flags.txt,
 #                   game.txt, files.txt, VERSION, icon.png,
 #                   toolchain/zig/ (the zig release, less other systems' C libraries)
 # Nothing in it is made from the game: the player's computer lifts the code
@@ -59,7 +59,7 @@ cmake -S "$root" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
       -DQILIN_PLAYER_KIT=ON -DQILIN_WERROR=ON ${CMAKE_EXTRA:-}
 cmake --build "$build" --target qilin qilin_disc_tool qilin-dsp qilin_launcher billy_kit billy_kit_link_check --parallel
 cmake --install "$build" --component player --prefix "$pkg"
-for f in kit/qilin kit/qilin-disc kit/qilin-dsp kit/lib/libbilly_kit.a kit/build-flags.txt kit/plan.tsv \
+for f in kit/qilin kit/qilin-disc kit/qilin-dsp kit/lib/libbilly_kit.a kit/build-flags.txt kit/plan.tsv kit/plans/GEZE8P/plan.tsv \
          kit/include/dsp_core.hpp kit/include/qilin/rt/system.hpp; do
     [ -f "$pkg/$f" ] || { echo "package-linux.sh: $f is missing from the kit" >&2; exit 1; }
 done

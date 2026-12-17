@@ -64,7 +64,7 @@ public final class LauncherActivity extends Activity {
         touch.setOnCheckedChangeListener((button, checked) -> preferences.edit().putBoolean("touch", checked).apply());
         Button help = new Button(this); help.setText("Controls & setup help"); help.setAllCaps(false); view.addView(help);
         help.setOnClickListener(v -> message("Playing Billy Hatcher",
-            "Game image: choose your own USA GEZE8P revision 0 ISO, GCM or CISO, the same one used to create this app. Convert RVZ/WIA to ISO with Dolphin on your PC first.\n\n"
+            "Game image: choose your own USA GEZE8P revision 0 ISO, GCM or CISO (European GEZP8P and Japanese GEZJ8P revision 0 untested), the same one used to create this app. Convert RVZ/WIA to ISO with Dolphin on your PC first.\n\n"
             + "Touch controls: the stick at the bottom left moves Billy. A, B, X and Y sit as on a GameCube controller at the bottom right, with Z above them; L and R are at the sides and Start at the top. Drag anywhere else on the right half to turn the camera (the C-stick).\n\n"
             + "Tap Settings in-game for the touch-operated settings menu.\n\n"
             + "Switch off touch controls to use a controller. Settings stays available either way.\n\n"

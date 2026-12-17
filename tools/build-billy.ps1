@@ -6,7 +6,8 @@
 #   powershell -ExecutionPolicy Bypass -File tools\build-billy.ps1 [-Disc <image>] [-Run] [-Pull] [-ChooseDisc] [-Play]
 #                [-Compiler auto|clang|msvc] [-Jobs <n>] [-Clean] [-Launcher [-WaitFor <process id>]]
 #
-# The disc is your own copy (USA, GEZE8P, revision 0) as an image: .iso, .gcm or
+# The disc is your own copy (USA, GEZE8P, revision 0; the European GEZP8P and
+# Japanese GEZJ8P revision 0 untested, found by shape) as an image: .iso, .gcm or
 # .ciso. The build reads main.dol and the movie module from it (README.md).
 #
 # On Windows, "Play Billy Hatcher.bat" and "Update Billy Hatcher.bat" in the
@@ -201,6 +202,19 @@ function Test-Disc([string]$tool, [string]$path) {
 # LLVM-MinGW: lifted code compiled with AVX (-march=native on an AVX2 PC) loses stores and
 # crashes in qilin_seqtest (2026-12-02, LLVM-MinGW 20261104), so x86-64's baseline there.
 $native = if ($useClang) { "OFF" } else { "ON" }
+# A build folder made with another LLVM-MinGW (this file pins a newer one, as for a miscompile) is
+# made again: CMake keeps the compiler it was first configured with, so the new one would be fetched
+# and named above but never used.
+$cache = Join-Path $build "CMakeCache.txt"
+if ($useClang -and (Test-Path -LiteralPath $cache)) {
+    $wantedCompiler = $clang.Replace("\", "/") + "/x86_64-w64-mingw32-clang++.exe"
+    $cached = Select-String -LiteralPath $cache -Pattern "^CMAKE_CXX_COMPILER:[A-Z]+=(.*)$" | Select-Object -First 1
+    if ($cached -and $cached.Matches[0].Groups[1].Value -ne $wantedCompiler) {
+        Write-Host "The compiler has changed (now LLVM-MinGW $llvmMingw): the game is compiled again from scratch." -ForegroundColor Yellow
+        Remove-Item -Force -LiteralPath $cache
+        Remove-Item -Recurse -Force -LiteralPath (Join-Path $build "CMakeFiles") -ErrorAction SilentlyContinue
+    }
+}
 $configure = @("-S", $root, "-B", $build, "-DQILIN_NATIVE=$native")
 if ($useClang -and -not (Test-Path -LiteralPath (Join-Path $build "CMakeCache.txt"))) {
     # Programs linked statically (no LLVM-MinGW DLLs needed beside them), as the download's.
@@ -268,7 +282,7 @@ while ($true) {
     $Disc = Select-Disc
     if (-not $Disc) { throw "no disc chosen" }
 }
-$Disc = (Resolve-Path -LiteralPath $Disc).Path
+$Disc = (Resolve-Path -LiteralPath $Disc).ProviderPath   # (.Path of a network share is "Microsoft.PowerShell.Core\FileSystem::\\server\...")
 # The build reads main.dol and the movie module from the image (CMakeLists.txt's QILIN_DISC_IMAGE).
 Invoke-Step "Configuring for the game" "cmake" ($configure + "-DQILIN_DISC_IMAGE=$Disc")
 $finish = @()

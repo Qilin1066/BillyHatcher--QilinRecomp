@@ -5,6 +5,7 @@
 #include <locale>
 #include <cstdint>
 #include <algorithm>
+#include <array>
 #include <map>
 #include <charconv>
 #include <chrono>
@@ -90,9 +91,41 @@ bool backup_paths(const fs::path& folder, const fs::path& backup, fs::path& rela
     if (!fs::is_regular_file(backup, ec)) return fail(error, "backup is missing", ec);
     return true;
 }
-}  // namespace
+// Whether two files hold the same bytes (a save and its newest backup).
+bool same_save(const fs::path& a, const fs::path& b) {
+    std::error_code ec;
+    const auto size = fs::file_size(a, ec);
+    if (ec || fs::file_size(b, ec) != size || ec) return false;
+    std::ifstream left(a, std::ios::binary), right(b, std::ios::binary);
+    if (!left || !right) return false;
+    std::array<char, 16384> x, y;
+    for (;;) {
+        left.read(x.data(), x.size());
+        right.read(y.data(), y.size());
+        const auto count = left.gcount();
+        if (left.bad() || right.bad() || right.gcount() != count || !std::equal(x.begin(), x.begin() + count, y.begin())) return false;
+        if (left.eof() || right.eof()) return left.eof() && right.eof();
+        if (!left || !right) return false;
+    }
+}
 
-bool backup_save(const fs::path& folder, const fs::path& file, std::string& error) {
+// The copies past the newest five go, as far as they can: the new copy is kept already, and an
+// old one that can't be removed (held open by another program, say) mustn't refuse the save it
+// was made for (and every later one); it is tried again at the next.
+void prune(const fs::path& dir) {
+    std::error_code ec;
+    std::vector<fs::path> backups;
+    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec))
+        if (is_backup_entry(*it)) backups.push_back(it->path());
+    std::sort(backups.begin(), backups.end());
+    for (size_t i = 0; i + kKeep < backups.size(); ++i) fs::remove(backups[i], ec);
+}
+
+// A copy of `file` into its history (`dir`), unpruned; `created` is the new copy, or empty when the
+// save is the same as the newest copy kept already (each session that writes the card makes one:
+// identical ones would push the real history out).
+bool make_snapshot(const fs::path& folder, const fs::path& file, fs::path& dir, fs::path& created, std::string& error) {
+    created.clear();
     const fs::path relative = file.lexically_relative(folder);
     if (!on_a_card(relative) || !plain_path(folder, relative)) return fail(error, "invalid save path");
     std::error_code ec;
@@ -101,7 +134,7 @@ bool backup_save(const fs::path& folder, const fs::path& file, std::string& erro
     fs::path history_relative = relative;
     history_relative += kSuffix;
     if (!plain_path(history_root, history_relative)) return fail(error, "invalid history path");
-    const fs::path dir = history_root / history_relative;
+    dir = history_root / history_relative;
     fs::create_directories(dir, ec);
     if (ec) return fail(error, "cannot create save history", ec);
     // Named by the time, so that the names sort in the order the copies were made and pruning takes
@@ -109,8 +142,10 @@ bool backup_save(const fs::path& folder, const fs::path& file, std::string& erro
     // ones kept, and the pruning below would take it at once: it is named after the newest instead.
     long long ticks = std::max<long long>(
         0, std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::system_clock::now().time_since_epoch()).count());
+    fs::path latest;
     for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
         if (!is_backup_entry(*it)) continue;
+        if (latest.empty() || it->path().filename() > latest.filename()) latest = it->path();
         const std::string kept = qilin::utf8_path(it->path().filename());
         long long stamp = 0;
         if (kept.size() <= 20) continue;
@@ -119,6 +154,7 @@ bool backup_save(const fs::path& folder, const fs::path& file, std::string& erro
             ticks = std::max(ticks, stamp + 1);
     }
     if (ec) return fail(error, "cannot list the save's backups", ec);
+    if (!latest.empty() && same_save(file, latest)) return true;
     fs::path destination, temporary;
     for (unsigned sequence = 0;; ++sequence) {
         if (sequence > 999999) return fail(error, "no free backup name");
@@ -139,15 +175,16 @@ bool backup_save(const fs::path& folder, const fs::path& file, std::string& erro
     if (!copy_flushed(file, temporary, error)) return false;
     qilin::rt::rename_file(temporary, destination, ec);
     if (ec) { const auto reason = ec; fs::remove(temporary, ec); return fail(error, "cannot commit save backup", reason); }
-    // The copies past the newest five go, as far as they can: the new copy is kept already, and an
-    // old one that can't be removed (held open by another program, say) mustn't refuse the save it
-    // was made for (and every later one); it is tried again at the next.
-    std::vector<fs::path> backups;
-    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec))
-        if (is_backup_entry(*it)) backups.push_back(it->path());
-    std::sort(backups.begin(), backups.end());
-    for (size_t i = 0; i + kKeep < backups.size(); ++i) fs::remove(backups[i], ec);
+    created = destination;
     error.clear(); return true;
+}
+}  // namespace
+
+bool backup_save(const fs::path& folder, const fs::path& file, std::string& error) {
+    fs::path dir, created;
+    if (!make_snapshot(folder, file, dir, created, error)) return false;
+    prune(dir);
+    return true;
 }
 
 std::vector<SaveBackup> save_backups(const fs::path& folder) {
@@ -292,16 +329,22 @@ bool apply_request(const fs::path& folder, std::string& error) {
     const RestoreStage cleanup{std::move(stage)};
     const fs::path temporary = cleanup.directory / "save";
     if (!copy_flushed(backup, temporary, error)) return false;
+    // The present save is copied into its history, but pruned only once the restore is in: a restore
+    // that fails (the save held open) takes its copy back out, and an old backup isn't lost for it.
     const bool target_exists = fs::exists(target, ec);
-    if (ec || (target_exists && !backup_save(folder, target, error))) {
-        if (ec) fail(error, "cannot inspect the current save", ec);
-        return false;
-    }
+    if (ec) return fail(error, "cannot inspect the current save", ec);
+    fs::path history, snapshot;
+    if (target_exists && !make_snapshot(folder, target, history, snapshot, error)) return false;
     // A restarted child can reach this before the old process has finished closing its handles:
     // rename_file waits up to a second for a save held open. (A loop here retried it 25 times
     // more, which with that wait could hold the start for 26 s over a save another program keeps.)
     qilin::rt::rename_file(temporary, target, ec);
-    if (ec) return fail(error, "cannot restore save", ec);
+    if (ec) {
+        const auto reason = ec;
+        if (!snapshot.empty()) fs::remove(snapshot, ec);
+        return fail(error, "cannot restore save", reason);
+    }
+    if (!history.empty()) prune(history);
     fs::remove(request, ec);
     if (ec) return fail(error, "save restored but restore request cannot be removed", ec);
     error.clear(); return true;

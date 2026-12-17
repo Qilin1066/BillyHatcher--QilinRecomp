@@ -416,8 +416,16 @@ int main() {
         check(billy::parse_settings("[console]\nlanguage = English\nsound = mono\n", s, e) && s.language == 0 && s.sound == 0,
               "the console's settings");
     }
-    check(error_has("[console]\nlanguage = german\n", "language is english"), "a language not on the disc");
-    check(error_has("[console]\nlanguage = 1\n", "language is english"), "nor a number for one");
+    {
+        // The European disc's languages: the file is shared between the releases (a disc without
+        // the one chosen reads its own: os.cpp's set_console).
+        billy::Settings s;
+        std::string e;
+        check(billy::parse_settings("[console]\nlanguage = german\npal60 = true\n", s, e) && s.language == 1 && s.eu_rgb60,
+              "a European language and the 60 Hz mode");
+    }
+    check(error_has("[console]\nlanguage = dutch\n", "language is english, german"), "a language no disc has");
+    check(error_has("[console]\nlanguage = 1\n", "language is english, german"), "nor a number for one");
     check(error_has("[console]\nsound = surround\n", "sound is mono or stereo"), "the console's sound is mono or stereo");
     {
         // Progressive scan is always on (vi.cpp): an earlier version's keys for it are read past,
@@ -515,7 +523,7 @@ int main() {
         s.players[3].controls[billy::kCtlCUp] = {{Binding::kMouse, 0, {}}, {Binding::kPad, host::kPadRSDown, {}}, {Binding::kKey, 0, "#"}};
         s.players[3].controller = "guid:n:23#:0", s.gpu = " #GPU";
         s.players[2].controls[billy::kCtlStart].clear();
-        s.sound = 0;
+        s.sound = 0, s.language = 3, s.eu_rgb60 = true;
         s.reset = {{Binding::kKey, 0, "Right Ctrl"}, {Binding::kPad, host::kPadGuide, {}}, {Binding::kMouse, 0, {}}};
         billy::Settings back;
         std::string e;
@@ -536,7 +544,7 @@ int main() {
         const auto written = keys(billy::settings_text(s)), defaults = keys(billy::settings_text(d));
         std::string unchanged;
         for (const auto& [key, value] : defaults)
-            if (key != "[console]language" && (!written.contains(key) || written.at(key) == value)) unchanged += " " + key;  // (english alone)
+            if (!written.contains(key) || written.at(key) == value) unchanged += " " + key;
         check(!defaults.empty() && unchanged.empty(), ("every key of the file is in that check (unchanged:" + unchanged + ")").c_str());
         check(billy::settings_text(back) == billy::settings_text(s), "and every one is written back as it was read");
     }

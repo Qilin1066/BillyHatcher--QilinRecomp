@@ -11,8 +11,10 @@
 // of the 486 MHz processor, about 63 MB a second: the rate Dolphin's authors
 // measured on a console. The copy itself is made when the transfer starts,
 // since nothing may touch either end before it is reported done.
+#include <vector>
 #include <cstring>
 
+#include "build.hpp"
 #include "boot.hpp"
 #include "later.hpp"
 #include "os.hpp"
@@ -109,16 +111,19 @@ void ARStartDMA(Cpu& c) {
     });
 }
 
-const rt::Provided kReplacements[] = {
-    {0x801E39C0u, "ARRegisterDMACallback", ARRegisterDMACallback},
-    {0x801E3A04u, "ARStartDMA", ARStartDMA},
-    {0x801E3AF4u, "ARAlloc", ARAlloc},
-    {0x801E3B5Cu, "ARFree", ARFree},
-    {0x801E3BD0u, "ARInit", ARInit},
+const build::Native kReplacements[] = {
+    {"ARRegisterDMACallback", ARRegisterDMACallback},
+    {"ARStartDMA", ARStartDMA},
+    {"ARAlloc", ARAlloc},
+    {"ARFree", ARFree},
+    {"ARInit", ARInit},
 };
 
 }  // namespace
 
-std::span<const rt::Provided> ar_replacements() { return kReplacements; }
+std::span<const rt::Provided> ar_replacements() {
+    static std::vector<rt::Provided> at;  // (the running build's addresses)
+    return build::resolve(kReplacements, at);
+}
 
 }  // namespace billy

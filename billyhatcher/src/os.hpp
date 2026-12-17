@@ -82,6 +82,8 @@ inline std::atomic<bool> g_component_cable{true};
 // otherwise. The main loop takes it (exchange with -1) and writes it to the settings file, as the
 // console keeps it in SRAM.
 inline std::atomic<int> g_game_set_stereo{-1};
+// The same for SRAM's EuRGB60 flag (OSSetEuRgb60Mode: a PAL build's 50 or 60 Hz).
+inline std::atomic<int> g_game_set_eurgb60{-1};
 // The console's reset switch, held or not: the host sets it; the game reads
 // it through OSGetResetSwitchState.
 inline std::atomic<bool> g_reset_button{false};

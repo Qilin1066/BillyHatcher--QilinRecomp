@@ -6,6 +6,7 @@
 #include "boot.hpp"
 #include "card.hpp"
 #include "device_harness.hpp"
+#include "builds.hpp"
 
 namespace rt = qilin::rt;
 using namespace harness;
@@ -19,6 +20,7 @@ bool card_present(uint32_t slot) { return slot < 2 && card[slot]; }
 }
 
 int main(int argc, char** argv) {
+    qilin::set_running_build(qilin::pinned_build());  // (the places of GEZE8P, the build these tests are written for: builds.cpp)
     rt::init({{}, {}});
     auto cpu = rt::new_cpu();
     constexpr uint32_t lengths = 0x80100000, from = 0x80200000, to = 0x80300000, id = 0x80100100, cb = 0x80200040;

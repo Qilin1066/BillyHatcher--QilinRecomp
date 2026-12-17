@@ -42,7 +42,9 @@
 #include <cmath>
 #include <cstdint>
 #include <span>
+#include <vector>
 
+#include "build.hpp"
 #include "gpu.hpp"
 #include "interp.hpp"
 #include "qilin/rt/system.hpp"
@@ -53,9 +55,21 @@ using rt::Cpu;
 
 namespace {
 
-constexpr uint32_t kLookAt = 0x8020CC6Cu;   // the camera's look-at, into the current matrix
-constexpr uint32_t kLockOnCursor = 0x800308D4u;  // the lock-on cursor's draw (a virtual function: r3 the cursor)
-constexpr uint32_t kCurrent = 0x802C6200u;  // the matrix stack's current level (its address)
+// The running build's places (builds.cpp), looked up once: the camera's look-at, into the current
+// matrix; the lock-on cursor's draw (a virtual function: r3 the cursor); the matrix stack's
+// current level (its address).
+uint32_t look_at_fn() {
+    static const uint32_t a = build::at("game_LookAt");
+    return a;
+}
+uint32_t lock_on_cursor_fn() {
+    static const uint32_t a = build::at("game_LockOnCursor");
+    return a;
+}
+uint32_t current_level() {
+    static const uint32_t a = build::at("game_MatrixCurrent");
+    return a;
+}
 
 // The view: the camera's look-at as it last made it (the game's thread). Identity until a camera
 // has been set up (GXInit's own loads, the boot's 2D): the matrix loaded is then the model's own.
@@ -72,15 +86,21 @@ struct Site {
     uint32_t lr;  // the return address
     uint8_t reg;  // the register that tells
 };
-constexpr Site kSites[] = {
-    {0x80213304u, 30},  // 802132DC, a model's draw (the current matrix into slot 0): the model, r3 kept in r30
-    {0x80211B58u, 29},  // 80211B1C, a skinned model's matrices (one slot each): the model, r3 kept in r29
+struct Sites {
+    Site site[2];
 };
+const Sites& sites() {
+    static const Sites s{{
+        {build::at("game_DrawModel") + 0x28, 30},  // a model's draw (the current matrix into slot 0): the model, r3 kept in r30
+        {build::at("game_SkinModel") + 0x3C, 29},  // a skinned model's matrices (one slot each): the model, r3 kept in r29
+    }};
+    return s;
+}
 
 void GXLoadPosMtxImm(Cpu& c) {
     // Who called: one call site is one kind of thing drawn. Bit 1 says so.
     uint32_t id = 0;
-    for (const Site& s : kSites)
+    for (const Site& s : sites().site)
         if (s.lr == c.lr) id = c.r[s.reg];
     load_position_matrix(c, c.r[3], c.r[4] << 2, (c.lr & ~3u) | 2u, g_view, id);
 }
@@ -88,13 +108,13 @@ void GXLoadPosMtxImm(Cpu& c) {
 // The camera's look-at (8020CC6C, a camera's per-frame setup at 80007D28 its only caller): the
 // view it leaves in the current level is what everything drawn under that camera is loaded with.
 void look_at(Cpu& c) {
-    rt::wrapped(kLookAt)(c);
-    const uint32_t m = rt::peek32(kCurrent);
+    rt::wrapped(look_at_fn())(c);
+    const uint32_t m = rt::peek32(current_level());
     // The 3x4 matrix inside main memory (cached) or the locked cache, where the game keeps its matrix stack at boot.
     const bool in_main = m >= 0x80000000u && m <= 0x81800000u - 48;
     const bool in_locked_cache = m >= 0xE0000000u && m <= 0xE0004000u - 48;
     if (!in_main && !in_locked_cache)
-        rt::fatal(&c, "the camera's look-at left the matrix stack's current level at %08X ([%08X]): not in main memory or the locked cache", m, kCurrent);
+        rt::fatal(&c, "the camera's look-at left the matrix stack's current level at %08X ([%08X]): not in main memory or the locked cache", m, current_level());
     for (unsigned i = 0; i < 12; ++i) g_view[i] = std::bit_cast<float>(rt::peek32(m + 4 * i));
 }
 
@@ -102,29 +122,31 @@ void look_at(Cpu& c) {
 // pixels about the screen's middle), so its loads carry the follows-the-scene context.
 void lock_on_cursor(Cpu& c) {
     const uint8_t before = set_matrix_context(gx::kContextFollowsWorld);
-    rt::wrapped(kLockOnCursor)(c);
+    rt::wrapped(lock_on_cursor_fn())(c);
     set_matrix_context(before);
 }
 
-const rt::Provided kReplacements[] = {
-    {0x801F7A6Cu, "GXLoadPosMtxImm", GXLoadPosMtxImm},
-    {kLookAt, "the camera's look-at (the view)", look_at},
-    {kLockOnCursor, "the lock-on cursor's draw (marks that follow the scene)", lock_on_cursor},
+const build::Native kReplacements[] = {
+    {"GXLoadPosMtxImm", GXLoadPosMtxImm},
+    {"game_LookAt", look_at, "the camera's look-at (the view)"},
+    {"game_LockOnCursor", lock_on_cursor, "the lock-on cursor's draw (marks that follow the scene)"},
 };
 
 }  // namespace
 
 std::span<const rt::Provided> replacements() {
     g_installed.store(true, std::memory_order_relaxed);
-    return kReplacements;
+    static std::vector<rt::Provided> at;  // (the running build's addresses)
+    return build::resolve(kReplacements, at);
 }
 bool installed() { return g_installed.load(std::memory_order_relaxed); }
 
-// The cameras (80006E50-80007D28): a block at [802C4B40] (r13-0x6DC0) holds them from +0x20,
+// The cameras (80006E50-80007D28): a block at [game_Cameras] (802C4B40, r13-0x6DC0) holds them from +0x20,
 // 0x98 bytes each, the current one's number at +0x3E4 (80006ED8); each has its eye at +0 and
 // what it looks at at +0xC, as 80007D28 hands them to the look-at.
 bool camera_heading(float& x, float& z) {
-    const uint32_t block = rt::peek32(0x802C4B40u);
+    static const uint32_t cameras = build::at("game_Cameras");
+    const uint32_t block = rt::peek32(cameras);
     if (block < 0x80000000u || block >= 0x81800000u - 0x400) return false;
     const uint32_t n = rt::peek32(block + 0x3E4);
     if (n >= 4) return false;
@@ -137,9 +159,11 @@ bool camera_heading(float& x, float& z) {
     return true;
 }
 
-// The first player's position (x, y, z at 80279800), as a stage's objects and camera follow it.
+// The first player's position (x, y, z at game_PlayerPosition, GEZE8P 80279800), as a stage's
+// objects and camera follow it.
 bool player_position(float& x, float& z) {
-    x = std::bit_cast<float>(rt::peek32(0x80279800u)), z = std::bit_cast<float>(rt::peek32(0x80279808u));
+    static const uint32_t at = build::at("game_PlayerPosition");
+    x = std::bit_cast<float>(rt::peek32(at)), z = std::bit_cast<float>(rt::peek32(at + 8));
     return std::isfinite(x) && std::isfinite(z) && (x != 0 || z != 0);
 }
 

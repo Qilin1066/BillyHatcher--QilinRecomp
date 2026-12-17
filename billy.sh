@@ -9,7 +9,8 @@
 #   ./billy.sh build              build (or rebuild what changed) without starting
 #   ./billy.sh --disc <image>     use this disc image (remembered for next time)
 #
-# The disc is your own copy of the game (USA, GEZE8P, revision 0) as an image:
+# The disc is your own copy of the game (USA, GEZE8P, revision 0; the European
+# GEZP8P and Japanese GEZJ8P revision 0 untested, found by shape) as an image:
 # .iso, .gcm or .ciso. The build reads main.dol and the movie module from it.
 # It is optimised for this machine's own CPU (QILIN_NATIVE) and runs as many
 # compiles at once as the memory allows (about 1.5 GB each: a 4 GB Pi 4 runs
@@ -39,8 +40,12 @@ stop() { printf '\nStopped: %s\n' "$1" >&2; exit 1; }
 json_message() { tr -d '\r' | sed -n 's/.*"message": *"\(.*\)".*/\1/p' | sed 's/\\\(.\)/\1/g'; }
 
 # The disc: given, or the one used last.
-if [ -z "$disc" ] && [ -f "$disc_file" ]; then disc=$(cat "$disc_file"); fi
+remembered=""
+if [ -z "$disc" ] && [ -f "$disc_file" ]; then disc=$(cat "$disc_file"); remembered=yes; fi
 [ -n "$disc" ] || stop "which disc? Run ./billy.sh --disc <your disc image (.iso, .gcm or .ciso)>"
+if [ ! -f "$disc" ] && [ -n "$remembered" ]; then
+    stop "the disc used last isn't there any more ($disc): moved, renamed, or on a drive that isn't plugged in? Plug it in, or choose it again with ./billy.sh --disc <path>"
+fi
 [ -f "$disc" ] || stop "the disc image isn't there: $disc"
 disc=$(cd "$(dirname "$disc")" && pwd)/$(basename "$disc")
 
@@ -108,6 +113,13 @@ if [ -r /proc/meminfo ]; then
                [ "$mem_kb" -le "$left" ] || mem_kb=$left ;;
         esac
     fi
+elif [ "$(uname -s)" = Darwin ]; then
+    # macOS has no /proc: its physical memory, in bytes (an 8 GB Mac with 8 cores would
+    # otherwise run 8 compiles of up to 1.5 GB each and swap for the whole build).
+    bytes=$(sysctl -n hw.memsize 2>/dev/null || true)
+    case "$bytes" in ""|*[!0-9]*) ;; *) mem_kb=$((bytes / 1024)) ;; esac
+fi
+if [ -n "${mem_kb:-}" ]; then
     by_mem=$((mem_kb / 1500000))
     [ "$by_mem" -ge 1 ] || by_mem=1
     [ "$jobs" -le "$by_mem" ] || jobs=$by_mem

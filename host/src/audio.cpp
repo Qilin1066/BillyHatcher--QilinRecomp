@@ -32,7 +32,21 @@ void lose(std::atomic<bool>& lost, const char* what) {
     if (!lost.exchange(true, std::memory_order_acq_rel))
         std::fprintf(stderr, "billy: sound: %s: %s: opening the device again\n", what, SDL_GetError());
 }
+// SDL_EVENT_AUDIO_DEVICE_REMOVED: SDL keeps a removed device's streams going (a "zombie" that takes the sound and
+// drops it), so the callback never falls silent for keep_playing to see; SDL says so only with this event, which may
+// come on any thread: it only sets a flag here.
+bool SDLCALL removal_watch(void* self, SDL_Event* event) {
+    if (event->type == SDL_EVENT_AUDIO_DEVICE_REMOVED && !event->adevice.recording)
+        static_cast<AudioOut*>(self)->device_removed(event->adevice.which);
+    return true;
+}
 }  // namespace
+
+void AudioOut::device_removed(uint32_t which) {
+    if (which == 0 || which != stream_device_.load(std::memory_order_acquire)) return;
+    if (!lost_.exchange(true, std::memory_order_acq_rel))
+        std::fprintf(stderr, "billy: sound: the output device was disconnected: opening another\n");
+}
 
 std::vector<std::string> AudioOut::playback_devices() {
     std::vector<std::string> out;
@@ -51,6 +65,7 @@ AudioOut::AudioOut() : AudioOut(Options{}) {}
 
 AudioOut::AudioOut(const Options& options) : options_(options) {
     rate_ = 32000;
+    (void)SDL_AddEventWatch(removal_watch, this);
     audio_up_ = SDL_InitSubSystem(SDL_INIT_AUDIO);
     if (!audio_up_) {
         std::fprintf(stderr, "billy: audio can't start (%s): playing silently until it can be initialized\n", SDL_GetError());
@@ -162,16 +177,19 @@ bool AudioOut::open(bool fallback) {
         return false;
     }
     if (paused_) SDL_PauseAudioStreamDevice(stream_);  // opened while paused: stays quiet
+    stream_device_.store(SDL_GetAudioStreamDevice(stream_), std::memory_order_release);
     return true;
 }
 
 AudioOut::~AudioOut() {
+    SDL_RemoveEventWatch(removal_watch, this);
     close();
     if (audio_up_) SDL_QuitSubSystem(SDL_INIT_AUDIO);
 }
 
 // The stream and its device gone (exclusive: its thread stopped first, which owns the stream).
 void AudioOut::close() {
+    stream_device_.store(0, std::memory_order_release);
 #if defined(_WIN32)
     if (exclusive_) {
         exclusive_.reset();

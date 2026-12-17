@@ -9,6 +9,7 @@
 // Runtime code: no std::format (macOS 10.15).
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <filesystem>
@@ -21,6 +22,8 @@
 namespace billy {
 
 inline constexpr unsigned kPlayers = 4;  // the GameCube's controller ports
+// [console] language's names, by the OS's code (OSGetLanguage): the European disc's five.
+inline constexpr std::array<const char*, 5> kLanguageNames = {"english", "german", "french", "spanish", "italian"};
 
 // The GameCube controller's controls, in the menu's order. L and R are the
 // analogue triggers (with the click at their end); the stick and C-stick
@@ -144,9 +147,9 @@ struct Settings {
     // [console]: what the game reads as the GameCube's own settings (its SRAM). The os layer
     // answers OSGetLanguage, OSGetSoundMode, OSGetProgressiveMode and OSGetEuRgb60Mode from these;
     // component_cable is the console's hardware, not SRAM (VIGetDTVStatus).
-    unsigned language = 0;            // OS_LANG_*: 0 English, the only one offered
+    unsigned language = 0;            // OS_LANG_*: 0 English to 4 Italian (kLanguageNames); a disc without it reads its own
     unsigned sound = 1;               // OSGetSoundMode: 0 mono, 1 stereo
-    bool eu_rgb60 = false;            // OSGetEuRgb60Mode: PAL consoles only; never set for this disc, and not in the file
+    bool eu_rgb60 = false;            // OSGetEuRgb60Mode ("pal60"): the European disc's 60 Hz; NTSC discs ignore it
 };
 
 Settings default_settings();

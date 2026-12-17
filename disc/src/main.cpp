@@ -1,4 +1,4 @@
-// qilin-disc: a GameCube disc image (.iso, .gcm, .ciso) or extracted folder, inspected and unpacked.
+// qilin-disc: a GameCube disc image (.iso, .gcm, .ciso, .gcz, .wia, .rvz) or extracted folder, inspected and unpacked.
 //
 //   qilin-disc info    <image|folder> [--json]    id, title, revision, the DOL's size and SHA-256, the file counts
 //   qilin-disc list    <image|folder>             every entry: offset, size, path (directories end in '/')
@@ -42,7 +42,7 @@ int usage() {
                        "  qilin-disc extract <image|folder> <new folder>\n"
                        "  qilin-disc dol     <image|folder> <main.dol to write>\n"
                        "  qilin-disc verify  <image|folder>\n"
-                       "An image is a GameCube .iso, .gcm or .ciso; a folder is one extracted in Dolphin's layout.\n");
+                       "An image is a GameCube .iso, .gcm, .ciso, .gcz, .wia or .rvz; a folder is one extracted in Dolphin's layout.\n");
     return 2;
 }
 

@@ -188,6 +188,36 @@ int main() {
         check(sorted.size() == 2 && sorted[0].file == z && sorted[1].file == a,
               "backups with matching timestamps have a stable path order");
     }
+    {
+        // A save written again unchanged (each session that writes the card keeps a copy) doesn't
+        // push the history out with copies of the same bytes.
+        const fs::path test_folder = folder / "unchanged";
+        const fs::path file = test_folder / "card-a" / "GEZE8P-save.gci";
+        fs::create_directories(file.parent_path());
+        for (int i = 0; i < 5; ++i) {
+            std::ofstream(file, std::ios::binary) << "version " << i;
+            billy::backup_save(test_folder, file, error);
+        }
+        const auto before = billy::save_backups(test_folder);
+        for (int i = 0; i < 3; ++i) check(billy::backup_save(test_folder, file, error), "a backup of an unchanged save succeeds");
+        const auto after = billy::save_backups(test_folder);
+        check(before.size() == 5 && after.size() == 5 && after.back().file == before.back().file,
+              "an unchanged save makes no new copy, and the oldest is kept");
+#if defined(_WIN32)
+        // A restore that fails (the save held open by another program) takes its copy of the present
+        // save back out and prunes nothing: the history is as it was.
+        std::ofstream(file, std::ios::binary) << "the present save";
+        check(billy::request_save_restore(test_folder, after[2].file, error), "a restore is queued");
+        {
+            std::ifstream held(file, std::ios::binary);  // (shared for reading and writing, not for deleting)
+            check(held && !billy::apply_save_restore(test_folder, error), "a restore over a save held open fails");
+        }
+        const auto later = billy::save_backups(test_folder);
+        bool same = later.size() == after.size();
+        for (size_t i = 0; same && i < later.size(); ++i) same = later[i].file == after[i].file;
+        check(same, "a failed restore leaves the history as it was");
+#endif
+    }
     fs::remove_all(folder);
     return failures ? 1 : 0;
 }

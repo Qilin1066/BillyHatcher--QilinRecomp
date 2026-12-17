@@ -10,8 +10,17 @@
 //   qilin coverage <main.dol> [--list]           word accounting of the text: code / padding / unknown
 //   qilin suspects <main.dol>                    functions with problems, for review
 //   qilin polls   <main.dol>                     poll loops (idle.hpp): function, back edge, loop head
-//   qilin lift    <main.dol> -o <dir> [--plan plan.tsv] [--files n]
-//                                                the game's code as C++ (--out is -o)
+//   qilin lift    <main.dol> -o <dir> [--plan plan.tsv | --plans <dir>] [--files n] [--game ID]
+//                                                the game's code as C++ (--out is -o); --plans
+//                                                takes <dir>/<disc id>/plan.tsv for main.dol's
+//                                                build, or one moved from GEZE8P's by the shapes
+//                                                (builds.hpp); --game names the release when no
+//                                                --movie-disc gives its disc
+//   qilin sdk     <main.dol> [--game ID] [-o out.txt]
+//                                                every place of the build, found by its shape
+//                                                (sdk_match.hpp); for GEZE8P, checked against its table
+//   qilin fingerprints <GEZE8P main.dol> --plan data/GEZE8P/plan.tsv -o recomp/src/sdk_fingerprints.inc
+//                                                the shapes, from the pinned build's code and table
 //   qilin identify <disc image> --json [--build <title>]
 //                                                what the image is, for the downloads' launcher: one
 //                                                JSON object on stdout (identify.hpp); exit 0 the
@@ -26,6 +35,8 @@
 #include <array>
 #include <charconv>
 #include <cstdio>
+#include <cstdlib>
+#include <deque>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -39,10 +50,12 @@
 #include <string_view>
 #include <vector>
 
+#include "builds.hpp"
 #include "cfg.hpp"
 #include "command_line.hpp"
 #include "decoder.hpp"
 #include "dol.hpp"
+#include "sdk_match.hpp"
 #include "rel.hpp"
 #include "qilin/disc/disc.hpp"
 #include "sha256.hpp"
@@ -74,7 +87,9 @@ int usage() {
                "  qilin coverage <main.dol> [--list]\n"
                "  qilin suspects <main.dol>\n"
                "  qilin polls   <main.dol>\n"
-               "  qilin lift    <main.dol> -o <dir> [--plan plan.tsv] [--files n] [--leaf-single] [--no-ps-vectors] [--full-sync] [--movie-disc <image>]\n"
+               "  qilin lift    <main.dol> -o <dir> [--plan plan.tsv | --plans <dir>] [--files n] [--leaf-single] [--no-ps-vectors] [--full-sync] [--movie-disc <image>] [--game ID]\n"
+               "  qilin sdk     <main.dol> [--game ID] [-o out.txt]\n"
+               "  qilin fingerprints <GEZE8P main.dol> --plan plan.tsv -o sdk_fingerprints.inc\n"
                "  qilin identify <disc image> --json [--build <title>]\n"
                "  qilin --version\n");
     return 2;
@@ -82,7 +97,7 @@ int usage() {
 
 struct Args {
     std::string command, input;
-    std::optional<std::string> out, json, plan, movie_disc;
+    std::optional<std::string> out, json, plan, plans, movie_disc, game;
     uint32_t base = 0, files = 0;
     bool list = false, leaf_single = false, full_sync = false, no_ps_vectors = false;
 };
@@ -112,6 +127,8 @@ Args parse_args(std::span<char*> argv) {
         else if (arg == "--json") a.json = value();
         else if (arg == "--base") a.base = parse_u32(value());
         else if (arg == "--plan") a.plan = value();
+        else if (arg == "--plans") a.plans = value();
+        else if (arg == "--game") a.game = value();
         else if (arg == "--movie-disc" && a.command == "lift") a.movie_disc = value();
         else if (arg == "--files") a.files = parse_u32(value());
         else if (arg == "--list") a.list = true;
@@ -384,45 +401,104 @@ std::string cpp_string(std::string_view s) {
     return q + "\"";
 }
 
-RelImage load_movie_rel(const Dol& dol, const std::string& path) {
-    const auto* build = known_build(dol.sha256);
-    if (!build) throw Failure{"the movie module requires the verified USA DOL"};
+// The disc's ID and revision (its header), for --movie-disc; "" with no disc.
+struct DiscId {
+    std::string id;
+    unsigned revision = 0;
+};
+DiscId disc_id_of(const std::string& path) {
+    const auto disc = qilin::disc::Disc::open(native_path(path));
+    if (!disc) throw Failure{disc.error()};
+    return {disc->header().game_id, disc->header().revision};
+}
+
+// The movie module, from the disc of the build lifted: the pinned build's must be the module
+// it was checked with (its SHA-256 and prolog); a build found by shape takes its own disc's,
+// linked at the same placement (the runtime moves it to where the game links it, rel_module.cpp).
+RelImage load_movie_rel(const Build& build, const std::string& path) {
     const auto disc = qilin::disc::Disc::open(native_path(path));
     if (!disc) throw Failure{disc.error()};
     const auto& header = disc->header();
-    if (header.game_id != build->disc_id || header.revision != build->revision || header.disc_number != 0)
-        throw Failure{"the movie module requires the verified USA disc"};
+    if (header.game_id != build.disc_id || header.revision != build.revision || header.disc_number != 0)
+        throw Failure{std::format("the movie module: {} is {} revision {}, not {} revision {}", path, header.game_id, header.revision,
+                                  build.disc_id, build.revision)};
     const auto* entry = disc->find(movie_rel::path);
     if (!entry || entry->directory || entry->size > kMem1Size)
         throw Failure{"movie_module.rel is missing or has an invalid size"};
     std::vector<uint8_t> bytes(entry->size);
     if (const auto read = disc->read_file(*entry, 0, bytes); !read) throw Failure{read.error()};
-    if (sha256_hex(bytes) != movie_rel::disc_sha256)
-        throw Failure{"movie_module.rel differs from the supported USA module"};
+    if (!build.movie_sha256.empty() && sha256_hex(bytes) != build.movie_sha256)
+        throw Failure{std::format("movie_module.rel differs from {}'s module", build.disc_id)};
     auto linked = RelImage::link(bytes, movie_rel::address, movie_rel::bss);
     if (!linked) throw Failure{"movie_module.rel: " + linked.error()};
-    if (linked->entries[0] != movie_rel::prolog) throw Failure{"unexpected movie module prolog address"};
+    if (build.checked() && linked->entries[0] != movie_rel::prolog) throw Failure{"unexpected movie module prolog address"};
     return std::move(*linked);
 }
 
-const char* native_memory_helper(const Dol& dol, const Function& f) {
-    // Only use a fast path when the lifted routine has the verified SDK instructions.
-    static constexpr struct {
-        uint32_t address, size;
-        std::string_view digest;
-        const char* helper;
-    } routines[] = {
-        {0x800054F4u, 0x50, "2ae30d938e412adf2364d7d2c9768f1b36c4b0bcefaf934345ec62b428b2a046", "try_native_memcpy_2007"},
-        {0x8000543Cu, 0xB8, "d1f1a1fe917b2c7bb44a8a2f9e7aaccd8c0cd1849e5fb616f027fb22bb86ae12", "try_native_fill_mem"},
-        {0x8020797Cu, 0x1C, "f8cf423851b3f901e72543ecac5969160cea3203626e88837cd2e95a99ea1214", "try_native_strlen"},
-        {0x802076A0u, 0x40, "10a88a049802c818d02f78e064c71a7de5f4dfe35471d89219458037c3d56382", "try_native_strncmp"},
-    };
-    for (const auto& routine : routines) {
-        if (f.start == routine.address && f.end - f.start == routine.size &&
+const char* native_memory_helper(const Dol& dol, const Build* build, const Function& f) {
+    // Only use a fast path when the lifted routine has the verified SDK instructions, at the
+    // place the build's description gives (builds.cpp); none for a main.dol no build describes.
+    if (!build) return nullptr;
+    for (const MemoryRoutine& routine : build->memory_routines) {
+        if (f.start == build->address(routine.place) && f.end - f.start == routine.size &&
             sha256_hex(dol.image().subspan(f.start - dol.base(), routine.size)) == routine.digest)
             return routine.helper;
     }
     return nullptr;
+}
+
+// The pinned build's plan moved to a build found by shape: each boundary inside the code lies as
+// far from where its function was found as it did in the pinned build (sdk_match.hpp's
+// boundaries); one outside the text (MEM1's bounds) stays. A boundary whose function wasn't found
+// stops the lift, naming it.
+std::vector<PlanRange> move_plan(const std::vector<PlanRange>& pinned, const FoundBuild& found) {
+    const sdk::Fingerprints& data = sdk::fingerprints();
+    std::vector<std::string> lost;
+    const auto move = [&](uint32_t b) -> uint32_t {
+        for (const sdk::Boundary& at : data.boundaries) {
+            if (at.pinned != b) continue;
+            if (const uint32_t to = found.anchor(at.function)) return to + (b - at.function);
+            lost.push_back(std::format("{:08X} (by the function at {:08X} in {})", b, at.function, data.source_id));
+            return b;
+        }
+        return b;  // outside the code: MEM1's bounds
+    };
+    std::vector<PlanRange> out;
+    for (const PlanRange& r : pinned) out.push_back({move(r.start), move(r.end), r.plan, r.library});
+    if (!lost.empty()) {
+        std::string text = std::format("{} of {}'s plan boundaries weren't found in {} by their functions' shape:", lost.size(),
+                                       data.source_id, found.build.disc_id);
+        for (const std::string& l : lost) text += " " + l;
+        throw Failure{text};
+    }
+    return out;
+}
+
+// The description main.dol is: the pinned one by its SHA-256, else the release `disc_id` names,
+// its places found by shape (stopping with what isn't). Kept in `storage` for a found one.
+const Build* describe(const Dol& dol, const std::string& input, const std::optional<DiscId>& disc, FoundBuild& storage) {
+    if (const Build* pinned = build_for(dol)) {
+        if (disc && (disc->id != pinned->disc_id || disc->revision != pinned->revision))
+            throw Failure{std::format("{} is {}'s main.dol, but its disc says {} revision {}", input, pinned->disc_id, disc->id, disc->revision)};
+        return pinned;
+    }
+    if (!disc)
+        throw Failure{std::format("{} isn't {}'s main.dol (SHA-256 {}): name its release with --game <disc ID>, or give its disc "
+                                  "with --movie-disc, to find its places by shape",
+                                  input, pinned_build().disc_id, dol.sha256)};
+    const Build* region = region_for(disc->id, disc->revision);
+    if (!region || region->checked()) {
+        std::string known;
+        for (const Build& b : builds()) known += std::format("{}{} revision {}", known.empty() ? "" : ", ", b.disc_id, b.revision);
+        throw Failure{std::format("{} is {} revision {}, with a main.dol this port doesn't know (SHA-256 {}); it knows {}", input,
+                                  disc->id, disc->revision, dol.sha256, known)};
+    }
+    storage = find_by_shape(*region, dol);
+    if (!storage.ok())
+        throw Failure{std::format("{} ({} revision {}, {}): {}. Its code differs there from {}'s: the shapes "
+                                  "(recomp/src/sdk_fingerprints.inc, `qilin fingerprints`) need that build's own",
+                                  input, region->disc_id, region->revision, region->title, describe_missing(storage), pinned_build().disc_id)};
+    return &storage.build;
 }
 
 constexpr std::string_view kLiftedBanner = "// Generated by qilin lift: do not edit, do not commit.\n";
@@ -450,18 +526,55 @@ void remove_old_chunks(const std::filesystem::path& dir, size_t files) {
 
 int cmd_lift(const Args& a) {
     if (!a.out) throw Failure{"lift needs -o <directory>"};
+    if (a.plan && a.plans) throw Failure{"lift takes --plan or --plans, not both"};
     Dol dol = load_dol(a.input);
+    // The build's description (builds.hpp): its fast paths, its movie module, and with --plans
+    // its plan. One found by shape is checked against its own code first, before anything is written.
+    std::optional<DiscId> disc;
+    if (a.movie_disc) disc = disc_id_of(*a.movie_disc);
+    if (a.game) {
+        if (disc && disc->id != *a.game) throw Failure{std::format("--game {}: the disc is {}", *a.game, disc->id)};
+        if (!disc) disc = DiscId{*a.game, 0};
+    }
+    FoundBuild found;
+    const Build* build = nullptr;
+    if (a.plans || a.movie_disc || a.game || build_for(dol)) build = describe(dol, a.input, disc, found);
     std::optional<RelImage> movie;
     if (a.movie_disc) {
-        movie = load_movie_rel(dol, *a.movie_disc);
+        movie = load_movie_rel(*build, *a.movie_disc);
         if (auto added = dol.add_analysis_sections(movie->sections, movie->file); !added)
             throw Failure{added.error()};
     }
     Cfg cfg(dol);
     cfg.run(movie ? std::span<const uint32_t>{movie->entries} : std::span<const uint32_t>{});
-    const std::vector<PlanRange> plan = a.plan ? load_plan(*a.plan) : std::vector<PlanRange>{};
+    if (build && !build->checked()) {
+        const std::string problems = verify_build(*build, dol, [&](uint32_t at) { return cfg.functions().contains(at); });
+        if (!problems.empty())
+            throw Failure{std::format("{} is {} {}, {}; its places found by shape disagree with its code:\n{}", a.input, build->title,
+                                      build->disc_id, build->source, problems)};
+        std::println(stderr, "qilin: {} ({}), {}: its places were found by shape and agree with its code", build->title,
+                     build->disc_id, build->source);
+    }
+    std::vector<PlanRange> plan;
+    bool planned = a.plan.has_value();
+    std::string moved_plan;  // a plan moved by the shapes, written beside the lifted code
+    if (a.plan) plan = load_plan(*a.plan);
+    if (a.plans) {
+        planned = true;
+        const std::filesystem::path plans = native_path(*a.plans);
+        const std::filesystem::path own = plans / std::string(build->disc_id) / "plan.tsv";
+        std::error_code ec;
+        if (build->checked() || std::filesystem::exists(own, ec)) {
+            plan = load_plan(utf8_path(own));
+        } else {
+            plan = move_plan(load_plan(utf8_path(plans / std::string(pinned_build().disc_id) / "plan.tsv")), found);
+            moved_plan = std::format("# Moved by qilin lift from {}'s plan to {} revision {} by the shapes (sdk_match.hpp).\n"
+                                     "# start\tend\tplan\tlibrary\n", pinned_build().disc_id, build->disc_id, build->revision);
+            for (const PlanRange& r : plan) moved_plan += std::format("{:08X}\t{:08X}\t{}\t{}\n", r.start, r.end, r.plan, r.library);
+        }
+    }
     auto plan_of = [&](uint32_t start) -> const PlanRange* {
-        if (!a.plan) return nullptr;
+        if (!planned) return nullptr;
         const PlanRange* best = nullptr;  // the narrowest range holding the function decides
         for (const PlanRange& r : plan)
             if (start >= r.start && start < r.end && (!best || r.end - r.start < best->end - best->start)) best = &r;
@@ -596,7 +709,7 @@ int cmd_lift(const Args& a) {
         input.callee_regs = callee_regs;         // (--full-sync: nothing known, everything goes back and forth)
         input.rel_ha = rel_ha;
         input.relocatable = in_module(start);
-        const char* native = a.full_sync || input.relocatable ? nullptr : native_memory_helper(dol, f);
+        const char* native = a.full_sync || input.relocatable ? nullptr : native_memory_helper(dol, build, f);
         if (native) input.native_entry = std::format("    if ({}(c)) return;\n", native);
         const Lifted l = lift(input);
         if (l.ok) {
@@ -625,11 +738,12 @@ int cmd_lift(const Args& a) {
     write("functions.hpp", header);
     write("table.cpp", table);
     write("unlifted.txt", unlifted);
+    if (!moved_plan.empty()) write("plan.tsv", moved_plan);
     remove_old_chunks(dir, files);
 
     size_t insns = 0;
     for (const auto& [start, f] : cfg.functions()) insns += f.insns.size();
-    if (a.plan) {
+    if (planned) {
         std::println("{} functions: {} lifted, {} replaced{} and {} dropped (thunks into the runtime), {} stubs; "
                      "{} of the {} instructions outside replaced and dropped code lifted ({}); {} files",
                      n, lifted, thunks - dropped - wrapped, wrapped ? std::format(", {} wrapped", wrapped) : "", dropped, stubs, lifted_insns, insns - thunk_insns,
@@ -642,6 +756,186 @@ int cmd_lift(const Args& a) {
     for (const auto& [why, k] : reasons) by.emplace_back(k, why);
     std::ranges::sort(by, std::greater{});
     for (size_t k = 0; k < by.size() && k < 15; ++k) std::println("  {:6} {}", by[k].first, by[k].second);
+    return 0;
+}
+
+// Every place of main.dol's build, found by its shape (sdk_match.hpp), as rows of a place table;
+// the pinned build's are checked against its table. Exit 1 if anything isn't found or differs.
+int cmd_sdk(const Args& a) {
+    const Dol dol = load_dol(a.input);
+    Output out(a.out);
+    if (const Build* pinned = build_for(dol)) {
+        const sdk::Result r = sdk::match(dol);
+        for (const Place& p : pinned->places) std::println(out.get(), "{{\"{}\", 0x{:08X}u}},", p.name, r[p.name]);
+        out.finish();
+        const std::string problems = sdk::check_pinned(dol);
+        std::println(stderr, "{} revision {} (pinned): {}", pinned->disc_id, pinned->revision,
+                     problems.empty() ? std::format("all {} places and {} shapes found where its table has them", pinned->places.size(),
+                                                    sdk::fingerprints().shapes.size())
+                                      : "the shapes disagree with its table:\n" + problems);
+        return problems.empty() ? 0 : 1;
+    }
+    if (!a.game) throw Failure{std::format("{} isn't {}'s main.dol: name its release with --game <disc ID>", a.input, pinned_build().disc_id)};
+    const Build* region = region_for(*a.game, 0);
+    if (!region || region->checked()) throw Failure{std::format("--game {}: no release of this game this port knows", *a.game)};
+    const FoundBuild found = find_by_shape(*region, dol);
+    std::println(out.get(), "// {} revision {}, main.dol SHA-256 {}: found by shape", region->disc_id, region->revision, dol.sha256);
+    for (const Place& p : found.places) std::println(out.get(), "{{\"{}\", 0x{:08X}u, {}}},", p.name, p.address, p.code);
+    out.finish();
+    std::println(stderr, "{} of {} places found{}", found.places.size(), pinned_build().places.size(),
+                 found.ok() ? std::string() : "; " + describe_missing(found));
+    return found.ok() ? 0 : 1;
+}
+
+// sdk_fingerprints.inc: the pinned build's shapes (sdk_match.hpp), from its own main.dol, its
+// table (builds.cpp) and its plan's boundaries. Each is checked to find the table again.
+int cmd_fingerprints(const Args& a) {
+    if (!a.plan || !a.out) throw Failure{"fingerprints needs --plan <the pinned build's plan.tsv> and -o <file>"};
+    const Dol dol = load_dol(a.input);
+    const Build& pinned = pinned_build();
+    if (build_for(dol) != &pinned) throw Failure{std::format("{} isn't {}'s main.dol", a.input, pinned.disc_id)};
+    Cfg cfg(dol);
+    cfg.run();
+    const auto& fns = cfg.functions();
+    std::vector<uint32_t> starts;
+    for (const auto& [start, f] : fns)
+        if (f.end > start) starts.push_back(start);
+    const auto words_of = [&](uint32_t start) { return (fns.at(start).end - start) / 4; };
+    const auto hash_of = [&](uint32_t start) {
+        std::vector<uint32_t> masked;
+        for (uint32_t at = start; at < fns.at(start).end; at += 4) masked.push_back(sdk::mask_word(dol.u32(at)));
+        return sdk::hash_words(masked);
+    };
+    // Every function's shape, and how often it is found in the text.
+    std::vector<std::pair<uint32_t, uint64_t>> shapes;
+    for (const uint32_t start : starts) shapes.emplace_back(words_of(start), hash_of(start));
+    const std::vector<unsigned> counts = sdk::count_shapes(dol, shapes);
+    std::map<uint32_t, size_t> index;
+    for (size_t i = 0; i < starts.size(); ++i) index[starts[i]] = i;
+    const auto unique = [&](uint32_t start) {
+        const size_t i = index.at(start);
+        return counts[i] == 1 && shapes[i].first >= sdk::kMinSearchWords;
+    };
+
+    // The rows: the code places, and the functions the plan's boundaries lie in or at.
+    std::deque<std::string> names;  // (the anchors' names)
+    std::map<uint32_t, std::string_view> row;  // function -> its shape's name
+    for (const Place& p : pinned.places) {
+        if (!p.code) continue;
+        if (!fns.contains(p.address)) throw Failure{std::format("{} ({:08X}) is no function the lifter finds", p.name, p.address)};
+        row[p.address] = p.name;
+    }
+    const auto anchor = [&](uint32_t start) {
+        if (!row.contains(start)) row[start] = names.emplace_back(std::format("@{:08X}", start));
+    };
+    std::vector<sdk::Boundary> boundaries;
+    std::map<uint32_t, bool> seen;
+    for (const PlanRange& r : load_plan(*a.plan))
+        for (const uint32_t b : {r.start, r.end}) {
+            // (A text section's start stays where it is; its end moves with its last function.)
+            const bool in_code = std::ranges::any_of(dol.sections, [b](const DolSection& sec) {
+                return sec.text && b > sec.address && b <= sec.end();
+            });
+            if (seen[b] || !in_code) continue;
+            seen[b] = true;
+            // The function starting there, else the one it lies in or ends, else the next one.
+            const auto next = std::lower_bound(starts.begin(), starts.end(), b);
+            uint32_t f = 0;
+            if (next != starts.end() && *next == b) f = b;
+            else if (next != starts.begin() && fns.at(*std::prev(next)).end >= b) f = *std::prev(next);
+            else if (next != starts.end()) f = *next;
+            else throw Failure{std::format("the plan's boundary {:08X} is past every function", b)};
+            anchor(f);
+            boundaries.push_back({b, f});
+        }
+    // A row whose shape isn't unique is found from the nearest unique ones before and after.
+    struct Out {
+        uint32_t start;
+        std::string_view before, after;
+        uint32_t before_distance = 0, after_distance = 0;
+    };
+    std::vector<Out> rows;
+    for (const auto& [start, name] : std::map<uint32_t, std::string_view>(row)) {
+        Out o{start, {}, {}};
+        if (!unique(start)) {
+            const size_t i = index.at(start);
+            for (size_t k = i; k-- > 0 && i - k <= 64;)
+                if (unique(starts[k])) {
+                    anchor(starts[k]);
+                    o.before = row.at(starts[k]), o.before_distance = start - starts[k];
+                    break;
+                }
+            for (size_t k = i + 1; k < starts.size() && k - i <= 64; ++k)
+                if (unique(starts[k])) {
+                    anchor(starts[k]);
+                    o.after = row.at(starts[k]), o.after_distance = starts[k] - start;
+                    break;
+                }
+            if (o.before.empty() && o.after.empty())
+                throw Failure{std::format("{} ({:08X}): its shape isn't unique and no function near it has a unique one", name, start)};
+        }
+        rows.push_back(o);
+    }
+    for (const auto& [start, name] : row)  // (the neighbours just added)
+        if (std::ranges::find(rows, start, &Out::start) == rows.end()) rows.push_back({start, {}, {}});
+    std::ranges::sort(rows, {}, &Out::start);
+
+    // The data places, from their witnesses' code: the small-data bases' (__init_registers) first.
+    struct DataOut {
+        std::string_view name, function;
+        uint32_t reference;
+        int32_t delta;
+    };
+    std::vector<DataOut> recipes;
+    const uint32_t r13 = pinned.address("_SDA_BASE_"), r2 = pinned.address("_SDA2_BASE_");
+    for (const int pass : {0, 1})
+        for (const Place& p : pinned.places) {
+            if (p.code || (p.witness == "__init_registers") != (pass == 0)) continue;
+            if (p.witness.empty()) throw Failure{std::format("{}: a datum with no witness can't be found by shape", p.name)};
+            const uint32_t w = pinned.address(p.witness);
+            const auto refs = sdk::references(dol, w, fns.at(w).end, r13, r2);
+            std::optional<size_t> best;
+            for (size_t k = 0; k < refs.size(); ++k) {
+                const int64_t d = int64_t{p.address} - int64_t{refs[k].second};
+                if (d > -256 && d < 256 && (!best || std::abs(d) < std::abs(int64_t{p.address} - int64_t{refs[*best].second}))) best = k;
+                if (d == 0) break;
+            }
+            if (!best) throw Failure{std::format("{} ({:08X}): {}'s code refers to nothing within 256 bytes of it", p.name, p.address, p.witness)};
+            recipes.push_back({p.name, p.witness, static_cast<uint32_t>(*best),
+                               static_cast<int32_t>(int64_t{p.address} - int64_t{refs[*best].second})});
+        }
+
+    std::string text = std::format(
+        "// Generated by `qilin fingerprints` from {}'s main.dol (SHA-256 {}), its table (builds.cpp) and\n"
+        "// its plan: do not edit (docs/design.md, \"Builds and regions\"). The shapes of its functions\n"
+        "// (sdk_match.hpp): SDK_SHAPE(name, address, words, hash of the masked words, a unique one before it\n"
+        "// and how far, after it and how far); its data, from a witness's code: SDK_RECIPE(name, witness,\n"
+        "// which reference, place - reference); its plan's boundaries in the code: SDK_BOUNDARY(address,\n"
+        "// the function it is placed by).\n",
+        pinned.disc_id, dol.sha256);
+    text += std::format("SDK_SOURCE(\"{}\", \"{}\")\n", pinned.disc_id, dol.sha256);
+    std::vector<sdk::Shape> shape_rows;
+    for (const Out& o : rows) {
+        const std::string_view name = row.at(o.start);
+        shape_rows.push_back({name, o.start, words_of(o.start), hash_of(o.start), o.before, o.before_distance, o.after, o.after_distance});
+        text += std::format("SDK_SHAPE(\"{}\", 0x{:08X}u, {}u, 0x{:016X}ull, \"{}\", 0x{:X}u, \"{}\", 0x{:X}u)\n", name, o.start,
+                            words_of(o.start), hash_of(o.start), o.before, o.before_distance, o.after, o.after_distance);
+    }
+    std::vector<sdk::Recipe> recipe_rows;
+    for (const DataOut& d : recipes) {
+        recipe_rows.push_back({d.name, d.function, d.reference, d.delta});
+        text += std::format("SDK_RECIPE(\"{}\", \"{}\", {}u, {})\n", d.name, d.function, d.reference, d.delta);
+    }
+    for (const sdk::Boundary& b : boundaries) text += std::format("SDK_BOUNDARY(0x{:08X}u, 0x{:08X}u)\n", b.pinned, b.function);
+    // They must find the pinned build's table again.
+    const sdk::Fingerprints data{pinned.disc_id, dol.sha256, shape_rows, recipe_rows, boundaries};
+    if (const std::string problems = sdk::check_pinned(dol, data); !problems.empty())
+        throw Failure{"the shapes don't find the table again:\n" + problems};
+    write_text_file(native_path(*a.out), text);
+    std::println(stderr, "{} shapes ({} places, {} anchors), {} data recipes, {} plan boundaries: all found again in {}", shape_rows.size(),
+                 std::ranges::count_if(shape_rows, [](const sdk::Shape& sh) { return !sdk::is_anchor(sh.name); }),
+                 std::ranges::count_if(shape_rows, [](const sdk::Shape& sh) { return sdk::is_anchor(sh.name); }), recipe_rows.size(),
+                 boundaries.size(), pinned.disc_id);
     return 0;
 }
 
@@ -708,6 +1002,8 @@ int main(int raw_argc, char** raw_argv) {
         if (a.command == "suspects") return cmd_suspects(a);
         if (a.command == "polls") return cmd_polls(a);
         if (a.command == "lift") return cmd_lift(a);
+        if (a.command == "sdk") return cmd_sdk(a);
+        if (a.command == "fingerprints") return cmd_fingerprints(a);
         return usage();
     } catch (const Failure& f) {
         std::println(stderr, "qilin: {}", f.message);

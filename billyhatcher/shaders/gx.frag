@@ -267,9 +267,9 @@ ivec4 iround(vec4 x) { return ivec4(round(x)); }
 ivec4 sample_tex(uint map, ivec2 uv) {
     vec2 size = vec2(c_texdims(map).xy * 128);
     vec2 coords = vec2(uv) / size;
-    uint mode0 = bp((map < 4u ? 0x80u : 0xA0u) + (map & 3u));
-    float lod_bias = float(int(bits(mode0, 9u, 8u) << 24) >> 24) / 32.0;
-    return iround(255.0 * texture(samp[map], coords, lod_bias));
+    // (The game's LOD bias is the sampler's, with the player's: renderer.cpp's sampler. Given here
+    // as well, Vulkan adds the two, and a texture of several levels was drawn at twice its bias.)
+    return iround(255.0 * texture(samp[map], coords));
 }
 
 ivec2 tex_coord(uint i) {
