@@ -253,7 +253,7 @@ jobs:
           for f in $files; do [ -f "$f" ] || { echo "missing: $f" >&2; exit 1; }; done
           notes="The game boots and reaches the start of the first stage (see the README).
 
-          You need your own disc: Billy Hatcher and the Giant Egg for the USA, GEZE8P, revision 0, as an .iso, .gcm or .ciso image. Choose it in the launcher (or drag it onto the window); the first start builds the game from it in a few minutes. Nothing from the game is in these downloads.
+          You need your own disc: Billy Hatcher and the Giant Egg for the USA, GEZE8P, revision 0, as an .iso, .gcm, .ciso, .gcz, .rvz or .wia image (read by the download itself: no Dolphin needed). The European (GEZP8P) and Japanese (GEZJ8P) releases are taken too, untested: the README says how. Choose it in the launcher (or drag it onto the window); the first start builds the game from it in a few minutes. Nothing from the game is in these downloads.
 
           - Windows: $PACKAGE-$version-windows-x64.zip. Unzip it, open the folder and double-click Play Billy Hatcher.exe.
           - Linux: $PACKAGE-$version-linux-x86_64.tar.gz, or -linux-arm64.tar.gz for ARM computers such as a Raspberry Pi 4 or 5 (64-bit Raspberry Pi OS only). Unpack it and double-click Play Billy Hatcher.
