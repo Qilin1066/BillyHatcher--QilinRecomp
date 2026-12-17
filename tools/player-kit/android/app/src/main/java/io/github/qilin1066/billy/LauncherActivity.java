@@ -83,6 +83,27 @@ public final class LauncherActivity extends Activity {
         android.widget.ScrollView scroll = new android.widget.ScrollView(this);
         scroll.addView(view); setContentView(scroll);
         update();
+        // CI's check of the toolchain in an emulator (a debug APK only): see DeviceBuild.selfTest.
+        // Once per launch: not again when the activity is recreated (a rotation, say).
+        if (BuildConfig.DEBUG && state == null && getIntent().getBooleanExtra("qilin.selftest", false)) selfTest();
+    }
+    private void selfTest() {
+        copying = true; update();
+        new Thread(() -> {
+            String result;
+            try {
+                DeviceBuild.selfTest(this, value -> runOnUiThread(() -> status.setText(value)));
+                result = "SELFTEST OK\n";
+            } catch (Exception e) {
+                result = "SELFTEST FAILED: " + e + "\n";
+            }
+            try {
+                Files.write(DeviceBuild.log(this).toPath(), result.getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                    java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.APPEND);
+            } catch (java.io.IOException ignored) {}
+            String shown = result.trim();
+            runOnUiThread(() -> { copying = false; update(); status.setText(shown); });
+        }, "self-test").start();
     }
     private File logFile() {
         File game = new File(getFilesDir(), "qilin/billy/billy.log");
