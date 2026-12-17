@@ -92,6 +92,7 @@ def main():
         shutil.copy2(a.build / "android-kit/lib/libbilly_android_kit.a", kit / "lib")
         shutil.copytree(root / "runtime/include", kit / "include")
         shutil.copy2(root / "host/src/dsp_core.hpp", kit / "include")
+        shutil.copy2(root / "data/GEZE8P/plan.tsv", kit)  # the phone's build (DeviceRecipe: the USA disc)
         # Every release's plan, as `qilin lift --plans` takes it (build-apk.py): plans/<disc ID>/plan.tsv.
         for plan in sorted((root / "data").glob("*/plan.tsv")):
             (kit / "plans" / plan.parent.name).mkdir(parents=True)
