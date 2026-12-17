@@ -1,10 +1,69 @@
 #!/usr/bin/env python3
 """Package the cross-built Android runtime; no game data or generated code."""
 import argparse
+import hashlib
 from pathlib import Path
 import shutil
 import tempfile
 import zipfile
+
+
+# Each ABI: zig 0.17.1's executable for that CPU's Linux (unmodified), clang's names for it.
+# x86_64 is the emulator's: CI's self-test APK, which runs without ARM translation.
+ABIS = {
+    "arm64-v8a": {"zig": "e7eef14c4b674845fa65bbd6ad0dbf82037f6cb4364db7973ed23579a5fc26c0",
+                  "triple": "aarch64-linux-android", "clang_arch": "aarch64", "kit": "arm64"},
+    "x86_64": {"zig": "58959f01285c05a74276f09327b551d42ed6006bf325a78dc661a024e314987b",
+               "triple": "x86_64-linux-android", "clang_arch": "x86_64", "kit": "x86_64"},
+}
+
+
+def package_device_builder(kit, build, compiler, ndk, abi="arm64-v8a"):
+    spec = ABIS[abi]
+    with compiler.open("rb") as source:
+        if hashlib.file_digest(source, "sha256").hexdigest() != spec["zig"]:
+            raise ValueError(f"Use the unmodified Zig 0.17.1 Linux executable for {abi}.")
+    if "Pkg.Revision = 29.0.14206865" not in (ndk / "source.properties").read_text():
+        raise ValueError("The device builder requires the Android NDK r29 used for the game runtime.")
+    prebuilt, = (ndk / "toolchains/llvm/prebuilt").iterdir()
+    sysroot = prebuilt / "sysroot"
+    clang = prebuilt / "lib/clang/21"
+    triple = spec["triple"]
+    lib = sysroot / "usr/lib" / triple
+    # The compiler's own headers (its intrinsics), from zig's release beside the executable:
+    # the NDK's are its clang 21's, and zig's clang 22 doesn't have some builtins they use.
+    headers = compiler.parent / "lib/include"
+    if not (headers / "arm_neon.h").is_file():
+        raise ValueError(f"Zig's lib/include folder is missing beside {compiler}: use its whole release.")
+    builder = kit / "device-builder"
+    native = builder / "jniLibs" / abi
+    native.mkdir(parents=True)
+    shutil.copy2(compiler, native / "libqilin_clang.so")
+    for source, bundled in (("qilin", "lift"), ("qilin-disc", "disc"), ("qilin-dsp", "dsp")):
+        shutil.copy2(build / source, native / f"libqilin_{bundled}.so")
+    assets = builder / "assets"
+    assets.mkdir()
+    shutil.copytree(kit / "LICENSES", assets / "licenses")
+    shutil.copy2(kit / "LICENSE.txt", assets / "licenses/Project.txt")
+    shutil.copy2(compiler.with_name("LICENSE"), assets / "licenses/Zig.txt")
+    shutil.copy2(ndk / "NOTICE.toolchain", assets / "licenses/NDK.txt")
+    with zipfile.ZipFile(assets / "device-kit.zip", "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        for source, prefix in ((kit / "include", "include"),
+                               (headers, "clang/include"),
+                               (sysroot / "usr/include", "sysroot/usr/include")):
+            for path in sorted(source.rglob("*")):
+                if path.is_file():
+                    archive.write(path, prefix + "/" + path.relative_to(source).as_posix())
+        archive.write(kit / "plan.tsv", "plan.tsv")
+        archive.write(kit / "lib/libbilly_android_kit.a", "runtime.a")
+        archive.write(clang / f"lib/linux/libclang_rt.builtins-{spec['clang_arch']}-android.a", "builtins.a")
+        prefix = f"sysroot/usr/lib/{triple}"
+        archive.write(clang / f"lib/linux/{spec['clang_arch']}/libunwind.a", f"{prefix}/libunwind.a")
+        for name in ("libc++_static.a", "libc++abi.a"):
+            archive.write(lib / name, f"{prefix}/{name}")
+        for name in ("crtbegin_so.o", "crtend_so.o", "libandroid.so", "liblog.so",
+                     "libOpenSLES.so", "libdl.so", "libm.so", "libc.so"):
+            archive.write(lib / "33" / name, f"{prefix}/33/{name}")
 
 
 def main():
@@ -13,12 +72,20 @@ def main():
     p.add_argument("--sdl", type=Path, required=True)
     p.add_argument("--licenses", type=Path, required=True)
     p.add_argument("--output", type=Path, required=True)
+    p.add_argument("--device-zig", type=Path, help="stage the on-device builder with this Zig executable")
+    p.add_argument("--ndk", type=Path, help="NDK r29 used to build the Android runtime")
+    p.add_argument("--abi", choices=sorted(ABIS), default="arm64-v8a",
+                   help="the device builder's CPU (x86_64: CI's emulator self-test only)")
     a = p.parse_args()
+    if (a.device_zig is None) != (a.ndk is None):
+        p.error("--device-zig and --ndk must be supplied together")
+    if a.abi != "arm64-v8a" and a.device_zig is None:
+        p.error("only the on-device builder is built for other ABIs")
     root = Path(__file__).resolve().parents[2]
     import re
     version = re.search(r"project\(BillyHatcherQilinRecomp VERSION ([0-9.]+)", (root / "CMakeLists.txt").read_text())[1]
     with tempfile.TemporaryDirectory() as temporary:
-        kit = Path(temporary) / f"BillyHatcher--QilinRecomp-{version}-android-arm64"
+        kit = Path(temporary) / f"BillyHatcher--QilinRecomp-{version}-android-{ABIS[a.abi]['kit']}"
         shutil.copytree(root / "tools/player-kit/android", kit, ignore=shutil.ignore_patterns(
             "__pycache__", ".gradle", "build", "generated", "local.properties", "*.apk", "*.aab", "*.keystore", "*.jks"))
         (kit / "lib").mkdir()
@@ -41,6 +108,8 @@ def main():
         shutil.copytree(a.licenses, kit / "LICENSES")
         shutil.copy2(root / "LICENSE", kit / "LICENSE.txt")
         (kit / "VERSION").write_text(version + "\n")
+        if a.device_zig:
+            package_device_builder(kit, a.build, a.device_zig, a.ndk, a.abi)
         a.output.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix=".qilin-package-", dir=a.output.parent) as archive_dir:
             archive = Path(archive_dir) / "package.zip"

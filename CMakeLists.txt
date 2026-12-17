@@ -68,12 +68,13 @@ else()
     set(QILIN_IOS OFF)
 endif()
 # Android (the NDK's toolchain): the experimental Android kit only, arm64-v8a
-# (tools/player-kit/android.cmake). QILIN_ANDROID is defined for every compile: the
+# (tools/player-kit/android.cmake), or x86_64 for the on-device builder's
+# self-test APK, which CI runs in an x86_64 emulator (build-android-apk.sh). QILIN_ANDROID is defined for every compile: the
 # host layer's Android side (the app's files folder, the whole screen), the game's
 # own thread and touch controller (billyhatcher/src/main.cpp, android_touch.cpp).
 if(ANDROID)
-    if(NOT CMAKE_ANDROID_ARCH_ABI STREQUAL "arm64-v8a")
-        message(FATAL_ERROR "the experimental Android kit supports arm64-v8a only")
+    if(NOT CMAKE_ANDROID_ARCH_ABI MATCHES "^(arm64-v8a|x86_64)$")
+        message(FATAL_ERROR "the experimental Android kit supports arm64-v8a (and x86_64, for CI's self-test) only")
     endif()
     set(CMAKE_POSITION_INDEPENDENT_CODE ON)
     add_compile_definitions(QILIN_ANDROID=1)
