@@ -11,7 +11,8 @@
 #
 # The disc is your own copy of the game (USA, GEZE8P, revision 0; the European
 # GEZP8P and Japanese GEZJ8P revision 0 untested, found by shape) as an image:
-# .iso, .gcm or .ciso. The build reads main.dol and the movie module from it.
+# .iso, .gcm, .ciso, .gcz, .rvz or .wia. The build reads main.dol and the movie
+# module from it.
 # It is optimised for this machine's own CPU (QILIN_NATIVE) and runs as many
 # compiles at once as the memory allows (about 1.5 GB each: a 4 GB Pi 4 runs
 # two), so the first build takes 10 to 20 minutes on a desktop and about an
@@ -29,7 +30,7 @@ while [ $# -gt 0 ]; do
         build) mode=build ;;
         play) mode=play ;;
         --disc) [ $# -ge 2 ] || { echo "--disc needs the disc image" >&2; exit 2; }; disc=$2; shift ;;
-        -h|--help) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) awk 'NR > 1 && !/^#/ { exit } NR > 1' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "unknown argument: $1 (see ./billy.sh --help)" >&2; exit 2 ;;
     esac
     shift
@@ -42,7 +43,7 @@ json_message() { tr -d '\r' | sed -n 's/.*"message": *"\(.*\)".*/\1/p' | sed 's/
 # The disc: given, or the one used last.
 remembered=""
 if [ -z "$disc" ] && [ -f "$disc_file" ]; then disc=$(cat "$disc_file"); remembered=yes; fi
-[ -n "$disc" ] || stop "which disc? Run ./billy.sh --disc <your disc image (.iso, .gcm or .ciso)>"
+[ -n "$disc" ] || stop "which disc? Run ./billy.sh --disc <your disc image (.iso, .gcm, .ciso, .gcz, .rvz or .wia)>"
 if [ ! -f "$disc" ] && [ -n "$remembered" ]; then
     stop "the disc used last isn't there any more ($disc): moved, renamed, or on a drive that isn't plugged in? Plug it in, or choose it again with ./billy.sh --disc <path>"
 fi
