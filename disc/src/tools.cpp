@@ -3,6 +3,7 @@
 #include <fstream>
 #include <system_error>
 #include <unordered_set>
+#include <vector>
 
 #include "file.hpp"
 #include "qilin/disc/disc.hpp"
@@ -13,21 +14,29 @@ namespace fs = std::filesystem;
 
 namespace {
 
-// `size` bytes of the disc from `offset`, into a new file.
+// `size` bytes of the disc from `offset`, into a new file. A copy that fails partway (a read
+// error in a damaged image, a full drive) takes its file with it: a main.dol cut short must not
+// be left where the next step (the lift) would take it for the whole one.
 Result<void> copy_out(const Disc& disc, uint64_t offset, uint64_t size, const fs::path& file) {
     std::ofstream out(file, std::ios::binary | std::ios::trunc);
     if (!out) return fail(show(file) + ": cannot create");
+    const auto discard = [&](std::string message) {
+        out.close();
+        std::error_code ec;
+        fs::remove(file, ec);
+        return fail(std::move(message));
+    };
     std::vector<uint8_t> buffer(static_cast<size_t>(std::min<uint64_t>(size, 1u << 20)));
     while (size) {
         const std::span<uint8_t> part = std::span(buffer).first(static_cast<size_t>(std::min<uint64_t>(size, buffer.size())));
-        if (auto r = disc.read(offset, part); !r) return r;
+        if (auto r = disc.read(offset, part); !r) return discard(std::move(r.error()));
         out.write(reinterpret_cast<const char*>(part.data()), static_cast<std::streamsize>(part.size()));
         if (!out) break;
         offset += part.size();
         size -= part.size();
     }
     out.close();
-    if (!out) return fail(show(file) + ": cannot write (is the drive full?)");
+    if (!out) return discard(show(file) + ": cannot write (is the drive full?)");
     return {};
 }
 
@@ -46,12 +55,33 @@ Result<void> write_dol(const Disc& disc, const fs::path& file) {
     return copy_out(disc, disc.dol_range().offset, disc.dol_range().size, file);
 }
 
+namespace {
+Result<void> extract_into(const Disc& disc, const fs::path& folder, bool& owned);
+}  // namespace
+
 Result<void> extract(const Disc& disc, const fs::path& folder) {
     std::error_code ec;
-    if (fs::exists(folder, ec)) {
+    const bool existed = fs::exists(folder, ec), made_here = !existed && !ec;
+    if (existed) {
         if (!fs::is_directory(folder, ec)) return fail(show(folder) + ": exists and is not a folder");
         if (!fs::is_empty(folder, ec) || ec) return fail(show(folder) + ": is not empty: extract into a new folder");
     }
+    bool owned = false;  // this call made sys/: what is in the folder is its own
+    auto done = extract_into(disc, folder, owned);
+    if (!done && owned) {
+        // Nothing half-extracted is left to be taken for the disc: what this call wrote goes, and
+        // the folder too when it made it. (Not when another extraction took the folder first.)
+        std::error_code ignored;
+        fs::remove_all(folder / "sys", ignored);
+        fs::remove_all(folder / "files", ignored);
+        if (made_here) fs::remove(folder, ignored);
+    }
+    return done;
+}
+
+namespace {
+Result<void> extract_into(const Disc& disc, const fs::path& folder, bool& owned) {
+    std::error_code ec;
     // Names first: nothing is written for a disc that cannot be written whole.
     std::unordered_set<std::string> paths;
     for (const Entry& e : std::span(disc.entries()).subspan(1)) {
@@ -69,6 +99,7 @@ Result<void> extract(const Disc& disc, const fs::path& folder) {
     };
     const fs::path sys = folder / "sys";
     if (auto r = create(sys); !r) return r;
+    owned = true;
     const Header& h = disc.header();
     if (auto r = copy_out(disc, 0, kBootSize, sys / "boot.bin"); !r) return r;
     if (auto r = copy_out(disc, kBi2Offset, kBi2Size, sys / "bi2.bin"); !r) return r;
@@ -93,6 +124,7 @@ Result<void> extract(const Disc& disc, const fs::path& folder) {
     }
     return {};
 }
+}  // namespace
 
 std::vector<std::string> verify(const Disc& disc) {
     std::vector<std::string> problems;

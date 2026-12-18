@@ -88,7 +88,11 @@ Result<File> File::open(const std::filesystem::path& path) {
     File file;
     file.name_ = show(path);
     const auto native = native_path(path);
-    const HANDLE handle = CreateFileW(native.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+    // Shared with writers and renames too, as the C library's streams share (the launcher's checks
+    // read through those): a disc image another program also holds open for writing (a download
+    // manager, a sync client, a copy still being made) is read, not refused with a sharing violation
+    // that a player would be told meant a damaged image.
+    const HANDLE handle = CreateFileW(native.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
                                       FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
     if (handle == INVALID_HANDLE_VALUE) return fail(file.name_ + ": cannot open: " + last_error());
     file.handle_ = reinterpret_cast<intptr_t>(handle);

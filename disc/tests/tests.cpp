@@ -612,6 +612,40 @@ void test_malformed(const fs::path& dir, const Bytes& good, const Node& root, co
         const auto r = disc ? disc->read(0x4000, bytes) : Result<void>{};
         CHECK(!r && r.error().contains("a.bin"));
     }
+    // A copy that fails partway leaves nothing behind to be taken for a whole one: write_dol's
+    // main.dol, extract's new folder, or what it put in the empty folder it was given.
+    folder_with([] {});
+    {
+        const auto disc = Disc::open(bad);
+        CHECK(disc);
+        write(bad / "sys" / "main.dol", Bytes(0x20));  // changed after it was opened: its reads fail
+        const fs::path dol = dir / "partial main.dol";
+        const auto written = disc ? write_dol(*disc, dol) : Result<void>{};
+        CHECK(!written && written.error().contains("main.dol") && !fs::exists(dol));
+        const fs::path fresh = dir / "partial extraction";
+        const auto extracted = disc ? extract(*disc, fresh) : Result<void>{};
+        CHECK(!extracted && extracted.error().contains("main.dol") && !fs::exists(fresh));
+        const fs::path given = dir / "given empty folder";
+        fs::create_directory(given);
+        const auto into = disc ? extract(*disc, given) : Result<void>{};
+        CHECK(!into && fs::is_directory(given) && fs::is_empty(given));
+    }
+    // An image another program holds open for writing (a download manager, a sync client) is read.
+    {
+        with([](Bytes&) {});
+        std::ofstream writer(iso, std::ios::binary | std::ios::app);
+        const auto disc = Disc::open(iso);
+        if (!disc) std::println(stderr, "held open: {}", disc.error());
+        CHECK(writer && disc && reads(*disc, good, 0x4000, 100));
+    }
+    // A compressed image of a disc too short for its header says the disc's size, not the file's.
+    {
+        namespace t = qilin::compressed::testing;
+        Bytes tiny(good.begin(), good.begin() + 0x1000);
+        const fs::path small = dir / "tiny.gcz";
+        write(small, t::write_gcz(tiny, 0x800));
+        REFUSED(small, "the disc in this image is 4096 bytes: too short");
+    }
 }
 
 }  // namespace
@@ -697,6 +731,19 @@ int main() {
                 CHECK(extract(*disc, out) && contents(out) == contents(dir / "folder"));
             }
             CHECK(name(Format::gcz) == "gcz" && name(Format::wia) == "wia" && name(Format::rvz) == "rvz");
+            // A GCZ whose last block (the disc ends 0x1007 bytes into it) was compressed whole,
+            // padding and all: read as the disc, the padding dropped.
+            {
+                Bytes padded = image;
+                padded.resize((image.size() + 0x3FFF) / 0x4000 * 0x4000, 0);
+                Bytes gcz = t::write_gcz(padded, 0x4000);
+                for (int i = 0; i < 8; ++i) gcz[16 + i] = static_cast<uint8_t>(uint64_t{image.size()} >> (8 * i));
+                write(dir / "padded.gcz", gcz);
+                const auto disc = Disc::open(dir / "padded.gcz");
+                if (!disc) std::println(stderr, "cannot open padded.gcz: {}", disc.error());
+                CHECK(disc && disc->format() == Format::gcz);
+                if (disc) check_same(*disc, *iso, image);
+            }
             // A Wii disc in one is refused, as a Wii ISO is; a bzip2 WIA with advice.
             write(dir / "wii.rvz", t::write_wia(t::wii_sample(), {true, t::kZstd, 0x8000}));
             const auto wii = Disc::open(dir / "wii.rvz");

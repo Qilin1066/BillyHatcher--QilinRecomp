@@ -412,8 +412,12 @@ Result<Disc> Opener::image(const fs::path& path) {
                    hex(limit) + (impl->format == Format::iso ? ": is it cut short?" : ""));
     };
 
-    if (limit < kApploaderOffset + kApploaderHeaderSize)
+    if (limit < kApploaderOffset + kApploaderHeaderSize) {
+        // A compressed image's own size says nothing here: the disc it holds is what is too short.
+        if (impl->format == Format::gcz || impl->format == Format::wia || impl->format == Format::rvz)
+            return bad("the disc in this image is " + std::to_string(limit) + " bytes: too short for a disc's header");
         return bad(std::to_string(length) + " bytes: too short for a disc's header (not a disc image?)");
+    }
     impl->boot.resize(kBootSize);
     if (auto r = source.read(0, impl->boot); !r) return fail(std::move(r.error()));
     auto header = parse_header(impl->boot);
