@@ -379,8 +379,16 @@ struct Display::Impl {
         if (counting) times.add(std::chrono::duration<double, std::milli>(now - last_new).count());
         last_new = now, counting = true;
     }
+    // After a present: a picture that didn't reach the screen (minimised, covered so no image came)
+    // isn't a frame, and the gap it leaves isn't one either. Counted, the F3 readout and the log's
+    // performance reports showed the minimised window's pace, or a stuck acquire's, as frame times.
+    void counted(bool shown) {
+        if (shown) count_new();
+        else counting = false;
+    }
 
-    void show(VkImage src, VkImageView view, uint32_t sw, uint32_t sh, float aspect, uint32_t lines);
+    // False when nothing reached the screen (minimised, in the background, no image to be had).
+    bool show(VkImage src, VkImageView view, uint32_t sw, uint32_t sh, float aspect, uint32_t lines);
 
     void make_drawing() {
         vert = module(gpu, kPresentVert, sizeof kPresentVert);
@@ -536,8 +544,10 @@ struct Display::Impl {
     void wait_hidden() {
         constexpr auto kPeriod = std::chrono::nanoseconds(16'683'350);
         const auto now = std::chrono::steady_clock::now();
-        if (hidden_next < now - kPeriod * 4) hidden_next = now;  // the start, or after a stall
+        // (After a stall, the next wait is a period from now: missed periods aren't caught up. Up to
+        // four of them were, each present returning at once, the main loop spinning through them.)
         hidden_next += kPeriod;
+        if (hidden_next <= now) hidden_next = now + kPeriod;
         std::this_thread::sleep_until(hidden_next);
     }
 
@@ -1156,11 +1166,11 @@ bool Display::Impl::show(VkImage src, VkImageView view, uint32_t sw, uint32_t sh
     VkExtent2D dst_size;
     uint32_t index = 0;
     if (d.window) {
-        if (d.background) return;  // iPadOS: nothing drawn in the background
+        if (d.background) return false;  // iPadOS: nothing drawn in the background
         if (d.need_rebuild || d.vsync_built != d.picture.vsync || !d.swapchain) d.build_swapchain();
         if (d.extent.width == 0 || d.extent.height == 0 || !d.swapchain) {  // minimised, or no height (build_swapchain stops at either)
             d.wait_hidden();
-            return;
+            return false;
         }
         const auto waited_from = std::chrono::steady_clock::now();
         if (d.gpu.present_wait && d.vsync_built && d.picture.low_latency && d.waitable_id && !d.acquire_stuck) {
@@ -1168,9 +1178,9 @@ bool Display::Impl::show(VkImage src, VkImageView view, uint32_t sw, uint32_t sh
             const VkResult w = vkWaitForPresentKHR(d.gpu.device, d.swapchain, d.waitable_id, 50'000'000);
             if (w == VK_ERROR_OUT_OF_DATE_KHR) {
                 d.need_rebuild = true;
-                return;
+                return false;
             }
-            if (w == VK_ERROR_SURFACE_LOST_KHR) return d.recreate_surface();
+            if (w == VK_ERROR_SURFACE_LOST_KHR) return d.recreate_surface(), false;
             if (w != VK_TIMEOUT && w != VK_SUBOPTIMAL_KHR) check(w, "vkWaitForPresentKHR");
         }
         // Bounded too: a compositor that stops releasing images (a covered window on some
@@ -1183,12 +1193,12 @@ bool Display::Impl::show(VkImage src, VkImageView view, uint32_t sw, uint32_t sh
         const bool was_stuck = std::exchange(d.acquire_stuck, r == VK_TIMEOUT || r == VK_NOT_READY);
         if (r == VK_ERROR_OUT_OF_DATE_KHR) {
             d.need_rebuild = true;
-            return;
+            return false;
         }
-        if (r == VK_ERROR_SURFACE_LOST_KHR) return d.recreate_surface();
+        if (r == VK_ERROR_SURFACE_LOST_KHR) return d.recreate_surface(), false;
         if (d.acquire_stuck) {  // (the semaphore wasn't signalled: nothing to undo)
             if (was_stuck) d.wait_hidden();
-            return;
+            return false;
         }
         if (r != VK_SUBOPTIMAL_KHR) check(r, "vkAcquireNextImageKHR");
         // This image's last present done with its semaphore, before it is signalled again (at once:
@@ -1258,8 +1268,10 @@ bool Display::Impl::show(VkImage src, VkImageView view, uint32_t sw, uint32_t sh
         else if (r == VK_SUBOPTIMAL_KHR) d.need_rebuild = d.suboptimal_rebuilds++ < 3;  // (see suboptimal_rebuilds)
         else if (r == VK_ERROR_SURFACE_LOST_KHR) d.recreate_surface();
         else check(r, "vkQueuePresentKHR");
-        if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) d.waitable_id = id, d.surfaces_lost = 0;
+        if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) return false;
+        d.waitable_id = id, d.surfaces_lost = 0;
     }
+    return true;
 }
 
 void Display::present(uint32_t width, uint32_t height, const uint8_t* rgba, float aspect, uint32_t lines) {
@@ -1276,15 +1288,13 @@ void Display::present(uint32_t width, uint32_t height, const uint8_t* rgba, floa
         d.frame = Image::create(d.gpu, width, height, kFrameFormat, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
     }
     std::memcpy(d.staging.mapped, rgba, bytes);
-    d.show(VK_NULL_HANDLE, VK_NULL_HANDLE, width, height, aspect, lines);
-    d.count_new();
+    d.counted(d.show(VK_NULL_HANDLE, VK_NULL_HANDLE, width, height, aspect, lines));
 }
 
 void Display::present_image(VkImage image, VkImageView view, uint32_t width, uint32_t height, float aspect, uint32_t lines) {
     Impl& d = *impl_;
     check(vkWaitForFences(d.gpu.device, 1, &d.done, VK_TRUE, UINT64_MAX), "vkWaitForFences");
-    d.show(image, view, width, height, aspect, lines);
-    d.count_new();
+    d.counted(d.show(image, view, width, height, aspect, lines));
 }
 
 Display::PresentStats Display::take_present_stats() {
@@ -1390,6 +1400,10 @@ bool Display::fullscreen() const { return impl_->window && (SDL_GetWindowFlags(i
 static const SDL_DisplayMode* even_mode(SDL_DisplayID id, const Picture& p, std::string& why) {
     const SDL_DisplayMode* desk = SDL_GetDesktopDisplayMode(id);
     if (!desk || p.variable_refresh || !p.match_refresh || !p.vsync) return nullptr;
+    // A desktop whose refresh the system doesn't say (SDL's 0: some Linux drivers, a remote session)
+    // is left as it is: it was taken for an uneven one, and the display switched to another mode
+    // with a note about "0.00 Hz".
+    if (!(desk->refresh_rate > 0.0f)) return nullptr;
     const auto even = [](const SDL_DisplayMode& m) {
         return even_refresh(m.refresh_rate_numerator && m.refresh_rate_denominator
                                 ? double(m.refresh_rate_numerator) / double(m.refresh_rate_denominator) : double(m.refresh_rate));
