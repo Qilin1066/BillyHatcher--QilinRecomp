@@ -13,6 +13,7 @@
 #include <array>
 #include <cstdio>
 #include <ctime>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -425,10 +426,17 @@ void Menu::frame_shown() {
 }
 
 void Menu::take_capture_frame() {
-    uint32_t w = 0, h = 0;
-    const std::vector<uint8_t> rgba = display_.capture(w, h);
-    auto png = host::png_rgb(rgba, w, h);
-    if (!png.empty()) frames_.push_back(std::move(png));
+    // A large window's pictures (8K: 130 MB each as RGBA, then the PNG) can be more than the memory
+    // left: the capture goes on without that one and says so, rather than the allocation's
+    // exception ending the game (it was thrown out of the main loop).
+    try {
+        uint32_t w = 0, h = 0;
+        const std::vector<uint8_t> rgba = display_.capture(w, h);
+        auto png = host::png_rgb(rgba, w, h);
+        if (!png.empty()) frames_.push_back(std::move(png));
+    } catch (const std::bad_alloc&) {
+        if (frames_lost_++ == 0) qilin::rt::log("F9: not enough memory for a picture of the capture: it goes on without");
+    }
 }
 
 // captures/capture-<date>-<time>.tar in the data folder: the pictures, the
@@ -468,10 +476,12 @@ void Menu::finish_capture() {
             (open_            ? " (the settings menu was open: the paused picture)\n"
              : capture_stuck_ ? " (the game stopped drawing before capture completed)\n"
                               : "\n");
+    if (frames_lost_) info += "pictures left out for lack of memory: " + std::to_string(frames_lost_) + "\n";
     info += "game frames so far: " + std::to_string(frame_count()) + "\n";
     tar.add(name + "/info.txt", info.data(), info.size());
     const bool ok = tar.close();
     frames_.clear();
+    frames_lost_ = 0;
     banner_ = ok ? "Captured for a report: " + qilin::utf8_path(file) : "The capture couldn't be written to " + qilin::utf8_path(file);
     banner_until_ = SDL_GetTicks() + kBannerMs;
     qilin::rt::log("%s", banner_.c_str());

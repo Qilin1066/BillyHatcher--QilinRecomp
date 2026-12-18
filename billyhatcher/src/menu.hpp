@@ -121,6 +121,7 @@ private:
     // F9: the frames still to take, and those taken (PNG).
     unsigned frames_wanted_ = 0;
     std::vector<std::vector<uint8_t>> frames_;
+    unsigned frames_lost_ = 0;  // pictures of the capture that couldn't be kept (out of memory)
     // When F9 was pressed or the most recent frame arrived.
     uint64_t capture_last_frame_ms_ = 0;
     bool capture_stuck_ = false;
