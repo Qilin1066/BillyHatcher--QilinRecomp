@@ -35,6 +35,7 @@ using rt::Cpu;
 void set_pal50(bool on);  // (below: the field rate of a PAL console showing PAL)
 
 namespace {
+std::atomic<bool> g_stuck_report{false};  // request_stuck_report: at the next retrace
 
 constexpr uint64_t kRetraceTicks = kTimerHz * 1001 / 60000;  // 59.94 Hz until the main thread matches it to the display
 // The retrace period in time-base ticks: set by the main thread, read by the game's.
@@ -200,6 +201,12 @@ void poll_retrace() {
                 }
                 return times;
             }();
+            // The watchdog's report of a game that stands still (request_stuck_report).
+            if (g_stuck_report.exchange(false, std::memory_order_acq_rel)) {
+                rt::log("the game's threads, %u retraces in (what a game that stands still waits for):", g_retraces);
+                log_threads();
+                log_dvd_state();
+            }
             static size_t threads_said = 0;
             if (threads_said < threads_at.size() && g_frames >= threads_at[threads_said] * 60) {
                 ++threads_said;
@@ -325,6 +332,8 @@ const build::Native kReplacements[] = {
 };
 
 }  // namespace
+
+void request_stuck_report() { g_stuck_report.store(true, std::memory_order_release); }
 
 std::span<const rt::Provided> vi_replacements() {
     static std::vector<rt::Provided> at;  // (the running build's addresses)

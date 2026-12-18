@@ -48,6 +48,7 @@
 #include "qilin/host/display.hpp"
 #include "qilin/host/image.hpp"
 #include "qilin/host/vulkan.hpp"
+#include "qilin/rt/options.hpp"
 #include "qilin/rt/system.hpp"
 #include "builds.hpp"
 
@@ -3405,6 +3406,19 @@ int pe_interrupts() {
     return g_failures ? 1 : 0;
 }
 
+// A count of times (loops, frames) given to a benchmark or replay: a whole number from 1, or the
+// default without one. Before, atoi read "0" (an empty set of times: a median of nothing, a
+// division by zero), "-1" (four billion loops) and "ten" (0) as given.
+unsigned count_argument(int argc, char** argv, int at, unsigned fallback) {
+    if (argc <= at) return fallback;
+    const auto n = rt::parse_integer<unsigned>(argv[at]);
+    if (!n || *n == 0) {
+        std::fprintf(stderr, "render_test %s: \"%s\" isn't a count: give a whole number from 1\n", argv[1], argv[at]);
+        std::exit(2);
+    }
+    return *n;
+}
+
 int main(int argc, char** argv) {
     qilin::set_running_build(qilin::pinned_build());  // (the places of GEZE8P, the build these tests are written for: builds.cpp)
     if (argc >= 2 && std::strcmp(argv[1], "--watch-test") == 0) return watch_test();  // (no GPU needed)
@@ -3422,7 +3436,7 @@ int main(int argc, char** argv) {
     }
     if (argc >= 3 && std::strcmp(argv[1], "--bench-dff") == 0) {
         gx::set_rendering(true);
-        return bench_dff(argv[2], argc >= 4 ? unsigned(std::atoi(argv[3])) : 200);
+        return bench_dff(argv[2], count_argument(argc, argv, 3, 200));
     }
     if (argc >= 3 && std::strcmp(argv[1], "--place-dff") == 0) {
         gx::set_rendering(true);
@@ -3433,18 +3447,19 @@ int main(int argc, char** argv) {
             std::atexit([] { sampler.report(); });
         }
 #endif
-        const int code = place_dff(argv[2], argc >= 4 ? unsigned(std::max(1, std::atoi(argv[3]))) : 2000, argc >= 5 && std::strcmp(argv[4], "scroll") == 0,
+        const int code = place_dff(argv[2], count_argument(argc, argv, 3, 2000), argc >= 5 && std::strcmp(argv[4], "scroll") == 0,
                                    argc >= 5 && std::strcmp(argv[4], "together") == 0);
         if (std::getenv("BILLY_PROFILE")) std::exit(code);
         std::_Exit(code);
     }
     if (argc >= 3 && std::strcmp(argv[1], "--hash-dff") == 0) {
         gx::set_rendering(true);
-        return hash_dff(argv[2], argc >= 4 ? unsigned(std::max(1, std::atoi(argv[3]))) : 3);
+        return hash_dff(argv[2], count_argument(argc, argv, 3, 3));
     }
     if (argc >= 3 && std::strcmp(argv[1], "--bench-pipe") == 0) {  // gpu.hpp's bench_handover, the GPU thread running
+        const unsigned times = count_argument(argc, argv, 3, 200);  // (before the GPU thread starts)
         billy::init_gpu();
-        const int code = billy::bench_handover(argv[2], argc >= 4 ? unsigned(std::atoi(argv[3])) : 200);
+        const int code = billy::bench_handover(argv[2], times);
         std::fflush(nullptr);
         std::_Exit(code);  // (the GPU thread is detached and waiting)
     }
@@ -3456,7 +3471,7 @@ int main(int argc, char** argv) {
             std::atexit([] { sampler.report(); });
         }
 #endif
-        return bench_render_dff(argv[2], argc >= 4 ? unsigned(std::max(1, std::atoi(argv[3]))) : 200);
+        return bench_render_dff(argv[2], count_argument(argc, argv, 3, 200));
     }
     if (argc >= 3 && std::strcmp(argv[1], "--bench-between-dff") == 0) {
 #if defined(_MSC_VER) && defined(_M_X64)
@@ -3466,13 +3481,13 @@ int main(int argc, char** argv) {
             std::atexit([] { sampler.report(); });
         }
 #endif
-        return bench_between_dff(argv[2], argc >= 4 ? unsigned(std::max(1, std::atoi(argv[3]))) : 200);
+        return bench_between_dff(argv[2], count_argument(argc, argv, 3, 200));
     }
     if (argc >= 4 && std::strcmp(argv[1], "--between-picture-dff") == 0)
         return between_picture_dff(argv[2], argv[3], argc >= 5 ? float(std::atof(argv[4])) : 0.5f,
                                    argc >= 6 ? unsigned(std::clamp(std::atoi(argv[5]), 1, 8)) : 1u);
     if (argc >= 4 && std::strcmp(argv[1], "--render-dff") == 0)
-        return render_dff(argv[2], argv[3], argc >= 5 ? unsigned(std::max(1, std::atoi(argv[4]))) : 1);
+        return render_dff(argv[2], argv[3], count_argument(argc, argv, 4, 1));
     host::Gpu gpu = host::Gpu::create({}, false);
     std::printf("device: %s (logic ops %s, wide lines %s, large points %s)\n", gpu.name.c_str(), gpu.logic_op ? "yes" : "no",
                 gpu.wide_lines ? "yes" : "no", gpu.large_points ? "yes" : "no");
@@ -3483,7 +3498,7 @@ int main(int argc, char** argv) {
         return g_failures ? 1 : 0;
     }
     if (argc >= 3 && std::strcmp(argv[1], "--zwait-dff") == 0) {
-        const int code = zwait_dff(gpu, argv[2], argc >= 4 ? unsigned(std::atoi(argv[3])) : 50);
+        const int code = zwait_dff(gpu, argv[2], count_argument(argc, argv, 3, 50));
         gpu.destroy();
         return code;
     }
@@ -3494,7 +3509,7 @@ int main(int argc, char** argv) {
         return code;
     }
     if (argc >= 2 && std::strcmp(argv[1], "--bench") == 0) {
-        const int code = bench(gpu, argc >= 3 ? unsigned(std::atoi(argv[2])) : 1, argc >= 4 ? unsigned(std::atoi(argv[3])) : 200,
+        const int code = bench(gpu, count_argument(argc, argv, 2, 1), count_argument(argc, argv, 3, 200),
                                argc >= 5 ? unsigned(std::atoi(argv[4])) : 5, argc >= 6 ? unsigned(std::atoi(argv[5])) : 0);
         gpu.destroy();
         return code;
@@ -3569,6 +3584,16 @@ int main(int argc, char** argv) {
         constant_alpha(t, st, "a second pass by stencil", 0x00C00000u);
         stream_begin(st), st.end_frame(), st.send();
         t.shown();
+    }
+    {
+        // As on a GPU whose images are 4096 pixels each way at most (a Pi 4's): 8x (528 x 8 = 4224
+        // lines) can't be made, so the renderer takes the largest that fits (7x is 3696 lines but
+        // 4480 across; 6x is 3840 by 3168).
+        host::Gpu small = gpu;
+        small.properties.limits.maxImageDimension2D = small.properties.limits.maxFramebufferWidth =
+            small.properties.limits.maxFramebufferHeight = 4096;
+        billy::Renderer renderer(small, 8, 1);
+        check(renderer.scale() == 6 && renderer.requested_scale() == 8, "an 8x EFB past the GPU's 4096 pixels is made at 6x");
     }
     gpu.destroy();
     std::printf("%s\n", g_failures ? "FAILED" : "all passed");

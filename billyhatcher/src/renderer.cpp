@@ -362,6 +362,24 @@ struct Renderer::Impl {
     // stay exact. Lines' widths and points' sizes go by `scale`.
     unsigned xscale;
     float widening = 1.0f;
+    unsigned asked_scale = 0;  // the last scale asked for (request_scale; 0: the first), for fitting's log
+    // The EFB's columns at `to` times the console's lines (request_widening).
+    unsigned columns(unsigned to) const { return std::max(to, unsigned(std::ceil(float(to) * widening - 0.01f))); }
+    // The largest scale, `to` at most, whose EFB the device can make and draw into: a Raspberry Pi's
+    // GPU takes 4096 pixels each way and many phones' 8192, past which 8x (4224 lines), or a wide
+    // picture's columns (3x at 21:9 is 640 x 6 = 3840 across, 8x at 16:9 is 7680), made no image
+    // (vkCreateImage: the game stopped with a Vulkan error when the setting was raised).
+    unsigned fitting(unsigned to) {
+        const VkPhysicalDeviceLimits& l = gpu.properties.limits;
+        const uint32_t most_w = std::min(l.maxImageDimension2D, l.maxFramebufferWidth);
+        const uint32_t most_h = std::min(l.maxImageDimension2D, l.maxFramebufferHeight);
+        unsigned fit = to;
+        while (fit > 1 && (uint64_t{kEfbWidth} * columns(fit) > most_w || uint64_t{kEfbHeight} * fit > most_h)) --fit;
+        if (fit < to && asked_scale != to)
+            rt::log("render: %ux is larger than this GPU's images (%u x %u at most): %ux", to, most_w, most_h, fit);
+        asked_scale = to;
+        return fit;
+    }
     // BILLY_PROBE: the captured frame's texture copies, read back as they're made.
     struct CopyDump {
         Buffer buf;
@@ -1186,6 +1204,7 @@ struct Renderer::Impl {
             samples = wanted_samples = supported_samples(wanted_samples);
             if (samples > 1) rt::log("render: %ux multisampling (the device has up to %ux)", samples, max_samples);
         }
+        scale = xscale = fitting(scale);
         efb = Image::create(gpu, kEfbWidth * xscale, kEfbHeight * scale, kColor, kEfbUsage);
         efb_depth = make_depth(efb.width, efb.height, efb_depth_rt);
         make_samples(efb_ms, efb_depth_ms, efb_depth_ms_rt);
@@ -2931,10 +2950,10 @@ struct Renderer::Impl {
     // is carried over, filtered (from the samples resolved, into every new sample); the depth is
     // cleared to the far plane.
     void apply_scale() {
-        const unsigned to = wanted_scale ? wanted_scale : scale;
+        const unsigned to = fitting(wanted_scale ? wanted_scale : asked_scale ? asked_scale : scale);
         wanted_scale = 0;
         // Across: enough whole columns for the widened picture (16:9 on the game's 4:3 is 1.33 times: 2 at 1x, 3 at 2x).
-        const unsigned to_x = std::max(to, unsigned(std::ceil(float(to) * widening - 0.01f)));
+        const unsigned to_x = columns(to);
         if (to == scale && to_x == xscale && wanted_samples == samples) return;
         vkDeviceWaitIdle(gpu.device);
         poll_readbacks();  // (made at the old scale: finished with it)
@@ -3393,13 +3412,14 @@ struct Renderer::Impl {
             probe_buf.destroy(gpu);
             copy_dumps = nullptr;
             // The texture copies as PAM files (RGBA), numbered in order as Dolphin's DumpEFBTarget numbers its.
-            const char* dir = std::getenv("BILLY_PROBE_DIR");
+            // (A path, so a folder outside the ANSI code page works on Windows, and one of any length.)
+            const std::filesystem::path dir = rt::environment_path("BILLY_PROBE_DIR");
             for (size_t i = 0; i < dumps.size(); ++i) {
                 CopyDump& dmp = dumps[i];
-                if (dir) {
-                    char name[512];
-                    std::snprintf(name, sizeof name, "%s/copy_n%06u_%ux%u_%u.pam", dir, unsigned(i), dmp.w, dmp.h, dmp.format & 0xFF);
-                    if (FILE* fp = std::fopen(name, "wb")) {
+                if (!dir.empty()) {
+                    char name[96];
+                    std::snprintf(name, sizeof name, "copy_n%06u_%ux%u_%u.pam", unsigned(i), dmp.w, dmp.h, dmp.format & 0xFF);
+                    if (FILE* fp = rt::open_file(dir / name, "wb")) {
                         std::fprintf(fp, "P7\nWIDTH %u\nHEIGHT %u\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n", dmp.w, dmp.h);
                         std::fwrite(dmp.buf.mapped, 1, size_t(dmp.w) * dmp.h * 4, fp);
                         std::fclose(fp);
@@ -3407,7 +3427,7 @@ struct Renderer::Impl {
                 }
                 dmp.buf.destroy(gpu);
             }
-            rt::log("probe: %llu texture copies in the frame%s", static_cast<unsigned long long>(dumps.size()), dir ? " (saved)" : "");
+            rt::log("probe: %llu texture copies in the frame%s", static_cast<unsigned long long>(dumps.size()), dir.empty() ? "" : " (saved)");
         }
         // What the frame released, after drawing it: a texture can be made and
         // released in the same frame (two copies to one address), and draws
@@ -3720,6 +3740,7 @@ void Renderer::set_lod_bias(float bias) { impl_->set_lod_bias(bias); }
 void Renderer::set_shown(const host::Image* image) { impl_->shown = image ? image->image : VK_NULL_HANDLE; }
 void Renderer::request_scale(unsigned scale) { impl_->wanted_scale = std::clamp(scale, 1u, 8u); }
 unsigned Renderer::scale() const { return impl_->scale; }
+unsigned Renderer::requested_scale() const { return impl_->wanted_scale ? impl_->wanted_scale : impl_->asked_scale ? impl_->asked_scale : impl_->scale; }
 void Renderer::request_widening(float times) { impl_->widening = std::clamp(times, 1.0f, 3.0f); }
 unsigned Renderer::width_scale() const { return impl_->xscale; }
 void Renderer::set_true_color(bool on) { impl_->true_color = on; }

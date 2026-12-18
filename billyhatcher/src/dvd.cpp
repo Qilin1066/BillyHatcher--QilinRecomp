@@ -335,12 +335,22 @@ void DVDConvertPathToEntrynum(Cpu& c) {
     c.r[3] = static_cast<uint32_t>(path_to_entry(reinterpret_cast<const char*>(rt::guest_ptr(c.r[3]))));
 }
 
+// The last file opened and when (steady clock, ns), for the watchdog's report of a game that
+// stands still (dvd_last_open: any thread).
+std::atomic<int32_t> g_last_opened{-1};
+std::atomic<int64_t> g_last_opened_ns{0};
+int64_t steady_ns() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 bool open_entry(uint32_t n, uint32_t fi) {
     const auto& entries = fst();
     if (n >= entries.size() || entries[n].directory) return false;
     static const bool say = std::getenv("BILLY_DVD_LOG") != nullptr;  // development: which files the game opens, and when
     static const uint64_t first = time_base();
     if (say) rt::log("DVD: %.2f s: opens %s (%u bytes)", double(time_base() - first) / double(kTimerHz), entries[n].path.c_str(), entries[n].size);
+    g_last_opened_ns.store(steady_ns(), std::memory_order_relaxed);
+    g_last_opened.store(static_cast<int32_t>(n), std::memory_order_release);
     rt::poke32(fi + kFileStart, entries[n].offset);
     rt::poke32(fi + kFileLength, entries[n].size);
     rt::poke32(fi + kTransferred, 0);
@@ -474,6 +484,31 @@ void DVDGetDriveStatus(Cpu& c) {
 }
 void DVDCheckDisk(Cpu& c) { c.r[3] = 1; }  // the game's disc is in the drive
 void DVDGetCurrentDiskID(Cpu& c) { c.r[3] = 0x80000000u; }  // where the boot ROM read it to
+
+}  // namespace
+
+std::string dvd_last_open() {
+    const int32_t n = g_last_opened.load(std::memory_order_acquire);
+    if (n < 0) return "the game has opened no file on the disc yet";
+    char text[512];
+    std::snprintf(text, sizeof text, "the last file the game opened: %s, %.1f s ago", fst()[static_cast<size_t>(n)].path.c_str(),
+                  double(steady_ns() - g_last_opened_ns.load(std::memory_order_relaxed)) / 1e9);
+    return text;
+}
+
+void log_dvd_state() {
+    if (!g_busy) {
+        rt::log("DVD: the drive is idle, %zu reads waiting", g_waiting.size());
+        return;
+    }
+    const uint32_t b = g_executing.block;
+    const uint64_t now = time_base();
+    rt::log("DVD: the drive reads %u bytes at %08X, due %s%.3f s%s; %zu more waiting", rt::peek32(b + kLength), rt::peek32(b + kOffset),
+            g_done_at >= now ? "in " : "", double(g_done_at >= now ? g_done_at - now : now - g_done_at) / double(kTimerHz),
+            g_done_at >= now ? "" : " ago", g_waiting.size());
+}
+
+namespace {
 
 const build::Native kReplacements[] = {
     // dvdfs.c

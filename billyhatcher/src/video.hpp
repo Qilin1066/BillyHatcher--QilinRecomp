@@ -29,6 +29,9 @@ bool take_frame(uint64_t* sequence, unsigned timeout_ms, std::vector<uint8_t>& r
 // host draws: the game waits for the GPU, so on a slow one its frames, not
 // the clock, measure its progress.
 uint32_t frame_count();
+// From any thread (the watchdog): at the next retrace, what each guest thread waits on and the
+// drive's state go to the log, from the game's own thread where they can be read.
+void request_stuck_report();
 
 // From the main thread: the retrace rate, num/den Hz (the NTSC console's
 // 60000/1001 until set). Set to the display's own refresh when that is within

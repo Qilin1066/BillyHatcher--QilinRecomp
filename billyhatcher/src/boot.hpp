@@ -3,6 +3,7 @@
 
 #include <filesystem>
 #include <span>
+#include <string>
 
 #include "qilin/rt/system.hpp"
 
@@ -25,6 +26,10 @@ const qilin::disc::Disc& game_disc();
 // Each library's replacements (os.cpp, ...).
 std::span<const qilin::rt::Provided> os_replacements();
 std::span<const qilin::rt::Provided> dvd_replacements();
+// For the log of a game that stands still (dvd.cpp): the last file it opened and how long ago
+// (any thread), and the drive's state (the guest's running thread only).
+std::string dvd_last_open();
+void log_dvd_state();
 std::span<const qilin::rt::Provided> vi_replacements();
 // The console settings the game reads from SRAM (os.cpp), from the settings
 // file; after main.dol has chosen the build, before the game starts. `language`

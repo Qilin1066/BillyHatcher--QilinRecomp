@@ -207,8 +207,11 @@ void match_retrace_to_display(qilin::host::Display& display) {
 }
 }  // namespace
 
-// Passes of the main loop, for the watchdog.
+// Passes of the main loop, for the watchdog, and what the loop is doing (a phrase that lives
+// for the program), for its report of a loop that has stopped.
 static std::atomic<uint64_t> g_main_passes{0};
+static std::atomic<const char*> g_main_doing{"starting"};
+static void main_doing(const char* what) { g_main_doing.store(what, std::memory_order_relaxed); }
 
 // A thread that only watches: says in the log when the game draws no new
 // frame for 10 s while not paused (stuck, or a long load), and when the main
@@ -228,15 +231,21 @@ static void start_watchdog() {
             if (f != frames || billy::game_parked()) {
                 if (game_still >= 10) rt::log("watchdog: the game draws again, after %u s without a new frame", game_still);
                 frames = f, game_still = 0;
-            } else if (++game_still == 10) {
-                rt::log("watchdog: the game has drawn no new frame for 10 s (stuck, or a long load)");
+            } else if (++game_still == 10 || game_still == 60) {
+                // With what the game was doing: its threads and the drive at the next retrace
+                // (vi.cpp), the last file it opened, and the main loop's state. (The line alone
+                // said nothing of where a player's game had stopped.)
+                rt::log("watchdog: the game has drawn no new frame for %u s (stuck, or a long load); %s; the main loop: %s", game_still,
+                        billy::dvd_last_open().c_str(), g_main_doing.load(std::memory_order_relaxed));
+                billy::request_stuck_report();
             }
             const uint64_t p = g_main_passes.load(std::memory_order_relaxed);
             if (p != passes) {
                 if (main_still >= 5) rt::log("watchdog: the main loop runs again, after %u s stopped", main_still);
                 passes = p, main_still = 0;
             } else if (++main_still == 5) {
-                rt::log("watchdog: the main loop (input, drawing, presenting) has been stopped for 5 s");
+                rt::log("watchdog: the main loop (input, drawing, presenting) has been stopped for 5 s, at: %s",
+                        g_main_doing.load(std::memory_order_relaxed));
             }
         }
     }).detach();
@@ -535,9 +544,9 @@ int main(int argc, char** argv) {
     rt::log("%s", rt::build());  // (the build, first in the log)
     // BILLY_SCALE overrides the render resolution (1 to 8): a value that isn't one was used without
     // a word (ignored, or clamped), and the picture wasn't what was asked for.
-    if (const char* text = std::getenv("BILLY_SCALE"); text && (!scale_override || *scale_override < 1 || *scale_override > 8))
-        rt::log("BILLY_SCALE=%s isn't a render resolution from 1 to 8: %s", text,
-                scale_override ? (*scale_override < 1 ? "1 is used" : "8 is used") : "the settings' is used");
+    // (One that isn't a number at all is said by env_integer.)
+    if (const char* text = std::getenv("BILLY_SCALE"); text && scale_override && (*scale_override < 1 || *scale_override > 8))
+        rt::log("BILLY_SCALE=%s isn't a render resolution from 1 to 8: %s", text, *scale_override < 1 ? "1 is used" : "8 is used");
     rt::init({std::span(qilin::gen::kFunctions, qilin::gen::kFunctionCount),
               std::span(qilin::gen::kReplaced, qilin::gen::kReplacedCount),
               std::span(qilin::gen::kWrapped, qilin::gen::kWrappedCount)});
@@ -664,6 +673,7 @@ int main(int argc, char** argv) {
         // window as it is now (full screen: the screen). The renderer keeps it for the run.
         int window_w = 0, window_h = 0;
         if (auto* w = static_cast<SDL_Window*>(display->sdl_window())) SDL_GetWindowSizeInPixels(w, &window_w, &window_h);
+        else window_w = int(o.width), window_h = int(o.height);  // offscreen: its picture's (2x for 960 lines, not the 3x of no size)
         unsigned scale = billy::render_scale(settings, window_h);
         if (settings.scale == 0) rt::log("render resolution auto: %ux for a window %d pixels high", scale, window_h);
         if (billy::enhance::aspect_supported()) {
@@ -683,6 +693,7 @@ int main(int argc, char** argv) {
         saving = renderer.get();
         billy::g_before_exit = [] { saving->save_now(); };
         billy::gx::set_rendering(true);
+        scale = renderer->scale();  // (lower than asked where the GPU can't make an EFB that large)
         rt::log("drawing with %s, the EFB at %ux%s%s", display->device_name().c_str(), scale,
                 display->gpu().dynamic_blend ? "; blend state set per draw (no pipeline to build for a new one)" : "",
                 display->gpu().present_wait ? "; waits for each frame to reach the screen" : "");
@@ -850,6 +861,7 @@ int main(int argc, char** argv) {
 #endif
     for (;;) {
         g_main_passes.fetch_add(1, std::memory_order_relaxed);
+        main_doing("the window's events, input and settings");
         {  // What the game itself set in SRAM (os.hpp) goes into the settings file, as the console keeps it.
             const int stereo = billy::g_game_set_stereo.exchange(-1, std::memory_order_relaxed);
             const bool sound_changed = stereo >= 0 && settings.sound != unsigned(stereo);
@@ -1123,6 +1135,7 @@ int main(int argc, char** argv) {
                 }() : 0, vi_ahead)) {
                 if (!f->confirming) ++taken;  // (BILLY_LATENCY numbers the passes' frames)
                 frame_drawn = true;
+                main_doing("drawing a frame of the game (the GPU, or compiling a pipeline new to this run)");
                 billy::enhance::frame_taken(f->serial);  // (its shape: 4:3, or wide with a scene in it)
                 for (const auto& c : f->copies)
                     if (c.to_xfb) xfb_frame[c.dest & 0x1FFFFFFFu] = taken, newest_xfb = c.dest, newest_foretold = f->foretold;
@@ -1183,8 +1196,9 @@ int main(int argc, char** argv) {
                 if (!scale_override) {
                     int ww = 0, wh = 0;
                     if (auto* w = static_cast<SDL_Window*>(display->sdl_window())) SDL_GetWindowSizeInPixels(w, &ww, &wh);
-                    const unsigned want = wh > 0 || settings.scale ? billy::render_scale(settings, wh) : renderer->scale();
-                    if (want != renderer->scale()) {
+                    const unsigned want = wh > 0 || settings.scale ? billy::render_scale(settings, wh) : renderer->requested_scale();
+                    // (Against the scale asked for: one the GPU can't make is lowered, and isn't asked for again every second.)
+                    if (want != renderer->requested_scale()) {
                         rt::log("render resolution: %ux (was %ux)", want, renderer->scale());
                         renderer->request_scale(want);
                         renderer_scale = want;
@@ -1223,6 +1237,7 @@ int main(int argc, char** argv) {
         if (newest) renderer->take_real_copy();  // (a wrong foretold copy's real one, once it has come)
         // A frame buffer the CPU wrote (the crash screen), copies having stopped: VI's, from memory.
         const bool cpu_xfb = vi_xfb && renderer->cpu_wrote_xfb(vi_xfb);
+        main_doing("showing the picture (presenting to the display)");
         if (newest && vi_xfb && !cpu_xfb) {
             const bool vsynced = display->sdl_window() && display->picture().vsync;
             uint64_t now = clock_ns(), seen = now;

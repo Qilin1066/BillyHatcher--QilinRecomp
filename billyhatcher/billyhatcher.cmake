@@ -251,6 +251,9 @@ if(BUILD_TESTING)
     add_executable(qilin_paths_test host/tests/paths_test.cpp)
     target_link_libraries(qilin_paths_test PRIVATE qilin_host qilin_rt qilin_warnings)
     add_test(NAME qilin_paths_test COMMAND qilin_paths_test)
+    if(WIN32)
+        add_test(NAME qilin_paths_profile_test COMMAND qilin_paths_test --profile)
+    endif()
     add_executable(billyhatcher_render_test billyhatcher/tests/render_test.cpp ${billy_src}/recorder.cpp ${billy_src}/latency.cpp
                    ${billy_src}/texture.cpp ${billy_src}/renderer.cpp ${billy_src}/priority.cpp ${billy_src}/gpu.cpp
                    ${billy_src}/interp.cpp ${billy_src}/mtxtag.cpp ${billy_src}/hud.cpp ${billy_fsr3_sources})
@@ -258,6 +261,11 @@ if(BUILD_TESTING)
     target_link_libraries(billyhatcher_render_test PRIVATE qilin_dol qilin_host qilin_rt qilin_warnings)
     add_test(NAME billyhatcher_render_test COMMAND billyhatcher_render_test)
     set_tests_properties(billyhatcher_render_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1500)
+    # A benchmark's count of 0 (or "-1", or a word) is refused by name before anything is read (it was an
+    # empty set of times: a median of nothing, a division by zero). Skipped, as the rest, without Vulkan 1.3.
+    add_test(NAME billyhatcher_render_test_counts COMMAND billyhatcher_render_test --bench-pipe no-such-capture.dff 0)
+    set_tests_properties(billyhatcher_render_test_counts PROPERTIES TIMEOUT 60
+        PASS_REGULAR_EXPRESSION "--bench-pipe: \"0\" isn't a count" SKIP_REGULAR_EXPRESSION "skipped")
     set(billy_drawing_tests qilin_vktest qilin_padtest billyhatcher_render_test billyhatcher_scaled_copy_test)
     # The same with every renderer multisampled 4x (the menu's setting), as players may have it. Not
     # under the sanitizers: with ASan's leak check, lavapipe compiling every pipeline again took it
@@ -295,8 +303,8 @@ if(BUILD_TESTING)
     target_link_libraries(qilin_vktest PRIVATE qilin_host SDL3::SDL3-static qilin_warnings)
     add_test(NAME qilin_vktest COMMAND qilin_vktest)
     set_tests_properties(qilin_vktest PROPERTIES SKIP_RETURN_CODE 77)
-    # A controller reaches the game (SDL's virtual gamepad), at its player's place. Opens a window:
-    # skips unless QILIN_WINDOW_TESTS or QILIN_REQUIRE_GRAPHICS is set.
+    # A controller reaches the game (SDL's virtual gamepad), at its player's place, quick taps too.
+    # Headless (SDL's offscreen driver) unless QILIN_WINDOW_TESTS or QILIN_REQUIRE_GRAPHICS asks for a window.
     add_executable(qilin_padtest host/tests/padtest.cpp)
     target_link_libraries(qilin_padtest PRIVATE qilin_host SDL3::SDL3-static qilin_warnings)
     add_test(NAME qilin_padtest COMMAND qilin_padtest)

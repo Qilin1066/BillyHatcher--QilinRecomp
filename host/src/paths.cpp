@@ -41,6 +41,9 @@ std::filesystem::path user_data_base() {
     // (Japanese on an English Windows, say) where the UTF-8 manifest isn't in effect (Windows
     // before 10 version 1903, a program built without it).
     if (const wchar_t* p = _wgetenv(L"LOCALAPPDATA"); p && *p) return p;
+    // (A program that starts the game with an environment of its own may leave LOCALAPPDATA out:
+    // the profile's own AppData\Local is the same folder. Before, the game stopped at once.)
+    if (const wchar_t* p = _wgetenv(L"USERPROFILE"); p && *p) return std::filesystem::path(p) / L"AppData" / L"Local";
 #elif defined(QILIN_ANDROID)
     // The app's own files folder (Context.getFilesDir): private to it, and gone with it.
     if (const char* p = SDL_GetAndroidInternalStoragePath(); p && *p) return p;
@@ -77,7 +80,11 @@ std::filesystem::path user_folder() {
             p = env;
         } else {
             const std::filesystem::path base = user_data_base();
-            if (base.empty()) die("can't find a folder for saves: no LOCALAPPDATA, HOME or XDG_DATA_HOME");
+#if defined(_WIN32)
+            if (base.empty()) die("can't find a folder for saves: no LOCALAPPDATA or USERPROFILE in the environment (or set BILLY_SAVE_DIR)");
+#else
+            if (base.empty()) die("can't find a folder for saves: no HOME or XDG_DATA_HOME in the environment (or set BILLY_SAVE_DIR)");
+#endif
             p = base / "qilin" / "billy";
         }
         std::filesystem::create_directories(p, ec);
@@ -113,7 +120,11 @@ bool lock_user_folder(unsigned wait_ms) {
             return true;
         }
         const DWORD error = GetLastError();
-        if (error != ERROR_SHARING_VIOLATION && error != ERROR_LOCK_VIOLATION) {
+        // (Access denied, or delete pending, is also the last copy's lock still being deleted, held a
+        // moment by a virus scanner or the indexer as that copy closed: tried again within the wait,
+        // not taken at once for a folder that can't be locked, the game then running unlocked.)
+        const bool retry = (error == ERROR_ACCESS_DENIED || error == ERROR_DELETE_PENDING) && std::chrono::steady_clock::now() < until;
+        if (error != ERROR_SHARING_VIOLATION && error != ERROR_LOCK_VIOLATION && !retry) {
             std::fprintf(stderr, "billy: %s can't be opened (error %lu): another copy of the game on this folder won't be noticed\n",
                          utf8_path(path).c_str(), static_cast<unsigned long>(error));
             return true;
