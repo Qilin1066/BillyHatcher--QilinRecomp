@@ -422,10 +422,14 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
             else ok = false;
             return ok ? true : fail(name + " is true or false");
         };
-        const auto number = [&](unsigned& to, unsigned lo, unsigned hi) {
+        // A whole number; `unit`, if given, may follow it, as the menu shows it ("volume = 80%",
+        // "anisotropy = 16x", "latency = 40 ms"), so a value copied from there reads.
+        const auto number = [&](unsigned& to, unsigned lo, unsigned hi, const char* unit = nullptr) {
+            std::string digits = v;
+            if (unit && digits.ends_with(unit)) digits = trim(digits.substr(0, digits.size() - std::char_traits<char>::length(unit)));
             unsigned x = 0;
-            ok = !v.empty() && v.size() <= 4;
-            for (char ch : v) ok = ok && std::isdigit(static_cast<unsigned char>(ch)), x = x * 10 + unsigned(ch - '0');
+            ok = !digits.empty() && digits.size() <= 4;
+            for (char ch : digits) ok = ok && std::isdigit(static_cast<unsigned char>(ch)), x = x * 10 + unsigned(ch - '0');
             if (!ok || x < lo || x > hi) return fail(name + " is a whole number from " + std::to_string(lo) + " to " + std::to_string(hi));
             to = x;
             return true;
@@ -475,9 +479,9 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
                 if (!choice(kHudPlacements, pick)) return false;
                 s.hud_placement = HudPlacement(pick);
             } else if (name == "hud_inset_x") {
-                if (!number(s.hud_inset_x, 0, kHudInsetMost)) return false;
+                if (!number(s.hud_inset_x, 0, kHudInsetMost, "%")) return false;
             } else if (name == "hud_inset_y") {
-                if (!number(s.hud_inset_y, 0, kHudInsetMost)) return false;
+                if (!number(s.hud_inset_y, 0, kHudInsetMost, "%")) return false;
             } else if (name == "scaling") {
                 if (v == "integer") s.scaling = host::Scaling::integer;
                 else if (v == "fit") s.scaling = host::Scaling::fit;
@@ -490,7 +494,7 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
             } else if (name == "fsr") {
                 if (!boolean(s.fsr)) return false;
             } else if (name == "sharpness") {
-                if (!number(s.sharpness, 0, 100)) return false;
+                if (!number(s.sharpness, 0, 100, "%")) return false;
             } else if (name == "fsr3") {
                 if (!choice(kFsr3Modes, pick)) return false;
                 s.fsr3 = Fsr3(pick);
@@ -501,22 +505,22 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
                 else if (v == "crt") s.look = host::Look::crt;
                 else return fail("look is plain or crt");
             } else if (name == "scanlines") {
-                if (!number(s.scanlines, 0, 100)) return false;
+                if (!number(s.scanlines, 0, 100, "%")) return false;
             } else if (name == "mask") {
-                if (!number(s.mask, 0, 100)) return false;
+                if (!number(s.mask, 0, 100, "%")) return false;
             } else if (name == "render_resolution") {
                 if (v == "auto" || v == "0") s.scale = 0;
-                else if (!number(s.scale, 1, 8)) return false;
+                else if (!number(s.scale, 1, 8, "x")) return false;
             } else if (name == "anisotropy") {
                 unsigned a = 0;  // (kept only once it has passed: a rejected line leaves nothing behind)
-                if (!number(a, 1, 16)) return false;
+                if (!number(a, 1, 16, "x")) return false;
                 if (a & (a - 1)) return fail("anisotropy is 1, 2, 4, 8 or 16");
                 s.anisotropy = a;
             } else if (name == "msaa") {
                 unsigned m = 1;  // (kept only once it has passed, as anisotropy)
                 if (v != "off") {
                     const size_t said = errors.size();
-                    const bool whole = number(m, 1, 8);
+                    const bool whole = number(m, 1, 8, "x");
                     errors.resize(said);  // (number's own words: this setting has its own)
                     if (!whole || (m & (m - 1))) return fail("msaa is off, 2, 4 or 8");
                 }
@@ -548,7 +552,7 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
                     return fail("frame_rate is original, 60, display, unlimited or a number of pictures a second from " +
                                 std::to_string(kFrameRateLeast) + " to " + std::to_string(kFrameRateMost));
             } else if (name == "interpolation_delay") {
-                if (!number(s.interpolation_delay, 0, 100)) return false;
+                if (!number(s.interpolation_delay, 0, 100, "%")) return false;
             } else if (name == "low_latency") {
                 if (!boolean(s.low_latency)) return false;
             } else if (name == "gpu") {
@@ -575,7 +579,7 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
         if (section == "sound") {
             unsigned pick = 0;
             if (name == "volume") {
-                if (!number(s.volume, 0, 100)) return false;
+                if (!number(s.volume, 0, 100, "%")) return false;
             } else if (name == "mute_unfocused") {
                 if (!boolean(s.mute_unfocused)) return false;
             } else if (name == "output") {
@@ -586,7 +590,7 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
             } else if (name == "exclusive") {
                 if (!boolean(s.sound_exclusive)) return false;
             } else if (name == "latency") {
-                if (!number(s.sound_latency_ms, host::AudioOut::kLeastLatencyMs, host::AudioOut::kMostLatencyMs)) return false;
+                if (!number(s.sound_latency_ms, host::AudioOut::kLeastLatencyMs, host::AudioOut::kMostLatencyMs, "ms")) return false;
             } else {
                 return fail("[sound] has no '" + name + "' (volume mute_unfocused output device latency exclusive)");
             }
@@ -615,13 +619,13 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
         }
         if (section == "controls") {
             if (name == "stick_deadzone") {
-                if (!number(s.stick_deadzone, 0, 50)) return false;
+                if (!number(s.stick_deadzone, 0, 50, "%")) return false;
             } else if (name == "stick_threshold") {
-                if (!number(s.stick_threshold, 5, 95)) return false;
+                if (!number(s.stick_threshold, 5, 95, "%")) return false;
             } else if (name == "trigger_threshold") {
-                if (!number(s.trigger_threshold, 5, 95)) return false;
+                if (!number(s.trigger_threshold, 5, 95, "%")) return false;
             } else if (name == "rumble_strength") {
-                if (!number(s.rumble_strength, 0, 100)) return false;
+                if (!number(s.rumble_strength, 0, 100, "%")) return false;
             } else if (name == "reset") {
                 std::string why;
                 if (!parse_bindings(value, s.reset, why)) return fail(why);
@@ -887,13 +891,59 @@ bool save_settings(const std::filesystem::path& folder, const Settings& s) {
     return host::cache_file::write(settings_file(folder), settings_text(s));
 }
 
+std::string settings_text_from_file(const std::string& bytes) {
+    std::string text;
+    const bool le = bytes.starts_with("\xFF\xFE"), be = bytes.starts_with("\xFE\xFF");
+    if (le || be) {
+        // (Notepad's "Unicode": every line held NUL bytes, each was refused, and the file was
+        // rewritten with the defaults, every setting the player made gone.)
+        const auto unit = [&](size_t at) -> uint32_t {
+            const auto lo = static_cast<unsigned char>(bytes[at + (be ? 1 : 0)]), hi = static_cast<unsigned char>(bytes[at + (be ? 0 : 1)]);
+            return uint32_t{lo} | uint32_t{hi} << 8;
+        };
+        for (size_t at = 2; at + 1 < bytes.size(); at += 2) {
+            uint32_t c = unit(at);
+            if (c >= 0xD800 && c < 0xDC00 && at + 3 < bytes.size() && unit(at + 2) >= 0xDC00 && unit(at + 2) < 0xE000)
+                c = 0x10000 + ((c - 0xD800) << 10) + (unit(at + 2) - 0xDC00), at += 2;
+            else if (c >= 0xD800 && c < 0xE000)
+                c = 0xFFFD;  // (half a pair)
+            if (c < 0x80) {
+                text += static_cast<char>(c);
+            } else if (c < 0x800) {
+                text += static_cast<char>(0xC0 | c >> 6);
+                text += static_cast<char>(0x80 | (c & 0x3F));
+            } else if (c < 0x10000) {
+                text += static_cast<char>(0xE0 | c >> 12);
+                text += static_cast<char>(0x80 | ((c >> 6) & 0x3F));
+                text += static_cast<char>(0x80 | (c & 0x3F));
+            } else {
+                text += static_cast<char>(0xF0 | c >> 18);
+                text += static_cast<char>(0x80 | ((c >> 12) & 0x3F));
+                text += static_cast<char>(0x80 | ((c >> 6) & 0x3F));
+                text += static_cast<char>(0x80 | (c & 0x3F));
+            }
+        }
+    } else {
+        text = bytes;
+    }
+    // (A file of CR alone, an old Mac editor's, was one line: its first section's first setting and nothing else.)
+    std::string out;
+    out.reserve(text.size());
+    for (size_t i = 0; i < text.size(); ++i) {
+        if (text[i] != '\r') out += text[i];
+        else if (i + 1 >= text.size() || text[i + 1] != '\n') out += '\n';
+    }
+    return out;
+}
+
 Settings load_settings(const std::filesystem::path& folder, std::vector<std::string>* problems) {
     const std::filesystem::path file = settings_file(folder);
-    std::string text;
+    std::string raw;  // (the file's bytes; `text` below, as the text they hold)
     errno = 0;
-    const bool read = qilin::rt::read_file(file, text);
+    const bool read = qilin::rt::read_file(file, raw);
     const int read_errno = errno;
     if (read) {
+        const std::string text = settings_text_from_file(raw);
         Settings s;
         std::string error;
         if (parse_settings(text, s, error)) {
@@ -907,7 +957,7 @@ Settings load_settings(const std::filesystem::path& folder, std::vector<std::str
         s = parse_settings_keeping_going(text, errors);
         std::filesystem::path bad = file;
         bad += ".bad";
-        const bool backed_up = qilin::rt::write_file_atomically(bad, text);
+        const bool backed_up = qilin::rt::write_file_atomically(bad, raw);  // (as it was, in its own encoding)
         for (const std::string& e : errors) qilin::rt::log("settings: %s, %s: left at its default", qilin::utf8_path(file).c_str(), e.c_str());
         const bool kept = backed_up && save_settings(folder, s);
         qilin::rt::log("settings: %zu line%s of %s didn't read%s", errors.size(), errors.size() == 1 ? "" : "s", qilin::utf8_path(file).c_str(),

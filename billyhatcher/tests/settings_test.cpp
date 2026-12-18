@@ -210,7 +210,7 @@ int main(int argc, char** argv) {
     // [display]
     check(error_of("[display]\nrender_resolution = 9\n").rfind("line 2: render_resolution is a whole number from 1 to 8", 0) == 0,
           "a resolution out of range");
-    check(error_has("[display]\nrender_resolution = 2x\n", "whole number") && error_has("[display]\nrender_resolution = -1\n", "whole number") &&
+    check(error_has("[display]\nrender_resolution = 2y\n", "whole number") && error_has("[display]\nrender_resolution = -1\n", "whole number") &&
               error_has("[display]\nrender_resolution =\n", "whole number") && error_has("[display]\nrender_resolution = 99999\n", "whole number"),
           "a resolution that isn't a number");
     {
@@ -656,6 +656,51 @@ int main(int argc, char** argv) {
                   return billy::parse_settings(std::string(std::istreambuf_iterator<char>(in), {}), reread, e) && same(reread, kept);
               }(),
               "and billy.ini is written back clean");
+        {
+            // Values with the units the menu shows them in ("80%", "4x", "40 ms") read; a wrong unit doesn't.
+            billy::Settings units;
+            std::string why;
+            check(billy::parse_settings("[display]\nanisotropy = 4x\nmsaa = 2x\nrender_resolution = 3x\nsharpness = 70 %\n"
+                                        "[sound]\nvolume = 80%\nlatency = 40 ms\n",
+                                        units, why) &&
+                      units.anisotropy == 4 && units.msaa == 2 && units.scale == 3 && units.sharpness == 70 && units.volume == 80 &&
+                      units.sound_latency_ms == 40,
+                  "values with the menu's units read");
+            check(!billy::parse_settings("[sound]\nvolume = 80x\n", units, why) && !billy::parse_settings("[display]\nanisotropy = 4%\n", units, why) &&
+                      !billy::parse_settings("[sound]\nvolume = %\n", units, why),
+                  "a wrong unit, or a unit alone, doesn't");
+        }
+        {
+            // Saved by Notepad as "Unicode" (UTF-16, either byte order, with its mark), or with CR alone
+            // between lines: read as the same settings, not every line refused and the defaults written.
+            const std::string plain = "[display]\r\nlook = crt\r\n[sound]\r\nvolume = 40\r\n# \xC3\x84 comment\r\n";
+            const auto utf16 = [&](bool big) {
+                std::string out = big ? std::string("\xFE\xFF") : std::string("\xFF\xFE");
+                const std::u16string wide = u"[display]\r\nlook = crt\r\n[sound]\r\nvolume = 40\r\n# \u00C4 comment\r\n";
+                for (const char16_t c : wide) {
+                    const char lo = static_cast<char>(c & 0xFF), hi = static_cast<char>(c >> 8);
+                    out += big ? hi : lo;
+                    out += big ? lo : hi;
+                }
+                return out;
+            };
+            check(billy::settings_text_from_file(utf16(false)) == billy::settings_text_from_file(plain) &&
+                      billy::settings_text_from_file(utf16(true)) == billy::settings_text_from_file(plain),
+                  "UTF-16 (either byte order) reads as the same text as UTF-8");
+            check(billy::settings_text_from_file("a\rb\r\nc\r") == "a\nb\nc\n", "CR alone and CR LF both end a line");
+            check(billy::settings_text_from_file(std::string("\xFF\xFE\x3D\xD8\x00\xDE", 6)) == "\xF0\x9F\x98\x80" &&
+                      billy::settings_text_from_file(std::string("\xFF\xFE\x3D\xD8", 4)) == "\xEF\xBF\xBD",
+                  "a surrogate pair is one character; half of one is U+FFFD");
+            for (const std::string& file : {utf16(false), utf16(true), std::string("[display]\rlook = crt\r[sound]\rvolume = 40\r")}) {
+                { std::ofstream(dir / "billy.ini", std::ios::binary) << file; }
+                std::vector<std::string> encoding_problems;
+                const billy::Settings read = billy::load_settings(dir, &encoding_problems);
+                std::ifstream after(dir / "billy.ini", std::ios::binary);
+                check(read.look == host::Look::crt && read.volume == 40 && encoding_problems.empty() &&
+                          std::string(std::istreambuf_iterator<char>(after), {}) == file,
+                      "billy.ini in UTF-16 or with CR line ends is read, and left as it is");
+            }
+        }
         std::filesystem::remove_all(dir);
     }
     {
