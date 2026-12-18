@@ -2,6 +2,37 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The disc reader no longer leaves a cut-short `main.dol` or a half-made extraction behind when a copy fails (a damaged image, a full drive): `qilin-disc dol` and `extract` remove what they wrote.
+- Windows: a disc image that another program also has open (a download manager, a sync client) is read, rather than refused as damaged.
+- GCZ images whose last block was compressed whole, padding included, are read.
+- The disc check says when a file is empty, holds only zeros where a disc starts, or is a CISO cut short: an unfinished copy or download, to copy again (it said "This isn't a GameCube disc image").
+- Windows: a crash through `abort()` (a failed check, a pure virtual call) or a bad argument to the C runtime is written to `billy.log` as a crash report, rather than the game closing without a word.
+- The recompiler tools give clearer errors: `qilin` won't write a listing over its input `main.dol`, `--build` without a title and plan rows with bad addresses are named, `qilin-dsp` no longer crashes on an output folder it can't make, and `--help` works for `qilin` and `qilin-disc`.
+- Source build on Windows: the disc picker shows `.gcz`, `.rvz` and `.wia` images, and a folder or a missing file given as the disc is said plainly. Visual Studio 2026 works for the Visual Studio compiler's build, and an installation without the C++ tools isn't picked.
+- `Update Billy Hatcher.bat` builds the launcher again too, so Play Billy Hatcher opens the updated one.
+- `./billy.sh` and `Play Billy Hatcher.bat -Play` build the game again first when the checkout has changed since it was built (a `git pull` by hand), instead of starting the old one.
+- `billy.sh`: a missing `make` says what to install; a folder given as `--disc` is said plainly; `CXX=c++` gets `cc` as its C compiler.
+- Source launcher: Check for updates on a tag, a commit, or a branch without an upstream says what to do, instead of git's error.
+- Android (experimental): a European or Japanese disc is lifted with its own plan on the phone; a refused disc image says why, in identify's words; an interrupted copy no longer leaves a disc-sized file behind, and a second copy can't start while one runs.
+- `check-controls.ps1`: relative paths work for `-Summarise`, `-Disc` and `-Game`.
+- The downloads' READMEs say what a Switch or PlayStation controller's buttons are, and that the build lifts with the kit's `plans` folder.
+- **When a save can't be written** (a full disk, the file held by another program, `save-backups` not writable), the game says why on screen, not only in `billy.log`.
+- Save files named in capitals (`SAVE.GCI`) are found on the memory card. A `.gcs` or `.sav` in the card folder is named in the log with how to convert it, and a `.gci` left off the card says why.
+- A save restore (`restore-save.txt`) that can't be carried out no longer stops the game: the saves stay as they were and a note says so.
+- A `billy.ini` that is a folder or can't be read is said, with the reason and what to do.
+- `billyhatcher --help` and `--version` work; an unknown option, two discs, or `--headless` with `--offscreen` gets a clear message instead of "disc not found".
+- `BILLY_AUDIO_DUMP`: the WAV file holds the whole recording (up to the last 5 s were cut off).
+- Developer variables are sturdier: spaces and trailing commas are taken in `BILLY_INPUT` and `BILLY_WATCH`; bad `BILLY_THREADS`, `BILLY_DSP_CAPTURE_AT` and `BILLY_SCALE` values are reported rather than misread; `BILLY_PROFILE` on macOS no longer stops the game.
+- A controller that refuses rumble is no longer asked again every frame, and rumble always stops when it should.
+- Starting the game minimised no longer breaks the settings menu.
+- The graphics driver's device and format lists are read reliably, a window surface lost meanwhile is made again, and a window with no usable pixel format gets a clear message. If the chosen GPU is present but can't run the game, the log says why; Vulkan errors such as `VK_ERROR_UNKNOWN` are named.
+- The shader cache is no longer cut short or overwritten when the driver's cache grows while it is saved.
+- The F3 frame times and the performance reports no longer count pictures while the window is minimised or hidden, and a desktop whose refresh rate the system doesn't report no longer switches the display mode in full screen.
+- A long F9 capture that runs out of memory leaves out the pictures that don't fit instead of crashing.
+- Windows: exclusive-mode sound no longer uses a whole CPU core when the device's wait fails.
+
 ## [0.5.0] - 2026-12-17
 
 - The Windows download no longer carries `Check controls and performance.bat` and `kit\check-controls.ps1`: the maintainer's hardware checklist, which players didn't need and which could draw antivirus or SmartScreen prompts. It stays in the project for the maintainer, as APB QilinRecomp's.
