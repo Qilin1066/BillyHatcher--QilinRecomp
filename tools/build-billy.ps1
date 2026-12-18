@@ -99,11 +99,19 @@ function Add-Tool([string]$name, [string[]]$folders) {
 if ($onWindows) {
     $vs = ""
     $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
-    if (Test-Path -LiteralPath $vswhere) { $vs = & $vswhere -latest -products * -property installationPath | Select-Object -First 1 }
+    $vsMajor = ""
+    if (Test-Path -LiteralPath $vswhere) {
+        # The newest Visual Studio with the C++ compiler (not one without "Desktop development with
+        # C++" that happens to be newer), and its major version, for the generator below.
+        $found = @(& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -format value -property installationPath)
+        if ($found.Count) { $vs = $found[0] }
+        $versions = @(& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -format value -property installationVersion)
+        if ($versions.Count) { $vsMajor = ($versions[0] -split "\.")[0] }
+    }
     $ide = if ($vs) { Join-Path $vs "Common7\IDE\CommonExtensions\Microsoft" } else { "" }
     $haveCmake = Add-Tool "cmake" @($(if ($ide) { Join-Path $ide "CMake\CMake\bin" }), (Join-Path $env:ProgramFiles "CMake\bin"))
     $haveGit = Add-Tool "git" @((Join-Path $env:ProgramFiles "Git\cmd"), $(if ($ide) { Join-Path $ide "TeamFoundation\Team Explorer\Git\cmd" }))
-    if (-not $vs) { throw "Visual Studio 2022 wasn't found. Install it (the free Community edition) with 'Desktop development with C++'." }
+    if (-not $vs) { throw "Visual Studio 2022 or newer with its C++ compiler wasn't found. Install it (the free Community edition) with 'Desktop development with C++', or add that in the Visual Studio Installer." }
     if (-not $haveCmake) { throw "CMake wasn't found. In the Visual Studio Installer, add 'C++ CMake tools for Windows'." }
     if (-not $haveGit) { throw "Git wasn't found. Install Git for Windows (git-scm.com), or add 'Git for Windows' in the Visual Studio Installer." }
 } elseif (-not (Get-Command cmake -ErrorAction SilentlyContinue)) {
@@ -225,7 +233,11 @@ if ($useClang -and -not (Test-Path -LiteralPath (Join-Path $build "CMakeCache.tx
         "-DCMAKE_C_COMPILER=$tool/x86_64-w64-mingw32-clang.exe", "-DCMAKE_CXX_COMPILER=$tool/x86_64-w64-mingw32-clang++.exe",
         "-DCMAKE_RC_COMPILER=$tool/x86_64-w64-mingw32-windres.exe", "-DCMAKE_EXE_LINKER_FLAGS=-static")
 } elseif ($onWindows -and -not (Test-Path -LiteralPath (Join-Path $build "CMakeCache.txt"))) {
-    $configure += @("-G", "Visual Studio 17 2022", "-A", "x64")
+    # Visual Studio's compiler, through the generator of the version installed: 2026's is 18 (a PC set up
+    # now gets 2026, which "Visual Studio 17 2022" can't find), else CMake's own choice.
+    $generator = switch ($vsMajor) { "17" { "Visual Studio 17 2022" } "18" { "Visual Studio 18 2026" } default { "" } }
+    if ($generator) { $configure += @("-G", $generator) }
+    $configure += @("-A", "x64")
 }
 if (-not $onWindows) { $configure += "-DCMAKE_BUILD_TYPE=Release" }
 # How many files are compiled at once: one per core, but no more than the memory free now

@@ -99,7 +99,7 @@ A GPU driver with **Vulkan 1.3 is required**. This build is experimental and has
 
 ### From the source on Windows
 
-With Visual Studio 2022 (17.10 or newer, with "Desktop development with C++", which brings CMake and Ninja) and Git installed, in the project's folder:
+With Visual Studio 2022 (17.10 or newer) or 2026 (with "Desktop development with C++", which brings CMake and Ninja) and Git installed, in the project's folder:
 
 - **`Play Billy Hatcher.bat`** opens the launcher, the downloads' own (the first time it builds the launcher first): choose your disc there (or drop it onto the window), and it builds the game and starts it. Its Check for updates fast-forwards your checkout from GitHub and builds again. This launcher is `tools/player-kit/source-launcher.cpp` over the shared one, as Wind Waker HD QilinRecomp's.
 - **`Update Billy Hatcher.bat`** pulls the latest code, rebuilds what changed and starts the game.
