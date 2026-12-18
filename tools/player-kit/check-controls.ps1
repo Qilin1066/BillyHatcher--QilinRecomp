@@ -84,7 +84,10 @@ function Get-Summary([string]$log) {
 }
 
 if ($Summarise) {
-    Get-Summary $Summarise | ForEach-Object { Write-Output $_ }
+    # (A relative path is PowerShell's current folder's: .NET's ReadAllLines would take the process's,
+    # which a cd in the window doesn't change.)
+    if (-not (Test-Path -LiteralPath $Summarise -PathType Leaf)) { Write-Host "No log at $Summarise" -ForegroundColor Red; exit 1 }
+    Get-Summary (Resolve-Path -LiteralPath $Summarise).ProviderPath | ForEach-Object { Write-Output $_ }
     exit 0
 }
 
@@ -131,6 +134,10 @@ if (-not $Disc) {
 }
 if (-not $Disc) { Stop-Check "No disc is remembered: start the game once with Play Billy Hatcher, then run this again." }
 if (-not (Test-Path -LiteralPath $Disc -PathType Leaf)) { Stop-Check "The disc remembered isn't there any more ($Disc): choose it again in Play Billy Hatcher." }
+# Full paths: the game starts in its own folder (a -Disc relative to this window's folder would be
+# looked for there), and .NET's process start takes a relative -Game from the process's folder.
+$Game = (Resolve-Path -LiteralPath $Game).ProviderPath
+$Disc = (Resolve-Path -LiteralPath $Disc).ProviderPath
 
 # The folder for this check.
 if (-not $Reports) { $Reports = Join-Path $top ("Hardware checks\" + (Get-Date -Format "yyyyMMdd-HHmmss")) }
