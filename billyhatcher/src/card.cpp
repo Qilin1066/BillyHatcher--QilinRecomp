@@ -37,6 +37,7 @@
 #include <cstring>
 #include <filesystem>
 #include <functional>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -125,6 +126,12 @@ void change_ends(const std::function<int32_t()>& commit) {
     g_changes_under_way.fetch_sub(1);
 }
 
+std::string lower_ascii(std::string s) {
+    for (char& ch : s)
+        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+    return s;
+}
+
 uint16_t get16(const Entry& f, size_t at) { return static_cast<uint16_t>(f.e[at] << 8 | f.e[at + 1]); }
 uint32_t get32(const Entry& f, size_t at) { return uint32_t{get16(f, at)} << 16 | get16(f, at + 2); }
 void put16(Entry& f, size_t at, uint16_t v) { f.e[at] = static_cast<uint8_t>(v >> 8), f.e[at + 1] = static_cast<uint8_t>(v); }
@@ -134,6 +141,15 @@ uint32_t blocks_of(const Entry& f) { return get16(f, kBlocks); }
 const fs::path& user() {
     if (g_user.empty()) g_user = qilin::host::user_folder();
     return g_user;
+}
+
+// What went wrong with a save on the host (a full disk, a file held open), for the player: the game
+// itself only says its save failed, and the reason was in billy.log alone (take_card_problem).
+std::mutex g_problem_lock;
+std::string g_problem;  // under g_problem_lock
+void tell_player(const std::string& text) {
+    const std::lock_guard l(g_problem_lock);
+    g_problem = text;
 }
 
 FILE* open_file(const fs::path& p, const char* mode) {
@@ -216,13 +232,22 @@ void scan(uint32_t slot) {
     for (fs::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec)) {
         std::error_code entry;  // (one entry that can't be looked at mustn't end the listing: the saves after it would vanish)
         if (!it->is_regular_file(entry)) continue;
+        // The extension in any case: a save exported by a card manager or copied from another system
+        // can be SAVE.GCI, which was passed over without a word.
+        const std::string extension = lower_ascii(qilin::utf8_path(it->path().extension()));
         if (it->path().extension() == kTempSuffix) {
             rt::log("saves: a write to %s was cut short last time: the file before it is kept",
                     qilin::utf8_path(it->path().stem()).c_str());
             std::error_code gone;
             fs::remove(it->path(), gone);
-        } else if (it->path().extension() == kSuffix) {
+        } else if (extension == kSuffix) {
             found.push_back(it->path());
+        } else if (extension == ".gcs" || extension == ".sav") {
+            // Other card managers' save formats (a header of their own before the .gci's): not read.
+            // Said, as a save dropped into the folder that the game doesn't show looks like a bug.
+            rt::log("saves: %s is a %s save (another card manager's format): only .gci files are read; convert it to .gci "
+                    "(Dolphin's Memory Card Manager imports it and exports a .gci)",
+                    qilin::utf8_path(it->path()).c_str(), extension.c_str() + 1);
         }
     }
     if (ec) {
@@ -244,6 +269,7 @@ void scan(uint32_t slot) {
         Entry f;
         f.host = p;
         FILE* in = open_file(p, "rb");
+        const bool in_opened = in != nullptr;
         const bool read = in && std::fread(f.e.data(), 1, kEntrySize, in) == kEntrySize;
         if (in) std::fclose(in);
         ec.clear();  // (an error from the folder's listing above isn't this file's)
@@ -251,7 +277,18 @@ void scan(uint32_t slot) {
         const uint32_t blocks = blocks_of(f);
         if (!read || ec || f.e[kGame] == 0xFF || f.e[kGame] == 0 || blocks == 0 ||
             size != kEntrySize + uintmax_t{blocks} * kCardSectorSize) {
-            rt::log("saves: %s isn't a card file (.gci: a 64-byte entry and its 8 KiB blocks): left alone", qilin::utf8_path(p).c_str());
+            // Why, for a player who dropped a save in: one that can't be read, or whose size isn't what
+            // its entry says (cut short by a download, or another format with a header of its own).
+            std::string why;
+            if (!in_opened) why = "it can't be opened";
+            else if (!read && !ec && size < kEntrySize) why = "it is " + std::to_string(size) + " bytes, shorter than the entry";
+            else if (!read || ec) why = "it can't be read";
+            else if (f.e[kGame] == 0xFF || f.e[kGame] == 0 || blocks == 0) why = "its entry names no game, or no blocks";
+            else
+                why = "its entry says " + std::to_string(blocks) + " blocks, " + std::to_string(kEntrySize + uintmax_t{blocks} * kCardSectorSize) +
+                      " bytes with the entry, but it is " + std::to_string(size) + " bytes";
+            rt::log("saves: %s isn't a card file (.gci: a 64-byte entry and its 8 KiB blocks; %s): left alone", qilin::utf8_path(p).c_str(),
+                    why.c_str());
             continue;
         }
         fresh.push_back(std::move(f));
@@ -323,6 +360,8 @@ bool keep(Entry& f) {
     std::string error;
     if (!backup_save(user(), f.host, error)) {
         rt::log("saves: %s", error.c_str());
+        tell_player("The save wasn't written: its previous version couldn't be kept in save-backups (" + error +
+                    "). The save on the card is as it was.");
         return false;
     }
     return f.kept = true;
@@ -339,6 +378,8 @@ bool rewrite(Entry& f, const std::array<uint8_t, kEntrySize>& entry, const uint8
     if (length) std::memcpy(image.data() + kEntrySize + offset, data, length);
     if (!replace_file(f.host, image)) {
         rt::log("saves: %s couldn't be written: the one before it is kept", qilin::utf8_path(f.host).c_str());
+        tell_player("The save couldn't be written to " + qilin::utf8_path(f.host) +
+                    " (a full disk, or the file held by another program?): the save before it is kept.");
         return false;
     }
     f.e = entry;
@@ -578,6 +619,7 @@ Outcome do_create(Cpu& c, uint32_t slot, const std::string& name, uint32_t size,
         std::memcpy(image.data(), f.e.data(), kEntrySize);
         if (!replace_file(f.host, image)) {
             rt::log("saves: %s couldn't be created", qilin::utf8_path(f.host).c_str());
+            tell_player("A new save couldn't be made at " + qilin::utf8_path(f.host) + " (a full disk, or a folder that can't be written?).");
             return kIoError;
         }
         g_cards[slot].dir[no] = f;
@@ -641,6 +683,7 @@ Outcome do_delete(Card& k, uint32_t no) {
         std::error_code ec;
         if (!keep(*f) || !fs::remove(f->host, ec) || ec) {
             rt::log("saves: %s couldn't be deleted", qilin::utf8_path(f->host).c_str());
+            tell_player(qilin::utf8_path(f->host) + " couldn't be deleted (held by another program?): it is still on the card.");
             return kIoError;
         }
         g_cards[slot].dir[no].reset();
@@ -810,7 +853,10 @@ void CARDInit(Cpu&) {
     configure_card_pull(std::getenv("BILLY_CARD_PULL_AT"));
     std::error_code ec;
     fs::create_directories(card_folder(0), ec);
-    if (ec) rt::fatal(nullptr, "can't create the memory card's folder %s: %s", qilin::utf8_path(card_folder(0)).c_str(), ec.message().c_str());
+    if (ec)
+        rt::fatal(nullptr, "can't create the memory card's folder %s: %s. The game keeps its saves there: make the data folder "
+                  "writable (a read-only or full drive, or a file called card-a in its place), or set QILIN_SAVE_DIR to another folder",
+                  qilin::utf8_path(card_folder(0)).c_str(), ec.message().c_str());
     rt::log("saves: memory card A is %s%s", qilin::utf8_path(card_folder(0)).c_str(),
             card_present(1) ? ", and there is a card B beside it" : "");
 }
@@ -883,6 +929,11 @@ bool card_present(uint32_t slot) {
 }
 bool card_busy() {
     return std::any_of(g_cards.begin(), g_cards.end(), [](const Card& k) { return k.busy; });
+}
+
+std::string take_card_problem() {
+    const std::lock_guard l(g_problem_lock);
+    return std::exchange(g_problem, {});
 }
 
 bool card_saving(uint64_t quiet_ns) {

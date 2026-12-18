@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <optional>
+#include <string>
 
 namespace billy {
 
@@ -20,6 +21,10 @@ bool card_busy();
 // ended less than `quiet_ns` ago, so that more of the same save is likely to follow: any thread
 // (main.cpp's quit lets a save finish first).
 bool card_saving(uint64_t quiet_ns);
+// Why the last save, new save or delete the host couldn't carry out failed (a full disk, a file held
+// open), in words for the player, once; empty when nothing has since it was last asked: any thread
+// (main.cpp shows it on screen, as the game itself says only that the save failed).
+std::string take_card_problem();
 // The folder that is the card in a slot: <user folder>/card-a, card-b.
 std::filesystem::path card_folder(uint32_t slot);
 // The host disk's free bytes where a card's folder is, or none when it can't be told:

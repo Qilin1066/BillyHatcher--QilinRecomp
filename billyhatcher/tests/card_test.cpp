@@ -210,7 +210,10 @@ int main() {
     fs::rename(folder / "save-backups", folder / "saved-history");
     { std::ofstream obstruction(folder / "save-backups"); obstruction << "blocked"; }
     std::memset(rt::guest_ptr(buffer), 0x22, 0x2000);
+    check(billy::take_card_problem().empty(), "no save has failed yet: nothing to tell the player");
     check(write(info, buffer, 0x2000, 0) == -5 && bytes(save) == good, "if the old save can't be kept, the write fails and the save stays");
+    check(billy::take_card_problem().find("save-backups") != std::string::npos && billy::take_card_problem().empty(),
+          "and the player is told why (once), not only billy.log");
     fs::remove(folder / "save-backups");
     fs::rename(folder / "saved-history", folder / "save-backups");
     check(write(info, buffer, 0x2000, 0) == 0 && billy::save_backups(folder).size() == 2, "with the history back, the write goes through");
@@ -368,6 +371,25 @@ int main() {
     check(wait(call("CARDDeleteAsync", 0, name2, done), 0) == 0 && call("CARDOpen", 0, name2, info) == -4 &&
               fs::exists(folder / "card-a" / "Copied (download).gci"),
           "deleting the save deletes it once; the copy left out stays in the folder");
+
+    // ---- a save whose extension is in capitals (SAVE.GCI, from a card manager) is on the card too;
+    // another manager's format (.gcs, .sav) is said and left alone
+    {
+        std::string save_file(64 + 8192, '\x66');
+        std::memset(save_file.data(), 0, 64);
+        std::memcpy(save_file.data(), "GEZE8P", 6);
+        std::memcpy(save_file.data() + 8, "Loud", 4);
+        save_file[0x34] = 4, save_file[0x39] = 1;
+        std::ofstream(folder / "card-a" / "LOUD.GCI", std::ios::binary) << save_file;
+        std::ofstream(folder / "card-a" / "other.gcs", std::ios::binary) << "a .gcs header and then a save";
+    }
+    call("CARDUnmount", 0);
+    set(name2, "Loud");
+    check(mount(0) == 0 && call("CARDOpen", 0, name2, info) == 0 && read(info, buffer2, 0x200, 0) == 0 && *rt::guest_ptr(buffer2) == 0x66,
+          "a .GCI file is read as a .gci");
+    check(wait(call("CARDDeleteAsync", 0, name2, done), 0) == 0 && !fs::exists(folder / "card-a" / "LOUD.GCI") &&
+              fs::exists(folder / "card-a" / "other.gcs"),
+          "and deleted as one; the .gcs is left in the folder");
 
 #if !defined(_WIN32)
     // ---- a card folder that can't be listed (its permissions changed, a network share's hiccup): the
