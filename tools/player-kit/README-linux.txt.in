@@ -100,7 +100,9 @@ kit/qilin-disc      reads your disc: copies its main.dol out
 kit/qilin           the recompiler: turns main.dol and the disc's movie module
                     into C++, and says whether a disc is the right one
 kit/qilin-dsp       the same for the sound processor's program inside main.dol
-kit/plan.tsv        which parts of the game are recompiled, and which run natively
+kit/plans/          which parts of the game are recompiled, and which run natively:
+                    the USA release's plan (GEZE8P/plan.tsv), which the build moves by
+                    shape to a European or Japanese disc (kit/plan.tsv: the same plan)
 kit/lib, include    the prebuilt rest of the game: its runtime, the renderer,
                     sound, the window and controls (SDL3), the menu (Dear ImGui)
 kit/toolchain/zig   zig, which compiles the game's C++ (Clang inside)
