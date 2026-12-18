@@ -57,8 +57,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -68,6 +70,9 @@
 #include "dsp_core.hpp"
 #include "hw.hpp"
 #include "os.hpp"
+#include "qilin/path.hpp"
+#include "qilin/rt/file.hpp"
+#include "qilin/rt/options.hpp"
 #include "qilin/rt/report.hpp"
 
 namespace billy {
@@ -406,7 +411,7 @@ bool rom_entry(void*, dsp::Core& core, uint16_t address) {
 // BILLY_DSP_CAPTURE_AT'th (default 2000: ten seconds in), and that frame's mails.
 // BILLY_DSP_CAPTURE_AT may list several frames, in order ("2000,9000"): each goes to
 // <file> with "-<frame>" before its extension.
-std::string g_capture_path;
+std::filesystem::path g_capture_path;  // (a path, not the variable's bytes: one outside the ANSI code page opens on Windows too)
 std::vector<uint64_t> g_capture_at;  // the frames still to capture
 bool g_capture_several = false;
 FILE* g_capture = nullptr;  // (open while a frame's mails are written)
@@ -415,14 +420,15 @@ unsigned g_capture_mails = 0;
 void capture_mail(uint32_t mail) {
     if (!g_capture) {
         if ((mail & 0xFFFF0000u) != kAxListMail || g_ucode != Microcode::Loaded || g_stats.ax_lists + 1 != g_capture_at.front()) return;
-        std::string path = g_capture_path;
+        std::filesystem::path path = g_capture_path;
         if (g_capture_several) {
-            const size_t dot = path.find_last_of('.'), slash = path.find_last_of("/\\");
-            const size_t at = dot != std::string::npos && (slash == std::string::npos || dot > slash) ? dot : path.size();
-            path.insert(at, "-" + std::to_string(g_capture_at.front()));
+            std::filesystem::path name = path.stem();
+            name += "-" + std::to_string(g_capture_at.front());
+            name += path.extension();
+            path.replace_filename(name);
         }
-        g_capture = std::fopen(path.c_str(), "wb");
-        if (!g_capture) rt::fatal(nullptr, "BILLY_DSP_CAPTURE: can't write %s", path.c_str());
+        g_capture = rt::open_file(path, "wb");
+        if (!g_capture) rt::fatal(nullptr, "BILLY_DSP_CAPTURE: can't write %s", qilin::utf8_path(path).c_str());
         g_capture_mails = 0;
         const auto put = [](const void* p, size_t n) {
             if (std::fwrite(p, 1, n, g_capture) != n) rt::fatal(nullptr, "BILLY_DSP_CAPTURE: the file couldn't be written");
@@ -437,9 +443,10 @@ void capture_mail(uint32_t mail) {
         put(aram_base(), kAramSize);
         put(&dsp::kCaptureMails, sizeof dsp::kCaptureMails);
     }
-    std::fwrite(&mail, 4, 1, g_capture);
+    // (Checked, as the state before it is: a capture short of its mails reads as another's.)
+    if (std::fwrite(&mail, 4, 1, g_capture) != 1) rt::fatal(nullptr, "BILLY_DSP_CAPTURE: the file couldn't be written");
     if (++g_capture_mails == dsp::kCaptureMails) {
-        std::fclose(g_capture);
+        if (std::fclose(g_capture) != 0) rt::fatal(nullptr, "BILLY_DSP_CAPTURE: the file couldn't be written");
         g_capture = nullptr;
         rt::log("dsp: captured AX frame %llu (BILLY_DSP_CAPTURE)", static_cast<unsigned long long>(g_capture_at.front()));
         g_capture_at.erase(g_capture_at.begin());
@@ -809,14 +816,19 @@ void init_audio() {
     };
     g_core.rom = rom_entry;
     g_trace = dsp::trace::init();
-    if (const char* path = std::getenv("BILLY_DSP_CAPTURE"); path && *path && g_capture_path.empty()) {
-        g_capture_path = path;
+    if (auto path = rt::environment_path("BILLY_DSP_CAPTURE"); !path.empty() && g_capture_path.empty()) {
+        g_capture_path = std::move(path);
         const char* at = std::getenv("BILLY_DSP_CAPTURE_AT");
-        for (const char* p = at && *at ? at : "2000"; *p;) {
-            char* end = nullptr;
-            g_capture_at.push_back(std::strtoull(p, &end, 10));
-            if (end == p || (*end && *end != ',')) rt::fatal(nullptr, "BILLY_DSP_CAPTURE_AT: \"%s\" is not a list of frame numbers", at);
-            p = *end ? end + 1 : end;
+        // Frame numbers from 1, in increasing order: the capture waits for the first of them, so one
+        // out of order (or a "-1", which strtoull read as 2^64 - 1) was never reached, and nor was any after it.
+        for (std::string_view list = at && *at ? at : "2000";;) {
+            const size_t comma = list.find(',');
+            const auto frame = rt::parse_integer<uint64_t>(list.substr(0, comma));
+            if (!frame || *frame == 0 || (!g_capture_at.empty() && *frame <= g_capture_at.back()))
+                rt::fatal(nullptr, "BILLY_DSP_CAPTURE_AT: \"%s\" is not a list of frame numbers from 1, in increasing order", at);
+            g_capture_at.push_back(*frame);
+            if (comma == list.npos) break;
+            list.remove_prefix(comma + 1);
         }
         g_capture_several = g_capture_at.size() > 1;
     }

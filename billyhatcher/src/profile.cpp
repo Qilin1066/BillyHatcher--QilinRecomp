@@ -423,7 +423,8 @@ void start_profiler() {
 namespace billy {
 void start_profiler() {
     if (const char* path = std::getenv("BILLY_PROFILE"); path && *path)
-        qilin::rt::fatal(nullptr, "BILLY_PROFILE works on Linux (x86-64, ARM64) and Windows (x64) only");
+        // (Said, and the game plays on: a development setting left in the environment needn't stop it.)
+        qilin::rt::log("BILLY_PROFILE works on Linux (x86-64, ARM64) and Windows (x64) only: no profile is taken");
 }
 }  // namespace billy
 

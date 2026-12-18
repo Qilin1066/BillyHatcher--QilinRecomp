@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <map>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -62,8 +63,9 @@ void watch_guest_values() {
         const char* e = std::getenv("BILLY_WATCH");
         for (std::string text = e ? e : ""; !text.empty();) {
             const size_t comma = text.find(',');
-            const std::string item = text.substr(0, comma);
+            const std::string item(rt::trim_number(std::string_view(text).substr(0, comma)));
             text = comma == std::string::npos ? "" : text.substr(comma + 1);
+            if (item.empty()) continue;  // (a trailing comma, or spaces after one, as BILLY_INPUT takes them: not a fatal error)
             Watch w{item, {}, 4, 0, false, false};
             const size_t colon = item.find(':');
             std::string_view path = std::string_view(item).substr(0, colon);

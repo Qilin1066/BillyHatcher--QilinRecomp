@@ -242,6 +242,9 @@ int main() {
         check(at(std::numeric_limits<double>::quiet_NaN()).buttons == 0,
               "an invalid clock sample cannot activate scripted input");
         check(billy::parse_input_script("", script, e) && script.empty(), "an empty script is no presses");
+        check(billy::parse_input_script("Start@12, A@14.5 ,\tB@1+2 ", script, e) && script.size() == 3 &&
+                  script[1].buttons == billy::kGcA && script[2].buttons == billy::kGcB && script[2].duration == 2.0,
+              "spaces around a script's items are allowed");
         check(!billy::parse_input_script("Jump@3", script, e) && e.find("isn't a button") != std::string::npos, "an unknown button is named");
         check(!billy::parse_input_script("A", script, e) && e.find("what@seconds") != std::string::npos, "a press needs a time");
         check(!billy::parse_input_script("A@nan", script, e) && !billy::parse_input_script("A@1+inf", script, e) &&

@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <utility>
 #include <iterator>
+#include <string_view>
 
 #include "input_map.hpp"
 #include "qilin/host/analog.hpp"
@@ -144,7 +145,8 @@ bool parse_input_script(const std::string& text, std::vector<ScriptStep>& out, s
     int mark = -1;  // the last Mark read
     while (at < text.size()) {
         const size_t end = std::min(text.find(',', at), text.size());
-        const std::string item = text.substr(at, end - at);
+        // (Spaces around an item are allowed: "Start@12, A@14" was refused, its second item " A".)
+        const std::string item(qilin::rt::trim_number(std::string_view(text).substr(at, end - at)));
         at = end + 1;
         if (item.empty()) continue;
         const auto fail = [&](const char* why) {

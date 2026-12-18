@@ -12,8 +12,11 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <string_view>
 #include <vector>
 #include <atomic>
+
+#include "qilin/rt/options.hpp"
 
 #include "build.hpp"
 #include "boot.hpp"
@@ -180,11 +183,20 @@ void poll_retrace() {
             g_retrace_pending = false;
             ++g_retraces;
             static const std::vector<double> threads_at = [] {  // BILLY_THREADS (threads.hpp): one time, or several with commas
+                // Each a number of seconds, in order. One that isn't (a typing mistake) read as 0 and
+                // listed the threads at once, and a time before the last at the next retrace: said and
+                // left out instead.
                 std::vector<double> times;
-                for (const char* e = std::getenv("BILLY_THREADS"); e && *e;) {
-                    char* end = nullptr;
-                    times.push_back(std::strtod(e, &end));
-                    e = *end == ',' ? end + 1 : "";
+                const char* e = std::getenv("BILLY_THREADS");
+                for (std::string_view text = e ? e : ""; !text.empty();) {
+                    const size_t comma = text.find(',');
+                    const std::string_view item = text.substr(0, comma);
+                    text = comma == text.npos ? std::string_view{} : text.substr(comma + 1);
+                    const auto seconds = rt::parse_finite_real(item);
+                    if (!seconds || *seconds < 0 || (!times.empty() && *seconds <= times.back()))
+                        rt::log("BILLY_THREADS: \"%.*s\" isn't a time in seconds after the one before: left out", int(item.size()), item.data());
+                    else
+                        times.push_back(*seconds);
                 }
                 return times;
             }();
