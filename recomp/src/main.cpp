@@ -48,6 +48,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
 #include "builds.hpp"
@@ -75,8 +76,8 @@ struct Failure {
     std::string message;
 };
 
-int usage() {
-    std::print(stderr,
+int usage(std::FILE* to = stderr) {
+    std::print(to,
                "qilin " QILIN_VERSION "\n"
                "usage:\n"
                "  qilin info    <main.dol> [--json out.json]\n"
@@ -92,7 +93,7 @@ int usage() {
                "  qilin fingerprints <GEZE8P main.dol> --plan plan.tsv -o sdk_fingerprints.inc\n"
                "  qilin identify <disc image> --json [--build <title>]\n"
                "  qilin --version\n");
-    return 2;
+    return to == stderr ? 2 : 0;
 }
 
 struct Args {
@@ -112,6 +113,16 @@ uint32_t parse_u32(std::string_view s) {
     const auto [end, ec] = std::from_chars(s.data(), s.data() + s.size(), v, radix);
     if (ec != std::errc{} || end != s.data() + s.size()) throw Failure{std::format("not a number: {}", s)};
     return v;
+}
+
+// A listing or JSON written over the main.dol it was made from would destroy the input: refused.
+void refuse_overwriting_input(const Args& a) {
+    if (a.command == "lift") return;  // (-o is a folder)
+    for (const auto* out : {&a.out, &a.json}) {
+        std::error_code ec;
+        if (*out && std::filesystem::equivalent(native_path(a.input), native_path(**out), ec))
+            throw Failure{std::format("{} would be written over its own input, {}: name another file", **out, a.input)};
+    }
 }
 
 Args parse_args(std::span<char*> argv) {
@@ -140,6 +151,7 @@ Args parse_args(std::span<char*> argv) {
         else throw Failure{std::format("unexpected argument {}", arg)};
     }
     if (a.input.empty()) throw Failure{"missing input file"};
+    refuse_overwriting_input(a);
     return a;
 }
 
@@ -376,7 +388,14 @@ std::vector<PlanRange> load_plan(const std::string& path) {
         }
         if (col.size() != 4 || (col[2] != "lift" && col[2] != "replace" && col[2] != "drop" && col[2] != "wrap"))
             throw Failure{std::format("{}:{}: expected start, end, lift|replace|drop|wrap, library", path, n)};
-        PlanRange r{parse_u32("0x" + col[0]), parse_u32("0x" + col[1]), col[2], col[3]};
+        const auto address = [&](const std::string& text) {
+            try {
+                return parse_u32("0x" + text);
+            } catch (const Failure&) {
+                throw Failure{std::format("{}:{}: {} isn't an address (8 hex digits, no 0x)", path, n, text)};
+            }
+        };
+        PlanRange r{address(col[0]), address(col[1]), col[2], col[3]};
         if (r.end <= r.start) throw Failure{std::format("{}:{}: empty range", path, n)};
         for (const PlanRange& o : out) {  // disjoint, or one inside the other
             if (r.start == o.start && r.end == o.end && (r.plan != o.plan || r.library != o.library))
@@ -582,7 +601,8 @@ int cmd_lift(const Args& a) {
         return best;
     };
     const std::filesystem::path dir = native_path(*a.out);
-    std::filesystem::create_directories(dir);
+    if (std::error_code ec; !std::filesystem::create_directories(dir, ec) && ec)
+        throw Failure{std::format("cannot make the folder {}: {}", *a.out, ec.message())};
     // A file whose text is unchanged is left alone, so a build after an update
     // recompiles only what the update changed.
     auto write = [&](const std::string& name, const std::string& text) {
@@ -949,6 +969,7 @@ int cmd_identify(int argc, char** argv) {
         const std::string_view a = argv[i];
         if (a == "--json") json = true;
         else if (a == "--build" && i + 1 < argc) build = argv[++i];
+        else if (a == "--build") problem = "identify: --build needs the title of a build.";
         else if (!a.starts_with("-") && !path) path = std::string(a);
         else problem = std::format("identify: unexpected argument {}.", a);
     }
@@ -986,6 +1007,7 @@ int main(int raw_argc, char** raw_argv) {
         return 1;
     }
     if (argc >= 2 && std::string_view(argv[1]) == "identify") return cmd_identify(argc, argv);
+    if (argc == 2 && (std::string_view(argv[1]) == "--help" || std::string_view(argv[1]) == "-h")) return usage(stdout);
     if (argc == 2 && std::string_view(argv[1]) == "--version") {
         std::println("qilin " QILIN_VERSION);
         return 0;
