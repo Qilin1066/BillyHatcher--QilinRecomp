@@ -32,6 +32,16 @@
 - The F3 frame times and the performance reports no longer count pictures while the window is minimised or hidden, and a desktop whose refresh rate the system doesn't report no longer switches the display mode in full screen.
 - A long F9 capture that runs out of memory leaves out the pictures that don't fit instead of crashing.
 - Windows: exclusive-mode sound no longer uses a whole CPU core when the device's wait fails.
+- Android (experimental): the PC's Android builder, `build-apk.py` and `android_setup.py` take `.gcz`, `.rvz` and `.wia` images as the app does, and a disc check that gives no answer is a plain message. The app checks the phone's free space before copying the image, shows "N of M MB copied", keeps the screen on while it copies and builds, and a build survives the launcher being re-created (rotating, a font or language change). Back opens the settings menu instead of closing the game; the game's reset reopens it; the PC-built APK runs the game in its own process. A thumb resting on the screen beside the controls no longer leaves the touch buttons dead. The game's log also goes to logcat. The in-app help and `README.txt` start with the APK and list every image type.
+- `billy.ini` saved by Notepad as "Unicode" (UTF-16) or with old Mac line ends is read, rather than every line failing; values written with the menu's units (`80%`, `4x`, `40 ms`) are taken.
+- Controllers: a button pressed and let go between two reads of the pad (a quick tap) and a trigger squeezed briefly are seen by the game.
+- The render scale is lowered to the largest the GPU can make (Raspberry Pi 4, many phones), and said once in the log, rather than asking it for a picture larger than it can make. FSR 3's setup is undone whole when part of it fails.
+- Saving is waited for by time (10 s), not by a count of polls that could end before a slow save finished; the same for the reset's wait.
+- Linux and macOS: a pipe or device given as the disc is refused with a message, rather than the game waiting for ever; a disc in a folder that can't be opened says so rather than "moved or deleted".
+- A developer or tuning variable (`BILLY_*`, `QILIN_*`) with a value that isn't a number is said in the log rather than silently ignored; `BILLY_INTERP_LOG`, `BILLY_SURVEY` and `BILLY_PROBE_DIR` take folders with any letters; `render_test` refuses a count of 0; `--offscreen` draws at the size of the pictures it saves (2x), not 3x.
+- Windows: a game started without `LOCALAPPDATA` in its environment uses the profile's `AppData\Local` rather than stopping; the last copy's lock still being deleted (a virus scanner) is waited for rather than the game running unlocked.
+- When the game stands still for 10 s, the log names the last file it opened, what the main loop was doing, and each game thread's wait and the drive's state.
+- The iPad README lists every image type the game reads.
 
 ## [0.5.0] - 2026-12-17
 
