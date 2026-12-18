@@ -199,7 +199,8 @@ Each reads your own disc or its `main.dol`; none of their output belongs in the 
 build/qilin-disc info|list|extract|dol|verify <image or folder>   # the disc
 build/qilin identify <image> --json                              # is it the supported build?
 build/qilin info|insns|cfg|coverage|suspects path/to/main.dol     # sections, listing, functions, coverage
-build/qilin lift path/to/main.dol -o generated --plan data/GEZE8P/plan.tsv --movie-disc <image>
+build/qilin lift path/to/main.dol -o generated --plans data --movie-disc <image>   # its release's plan (data/<disc ID>/plan.tsv, or GEZE8P's moved by shape)
+build/qilin sdk path/to/main.dol [--game GEZP8P]                  # the places the port needs, found by shape, or what is missing
 build/qilin-dsp lift path/to/main.dol -o dsp_ucode.cpp            # the DSP microcode as C++
 ```
 
