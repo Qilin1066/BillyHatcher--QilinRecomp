@@ -107,6 +107,9 @@ jobs:
       - name: Android touch layout and disc check
         if: matrix.sweep
         run: python3 tools/tests/android_touch_test.py
+      - name: Toolchain pins alike (LLVM-MinGW, zig, the NDK)
+        if: matrix.sweep
+        run: python3 tools/tests/pins_test.py
   # Every test with AddressSanitizer (and LeakSanitizer, but for the render test) and
   # UndefinedBehaviorSanitizer: GCC 14, the first report fails the run. The render test draws with
   # Mesa's lavapipe under Xvfb, as the build job's does; what the graphics stack and SDL keep until
