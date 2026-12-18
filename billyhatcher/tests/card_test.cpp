@@ -397,7 +397,10 @@ int main() {
     // (Not as root, whom permissions don't stop.)
     if (geteuid() != 0) {
         call("CARDUnmount", 0);
-        check(mount(0) == 0 && call("CARDOpen", 0, name2, info) == 0, "mounted again: the copy left out is now the save");
+        set(name2, "Copied");
+        check(mount(0) == 0 && call("CARDOpen", 0, name2, info) == 0 && read(info, buffer2, 0x200, 0) == 0 &&
+                  *rt::guest_ptr(buffer2) == 0x22,
+              "mounted again: the copy left out is now the save");
         call("CARDUnmount", 0);
         fs::permissions(folder / "card-a", fs::perms::none);
         const bool mounted = mount(0) == 0, opened = call("CARDOpen", 0, name2, info) == 0;

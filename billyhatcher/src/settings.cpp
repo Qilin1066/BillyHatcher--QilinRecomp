@@ -978,7 +978,9 @@ Settings load_settings(const std::filesystem::path& folder, std::vector<std::str
     if (std::filesystem::is_directory(status))
         qilin::rt::fatal(nullptr, "%s is a folder, not the settings file: move it out of the way and start the game again",
                          qilin::utf8_path(file).c_str());
-    if (std::filesystem::exists(status) || (read_ec && read_ec != std::errc::no_such_file_or_directory))
+    // If a parent component is a regular file, billy.ini cannot exist there either.
+    if (std::filesystem::exists(status) ||
+        (read_ec && read_ec != std::errc::no_such_file_or_directory && read_ec != std::errc::not_a_directory))
         qilin::rt::fatal(nullptr, "cannot read %s (%s): the settings in it have been left as they are; close any program that "
                          "has it open, or check its permissions, and start the game again",
                          qilin::utf8_path(file).c_str(),
