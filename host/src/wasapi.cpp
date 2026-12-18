@@ -243,6 +243,7 @@ void serve(Exclusive::State* st, const std::string& wanted, const SDL_AudioSpec&
     for (unsigned n = 0;; ++n) {
         const DWORD woke = WaitForMultipleObjects(2, waits, FALSE, 200);
         if (woke == WAIT_OBJECT_0) break;          // told to stop
+        if (woke == WAIT_FAILED) break;            // (would return at once again: a busy spin of a core, no sound)
         if (woke != WAIT_OBJECT_0 + 1) continue;   // a stall: wait on
         if (FAILED(render->GetBuffer(frames, &data))) break;  // the device went away (AudioOut sees its callbacks stop)
         int got = 0;
