@@ -20,6 +20,7 @@ jobs:
       - uses: actions/checkout@v5
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq glslang-tools
       - run: python3 tools/build_shaders.py --check
+      - run: python3 tools/tests/shader_build_test.py  # the generator's file modes and messages
   # Everything that builds without game data (billyhatcher_runtime_check, the tools and every
   # test), then every test. Warnings are errors where the tree is known to be clean of them
   # (not GCC 14: QILIN_WERROR off there).
