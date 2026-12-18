@@ -1,4 +1,6 @@
 #include "qilin/rt/file.hpp"
+#include "qilin/rt/options.hpp"
+#include "qilin/rt/system.hpp"
 
 #include <atomic>
 #include <cerrno>
@@ -60,6 +62,10 @@ std::filesystem::path environment_path(const char* name) {
     if (const char* value = std::getenv(name)) return std::filesystem::path(value);
 #endif
     return {};
+}
+
+void option_ignored(const char* name, const char* text, const char* expected) {
+    qilin::rt::log("%s: \"%s\" isn't %s: left at its default", name, text, expected);
 }
 
 bool write_ppm(const std::filesystem::path& path, std::span<const uint8_t> rgba,

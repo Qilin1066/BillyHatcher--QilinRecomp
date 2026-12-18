@@ -607,7 +607,8 @@ void dff_write(const DffCapture& d) {
             static_cast<unsigned long long>(d.bytes.size()), static_cast<unsigned long long>(d.updates.size()),
             static_cast<unsigned long long>(updated));
     // The primitives' places, and the frame's last XFB copy (the registers a cut log ends with).
-    if (FILE* pf = std::fopen((d.path + ".prims").c_str(), "w")) {
+    // (As a path, as the capture itself: one outside the ANSI code page opens on Windows too.)
+    if (FILE* pf = rt::open_file(qilin::native_path(d.path + ".prims"), "w")) {
         std::fprintf(pf, "# serial kind(fifo: offset in the commands; dl: physical address) location size\n%s", d.prims.c_str());
         std::fprintf(pf, "xfb %06X %06X %06X %06X %06X %06X\n", g_bp[0x49], g_bp[0x4A], g_bp[0x4B], g_bp[0x4D], g_bp[0x4E], g_bp[0x52]);
         std::fclose(pf);

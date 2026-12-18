@@ -11,8 +11,13 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <type_traits>
 
 namespace qilin::rt {
+// An option set in the environment whose value isn't what it takes: said in the log (`expected`, as
+// "a whole number"), and the option left at its default. (runtime/src/file.cpp)
+void option_ignored(const char* name, const char* text, const char* expected);
+
 inline std::string_view trim_number(std::string_view text) {
     constexpr std::string_view whitespace = " \t\n\r\f\v";
     const auto first = text.find_first_not_of(whitespace);
@@ -45,10 +50,15 @@ inline std::optional<double> parse_finite_real(std::string_view text) {
     return value;
 }
 
+// (A value that doesn't read is said, not passed over in silence as if the option weren't set: a
+// "BILLY_DUMP_EVERY=10s" or "BILLY_SCALE=2x" used the default and nothing told why.) Empty is unset.
 template <std::integral T>
 std::optional<T> env_integer(const char* name) {
-    if (const char* text = std::getenv(name)) return parse_integer<T>(text);
-    return std::nullopt;
+    const char* text = std::getenv(name);
+    if (!text || !*text) return std::nullopt;
+    const auto value = parse_integer<T>(text);
+    if (!value) option_ignored(name, text, std::is_signed_v<T> ? "a whole number" : "a whole number from 0");
+    return value;
 }
 
 inline std::optional<uint32_t> parse_hex_offset(std::string_view text) {
@@ -62,8 +72,11 @@ inline std::optional<uint32_t> parse_hex_offset(std::string_view text) {
 }
 
 inline std::optional<double> env_finite_real(const char* name) {
-    if (const char* text = std::getenv(name)) return parse_finite_real(text);
-    return std::nullopt;
+    const char* text = std::getenv(name);
+    if (!text || !*text) return std::nullopt;
+    const auto value = parse_finite_real(text);
+    if (!value) option_ignored(name, text, "a number");
+    return value;
 }
 
 }  // namespace qilin::rt

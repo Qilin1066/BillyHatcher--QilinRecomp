@@ -128,6 +128,30 @@ void test_options() {
 
 }  // namespace
 
+void set_environment(const char* name, const char* value) {
+#if defined(_WIN32)
+    _putenv_s(name, value);
+#else
+    setenv(name, value, 1);
+#endif
+}
+
+// The env_ helpers: a value read, nothing for unset or empty, and a value that doesn't read is
+// nothing and said (qilin_rt_option_messages_test looks for the lines on stderr).
+void test_environment() {
+    set_environment("QILIN_TEST_COUNT", " 12 ");
+    CHECK(rt::env_integer<int>("QILIN_TEST_COUNT") == 12);
+    set_environment("QILIN_TEST_COUNT", "");
+    CHECK(!rt::env_integer<int>("QILIN_TEST_COUNT"));
+    set_environment("QILIN_TEST_COUNT", "10s");
+    CHECK(!rt::env_integer<unsigned>("QILIN_TEST_COUNT"));
+    set_environment("QILIN_TEST_SPEED", "2.5");
+    CHECK(rt::env_finite_real("QILIN_TEST_SPEED") == 2.5);
+    set_environment("QILIN_TEST_SPEED", "fast");
+    CHECK(!rt::env_finite_real("QILIN_TEST_SPEED"));
+    CHECK(!rt::env_integer<int>("QILIN_TEST_NOT_SET_AT_ALL"));
+}
+
 int main() {
     scratch = fs::temp_directory_path() / ("qilin-rt-file-test-" + std::to_string(std::random_device{}()));
     std::atexit(remove_scratch);
@@ -137,6 +161,7 @@ int main() {
     test_files();
     test_ppm();
     test_options();
+    test_environment();
     remove_scratch();
     if (failures) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);
