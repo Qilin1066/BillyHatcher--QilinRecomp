@@ -3,9 +3,16 @@
 // of 150 ms (the old buffer isn't played again, the interrupt comes at once, the next period starts
 // then), and the AI's sample counter across a change of the stream's rate. No game data, no
 // microcode, no host device. (From Mario Kart: Double Dash!! QilinRecomp.)
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <string>
+
 #include "audio.hpp"
 #include "device_harness.hpp"
 #include "hw.hpp"
+#include "os.hpp"
 #include "priority.hpp"
 
 namespace {
@@ -36,6 +43,14 @@ int main(int argc, char**) {
     }
     check(billy::dsp::physical(&c, 0x817FFFFF, 1) == rt::guest_ptr(0x817FFFFF),
           "the DSP can read the last byte of main memory");
+    // BILLY_AUDIO_DUMP: the sound played, as a WAV whose header is finished when the program ends
+    // by before_exit (the game's every way out is std::_Exit, past atexit).
+    const std::filesystem::path wav = std::filesystem::temp_directory_path() / ("billy-audio-dma-test-" + std::to_string(std::rand()) + ".wav");
+#if defined(_WIN32)
+    _wputenv_s(L"BILLY_AUDIO_DUMP", wav.c_str());
+#else
+    setenv("BILLY_AUDIO_DUMP", wav.c_str(), 1);
+#endif
     billy::init_audio();
     billy::set_audio_sink([](const int16_t* lr, size_t frames, unsigned rate, void*) {
         check(rate == 32000 && frames == 160, "a DMA buffer of 20 blocks is 5 ms of stereo at 32 kHz");
@@ -108,6 +123,20 @@ int main(int argc, char**) {
     check(remaining() == 19, "the reloaded buffer starts with all blocks remaining");
     now += uint64_t{1} << 58;
     check(remaining() == 0, "a long unpolled interval cannot make DMA blocks reappear");
+    billy::before_exit();
+    {
+        std::ifstream in(wav, std::ios::binary);
+        const std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        const auto le32 = [&](size_t at) {
+            return bytes.size() < at + 4 ? 0u : uint32_t(uint8_t(bytes[at])) | uint32_t(uint8_t(bytes[at + 1])) << 8 |
+                                                   uint32_t(uint8_t(bytes[at + 2])) << 16 | uint32_t(uint8_t(bytes[at + 3])) << 24;
+        };
+        const uint32_t data = static_cast<uint32_t>(played.size() * 2);
+        check(bytes.size() == 44 + data && le32(40) == data && le32(4) == 36 + data,
+              "BILLY_AUDIO_DUMP: before_exit finishes the WAV's header with all the sound played");
+    }
+    std::error_code removed;
+    std::filesystem::remove(wav, removed);
     std::puts(failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;
 }

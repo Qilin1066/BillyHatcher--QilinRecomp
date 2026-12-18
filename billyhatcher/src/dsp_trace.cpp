@@ -18,6 +18,7 @@
 #include <string>
 
 #include "audio.hpp"
+#include "os.hpp"
 #include "qilin/path.hpp"
 #include "qilin/rt/file.hpp"
 #include "qilin/rt/report.hpp"
@@ -170,6 +171,7 @@ bool init() {
         if (!g_wav) rt::fatal(nullptr, "BILLY_AUDIO_DUMP: can't write %s", qilin::utf8_path(path).c_str());
         static const bool installed = std::atexit(close_wav) == 0;
         if (!installed) rt::fatal(nullptr, "BILLY_AUDIO_DUMP: can't register final WAV header update");
+        g_before_exit_audio = close_wav;  // (the game ends by std::_Exit, past atexit: os.hpp's before_exit)
     }
     g_on = std::getenv("BILLY_AUDIO_TRACE") != nullptr;
     return g_on || g_wav;

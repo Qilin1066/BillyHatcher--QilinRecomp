@@ -20,8 +20,12 @@ namespace billy {
 // Run just before the program ends without destructors (the game leaving,
 // a reset, the window closing): main.cpp saves the pipeline cache there.
 inline void (*g_before_exit)() = nullptr;
+// The same for the sound dump (BILLY_AUDIO_DUMP, dsp_trace.cpp): its WAV header finished, as the
+// atexit it registered never runs past std::_Exit (up to 5 s of sound were left out of the header).
+inline void (*g_before_exit_audio)() = nullptr;
 inline void before_exit() {
     if (g_before_exit) g_before_exit();
+    if (g_before_exit_audio) g_before_exit_audio();
 }
 // Run as the program starts itself again (restart.cpp), after before_exit: main.cpp lets go of
 // the data folder's lock there, which the new process waits for.
