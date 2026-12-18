@@ -58,6 +58,7 @@ class BillySh(unittest.TestCase):
         self.bin.mkdir()
         self.tool("cmake", FAKE_CMAKE)
         self.tool("dpkg", "#!/bin/sh\nexit 0\n")
+        self.tool("make", "#!/bin/sh\nexit 0\n")
         for name in ("g++-14", "c++"):
             self.tool(name, FAKE_COMPILER)
         self.log = self.tmp / "log.txt"
@@ -79,6 +80,7 @@ class BillySh(unittest.TestCase):
         environment["PATH"] = str(self.bin) + os.pathsep + environment.get("PATH", "")
         environment["FAKE_LOG"] = str(self.log)
         environment["FAKE_IDENTIFY"] = RIGHT
+        environment.pop("CMAKE_GENERATOR", None)
         environment.update(env)
         return subprocess.run([SH, str(self.root / "billy.sh"), *args], cwd=self.tmp, env=environment,
                               capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300)
@@ -179,6 +181,26 @@ class BillySh(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("GCC 12", r.stderr)
         self.assertIn("GCC 14 or newer", r.stderr)
+        self.assertEqual(self.logged(), "")
+
+    def test_no_make(self):
+        (self.bin / "make").unlink()
+        if os.name == "nt":
+            if shutil.which("make"):
+                self.skipTest("a make on the PATH")
+            path = None  # (Git Bash has no make of its own)
+        else:
+            # Only the stand-ins and the shell's own tools: a PATH without the system's make.
+            tools = self.tmp / "tools"
+            tools.mkdir()
+            for name in ("sh", "cat", "sed", "tr", "awk", "dirname", "basename", "mkdir", "getconf", "uname", "cut", "grep",
+                         "mv", "pwd", "git"):
+                if found := shutil.which(name):
+                    os.symlink(found, tools / name)
+            path = str(self.bin) + os.pathsep + str(tools)
+        r = self.run_billy("--disc", str(self.disc), **({"PATH": path} if path else {}))
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("make isn't installed", r.stderr)
         self.assertEqual(self.logged(), "")
 
     def test_plain_cxx_gets_cc_as_its_c_compiler(self):

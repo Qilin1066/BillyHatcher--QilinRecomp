@@ -69,6 +69,11 @@ fi
 
 # Tools: CMake 3.25+, and GCC 14+ or Clang 19+.
 command -v cmake >/dev/null || stop "CMake isn't installed (Debian, Ubuntu, Raspberry Pi OS: sudo apt install cmake)"
+# CMake's default generator here runs make (CMAKE_GENERATOR=Ninja for Ninja): without it, the configure
+# fails with CMake's "CMAKE_MAKE_PROGRAM is not set", which doesn't say what to install.
+if [ -z "${CMAKE_GENERATOR:-}" ] && ! command -v make >/dev/null; then
+    stop "make isn't installed (Debian, Ubuntu, Raspberry Pi OS: sudo apt install make; macOS: xcode-select --install)"
+fi
 if [ -z "${CXX:-}" ]; then
     for c in g++-14 g++-15 clang++-19 clang++-20 clang++ g++; do
         command -v "$c" >/dev/null && { CXX=$c; break; }
