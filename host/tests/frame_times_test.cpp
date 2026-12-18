@@ -3,6 +3,7 @@
 #include "qilin/host/frame_times.hpp"
 #include "qilin/host/audio.hpp"
 #include "qilin/host/pacing.hpp"
+#include "qilin/host/rumble.hpp"
 
 #include <cmath>
 #include <limits>
@@ -152,6 +153,8 @@ int main() {
               "the next vblank after now (one at this instant has gone)");
         check(next_vblank(10 * p + 5, 3 * p, p) == 11 * p && next_vblank(100, 3 * p, p) == p, "from any one vblank's time, later or earlier than now");
         check(next_vblank(12345, 999, 0) == 12345, "no period known: now");
+        check(next_vblank(p, 3 * p, p) == 2 * p && next_vblank(2 * p, 3 * p, p) == 3 * p && next_vblank(2 * p + 1, 3 * p, p) == 3 * p,
+              "a vblank at this instant has gone, from a vblank's time later than now too");
     }
 
     // The surround decoder (audio.hpp): what is alike in both channels is the centre's, what is
@@ -184,6 +187,48 @@ int main() {
         dec.set_rate(48000);
         dec.decode(in.data(), n, out.data());
         check(peak(0, 0) == 8000 && peak(1, 0) == 0 && peak(2, 0) > 5000 && peak(4, 960) > 3000, "surround: one side alone leaks to centre and rear, as the matrix does");
+    }
+
+    // A rate under 100 Hz gives the surround decoder's 10 ms delay no sample at all: it read past an
+    // empty line (a crash) instead of delaying by one.
+    {
+        qilin::host::SurroundDecoder dec;
+        dec.set_rate(50);
+        const int16_t in[8] = {1000, -1000, 1000, -1000, 1000, -1000, 1000, -1000};
+        int16_t out[24] = {};
+        dec.decode(in, 4, out);
+        check(out[0] == 1000 && out[1] == -1000 && out[4] == 0 && out[6 + 4] != 0, "surround: a rate under 100 Hz delays the rear by a sample");
+    }
+
+    // Rumble (rumble.hpp): renewed every 100 ms while on; a controller that refuses is asked again
+    // 100 ms later, not at every call; a refused start doesn't hold up the stop.
+    {
+        qilin::host::RumbleOutput rumble;
+        unsigned sent = 0;
+        bool takes = true;
+        const auto send = [&](uint16_t, uint16_t) { ++sent; return takes; };
+        rumble.update(0, 100, 100, send);
+        rumble.update(50, 100, 100, send);
+        check(sent == 1 && rumble.on(), "rumble: started once, not again within 100 ms");
+        rumble.update(100, 100, 100, send);
+        check(sent == 2, "rumble: renewed after 100 ms");
+        rumble.update(110, 0, 0, send);
+        check(sent == 3 && !rumble.on(), "rumble: stopped at once");
+        rumble.update(120, 0, 0, send);
+        check(sent == 3, "rumble: a stop isn't sent again");
+        takes = false;
+        for (uint64_t ms = 200; ms < 300; ms += 16) rumble.update(ms, 100, 100, send);
+        check(sent == 4 && !rumble.on(), "rumble: a refused start is asked again 100 ms later, not every frame");
+        rumble.update(300, 100, 100, send);
+        check(sent == 5, "rumble: and is asked again then");
+        takes = true;
+        rumble.update(400, 100, 100, send);
+        check(sent == 6 && rumble.on(), "rumble: taken once the controller takes it");
+        takes = false;
+        rumble.update(410, 200, 200, send);  // a stronger rumble, refused
+        takes = true;
+        rumble.update(420, 0, 0, send);
+        check(sent == 8 && !rumble.on(), "rumble: a stop goes through while a refused start waits");
     }
 
     if (failures) return EXIT_FAILURE;

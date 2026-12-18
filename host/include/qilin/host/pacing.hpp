@@ -56,7 +56,9 @@ inline bool even_refresh(double hz) {
 // phase by it). A period of 0 (not known): now.
 inline uint64_t next_vblank(uint64_t now_ns, uint64_t vblank_ns, uint64_t period_ns) {
     if (period_ns == 0) return now_ns;
-    if (now_ns < vblank_ns) return vblank_ns - (vblank_ns - now_ns) / period_ns * period_ns;
+    // (Strictly after now from either side: a vblank exactly at now, a whole number of periods
+    // before the one given, has gone, as one at or after the one given has.)
+    if (now_ns < vblank_ns) return vblank_ns - (vblank_ns - now_ns - 1) / period_ns * period_ns;
     return vblank_ns + ((now_ns - vblank_ns) / period_ns + 1) * period_ns;
 }
 

@@ -179,7 +179,7 @@ class SurroundDecoder {
 public:
     void set_rate(unsigned rate) {
         rate_ = rate ? rate : 32000;
-        delay_.assign(size_t(rate_) / 100, 0.0f);  // 10 ms
+        delay_.assign(std::max<size_t>(1, size_t(rate_) / 100), 0.0f);  // 10 ms (a sample at least: none below 100 Hz read past an empty line)
         at_ = 0, low_ = 0.0f;
         // One pole at 7 kHz.
         const double x = 2.0 * 3.14159265358979323846 * 7000.0 / double(rate_);

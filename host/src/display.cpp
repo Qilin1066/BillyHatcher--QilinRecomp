@@ -8,6 +8,7 @@
 // the one descriptor set is rewritten for each.
 #include "qilin/host/display.hpp"
 #include "qilin/host/analog.hpp"
+#include "qilin/host/rumble.hpp"
 #include <array>
 
 #include <SDL3/SDL.h>
@@ -245,9 +246,8 @@ struct Display::Impl {
         SDL_JoystickID id = 0;
         std::string key;
         uint32_t analog_held = 0;
-        uint64_t rumble_until = 0;
         PadState state;
-        bool rumbling = false;
+        RumbleOutput rumble;  // what it last took (rumble.hpp)
         bool pressed = false;  // a button seen since it was opened (said once; it has joined)
         uint32_t consumed_buttons = 0, menu_tapped = 0;
         std::array<uint32_t, 4> faces{kPadA, kPadB, kPadX, kPadY};  // south, east, west, north (pad_faces)
@@ -1128,19 +1128,16 @@ void Display::rumble_pad(int place, bool on) {
     auto* pad = impl_->pad_at(place);
     if (!pad) return;
     const bool active = on && focused() && impl_->rumble_strength != 0;
-    const uint64_t now = SDL_GetTicks();
-    if (active == pad->rumbling && (!active || now < pad->rumble_until)) return;
-    const auto strength = static_cast<Uint16>(65535u * impl_->rumble_strength / 100u);
-    if (SDL_RumbleGamepad(pad->pad, active ? strength : 0, active ? strength : 0, active ? 250 : 0)) {
-        pad->rumbling = active; pad->rumble_until = now + 100;
-    }
+    const auto strength = active ? static_cast<Uint16>(65535u * impl_->rumble_strength / 100u) : Uint16{0};
+    pad->rumble.update(SDL_GetTicks(), strength, strength,
+                       [&](Uint16 low, Uint16 high) { return SDL_RumbleGamepad(pad->pad, low, high, low || high ? 250 : 0); });
 }
 void Display::rumble_off() {
     for (auto& pad : impl_->pads)
-        if (pad.rumbling && SDL_RumbleGamepad(pad.pad, 0, 0, 0)) pad.rumbling = false;
+        if (pad.rumble.on()) pad.rumble.update(SDL_GetTicks(), 0, 0, [&](Uint16, Uint16) { return SDL_RumbleGamepad(pad.pad, 0, 0, 0); });
 }
 
-void Display::Impl::show(VkImage src, VkImageView view, uint32_t sw, uint32_t sh, float aspect, uint32_t lines) {
+bool Display::Impl::show(VkImage src, VkImageView view, uint32_t sw, uint32_t sh, float aspect, uint32_t lines) {
     Impl& d = *this;
     last_image = src, last_view = view, last_w = sw, last_h = sh, last_aspect = aspect, last_lines = lines, shown_any = true;
     VkImage dst;
