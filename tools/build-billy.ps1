@@ -62,12 +62,32 @@ function Find-Game([string]$dir) {
     return @((Join-Path $dir "Release/billyhatcher$exe"), (Join-Path $dir "billyhatcher$exe")) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
 }
 
+# The checkout's commit, or "" (no Git found, or not a Git checkout): a game built from another
+# commit (a git pull by hand) is built again before -Play starts it (built-revision.txt).
+function Get-Revision {
+    if (-not (Get-Command git -ErrorAction SilentlyContinue)) { return "" }
+    $saved = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"   # (Windows PowerShell 5.1 turns redirected error output into errors)
+    $revision = & git -C $root rev-parse HEAD 2>$null
+    $code = $LASTEXITCODE
+    $ErrorActionPreference = $saved
+    if ($code -ne 0 -or -not $revision) { return "" }
+    return "$revision".Trim()
+}
 if ($Play -and -not $Disc -and -not $ChooseDisc -and -not $Pull) {
     # This compiler's build, else (auto) the other one if that's the one built.
     $folders = if ($onWindows -and $Compiler -eq "auto") { @($clangBuild, $otherBuild) } else { @($build) }
+    $now = Get-Revision
+    $changed = $false
     foreach ($dir in $folders) {
         $built = Find-Game $dir
         $remembered = Join-Path $dir "disc-image.txt"
+        $builtFrom = Join-Path $dir "built-revision.txt"
+        $sameCode = -not $now -or ((Test-Path -LiteralPath $builtFrom -PathType Leaf) -and (Get-Content -LiteralPath $builtFrom -Raw).Trim() -eq $now)
+        if ($built -and (Test-Path -LiteralPath $remembered -PathType Leaf) -and -not $sameCode) {
+            $changed = $true
+            break
+        }
         if ($built -and (Test-Path -LiteralPath $remembered -PathType Leaf)) {
             $last = (Get-Content -LiteralPath $remembered -Raw).Trim()
             if (-not (Test-Path -LiteralPath $last)) { throw "The remembered disc has moved ($last): use -ChooseDisc to select it again." }
@@ -75,7 +95,8 @@ if ($Play -and -not $Disc -and -not $ChooseDisc -and -not $Pull) {
             exit 0
         }
     }
-    Write-Host "Billy Hatcher isn't built yet: building it now. The first build takes 10 to 40 minutes."
+    if ($changed) { Write-Host "The code has changed since the game was built: building what changed first." }
+    else { Write-Host "Billy Hatcher isn't built yet: building it now. The first build takes 10 to 40 minutes." }
 }
 if ($Play) { $Run = $true }
 
@@ -315,6 +336,7 @@ if (-not $game) { throw "built, but billyhatcher$exe isn't where it should be" }
 # Remember the disc only once the game is built from it.
 Set-Content -LiteralPath "$discFile.tmp" -Value $Disc -Encoding UTF8
 Move-Item -LiteralPath "$discFile.tmp" -Destination $discFile -Force
+Set-Content -LiteralPath (Join-Path $build "built-revision.txt") -Value (Get-Revision) -Encoding ASCII
 Write-Host "Built: $game" -ForegroundColor Green
 if ($Run) {
     Write-Host "Starting Billy Hatcher..."
