@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Android: Back (the edge swipe or the navigation bar's button) opens the settings menu, which has Quit the game, as it was meant to: SDL's view took it first as a key of its own, so the menu never opened. A controller's Back stays the game's button.
 - The disc reader no longer leaves a cut-short `main.dol` or a half-made extraction behind when a copy fails (a damaged image, a full drive): `qilin-disc dol` and `extract` remove what they wrote.
 - Windows: a disc image that another program also has open (a download manager, a sync client) is read, rather than refused as damaged.
 - GCZ images whose last block was compressed whole, padding included, are read.

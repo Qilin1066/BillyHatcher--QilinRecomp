@@ -7,6 +7,8 @@ import android.os.Looper;
 import android.graphics.Insets;
 import android.graphics.Color;
 import android.content.res.ColorStateList;
+import android.view.InputDevice;
+import android.view.KeyEvent;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
 import android.widget.Button;
@@ -48,7 +50,7 @@ public final class GameActivity extends SDLActivity {
         position.addRule(RelativeLayout.ALIGN_PARENT_TOP); position.addRule(RelativeLayout.ALIGN_PARENT_RIGHT);
         position.topMargin=Math.round(8*density); position.rightMargin=Math.round(12*density);
         mLayout.addView(settings,position);
-        settings.setOnClickListener(view -> { controls.release(); nativeSettings(); });
+        settings.setOnClickListener(view -> openSettings());
         settings.setOnApplyWindowInsetsListener((view,insets) -> {
             Insets safe=insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
             RelativeLayout.LayoutParams p=(RelativeLayout.LayoutParams)view.getLayoutParams();
@@ -73,9 +75,30 @@ public final class GameActivity extends SDLActivity {
     }
     // Back (the edge swipe, easy to make by accident mid-jump) opens or closes the settings menu,
     // which pauses the game and has Quit the game, instead of closing the game at once, unsaved
-    // progress and all. With the game not started (SDL failed), Back closes as before.
+    // progress and all. SDL's surface holds the focus and takes Back as a key of its own
+    // (SDLActivity.handleKeyEvent: onBackPressed never came): it is taken here first, on its
+    // release. A controller's Back stays the game's button, and a mouse's (a right click on some
+    // devices) SDL's. With the game not started (SDL failed), Back closes as before.
+    @Override public boolean dispatchKeyEvent(KeyEvent event) {
+        if (event.getKeyCode() == KeyEvent.KEYCODE_BACK && controls != null && !isFinishing() && navigationBack(event)) {
+            if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()) openSettings();
+            return true;
+        }
+        return super.dispatchKeyEvent(event);
+    }
+    private static boolean navigationBack(KeyEvent event) {
+        int source = event.getSource();
+        return !org.libsdl.app.SDLControllerManager.isDeviceSDLJoystick(event.getDeviceId())
+            && (source & InputDevice.SOURCE_GAMEPAD) != InputDevice.SOURCE_GAMEPAD
+            && (source & InputDevice.SOURCE_JOYSTICK) != InputDevice.SOURCE_JOYSTICK
+            && (source & InputDevice.SOURCE_MOUSE) != InputDevice.SOURCE_MOUSE;
+    }
+    // (Kept for a Back that reaches the activity some other way.)
     @Override public void onBackPressed() {
         if (controls == null || isFinishing()) { super.onBackPressed(); return; }
+        openSettings();
+    }
+    private void openSettings() {
         controls.release();
         nativeSettings();
     }
