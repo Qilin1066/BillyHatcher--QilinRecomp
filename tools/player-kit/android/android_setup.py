@@ -290,7 +290,9 @@ def validate_disc(disc, tools):
     try:
         identified = json.loads(result.stdout)
     except ValueError:
-        raise RuntimeError("The game image could not be read. Choose a complete ISO, GCM or CISO image.") from None
+        identified = None
+    if not isinstance(identified, dict):
+        raise RuntimeError("The game image could not be read. Choose a complete ISO, GCM, CISO, GCZ, RVZ or WIA image.")
     if result.returncode or not identified.get("ok"):
         raise RuntimeError(identified.get("message", "Choose your GEZE8P revision 0 (USA) game image; the European GEZP8P and Japanese GEZJ8P revision 0 are untested."))
 
@@ -337,8 +339,8 @@ def main():
             raise RuntimeError("Build an APK first.")
         install_apk(root, args.apk.resolve())
     else:
-        if not args.disc or not args.disc.is_file() or args.disc.suffix.lower() not in (".iso", ".gcm", ".ciso"):
-            raise RuntimeError("Choose your USA game image (.iso, .gcm or .ciso) first. Convert RVZ/WIA to ISO with Dolphin.")
+        if not args.disc or not args.disc.is_file() or args.disc.suffix.lower() not in (".iso", ".gcm", ".ciso", ".gcz", ".rvz", ".wia"):
+            raise RuntimeError("Choose your USA game image (.iso, .gcm, .ciso, .gcz, .rvz or .wia) first.")
         if args.action == "create":
             emit("status", message="Checking your game image...")
             validate_disc(args.disc, tools)

@@ -231,9 +231,9 @@ class BuildTests(unittest.TestCase):
             self.assertIn("assembleRelease", args)
             apk = self.work / "app/build/outputs/apk/release/app-release.apk"; apk.parent.mkdir(parents=True, exist_ok=True); apk.write_bytes(b"synthetic APK")
 
-    def invoke(self, resume=False):
+    def invoke(self, resume=False, identified='{"ok":true}'):
         args = ["build-apk.py", str(self.disc), "--tools", str(self.tools), "--work", str(self.work)] + (["--resume"] if resume else [])
-        result = subprocess.CompletedProcess([], 0, '{"ok":true}', "")
+        result = subprocess.CompletedProcess([], 0, identified, "")
         with patch.object(build, "__file__", str(self.kit / "build-apk.py")), patch.object(sys, "argv", args), \
                 patch.dict(os.environ, {"JAVA_HOME": str(self.root / "Java 17"), "ANDROID_HOME": str(self.root / "sdk")}), \
                 patch.object(build.subprocess, "run", return_value=result), patch.object(build, "run", side_effect=self.fake_run), \
@@ -250,6 +250,30 @@ class BuildTests(unittest.TestCase):
         self.assertEqual(Path(self.calls[0][0]).stem, "java")
         self.assertEqual(Path(self.calls[0][self.calls[0].index("-classpath") + 1]).resolve(),
                          (self.work / "gradle/wrapper/gradle-wrapper.jar").resolve())
+
+    def test_compressed_images_are_taken(self):
+        # The kit's qilin-disc and qilin, and the game, read GCZ, RVZ and WIA by their contents, as the desktop does.
+        for suffix in (".gcz", ".rvz", ".wia", ".RVZ"):
+            self.disc = self.root / ("compressed" + suffix); self.disc.write_bytes(b"synthetic disc")
+            self.invoke()
+            self.assertEqual((self.work / "BillyHatcher-Android.apk").read_bytes(), b"synthetic APK")
+            shutil.rmtree(build.file_path(self.work)); self.calls.clear()
+
+    def test_other_files_are_still_refused(self):
+        for name in ("game.wbfs", "game.zip", "game"):
+            self.disc = self.root / name; self.disc.write_bytes(b"synthetic")
+            with self.assertRaises(SystemExit) as stop:
+                self.invoke()
+            self.assertEqual(stop.exception.code, 2)
+        self.assertEqual(self.calls, [])
+
+    def test_a_disc_check_without_an_answer_is_a_message(self):
+        # A JSON value that isn't an object (or no output at all) is said plainly, not a Python traceback.
+        for output in ("[]", "null", "", "3"):
+            with self.assertRaises(SystemExit) as stop:
+                self.invoke(identified=output)
+            self.assertEqual(stop.exception.code, 2)
+        self.assertEqual(self.calls, [])
 
     def test_empty_folder_from_the_folder_picker_is_accepted(self):
         self.work.mkdir(); self.invoke(resume=True)
@@ -337,6 +361,17 @@ class BuildTests(unittest.TestCase):
 
     def test_wrong_game_does_not_download_tools(self):
         self.create_app(wrong_disc=True)
+
+    def test_compressed_image_is_taken_by_the_desktop_setup(self):
+        self.disc = self.root / "my disc.rvz"; self.disc.write_bytes(b"synthetic disc")
+        self.create_app(already_ready=True)
+
+    def test_setup_says_plainly_when_the_disc_check_gives_no_answer(self):
+        for output in ("", "[]", "null"):
+            with patch.object(setup.subprocess, "run", return_value=subprocess.CompletedProcess([], 1, output, "")):
+                with self.assertRaises(RuntimeError) as failure:
+                    setup.validate_disc(self.disc, self.tools)
+            self.assertIn("could not be read", str(failure.exception))
 
 
 if __name__ == "__main__":

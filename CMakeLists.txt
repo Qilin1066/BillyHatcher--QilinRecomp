@@ -171,6 +171,9 @@ target_link_libraries(qilin_core PUBLIC qilin_dol PRIVATE qilin_warnings)
 add_library(qilin_rt STATIC runtime/src/memory.cpp runtime/src/system.cpp runtime/src/report.cpp runtime/src/file.cpp)
 target_include_directories(qilin_rt PUBLIC runtime/include)
 target_link_libraries(qilin_rt PRIVATE qilin_warnings)
+if(ANDROID)
+    target_link_libraries(qilin_rt PUBLIC log)  # (system.cpp: the log's lines to logcat as well)
+endif()
 
 add_executable(qilin recomp/src/main.cpp)
 target_compile_definitions(qilin PRIVATE QILIN_VERSION="${PROJECT_VERSION}")
@@ -299,6 +302,10 @@ if(BUILD_TESTING)
     target_link_libraries(qilin_rt_file_test PRIVATE qilin_rt qilin_warnings)
     add_test(NAME qilin_rt_file_test COMMAND qilin_rt_file_test)
     set_tests_properties(qilin_rt_file_test PROPERTIES TIMEOUT 60)
+    # The same run, judged by what it says: an option's value that doesn't read is told, by name.
+    add_test(NAME qilin_rt_option_messages_test COMMAND qilin_rt_file_test)
+    set_tests_properties(qilin_rt_option_messages_test PROPERTIES TIMEOUT 60 PASS_REGULAR_EXPRESSION
+        "QILIN_TEST_COUNT: \"10s\" isn't a whole number from 0: left at its default.*QILIN_TEST_SPEED: \"fast\" isn't a number")
 
     # The crash handler's report, from a host thread that says what it is: a bad access, and a stack
     # overflow (which needs the handler's own stack). Judged by the report; not under the sanitizers,

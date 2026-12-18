@@ -67,7 +67,17 @@ public final class GameActivity extends SDLActivity {
     }
     @Override protected void onDestroy() {
         super.onDestroy();
-        if (isFinishing() && DeviceBuild.installed(this)) android.os.Process.killProcess(android.os.Process.myPid());
+        // The game's own process (the manifest's :game, both APKs): SDL runs its main once per
+        // process, so the next Play starts a fresh one.
+        if (isFinishing()) android.os.Process.killProcess(android.os.Process.myPid());
+    }
+    // Back (the edge swipe, easy to make by accident mid-jump) opens or closes the settings menu,
+    // which pauses the game and has Quit the game, instead of closing the game at once, unsaved
+    // progress and all. With the game not started (SDL failed), Back closes as before.
+    @Override public void onBackPressed() {
+        if (controls == null || isFinishing()) { super.onBackPressed(); return; }
+        controls.release();
+        nativeSettings();
     }
     @Override protected String[] getLibraries() { return new String[] { "main" }; }
     @Override public void loadLibraries() {

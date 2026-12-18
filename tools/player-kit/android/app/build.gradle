@@ -14,7 +14,7 @@ android {
         // installs over the one before it.
         versionCode providers.gradleProperty('qilinVersionCode').getOrElse('1').toInteger()
         versionName providers.gradleProperty('qilinVersion').getOrElse('development')
-        manifestPlaceholders = [qilinGameProcess: deviceBuilder == null ? 'io.github.qilin1066.billy' : ':game']
+        manifestPlaceholders = [qilinGameProcess: ':game']
         // arm64-v8a for phones; x86_64 only for CI's self-test APK of the on-device builder,
         // which the emulator runs natively
         ndk { abiFilters providers.gradleProperty('qilinAbi').getOrElse('arm64-v8a') }

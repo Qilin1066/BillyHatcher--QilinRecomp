@@ -26,6 +26,9 @@
 #endif
 #include <windows.h>
 #endif
+#if defined(__ANDROID__)
+#include <android/log.h>
+#endif
 
 namespace qilin::rt {
 namespace {
@@ -59,6 +62,12 @@ void vemit(const char* format, va_list args) {
     va_end(again);
     if (n < 0) text = format;
     std::fputs(text, stderr);
+#if defined(__ANDROID__)
+    // An app's stderr goes nowhere on Android: the log's lines go to logcat as well, so what was
+    // said before billy.log opened (or where it can't be written) and a crash's last words can be
+    // read (adb logcat). (liblog: the app links it.)
+    __android_log_write(tl_last_words ? ANDROID_LOG_ERROR : ANDROID_LOG_INFO, "billy", text);
+#endif
     if (std::FILE* f = g_log_file.load(std::memory_order_acquire)) {
         const uint64_t length = std::strlen(text), before = g_log_bytes.fetch_add(length, std::memory_order_relaxed);
         if (before + length <= kLogMost || tl_last_words) std::fputs(text, f);

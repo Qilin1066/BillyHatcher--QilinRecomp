@@ -139,7 +139,7 @@ internal sealed class Builder : Form
 
         var activity = new TableLayoutPanel { Width = 795, Height = 34, ColumnCount = 2, Margin = new Padding(3, 8, 3, 2) };
         activity.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100)); activity.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 120));
-        status.Text = "Choose your own USA game image (.iso, .gcm or .ciso)."; status.Dock = DockStyle.Fill;
+        status.Text = "Choose your own USA game image (.iso, .gcm, .ciso, .gcz, .rvz or .wia)."; status.Dock = DockStyle.Fill;
         progress.Visible = false; progress.Dock = DockStyle.Fill; activity.Controls.Add(status, 0, 0); activity.Controls.Add(progress, 1, 0); page.Controls.Add(activity);
         var options = new LinkLabel { UseMnemonic = false, Text = "Options & build details", AutoSize = true, Margin = new Padding(3, 7, 3, 5) };
         page.Controls.Add(options);
@@ -211,7 +211,7 @@ internal sealed class Builder : Form
     void BrowseDisc(object sender, EventArgs args)
     {
         if (busy) return;
-        using (var picker = new OpenFileDialog { Title = "Choose your USA Billy Hatcher disc", Filter = "GameCube disc image|*.iso;*.gcm;*.ciso", CheckFileExists = true })
+        using (var picker = new OpenFileDialog { Title = "Choose your USA Billy Hatcher disc", Filter = "GameCube disc image|*.iso;*.gcm;*.ciso;*.gcz;*.rvz;*.wia", CheckFileExists = true })
             if (picker.ShowDialog(this) == DialogResult.OK) { disc.Text = picker.FileName; Buttons(); }
     }
     void BrowseWork(object sender, EventArgs args)
@@ -232,7 +232,7 @@ internal sealed class Builder : Form
         foreach (var button in browseButtons) button.Enabled = !busy;
         install.Enabled = !busy && completeKit; disc.ReadOnly = busy; work.ReadOnly = busy; jobs.Enabled = !busy;
         string extension; try { extension = Path.GetExtension(disc.Text).ToLowerInvariant(); } catch (ArgumentException) { extension = ""; }
-        build.Enabled = !busy && completeKit && File.Exists(disc.Text) && (extension == ".iso" || extension == ".gcm" || extension == ".ciso");
+        build.Enabled = !busy && completeKit && File.Exists(disc.Text) && (extension == ".iso" || extension == ".gcm" || extension == ".ciso" || extension == ".gcz" || extension == ".rvz" || extension == ".wia");
         build.Text = failure != null ? "Try again" : apk != null ? "Create again" : "Create Android app";
         stop.Enabled = busy; reveal.Enabled = !busy && apk != null && File.Exists(apk);
         save.Enabled = reveal.Enabled;

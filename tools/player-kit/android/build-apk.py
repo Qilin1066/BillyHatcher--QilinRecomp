@@ -58,7 +58,7 @@ def remove_generated(folder, work):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("disc", type=Path, help="your GEZE8P revision 0 (USA) .iso/.gcm/.ciso; GEZP8P or GEZJ8P revision 0 untested")
+    p.add_argument("disc", type=Path, help="your GEZE8P revision 0 (USA) .iso/.gcm/.ciso/.gcz/.rvz/.wia; GEZP8P or GEZJ8P revision 0 untested")
     p.add_argument("--tools", required=True, type=Path, help="kit/ from the matching desktop download")
     p.add_argument("--work", required=True, type=Path, help="a new, writable folder for the Android project")
     p.add_argument("--jobs", type=int, default=2, help="parallel compiles (about 1.5 GB RAM each; default 2)")
@@ -67,8 +67,9 @@ def main():
     a = p.parse_args()
     kit = Path(__file__).resolve().parent
     tools, disc, work = a.tools.resolve(), a.disc.resolve(), a.work.resolve()
-    if not disc.is_file() or disc.suffix.lower() not in (".iso", ".gcm", ".ciso"):
-        p.error("choose your disc image (.iso, .gcm or .ciso)")
+    # The kit's qilin-disc and qilin, and the game on the phone, read each of these by their contents.
+    if not disc.is_file() or disc.suffix.lower() not in (".iso", ".gcm", ".ciso", ".gcz", ".rvz", ".wia"):
+        p.error("choose your disc image (.iso, .gcm, .ciso, .gcz, .rvz or .wia)")
     if a.jobs < 1:
         p.error("--jobs must be at least 1")
     if work.is_relative_to(kit):
@@ -87,6 +88,8 @@ def main():
     try:
         result = json.loads(identified.stdout)
     except ValueError:
+        result = None
+    if not isinstance(result, dict):  # (no answer at all, a crash say: a message rather than a traceback)
         p.error("The disc-checking tool could not read the image. " + identified.stderr.strip()[-500:])
     if identified.returncode != 0 or not result.get("ok"):
         p.error(result.get("message", "this is not the supported disc"))

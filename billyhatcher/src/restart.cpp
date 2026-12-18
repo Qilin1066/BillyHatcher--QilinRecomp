@@ -27,6 +27,9 @@
 #if defined(QILIN_IOS)
 #include "qilin/host/ios.hpp"
 #endif
+#if defined(QILIN_ANDROID)
+#include <SDL3/SDL_system.h>
+#endif
 
 namespace billy {
 namespace {
@@ -49,9 +52,18 @@ void set_command_line(int argc, char** argv) {
 void restart_program() {
     before_exit();  // the pipeline cache, for the program started next
 #if defined(QILIN_ANDROID)
-    // Nor can an Android app: it closes, and the player opens it again (a save restore asked for
-    // from the menu is written already, and done then).
-    qilin::rt::log("reset: an Android app can't start itself again: closing, to be opened again");
+    // Nor can an Android app start its process again: the game's process (the manifest's :game)
+    // ends, and the launcher, in its own process, sees this file when it comes back in front and
+    // opens the game again (LauncherActivity.restartMarker): the reset, or a save restore asked for
+    // from the menu (written already, and done then), lands in the game, not on the launcher.
+    if (const char* files = SDL_GetAndroidInternalStoragePath(); files && *files) {
+        const std::string marker = std::string(files) + "/restart-game";
+        if (std::FILE* f = std::fopen(marker.c_str(), "w")) {
+            std::fputs("the game's reset\n", f);
+            std::fclose(f);
+        }
+    }
+    qilin::rt::log("reset: closing the game's Android process; the launcher opens it again");
     std::fflush(nullptr);
     std::_Exit(0);  // guest threads are parked on host threads: no static destructors
 #elif defined(QILIN_IOS)
