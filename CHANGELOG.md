@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-18
+
 ### Fixed
 
 - Android: Back (the edge swipe or the navigation bar's button) opens the settings menu, which has Quit the game, as it was meant to: SDL's view took it first as a key of its own, so the menu never opened. A controller's Back stays the game's button.
