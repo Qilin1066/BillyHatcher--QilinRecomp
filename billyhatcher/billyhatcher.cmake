@@ -336,6 +336,9 @@ if(BUILD_TESTING)
         target_link_libraries(billyhatcher_${test}_test PRIVATE qilin_rt qilin_warnings)
         add_test(NAME billyhatcher_${test}_test COMMAND billyhatcher_${test}_test)
     endforeach()
+    add_test(NAME billyhatcher_settings_folder_test COMMAND billyhatcher_settings_test --billy-ini-is-a-folder)
+    set_tests_properties(billyhatcher_settings_folder_test PROPERTIES PASS_REGULAR_EXPRESSION "billy.ini is a folder, not the settings file"
+                         FAIL_REGULAR_EXPRESSION "FAIL")
 
     add_executable(billyhatcher_card_test billyhatcher/tests/card_test.cpp ${billy_src}/card.cpp ${billy_src}/later.cpp
                    ${billy_src}/save_history.cpp)

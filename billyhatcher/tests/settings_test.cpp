@@ -65,7 +65,18 @@ bool error_has(const std::string& text, const char* part) { return error_of(text
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc > 1 && std::string(argv[1]) == "--billy-ini-is-a-folder") {
+        // billyhatcher_settings_folder_test: a folder where billy.ini goes stops the game saying so
+        // (it said only "cannot read"), rather than playing on and writing over what is there.
+        const std::filesystem::path folder = std::filesystem::temp_directory_path() / "billy-settings-folder-test";
+        std::error_code ec;
+        std::filesystem::remove_all(folder, ec);
+        std::filesystem::create_directories(folder / "billy.ini", ec);
+        (void)billy::load_settings(folder);
+        std::puts("FAIL: a folder called billy.ini was read as settings");
+        return 1;
+    }
     {
         billy::Settings display;
         display.scale = 3;

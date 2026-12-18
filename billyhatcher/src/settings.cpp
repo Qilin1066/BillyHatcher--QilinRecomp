@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -889,7 +890,10 @@ bool save_settings(const std::filesystem::path& folder, const Settings& s) {
 Settings load_settings(const std::filesystem::path& folder, std::vector<std::string>* problems) {
     const std::filesystem::path file = settings_file(folder);
     std::string text;
-    if (qilin::rt::read_file(file, text)) {
+    errno = 0;
+    const bool read = qilin::rt::read_file(file, text);
+    const int read_errno = errno;
+    if (read) {
         Settings s;
         std::string error;
         if (parse_settings(text, s, error)) {
@@ -918,8 +922,17 @@ Settings load_settings(const std::filesystem::path& folder, std::vector<std::str
         return s;
     }
     std::error_code read_ec;
-    if (std::filesystem::exists(file, read_ec) || read_ec)
-        qilin::rt::fatal(nullptr, "cannot read %s (the existing settings have been kept)", qilin::utf8_path(file).c_str());
+    const auto status = std::filesystem::status(file, read_ec);
+    // Why, so the player can put it right: a folder in the file's place, or the system's reason (a
+    // file held by another program, no permission). Before, only "cannot read".
+    if (std::filesystem::is_directory(status))
+        qilin::rt::fatal(nullptr, "%s is a folder, not the settings file: move it out of the way and start the game again",
+                         qilin::utf8_path(file).c_str());
+    if (std::filesystem::exists(status) || (read_ec && read_ec != std::errc::no_such_file_or_directory))
+        qilin::rt::fatal(nullptr, "cannot read %s (%s): the settings in it have been left as they are; close any program that "
+                         "has it open, or check its permissions, and start the game again",
+                         qilin::utf8_path(file).c_str(),
+                         read_errno ? std::generic_category().message(read_errno).c_str() : read_ec ? read_ec.message().c_str() : "an I/O error");
     const Settings s = default_settings();
     // A folder that can't be written (read-only, full) needn't stop the game: the defaults, said so.
     if (!save_settings(folder, s))
