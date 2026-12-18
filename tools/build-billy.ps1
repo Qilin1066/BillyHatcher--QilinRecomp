@@ -7,8 +7,9 @@
 #                [-Compiler auto|clang|msvc] [-Jobs <n>] [-Clean] [-Launcher [-WaitFor <process id>]]
 #
 # The disc is your own copy (USA, GEZE8P, revision 0; the European GEZP8P and
-# Japanese GEZJ8P revision 0 untested, found by shape) as an image: .iso, .gcm or
-# .ciso. The build reads main.dol and the movie module from it (README.md).
+# Japanese GEZJ8P revision 0 untested, found by shape) as an image: .iso, .gcm,
+# .ciso, .gcz, .rvz or .wia. The build reads main.dol and the movie module from
+# it (README.md).
 #
 # On Windows, "Play Billy Hatcher.bat" and "Update Billy Hatcher.bat" in the
 # project's folder run it for you: double-click them. It needs Visual Studio
@@ -179,8 +180,8 @@ if ($Pull) {
 function Select-Disc {
     Add-Type -AssemblyName System.Windows.Forms
     $dialog = New-Object System.Windows.Forms.OpenFileDialog
-    $dialog.Title = "Choose your Billy Hatcher and the Giant Egg disc image (.iso, .gcm, .ciso)"
-    $dialog.Filter = "GameCube disc images (*.iso;*.gcm;*.ciso)|*.iso;*.gcm;*.ciso|All files (*.*)|*.*"
+    $dialog.Title = "Choose your Billy Hatcher and the Giant Egg disc image (.iso, .gcm, .ciso, .gcz, .rvz, .wia)"
+    $dialog.Filter = "GameCube disc images (*.iso;*.gcm;*.ciso;*.gcz;*.rvz;*.wia)|*.iso;*.gcm;*.ciso;*.gcz;*.rvz;*.wia|All files (*.*)|*.*"
     if ($dialog.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) { return "" }
     return $dialog.FileName
 }
@@ -275,10 +276,12 @@ while ($true) {
         $why = Test-Disc $qilin $Disc
         if (-not $why) { break }
         Write-Host "$Disc can't be used: $why" -ForegroundColor Yellow
+    } elseif ($Disc -and (Test-Path -LiteralPath $Disc -PathType Container)) {
+        Write-Host "$Disc is a folder: the build needs the disc image itself (.iso, .gcm, .ciso, .gcz, .rvz or .wia), not a folder extracted from it." -ForegroundColor Yellow
     } elseif ($Disc) {
-        Write-Host "$Disc isn't a disc image there." -ForegroundColor Yellow
+        Write-Host "$Disc isn't there: moved, renamed, or on a drive that isn't plugged in?" -ForegroundColor Yellow
     }
-    if (-not $onWindows) { throw "give the disc image with -Disc <.iso, .gcm or .ciso>" }
+    if (-not $onWindows) { throw "give the disc image with -Disc <.iso, .gcm, .ciso, .gcz, .rvz or .wia>" }
     $Disc = Select-Disc
     if (-not $Disc) { throw "no disc chosen" }
 }

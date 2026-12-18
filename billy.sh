@@ -47,6 +47,7 @@ if [ -z "$disc" ] && [ -f "$disc_file" ]; then disc=$(cat "$disc_file"); remembe
 if [ ! -f "$disc" ] && [ -n "$remembered" ]; then
     stop "the disc used last isn't there any more ($disc): moved, renamed, or on a drive that isn't plugged in? Plug it in, or choose it again with ./billy.sh --disc <path>"
 fi
+[ ! -d "$disc" ] || stop "$disc is a folder: the build needs the disc image itself (.iso, .gcm, .ciso, .gcz, .rvz or .wia), not a folder extracted from it"
 [ -f "$disc" ] || stop "the disc image isn't there: $disc"
 disc=$(cd "$(dirname "$disc")" && pwd)/$(basename "$disc")
 
@@ -85,7 +86,9 @@ esac
 if [ -z "${CC:-}" ]; then
 case "$CXX" in
     *clang++*) CC=$(echo "$CXX" | sed 's/clang++/clang/') ;;
-    *) CC=$(echo "$CXX" | sed 's/g++/gcc/') ;;
+    *g++*) CC=$(echo "$CXX" | sed 's/g++/gcc/') ;;
+    *c++*) CC=$(echo "$CXX" | sed 's/c++/cc/') ;;  # (the system's c++: its C compiler is cc, not "c++" again)
+    *) CC=cc ;;
 esac
 fi
 export CC CXX
