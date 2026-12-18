@@ -10,6 +10,7 @@
 
 #include <volk.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <span>
 #include <string>
@@ -23,6 +24,59 @@ const char* result_name(VkResult r);       // "VK_ERROR_DEVICE_LOST", or "an unk
 // Where die's message goes instead of only stderr: the program's own fatal
 // path (its log), which doesn't return. Unset, die writes to stderr and exits.
 void set_fatal_handler(void (*handler)(const char* message));
+
+namespace detail {
+// A Vulkan list (devices, extensions, a surface's formats): counted, then filled. A driver's list
+// can grow between the two calls (VK_INCOMPLETE: a device or display plugged in meanwhile), which
+// was taken for a failure or left the list cut short: counted and filled again, a few times, the
+// partial list never used. (As Toy Commander QilinRecomp's host.)
+template <typename T, typename Query>
+VkResult enumerate(std::vector<T>& entries, Query query) {
+    std::vector<T> pending;
+    for (unsigned attempt = 0; attempt < 8; ++attempt) {
+        uint32_t count = 0;
+        const VkResult counted = query(&count, nullptr);
+        if (counted != VK_SUCCESS) return counted;
+        pending.resize(count);
+        if (count != 0) {
+            const VkResult result = query(&count, pending.data());
+            if (result == VK_INCOMPLETE) continue;
+            if (result != VK_SUCCESS) return result;
+            if (count > pending.size()) return VK_ERROR_INITIALIZATION_FAILED;
+            pending.resize(count);
+        }
+        entries.swap(pending);
+        return VK_SUCCESS;
+    }
+    return VK_INCOMPLETE;
+}
+}  // namespace detail
+
+// vkGetPipelineCacheData's bytes (`get` is that call on the cache), for saving. The cache can grow
+// between the call that sizes it and the one that fills it while pipelines are still compiling:
+// that answer (VK_INCOMPLETE) was counted as a failed save, and three in a row stopped the
+// pipelines being saved for the session, blamed on the folder. Asked again a few times; the last
+// time what fits is taken (Vulkan: data written by an incomplete call is a valid cache too). An
+// empty cache (nothing compiled yet, or a driver that keeps none) is nothing to save, not a
+// failure: `out` is left empty. False only when the driver fails.
+template <typename Get>
+bool pipeline_cache_bytes(std::vector<char>& out, Get get) {
+    out.clear();
+    for (unsigned attempt = 0; attempt < 4; ++attempt) {
+        size_t size = 0;
+        if (get(&size, nullptr) != VK_SUCCESS) return false;
+        if (size == 0) return true;
+        out.resize(size);
+        const VkResult filled = get(&size, out.data());
+        if (filled == VK_SUCCESS || (filled == VK_INCOMPLETE && attempt == 3)) {
+            out.resize(std::min(size, out.size()));
+            return true;
+        }
+        if (filled != VK_INCOMPLETE) break;
+    }
+    out.clear();
+    return false;
+}
 
 struct Gpu {
     VkInstance instance = VK_NULL_HANDLE;

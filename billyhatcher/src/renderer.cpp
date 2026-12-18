@@ -1922,13 +1922,13 @@ struct Renderer::Impl {
         const bool keys_written = keys.empty() || keys_path.empty() ||
             host::cache_file::append(keys_path, {reinterpret_cast<const char*>(keys.data()), keys.size()});
         if (cache_path.empty()) return {keys_written, true};
-        size_t size = 0;
-        if (vkGetPipelineCacheData(gpu.device, pipeline_cache, &size, nullptr) != VK_SUCCESS || size == 0)
+        std::vector<char> data;
+        if (!host::pipeline_cache_bytes(data, [&](size_t* size, void* bytes) {
+                return vkGetPipelineCacheData(gpu.device, pipeline_cache, size, bytes);
+            }))
             return {keys_written, false};
-        std::vector<char> data(size);
-        if (vkGetPipelineCacheData(gpu.device, pipeline_cache, &size, data.data()) != VK_SUCCESS)
-            return {keys_written, false};
-        return {keys_written, host::cache_file::write(cache_path, {data.data(), size})};
+        if (data.empty()) return {keys_written, true};  // (nothing in it yet: the file there is kept)
+        return {keys_written, host::cache_file::write(cache_path, {data.data(), data.size()})};
     }
 
     // The pipeline cache, from disk if there (the driver checks it's its own

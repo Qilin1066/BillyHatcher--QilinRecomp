@@ -63,6 +63,15 @@ const char* result_name(VkResult r) {
     case VK_ERROR_NATIVE_WINDOW_IN_USE_KHR: return "VK_ERROR_NATIVE_WINDOW_IN_USE_KHR";
     case VK_ERROR_OUT_OF_DATE_KHR: return "VK_ERROR_OUT_OF_DATE_KHR";
     case VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT: return "VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT";
+    // (Said only as "an unknown result" before: VK_ERROR_UNKNOWN is what many drivers answer a
+    // failure they don't classify with, and the others are core 1.1 and 1.2 results.)
+    case VK_ERROR_UNKNOWN: return "VK_ERROR_UNKNOWN";
+    case VK_ERROR_FRAGMENTATION: return "VK_ERROR_FRAGMENTATION";
+    case VK_ERROR_INVALID_EXTERNAL_HANDLE: return "VK_ERROR_INVALID_EXTERNAL_HANDLE";
+    case VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS: return "VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS";
+    case VK_PIPELINE_COMPILE_REQUIRED: return "VK_PIPELINE_COMPILE_REQUIRED";
+    case VK_ERROR_INVALID_SHADER_NV: return "VK_ERROR_INVALID_SHADER_NV";
+    case VK_ERROR_VALIDATION_FAILED_EXT: return "VK_ERROR_VALIDATION_FAILED_EXT";
     default: return "an unknown result";
     }
 }
@@ -84,10 +93,10 @@ void check(VkResult r, const char* what) {
 namespace {
 
 bool has_extension(VkPhysicalDevice pd, const char* name) {
-    uint32_t n = 0;
-    vkEnumerateDeviceExtensionProperties(pd, nullptr, &n, nullptr);
-    std::vector<VkExtensionProperties> ext(n);
-    vkEnumerateDeviceExtensionProperties(pd, nullptr, &n, ext.data());
+    std::vector<VkExtensionProperties> ext;
+    if (detail::enumerate(ext, [&](uint32_t* n, VkExtensionProperties* out) { return vkEnumerateDeviceExtensionProperties(pd, nullptr, n, out); }) !=
+        VK_SUCCESS)
+        return false;  // (an optional extension: done without; a required one is said missing)
     for (const auto& e : ext)
         if (std::strcmp(e.extensionName, name) == 0) return true;
     return false;
@@ -135,11 +144,11 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
     // otherwise), and an extension the window needs but MoltenVK lacks is
     // named rather than a bare VK_ERROR_EXTENSION_NOT_PRESENT.
     {
-        uint32_t count = 0;
-        vkEnumerateInstanceExtensionProperties(nullptr, &count, nullptr);
-        std::vector<VkExtensionProperties> offered(count);
-        vkEnumerateInstanceExtensionProperties(nullptr, &count, offered.data());
-        offered.resize(count);
+        std::vector<VkExtensionProperties> offered;
+        check(detail::enumerate(offered, [](uint32_t* count, VkExtensionProperties* out) {
+                  return vkEnumerateInstanceExtensionProperties(nullptr, count, out);
+              }),
+              "vkEnumerateInstanceExtensionProperties");
         const auto offers = [&](const char* name) {
             return std::any_of(offered.begin(), offered.end(), [&](const VkExtensionProperties& e) { return std::strcmp(e.extensionName, name) == 0; });
         };
@@ -156,11 +165,11 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
     // loader) may not offer the loader's extension: asked for only if offered (as Mario Kart:
     // Double Dash!!, Toy Commander and Punch-Out!! QilinRecomp's).
     {
-        uint32_t count = 0;
-        vkEnumerateInstanceExtensionProperties(nullptr, &count, nullptr);
-        std::vector<VkExtensionProperties> offered(count);
-        vkEnumerateInstanceExtensionProperties(nullptr, &count, offered.data());
-        offered.resize(count);
+        std::vector<VkExtensionProperties> offered;
+        check(detail::enumerate(offered, [](uint32_t* count, VkExtensionProperties* out) {
+                  return vkEnumerateInstanceExtensionProperties(nullptr, count, out);
+              }),
+              "vkEnumerateInstanceExtensionProperties");
         for (const VkExtensionProperties& e : offered)
             if (std::strcmp(e.extensionName, VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME) == 0) {
                 ext.push_back(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
@@ -172,11 +181,11 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
     // QILIN_NO_PRESENT_FENCES=1 leaves it off (a driver that misbehaves with it).
     bool surface_maintenance = false;
     if (const char* off = std::getenv("QILIN_NO_PRESENT_FENCES"); want_swapchain && !(off && *off && *off != '0')) {
-        uint32_t count = 0;
-        vkEnumerateInstanceExtensionProperties(nullptr, &count, nullptr);
-        std::vector<VkExtensionProperties> offered(count);
-        vkEnumerateInstanceExtensionProperties(nullptr, &count, offered.data());
-        offered.resize(count);
+        std::vector<VkExtensionProperties> offered;
+        check(detail::enumerate(offered, [](uint32_t* count, VkExtensionProperties* out) {
+                  return vkEnumerateInstanceExtensionProperties(nullptr, count, out);
+              }),
+              "vkEnumerateInstanceExtensionProperties");
         const auto offers = [&](const char* name) {
             return std::any_of(offered.begin(), offered.end(), [&](const VkExtensionProperties& e) { return std::strcmp(e.extensionName, name) == 0; });
         };
@@ -199,17 +208,17 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
 
     // The first device with 1.3, the features, a queue for graphics (and the
     // surface), preferring a discrete GPU, then an integrated one.
-    uint32_t n = 0;
-    vkEnumeratePhysicalDevices(g.instance, &n, nullptr);
-    std::vector<VkPhysicalDevice> devices(n);
-    vkEnumeratePhysicalDevices(g.instance, &n, devices.data());
-    std::string rejected;
+    std::vector<VkPhysicalDevice> devices;
+    check(detail::enumerate(devices, [&](uint32_t* n, VkPhysicalDevice* out) { return vkEnumeratePhysicalDevices(g.instance, n, out); }),
+          "vkEnumeratePhysicalDevices");
+    std::string rejected, preferred_why;  // (why the settings' device can't be used, if it's here)
     int best_score = -1;
     for (VkPhysicalDevice pd : devices) {
         VkPhysicalDeviceProperties p;
         vkGetPhysicalDeviceProperties(pd, &p);
         auto reject = [&](const char* why) {
             rejected += std::string("\n  ") + p.deviceName + ": " + why;
+            if (!g_preferred.empty() && g_preferred == p.deviceName) preferred_why = why;
         };
         if (p.apiVersion < VK_API_VERSION_1_3) {
             reject("Vulkan older than 1.3");
@@ -260,8 +269,15 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
         die("no GPU here has what the renderer needs (Vulkan 1.3 with dynamic rendering and synchronization2)%s",
             rejected.empty() ? ": no Vulkan devices at all" : rejected.c_str());
     g.name = g.properties.deviceName;
-    if (!g_preferred.empty() && g.name != g_preferred)
-        std::fprintf(stderr, "the settings' graphics device \"%s\" isn't here: using %s\n", g_preferred.c_str(), g.name.c_str());
+    // A device that is here but can't draw the game (too old a driver, a missing feature) is named
+    // with why: it was said not to be here, and the player looked for a missing GPU.
+    if (!g_preferred.empty() && g.name != g_preferred) {
+        if (!preferred_why.empty())
+            std::fprintf(stderr, "billy: the settings' graphics device \"%s\" can't draw the game (%s): using %s\n", g_preferred.c_str(),
+                         preferred_why.c_str(), g.name.c_str());
+        else
+            std::fprintf(stderr, "billy: the settings' graphics device \"%s\" isn't here: using %s\n", g_preferred.c_str(), g.name.c_str());
+    }
     vkGetPhysicalDeviceMemoryProperties(g.physical, &g.memory);
 
     const float priority = 1.0f;

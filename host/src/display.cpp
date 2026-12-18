@@ -550,6 +550,22 @@ struct Display::Impl {
         if (asked == VK_ERROR_SURFACE_LOST_KHR) return recreate_surface();
         check(asked, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR");
         if (!(caps.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) die("the window's surface can't be drawn into");
+        // The surface's formats (and below, its present modes): lost meanwhile, it is made again as
+        // above; a list that changed under the call is read again (detail::enumerate). Neither was
+        // looked at. The format first, minimised or not: it doesn't depend on the size, and a game
+        // started minimised gave the settings menu VK_FORMAT_UNDEFINED to make its pipeline for.
+        std::vector<VkSurfaceFormatKHR> formats;
+        const VkResult listed = detail::enumerate(formats, [&](uint32_t* count, VkSurfaceFormatKHR* out) {
+            return vkGetPhysicalDeviceSurfaceFormatsKHR(gpu.physical, surface, count, out);
+        });
+        if (listed == VK_ERROR_SURFACE_LOST_KHR) return recreate_surface();
+        check(listed, "vkGetPhysicalDeviceSurfaceFormatsKHR");
+        const VkSurfaceFormatKHR chosen = choose_surface_format(formats);
+        // (None at all was said as "the GPU can't use format 0", which named nothing a player could act on.)
+        if (chosen.format == VK_FORMAT_UNDEFINED)
+            die("the window's surface offers no pixel format to draw in (%zu listed): the graphics driver may need updating", formats.size());
+        swap_format = chosen.format;
+        need_format(gpu, swap_format, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT, "the window's pixel format");
         int w = 0, h = 0;
         SDL_GetWindowSizeInPixels(window, &w, &h);
         // The surface's own size, or where it leaves that to the swapchain (Wayland), the window's
@@ -560,18 +576,13 @@ struct Display::Impl {
                      : VkExtent2D{within(w, caps.minImageExtent.width, caps.maxImageExtent.width),
                                   within(h, caps.minImageExtent.height, caps.maxImageExtent.height)};
         if (extent.width == 0 || extent.height == 0) return;  // minimised
-        uint32_t n = 0;
-        vkGetPhysicalDeviceSurfaceFormatsKHR(gpu.physical, surface, &n, nullptr);
-        std::vector<VkSurfaceFormatKHR> formats(n);
-        vkGetPhysicalDeviceSurfaceFormatsKHR(gpu.physical, surface, &n, formats.data());
-        const VkSurfaceFormatKHR chosen = choose_surface_format(formats);
-        swap_format = chosen.format;
-        need_format(gpu, swap_format, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT, "the window's pixel format");
         // vsync: FIFO (every driver has it). Off: mailbox, else immediate, else FIFO after all.
-        uint32_t mn = 0;
-        vkGetPhysicalDeviceSurfacePresentModesKHR(gpu.physical, surface, &mn, nullptr);
-        std::vector<VkPresentModeKHR> modes(mn);
-        vkGetPhysicalDeviceSurfacePresentModesKHR(gpu.physical, surface, &mn, modes.data());
+        std::vector<VkPresentModeKHR> modes;
+        const VkResult moded = detail::enumerate(modes, [&](uint32_t* count, VkPresentModeKHR* out) {
+            return vkGetPhysicalDeviceSurfacePresentModesKHR(gpu.physical, surface, count, out);
+        });
+        if (moded == VK_ERROR_SURFACE_LOST_KHR) return recreate_surface();
+        check(moded, "vkGetPhysicalDeviceSurfacePresentModesKHR");
         const auto has = [&](VkPresentModeKHR m) { return std::find(modes.begin(), modes.end(), m) != modes.end(); };
         VkPresentModeKHR mode = VK_PRESENT_MODE_FIFO_KHR;
         if (!picture.vsync) mode = has(VK_PRESENT_MODE_MAILBOX_KHR)     ? VK_PRESENT_MODE_MAILBOX_KHR
@@ -628,9 +639,9 @@ struct Display::Impl {
         destroy_views();
         if (swapchain) vkDestroySwapchainKHR(gpu.device, swapchain, nullptr);
         swapchain = next;
-        vkGetSwapchainImagesKHR(gpu.device, swapchain, &n, nullptr);
-        swap_images.resize(n);
-        vkGetSwapchainImagesKHR(gpu.device, swapchain, &n, swap_images.data());
+        check(detail::enumerate(swap_images, [&](uint32_t* count, VkImage* out) { return vkGetSwapchainImagesKHR(gpu.device, swapchain, count, out); }),
+              "vkGetSwapchainImagesKHR");
+        const uint32_t n = uint32_t(swap_images.size());
         for (VkImage im : swap_images) {
             VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
             vci.image = im;
