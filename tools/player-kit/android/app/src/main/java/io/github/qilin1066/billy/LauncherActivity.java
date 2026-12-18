@@ -178,7 +178,9 @@ public final class LauncherActivity extends Activity {
                 runOnUiThread(() -> { copying = false; update(); });
             } catch (Exception e) {
                 if (request == IMPORT) temporary.delete();
-                runOnUiThread(() -> { copying = false; update(); message("Could not complete the copy", e.toString()); });
+                // (The exception's own words, as the build's: "This is ..., another game." rather than "java.io.IOException: ...")
+                String why = e.getMessage() != null && !e.getMessage().isEmpty() ? e.getMessage() : e.toString();
+                runOnUiThread(() -> { copying = false; update(); message(request == IMPORT ? "Could not use this game image" : "Could not save the log", why); });
             }
         }, "disc-copy").start();
     }
