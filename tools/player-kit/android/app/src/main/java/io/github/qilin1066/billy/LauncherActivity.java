@@ -24,6 +24,9 @@ public final class LauncherActivity extends Activity {
     private static final int IMPORT = 1, EXPORT_LOG = 2;
     private Button play, choose, log;
     private boolean copying;
+    // A disc image being copied in, by this process (the copy's thread outlives the activity when
+    // the player goes back and opens the app again meanwhile).
+    private static final java.util.concurrent.atomic.AtomicBoolean importing = new java.util.concurrent.atomic.AtomicBoolean();
     private TextView status;
     static File discFile(Context c) {
         File dir = c.getExternalFilesDir(null);
@@ -82,6 +85,9 @@ public final class LauncherActivity extends Activity {
         });
         android.widget.ScrollView scroll = new android.widget.ScrollView(this);
         scroll.addView(view); setContentView(scroll);
+        // A copy cut short by the app being closed or killed leaves its partial file, as large as the
+        // disc image: deleted, unless this process is still copying.
+        if (!importing.get()) new File(discFile(this).getParentFile(), "disc.importing").delete();
         update();
         // CI's check of the toolchain in an emulator (a debug APK only): see DeviceBuild.selfTest.
         // Once per launch: not again when the activity is recreated (a rotation, say).
@@ -145,6 +151,10 @@ public final class LauncherActivity extends Activity {
         super.onActivityResult(request, result, data);
         if (result != RESULT_OK || data == null || data.getData() == null) return;
         if (copying) return;
+        if (request == IMPORT && !importing.compareAndSet(false, true)) {
+            message("A copy is under way", "The game image chosen before is still being copied. Wait for it to finish, then choose again.");
+            return;
+        }
         Uri uri = data.getData();
         copying = true; update();
         status.setText(request == IMPORT ? "Copying disc image…" : "Exporting log…");
@@ -175,9 +185,11 @@ public final class LauncherActivity extends Activity {
                         while ((n = in.read(buffer)) != -1) out.write(buffer, 0, n);
                     }
                 }
+                if (request == IMPORT) importing.set(false);
                 runOnUiThread(() -> { copying = false; update(); });
             } catch (Exception e) {
                 if (request == IMPORT) temporary.delete();
+                if (request == IMPORT) importing.set(false);
                 // (The exception's own words, as the build's: "This is ..., another game." rather than "java.io.IOException: ...")
                 String why = e.getMessage() != null && !e.getMessage().isEmpty() ? e.getMessage() : e.toString();
                 runOnUiThread(() -> { copying = false; update(); message(request == IMPORT ? "Could not use this game image" : "Could not save the log", why); });
