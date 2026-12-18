@@ -32,6 +32,7 @@
 #include <span>
 #include <thread>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <unordered_map>
 #include <vector>
@@ -440,16 +441,42 @@ int main(int argc, char** argv) {
         folder = argv[2];
         argc = 1;
     }
+    constexpr const char* kUsage =
+        "usage: billyhatcher [--headless | --offscreen] <the disc: an image (.iso, .gcm, .ciso, .gcz, .wia, .rvz) or an extracted folder (sys/, files/)>\n"
+        "       billyhatcher --bench-record <file.dff> [times] | --render-dff <file.dff> <out.ppm> [loops]\n"
+        "       billyhatcher --help | --version\n";
+    // What is wrong with the command line, said before the usage (empty: only the usage).
+    std::string usage_error;
     for (int i = 1; i < argc; ++i) {
-        if (std::strcmp(argv[i], "--headless") == 0) headless = true;
-        else if (std::strcmp(argv[i], "--offscreen") == 0) offscreen = true;
-        else if (!folder) folder = argv[i];
-        else folder = nullptr, i = argc;  // too many: usage
+        const std::string_view arg = argv[i];
+        if (arg == "--headless") headless = true;
+        else if (arg == "--offscreen") offscreen = true;
+        else if (arg == "--help" || arg == "-h") {
+            // (Asked for: on stdout, and not an error. Before, --help was taken for the disc's name.)
+            std::printf("%s\n%s", rt::build(), kUsage);
+            return 0;
+        } else if (arg == "--version") {
+            std::printf("%s\n", rt::build());
+            return 0;
+        } else if (std::error_code exists_ec; arg.size() > 1 && arg[0] == '-' && !std::filesystem::exists(qilin::native_path(arg), exists_ec)) {
+            // An option this program hasn't (a typing mistake, an emulator's): said as such, rather than
+            // looked for as a disc image called "--fullscreen". (A file that is called so is still taken.)
+            usage_error = arg == "--bench-record" || arg == "--render-dff" ? std::string(arg) + " needs its file names"
+                                                                           : "unknown option " + std::string(arg);
+            folder = nullptr;
+            break;
+        } else if (!folder) folder = argv[i];
+        else {
+            usage_error = "one disc at a time: " + std::string(folder) + " and " + std::string(arg) + " were both given";
+            folder = nullptr;
+            break;
+        }
     }
-    if (!folder) {
+    if (usage_error.empty() && headless && offscreen) usage_error = "--headless and --offscreen are one or the other";
+    if (!folder || !usage_error.empty()) {
         std::fprintf(stderr, "%s\n", rt::build());
-        std::fprintf(stderr, "usage: billyhatcher [--headless | --offscreen] <the disc: an image (.iso, .gcm, .ciso, .gcz, .wia, .rvz) or an extracted folder (sys/, files/)>\n"
-                             "       billyhatcher --bench-record <file.dff> [times] | --render-dff <file.dff> <out.ppm> [loops]\n");
+        if (!usage_error.empty()) std::fprintf(stderr, "billyhatcher: %s\n", usage_error.c_str());
+        std::fprintf(stderr, "%s", kUsage);
         return 2;
     }
 #if !defined(QILIN_IOS)
@@ -506,6 +533,11 @@ int main(int argc, char** argv) {
     }
 #endif
     rt::log("%s", rt::build());  // (the build, first in the log)
+    // BILLY_SCALE overrides the render resolution (1 to 8): a value that isn't one was used without
+    // a word (ignored, or clamped), and the picture wasn't what was asked for.
+    if (const char* text = std::getenv("BILLY_SCALE"); text && (!scale_override || *scale_override < 1 || *scale_override > 8))
+        rt::log("BILLY_SCALE=%s isn't a render resolution from 1 to 8: %s", text,
+                scale_override ? (*scale_override < 1 ? "1 is used" : "8 is used") : "the settings' is used");
     rt::init({std::span(qilin::gen::kFunctions, qilin::gen::kFunctionCount),
               std::span(qilin::gen::kReplaced, qilin::gen::kReplacedCount),
               std::span(qilin::gen::kWrapped, qilin::gen::kWrappedCount)});
@@ -567,9 +599,16 @@ int main(int argc, char** argv) {
         std::fflush(nullptr);
         std::_Exit(0);
     }
+    // A save restore chosen in the menu, done before anything reads the card. One that can't be done
+    // stopped the game with it (and every start after, when its request couldn't be set aside
+    // either): the saves on the card are untouched by a failed restore, so the game plays on with
+    // them, and says so on screen with the settings' notes (below).
     std::string restore_error;
-    if (!billy::apply_save_restore(qilin::host::user_folder(), restore_error))
-        rt::fatal(nullptr, "save recovery: %s", restore_error.c_str());
+    std::vector<std::string> start_notes;
+    if (!billy::apply_save_restore(qilin::host::user_folder(), restore_error)) {
+        rt::log("save recovery: %s: the saves stay as they were", restore_error.c_str());
+        start_notes.push_back("The save chosen to restore couldn't be restored (" + restore_error + "): the saves are as they were.");
+    }
     billy::load_game(folder);
     // The natives, at the places of the build main.dol has chosen (load_game; build.hpp).
     rt::provide(billy::os_replacements());
@@ -585,7 +624,7 @@ int main(int argc, char** argv) {
     rt::provide(billy::mtxtag::replacements());   // tagged matrix loads (pictures between frames)
 
     const std::filesystem::path data = qilin::host::user_folder();
-    std::vector<std::string> settings_problems;  // (billy.ini's lines that didn't read: said on screen once the menu is there)
+    std::vector<std::string> settings_problems = std::move(start_notes);  // (billy.ini's lines that didn't read: said on screen once the menu is there)
     billy::Settings settings = billy::load_settings(data, &settings_problems);
     // SRAM's language and sound mode; progressive scan always on an NTSC build (its flag on, a component
     // cable in: vi.cpp takes the yes), the saved 50 or 60 Hz on a PAL one.
@@ -721,9 +760,14 @@ int main(int argc, char** argv) {
     const auto dump = offscreen ? rt::environment_path("BILLY_DUMP") : std::filesystem::path{};
     std::ofstream dump_index;
     if (!dump.empty()) {
-        std::filesystem::create_directories(dump);
+        // (The error_code form: the throwing one ended the program with an uncaught exception, no
+        // message, for a folder that can't be made: a read-only drive, a file of that name.)
+        std::error_code dump_ec;
+        std::filesystem::create_directories(dump, dump_ec);
+        if (dump_ec)
+            rt::fatal(nullptr, "BILLY_DUMP: can't make the folder %s: %s", qilin::utf8_path(dump).c_str(), dump_ec.message().c_str());
         dump_index.open(dump / "frames.csv", std::ios::trunc);
-        if (!dump_index) rt::fatal(nullptr, "cannot write capture frame index");
+        if (!dump_index) rt::fatal(nullptr, "BILLY_DUMP: can't write %s", qilin::utf8_path(dump / "frames.csv").c_str());
         dump_index << "file,vi_retrace\n";
     }
     const uint64_t every = std::max<uint64_t>(1, rt::env_integer<uint64_t>("BILLY_DUMP_EVERY").value_or(60));
@@ -875,6 +919,8 @@ int main(int argc, char** argv) {
             // The touch controller gives the game nothing while the menu is up, nor until it is let go after.
             billy::android_touch::update_ui(menu->is_active(), menu->is_active() || wait_control_release);
 #endif
+            // A save the host couldn't write (card.cpp): why, on screen, as the game says only that it failed.
+            if (const std::string problem = billy::take_card_problem(); !problem.empty()) menu->notify(problem);
             if (menu->quit_requested() && !quit_by) leave("quit from the settings menu");
             if (menu->take_controls_changed()) look_up_controls();
             if (menu->take_reload_textures()) apply_texture_packs(true);  // (read now; drawn from once the menu closes)
@@ -1332,8 +1378,11 @@ std::string disc_in_documents() {
             const std::string name = it->path().filename().string();
             std::string ext = it->path().extension().string();
             std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char ch) { return char(std::tolower(ch)); });
-            // (Not "._" files: the Mac's resource forks, made by some copies.)
-            if (!name.empty() && name[0] != '.' && it->is_regular_file(ec) && (ext == ".iso" || ext == ".gcm" || ext == ".ciso" || ext == ".gcz" || ext == ".wia" || ext == ".rvz"))
+            // (Not "._" files: the Mac's resource forks, made by some copies.) An entry that can't be
+            // looked at (a broken link) has an error of its own: in the listing's, it ended the
+            // listing, and a disc image after it was never found.
+            std::error_code entry_ec;
+            if (!name.empty() && name[0] != '.' && it->is_regular_file(entry_ec) && (ext == ".iso" || ext == ".gcm" || ext == ".ciso" || ext == ".gcz" || ext == ".wia" || ext == ".rvz"))
                 found.push_back(it->path());
         }
         std::sort(found.begin(), found.end());

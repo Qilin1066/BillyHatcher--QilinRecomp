@@ -8,6 +8,7 @@
 #include <cstring>
 #include <filesystem>
 #include <string>
+#include <system_error>
 #include <vector>
 
 #if defined(_WIN32)
@@ -36,8 +37,13 @@ void set_command_line(int argc, char** argv) {
     g_args.assign(argv, argv + argc);
     // A relative path to the program would break if anything changed folder;
     // a bare name is found on PATH again.
-    if (!g_args.empty() && g_args[0].find_first_of("/\\") != std::string::npos)
-        g_args[0] = qilin::utf8_path(std::filesystem::absolute(qilin::native_path(g_args[0])));
+    // (The error_code form: the throwing one ended the program before its first line, with no message,
+    // where the working folder can't be told, one deleted while a shell stood in it. Then it's kept as given.)
+    if (!g_args.empty() && g_args[0].find_first_of("/\\") != std::string::npos) {
+        std::error_code ec;
+        const std::filesystem::path absolute = std::filesystem::absolute(qilin::native_path(g_args[0]), ec);
+        if (!ec) g_args[0] = qilin::utf8_path(absolute);
+    }
 }
 
 void restart_program() {
