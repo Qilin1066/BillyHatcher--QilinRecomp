@@ -294,6 +294,20 @@ int main() {
         const Identity i = run(at("cut.iso", cut));
         CHECK(i.code == 2 && has(i.message, "can't be read"));
     }
+    // A copy or download that never finished: an empty file, one of zeros (space set aside and
+    // never written), a CISO with its block map and nothing after it.
+    {
+        const Identity empty = run(at("empty.iso", Bytes{}));
+        CHECK(empty.code == 2 && has(empty.message, "empty (0 bytes)") && has(empty.message, "didn't finish"));
+        const Identity zeros = run(at("zeros.iso", Bytes(0x10000)));
+        CHECK(zeros.code == 2 && has(zeros.message, "only zeros") && has(zeros.message, "didn't finish"));
+        Bytes map_only = ciso(right);
+        map_only.resize(0x8000);
+        const Identity cut = run(at("cut.ciso", map_only));
+        CHECK(cut.code == 2 && has(cut.message, "CISO image is cut short") && has(cut.message, "didn't finish"));
+        // A real disc's header isn't taken for one of these.
+        CHECK(run(at("right again.iso", right)).code == 0);
+    }
     // An unknown --build: a broken download, said plainly.
     CHECK(run(scratch / "right.iso", "Billy Hatcher and the Giant Egg (Mars)").code == 2);
 

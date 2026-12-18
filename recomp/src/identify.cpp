@@ -175,6 +175,9 @@ Identity identify(const fs::path& input, std::string_view want, std::span<const 
     // reader refuses gets a sentence of its own.
     const auto start = read_bytes(input, 0, disc::kBootSize);
     if (!start) return answer(2, "Can't read " + shown(input.filename()) + ": it may be in use, or not yours to read.");
+    // A copy or download that never finished: nothing in it yet, said so rather than "not a disc".
+    const std::string unfinished = " It may be a copy or download that didn't finish: copy it again, or make the image from your disc again.";
+    if (start->empty()) return answer(2, "This file is empty (0 bytes)." + unfinished);
     if (starts(*start, 0, "WBFS")) return answer(3, "This is a WBFS image, which holds a Wii game." + for_text);
     // The disc header: a GCZ, WIA or RVZ image's from the image (a GCZ's
     // decompressed), a CISO's after its block map, a plain image's at its start.
@@ -195,10 +198,16 @@ Identity identify(const fs::path& input, std::string_view want, std::span<const 
             size_ec ? 0 : size);
         if (!image) return answer(2, "This " + kind + " image can't be read: " + image.error() + ".");
         header.emplace(image->header().begin(), image->header().end());
+    } else if (starts(*start, 0, "CISO")) {
+        header = read_bytes(input, kCisoHeader, disc::kBootSize);
+        if (header && header->size() < 0x60) return answer(2, "This CISO image is cut short: it ends before the disc's header." + unfinished);
     } else {
-        header = starts(*start, 0, "CISO") ? read_bytes(input, kCisoHeader, disc::kBootSize) : start;
+        header = start;
     }
     if (!header) return answer(2, "Can't read " + shown(input.filename()) + ": it may be in use, or not yours to read.");
+    // Zeros where the disc's header belongs: space a download or copy set aside and never filled.
+    if (header->size() >= 0x60 && std::all_of(header->begin(), header->end(), [](uint8_t b) { return b == 0; }))
+        return answer(2, "This file holds only zeros where a disc image starts with its header." + unfinished);
     if (starts(*header, 0x200, "NKIT"))
         return answer(2, "This is an NKit image, which leaves out and moves parts of the disc: convert it back to a full ISO with NKit, "
                          "or use your original dump.");
