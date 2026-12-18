@@ -454,14 +454,20 @@ void OSResetSystem(Cpu& c) {  // (reset: 0 restart, 1 hot reset, 2 shutdown; res
     // As the OS's first call: no other thread runs while the reset functions
     // do, though interrupts come (what they wait for), at a lifted loop too.
     rt::call(c, build::at("OSDisableScheduler"));
-    for (unsigned tries = 0; !call_reset_functions(c, false); ++tries) {
-        if (tries == 10000) rt::fatal(&c, "OSResetSystem: a reset function never says it's ready");
+    // Given ten seconds of the game's time, not a count of waits: each wait ends at the next timer's
+    // deadline, which can be microseconds away (the audio counter's steps, dsp.cpp), so ten thousand
+    // of them could pass in a fraction of a second on one machine and not on another.
+    const uint64_t give_up = time_base() + 10 * kTimerHz;
+    while (!call_reset_functions(c, false)) {
+        if (time_base() >= give_up) rt::fatal(&c, "OSResetSystem: a reset function never says it's ready (10 s)");
         poll_loop(c);  // what it waits for arrives as an interrupt
     }
     // A memory card write still under way (committed when its time is up, card.cpp) is let finish,
     // as the SDK's own card reset function would have it (CARDInit's, which card.cpp's replaces):
     // reset during "Saving..." lost the save. (A write takes a second or so.)
-    for (unsigned tries = 0; card_busy() && tries < 10000; ++tries) poll_loop(c);
+    // (Up to ten seconds of the game's time, as above: ten thousand waits could be over before the
+    // write, the reset then cutting the save short, wherever the next deadline was close.)
+    for (const uint64_t card_give_up = time_base() + 10 * kTimerHz; card_busy() && time_base() < card_give_up;) poll_loop(c);
     set_interrupts_enabled(false);
     call_reset_functions(c, true);
     c = saved;
