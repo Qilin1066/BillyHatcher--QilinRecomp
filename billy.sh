@@ -4,7 +4,8 @@
 # are "Play Billy Hatcher.bat" and "Update Billy Hatcher.bat"; the downloads
 # (README.md, "Play") need none of this.
 #
-#   ./billy.sh                    start the game; build it first if it isn't built
+#   ./billy.sh                    start the game; build it first if it isn't built, or the
+#                                 checkout has changed since (a git pull by hand)
 #   ./billy.sh update             get the latest code (git pull), rebuild what changed, start
 #   ./billy.sh build              build (or rebuild what changed) without starting
 #   ./billy.sh --disc <image>     use this disc image (remembered for next time)
@@ -52,7 +53,12 @@ fi
 disc=$(cd "$(dirname "$disc")" && pwd)/$(basename "$disc")
 
 exe="$build/billyhatcher"
-if [ "$mode" = play ] && [ -x "$exe" ] && [ -f "$disc_file" ] && [ "$(cat "$disc_file")" = "$disc" ]; then
+# The checkout's commit (none outside a Git checkout): a game built from an older one, after a
+# `git pull` by hand, is built again before it starts, not started as it was.
+revision_file="$build/built-revision.txt"
+revision() { git -C "$root" rev-parse HEAD 2>/dev/null || true; }
+if [ "$mode" = play ] && [ -x "$exe" ] && [ -f "$disc_file" ] && [ "$(cat "$disc_file")" = "$disc" ] &&
+   [ "$(cat "$revision_file" 2>/dev/null || true)" = "$(revision)" ]; then
     exec "$exe" "$disc"
 fi
 
@@ -147,5 +153,6 @@ cmake --build "$build" --target billyhatcher --parallel "$jobs" || stop "the bui
 # the fast path start the old program with the new disc next time.
 printf '%s' "$disc" > "$disc_file.tmp"
 mv -f "$disc_file.tmp" "$disc_file"
+revision > "$revision_file"
 [ "$mode" = build ] && { echo "Built: $exe"; exit 0; }
 exec "$exe" "$disc"

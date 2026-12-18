@@ -135,6 +135,24 @@ class BillySh(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertRegex(self.logged(), r"\Agame .*/my disc\.iso\n\Z")
 
+    @unittest.skipIf(shutil.which("git") is None, "no git")
+    def test_a_new_commit_is_built_before_it_starts(self):
+        git = ["git", "-C", str(self.root), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+        subprocess.run(git + ["init", "-q"], check=True)
+        subprocess.run(git + ["add", "billy.sh"], check=True)
+        subprocess.run(git + ["commit", "-q", "-m", "one"], check=True)
+        self.assertEqual(self.run_billy("--disc", str(self.disc)).returncode, 0)
+        self.log.unlink()
+        self.assertEqual(self.run_billy().returncode, 0)
+        self.assertNotIn("build billyhatcher", self.logged())  # (the same commit: started at once)
+        # A `git pull` by hand: the next start builds what changed first.
+        subprocess.run(git + ["commit", "-q", "--allow-empty", "-m", "two"], check=True)
+        self.log.unlink()
+        r = self.run_billy()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("build billyhatcher", self.logged())
+        self.assertRegex(self.logged(), r"(?m)^game .*/my disc\.iso$")
+
     def test_remembered_disc_that_moved(self):
         self.assertEqual(self.run_billy("--disc", str(self.disc)).returncode, 0)
         self.disc.rename(self.tmp / "elsewhere.iso")

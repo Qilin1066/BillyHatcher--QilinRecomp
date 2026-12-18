@@ -110,7 +110,7 @@ The building is `tools/build-billy.ps1`'s (`Play Billy Hatcher.bat -ChooseDisc` 
 
 ```sh
 ./billy.sh --disc path/to/your/disc.iso    # the first time: builds, then starts
-./billy.sh                                 # after that
+./billy.sh                                 # after that (after a git pull by hand, it builds what changed first)
 ./billy.sh update                          # git pull, rebuild what changed, start
 ```
 
