@@ -137,13 +137,19 @@ Result<File> File::open(const std::filesystem::path& path) {
     File file;
     file.name_ = show(path);
     int fd;
-    do fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    // O_NONBLOCK: a named pipe (or a FIFO a script left in the disc's place) given as the disc
+    // waited in open() for a writer, forever: the game or the build stood still with no word.
+    // Opened without waiting, it is refused below; a regular file reads as ever.
+    do fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     while (fd < 0 && errno == EINTR);
     if (fd < 0) return fail(file.name_ + ": cannot open: " + last_error());
     file.handle_ = fd;
     struct stat info;
     if (::fstat(fd, &info) != 0) return fail(file.name_ + ": cannot tell its size: " + last_error());
+    if (S_ISFIFO(info.st_mode) || S_ISSOCK(info.st_mode) || S_ISCHR(info.st_mode))
+        return fail(file.name_ + ": a pipe or a device, not a disc image file");
     if (!S_ISREG(info.st_mode)) return fail(file.name_ + ": not a regular file");
+    if (const int flags = ::fcntl(fd, F_GETFL); flags >= 0) (void)::fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
     file.size_ = static_cast<uint64_t>(info.st_size);
     return file;
 }

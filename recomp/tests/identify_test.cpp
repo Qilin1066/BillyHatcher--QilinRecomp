@@ -19,6 +19,11 @@
 #include <string_view>
 #include <vector>
 
+#if !defined(_WIN32)
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
 #include "compressed_disc_test.hpp"
 #include "identify.hpp"
 #include "qilin/disc/disc.hpp"
@@ -281,7 +286,26 @@ int main() {
     }
     {
         const Identity i = run(scratch / "missing.iso");
-        CHECK(i.code == 2 && has(i.message, "missing.iso"));
+        CHECK(i.code == 2 && has(i.message, "missing.iso") && has(i.message, "moved or deleted"));
+        // In a folder this account can't look into: not "moved or deleted" (it's there), but why.
+        // (POSIX, by its mode; root may look anywhere, so the check is skipped for it. Windows: by
+        // a deny entry, checked by hand.)
+#if !defined(_WIN32)
+        fs::create_directories(scratch / "closed");
+        write(scratch / "closed" / "game.iso", right);
+        fs::permissions(scratch / "closed", fs::perms::none);
+        if (geteuid() != 0) {
+            const Identity closed = run(scratch / "closed" / "game.iso");
+            CHECK(closed.code == 2 && has(closed.message, "game.iso") && !has(closed.message, "moved or deleted") &&
+                  has(closed.message, "allowed to open"));
+        }
+        fs::permissions(scratch / "closed", fs::perms::owner_all);
+        // A named pipe given as the disc: said so, at once (reading it waited for a writer, forever).
+        if (::mkfifo((scratch / "pipe.iso").c_str(), 0600) == 0) {
+            const Identity pipe = run(scratch / "pipe.iso");
+            CHECK(pipe.code == 2 && has(pipe.message, "a pipe or a device"));
+        }
+#endif
     }
     {
         const fs::path unicode = scratch / fs::path(u8"ディスク été.iso");

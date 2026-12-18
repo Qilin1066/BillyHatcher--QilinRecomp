@@ -14,6 +14,10 @@
 #include <thread>
 #include <vector>
 
+#if !defined(_WIN32)
+#include <sys/stat.h>
+#endif
+
 #include "compressed_disc_test.hpp"
 #include "qilin/disc/disc.hpp"
 
@@ -686,6 +690,15 @@ int main() {
         CHECK(long_folder && reads(*long_folder, image, 0x4000, 100));
     }
     fs::remove_all(fs::path(L"\\\\?\\" + long_root.native()));
+#endif
+
+#if !defined(_WIN32)
+    // A named pipe in the disc's place is refused at once (its open waited for a writer, forever).
+    if (::mkfifo((dir / "pipe.iso").c_str(), 0600) == 0) {
+        const auto pipe = Disc::open(dir / "pipe.iso");
+        CHECK(!pipe && pipe.error().find("a pipe or a device") != std::string::npos);
+        fs::remove(dir / "pipe.iso");
+    }
 #endif
 
     {

@@ -164,12 +164,24 @@ Identity identify(const fs::path& input, std::string_view want, std::span<const 
     const std::string choose = " Choose your disc's .iso, .gcm, .ciso, .gcz, .wia or .rvz file.";
 
     std::error_code ec;
-    if (!fs::exists(input, ec)) return answer(2, "Can't find " + shown(input.filename()) + ": it may have been moved or deleted.");
+    const bool there = fs::exists(input, ec);
+    // There, perhaps, but not to be looked at (in a folder this account may not open, on a drive
+    // that doesn't answer): the system's reason, rather than "moved or deleted", which sent the
+    // player looking for a file that is where they left it.
+    if (!there && ec && ec != std::errc::no_such_file_or_directory)
+        return answer(2, "Can't look at " + shown(input.filename()) + " (" + ec.message() +
+                             "): it may be in a folder you aren't allowed to open, or on a drive that isn't answering.");
+    if (!there) return answer(2, "Can't find " + shown(input.filename()) + ": it may have been moved or deleted.");
     if (fs::is_directory(input, ec)) {
         if (fs::is_regular_file(input / "sys" / "main.dol", ec) || fs::is_regular_file(input / "main.dol", ec))
             return answer(2, "This is a disc extracted into a folder. This download is built from the disc image itself." + choose);
         return answer(2, "This is a folder, not a disc image." + choose);
     }
+    // A named pipe, socket or device (a script's FIFO in the disc's place): reading it waited for a
+    // writer, forever. Not a disc image file, said so.
+    if (const auto type = fs::status(input, ec).type();
+        type == fs::file_type::fifo || type == fs::file_type::socket || type == fs::file_type::character)
+        return answer(2, "This is a pipe or a device, not a disc image file." + choose);
 
     // The container, from its first bytes (not its name): what the disc
     // reader refuses gets a sentence of its own.
