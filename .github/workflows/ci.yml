@@ -102,6 +102,11 @@ jobs:
       - name: billy.sh
         if: runner.os != 'Windows'
         run: python3 tools/tests/billy_sh_test.py
+      # The Android app's touch controls and disc check message on the runner's JDK (the Android
+      # workflows run only for a release or by hand, so these were otherwise never checked on a push).
+      - name: Android touch layout and disc check
+        if: matrix.sweep
+        run: python3 tools/tests/android_touch_test.py
   # Every test with AddressSanitizer (and LeakSanitizer, but for the render test) and
   # UndefinedBehaviorSanitizer: GCC 14, the first report fails the run. The render test draws with
   # Mesa's lavapipe under Xvfb, as the build job's does; what the graphics stack and SDL keep until
