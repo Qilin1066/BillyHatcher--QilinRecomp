@@ -160,8 +160,15 @@ std::expected<UpdateCheck, std::string> check_for_update(const Kit& kit) {
     if (const auto fetched = git(kit, {"fetch", "--quiet"}); !fetched) return std::unexpected(fetched.error());
     const auto head = git(kit, {"rev-parse", "HEAD"});
     if (!head) return std::unexpected(head.error());
+    // A checkout on a tag or a commit (no branch), or on a branch of its own that follows none on
+    // GitHub, has nothing to update from: said so, not as git's "fatal: no upstream configured".
+    if (const auto branch = git(kit, {"symbolic-ref", "--quiet", "--short", "HEAD"}); !branch)
+        return std::unexpected("The checkout isn't on a branch (a tag or a commit is checked out), so there is nothing to update it "
+                               "from. Check out main with Git (git checkout main), then check for updates again.");
     const auto upstream = git(kit, {"rev-parse", "@{upstream}"});
-    if (!upstream) return std::unexpected(upstream.error());
+    if (!upstream)
+        return std::unexpected("The checkout's branch follows no branch on GitHub, so there is nothing to update it from. Switch to "
+                               "main with Git (git checkout main), or set the branch's upstream (git branch -u origin/main).");
     if (*head == *upstream) return UpdateCheck{std::nullopt, "Your checkout is up to date."};
     const auto base = git(kit, {"merge-base", "HEAD", *upstream});
     if (!base || *base != *head) return std::unexpected("The checkout can't be fast-forwarded: it has commits of its own. Update it with Git.");
