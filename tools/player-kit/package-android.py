@@ -55,6 +55,11 @@ def package_device_builder(kit, build, compiler, ndk, abi="arm64-v8a"):
                 if path.is_file():
                     archive.write(path, prefix + "/" + path.relative_to(source).as_posix())
         archive.write(kit / "plan.tsv", "plan.tsv")
+        # Every release's plan, for the phone's `qilin lift --plans` (DeviceRecipe): a European or
+        # Japanese disc, which identify takes when its places are found by shape, is lifted with its
+        # own plan or GEZE8P's moved to it, not with GEZE8P's as it is.
+        for plan in sorted((kit / "plans").glob("*/plan.tsv")):
+            archive.write(plan, f"plans/{plan.parent.name}/plan.tsv")
         archive.write(kit / "lib/libbilly_android_kit.a", "runtime.a")
         archive.write(clang / f"lib/linux/libclang_rt.builtins-{spec['clang_arch']}-android.a", "builtins.a")
         prefix = f"sysroot/usr/lib/{triple}"
