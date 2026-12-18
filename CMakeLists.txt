@@ -294,6 +294,12 @@ if(BUILD_TESTING)
     add_test(NAME qilin_guest_clock_test COMMAND qilin_guest_clock_test)
     set_tests_properties(qilin_guest_clock_test PROPERTIES TIMEOUT 30)
 
+    # The runtime's file helpers and option parsing (saves, settings, frame dumps, BILLY_* values).
+    add_executable(qilin_rt_file_test runtime/tests/file_options_test.cpp)
+    target_link_libraries(qilin_rt_file_test PRIVATE qilin_rt qilin_warnings)
+    add_test(NAME qilin_rt_file_test COMMAND qilin_rt_file_test)
+    set_tests_properties(qilin_rt_file_test PROPERTIES TIMEOUT 60)
+
     # The crash handler's report, from a host thread that says what it is: a bad access, and a stack
     # overflow (which needs the handler's own stack). Judged by the report; not under the sanitizers,
     # which take these faults themselves.
@@ -306,6 +312,10 @@ if(BUILD_TESTING)
         add_test(NAME qilin_crash_report_test_overflow COMMAND qilin_crash_report_test overflow)
         set_tests_properties(qilin_crash_report_test_overflow PROPERTIES TIMEOUT 30
             PASS_REGULAR_EXPRESSION "crashed: (a stack overflow|a segmentation fault|a bus error)[^\n]*\n  .not on a guest thread: on the test's thread")
+        # abort() (a failed check, a pure virtual call): reported too, on Windows as well.
+        add_test(NAME qilin_crash_report_test_abort COMMAND qilin_crash_report_test abort)
+        set_tests_properties(qilin_crash_report_test_abort PROPERTIES TIMEOUT 30
+            PASS_REGULAR_EXPRESSION "crashed: an abort[^\n]*\n  .not on a guest thread: on the test's thread[^\n]*\n  build: the test's build 1.2.3")
         # The log file stops at 64 MiB, but for a crash report after it.
         add_test(NAME qilin_crash_report_test_log COMMAND qilin_crash_report_test log)
         set_tests_properties(qilin_crash_report_test_log PROPERTIES TIMEOUT 120)

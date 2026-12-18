@@ -17,6 +17,9 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+
+#include <csignal>
+#include <cstdint>
 #else
 #include <csignal>
 #include <cstring>
@@ -63,6 +66,19 @@ LONG WINAPI on_exception(EXCEPTION_POINTERS* e) {
     report_crash(what);
     std::_Exit(70);
 }
+// abort() (a failed check in a library, a pure virtual call) and the C runtime's check of its
+// arguments end the program without an exception the filter above sees: before these, such an end
+// left no report and no line in the log.
+void on_abort(int) {
+    report_crash("an abort (abort() was called: a check that failed, or a pure virtual call)");
+    std::_Exit(70);
+}
+#if defined(_MSC_VER) || defined(_UCRT)
+void on_invalid_parameter(const wchar_t*, const wchar_t*, const wchar_t*, unsigned, uintptr_t) {
+    report_crash("an invalid argument given to the C runtime");
+    std::_Exit(70);
+}
+#endif
 #else
 void on_signal(int sig, siginfo_t* info, void*) {
     const char* kind = sig == SIGSEGV ? "a segmentation fault"
@@ -82,6 +98,11 @@ void install_crash_handler() {
     std::set_terminate(on_terminate);
 #if defined(_WIN32)
     SetUnhandledExceptionFilter(on_exception);
+    std::signal(SIGABRT, on_abort);
+#if defined(_MSC_VER) || defined(_UCRT)
+    _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);  // (no dialog, no Watson: the report is ours)
+    _set_invalid_parameter_handler(on_invalid_parameter);
+#endif
 #else
     struct sigaction sa;
     std::memset(&sa, 0, sizeof sa);

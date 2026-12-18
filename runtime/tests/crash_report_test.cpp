@@ -1,8 +1,9 @@
 // The crash handler writes a report (report.hpp), run by CTest once for each
 // kind and judged by what it prints: a bad access on a named host thread, and
-// a stack overflow, which needs the handler's own stack (prepare_crash_stack).
+// a stack overflow, which needs the handler's own stack (prepare_crash_stack), and an abort().
 // And the log file's size: it stops taking lines at 64 MiB, but a crash's report is still written.
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -38,7 +39,7 @@ int deeper(int n) {
 int main(int argc, char** argv) {
     namespace rt = qilin::rt;
     if (argc != 2) {
-        std::fprintf(stderr, "usage: qilin_crash_report_test overflow|fault|log\n");
+        std::fprintf(stderr, "usage: qilin_crash_report_test overflow|fault|abort|log\n");
         return 2;
     }
     if (std::strcmp(argv[1], "log") == 0) {
@@ -80,11 +81,12 @@ int main(int argc, char** argv) {
     }
     rt::install_crash_handler();
     rt::set_build("the test's build 1.2.3");  // (named in the report, the platform after it)
-    const bool overflow = std::strcmp(argv[1], "overflow") == 0;
-    std::thread([overflow] {
+    const bool overflow = std::strcmp(argv[1], "overflow") == 0, aborting = std::strcmp(argv[1], "abort") == 0;
+    std::thread([overflow, aborting] {
         rt::set_thread_role("the test's thread");
         rt::prepare_crash_stack();
         if (overflow) g_sum = deeper(0);
+        else if (aborting) std::abort();
         else *g_nowhere = 1;
     }).join();
     std::printf("FAIL the fault was not taken\n");
