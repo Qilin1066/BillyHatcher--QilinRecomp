@@ -91,8 +91,17 @@ int main(int argc, char**) {
     advance(c, ms(20));
     check(interrupts == 4, "stopping the DMA stops its clock");
     ai_write(0x41);  // running, the stream at 32 kHz
+    const uint64_t started = now;
     advance(c, ms(10));
+    check(billy::ai_counter_next_step() == UINT64_MAX, "a counter nobody reads says no loop is timing it");
     check(counter() == 320, "the AI's sample counter counts at 32 kHz");
+    // AIInit times one step of the counter to within microseconds: a loop polling it must wake at
+    // that step (os.cpp's poll_loop), not a millisecond's sleep after it (it retried for 30 s).
+    check(billy::ai_counter_next_step() == started + (321 * billy::kTimerHz + 31999) / 32000,
+          "a counter just read says when it next moves on");
+    now += billy::kTimerHz / 5000;  // 200 us with no read
+    check(billy::ai_counter_next_step() == UINT64_MAX, "nor once nobody has read it for a while");
+    now -= billy::kTimerHz / 5000;
     ai_write(0x43);  // the stream at 48 kHz, still running
     check(counter() == 320, "another stream rate keeps the count");
     advance(c, ms(10));
@@ -100,6 +109,7 @@ int main(int argc, char**) {
     ai_write(0x42);  // stopped, the rate kept
     advance(c, ms(10));
     check(counter() == 800, "a stopped counter keeps its count");
+    check(billy::ai_counter_next_step() == UINT64_MAX, "a stopped counter says no step is coming");
     ai_write(0x63);  // started again from 0
     advance(c, ms(3));
     check(counter() == 144, "a reset counts anew at the rate chosen");
