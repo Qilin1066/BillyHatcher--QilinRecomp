@@ -253,6 +253,9 @@ static void start_watchdog() {
 
 // Pictures presented (the game's frames, and those between them), for the readout.
 static std::atomic<uint64_t> g_pictures_shown{0};
+static void picture_presented() {
+    if (g_pictures_shown.fetch_add(1, std::memory_order_relaxed) == 0) qilin::rt::log("first game picture presented");
+}
 
 // The F3 readout's details (each second) and the timing log (each 5 s).
 // The paced presents (pictures between frames without vsync): how long before the present the wait
@@ -664,11 +667,20 @@ int main(int argc, char** argv) {
         o.fullscreen = settings.fullscreen;
         o.monitor = settings.monitor;
         o.picture = billy::picture_of(settings);
+        rt::log("starting Vulkan (%s)", offscreen ? "offscreen" : "windowed output");
         display = std::make_unique<qilin::host::Display>(o);
         if (!display->mode_note().empty()) rt::log("%s", display->mode_note().c_str());
-        if (auto* w = static_cast<SDL_Window*>(display->sdl_window()))
+        if (auto* w = static_cast<SDL_Window*>(display->sdl_window())) {
+            if (const char* backend = SDL_GetCurrentVideoDriver()) rt::log("SDL video driver: %s", backend);
             if (const SDL_DisplayMode* m = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(w)))
                 rt::log("display: %dx%d at %.2f Hz%s", m->w, m->h, double(m->refresh_rate), settings.variable_refresh ? " (variable refresh)" : "");
+            menu = std::make_unique<billy::Menu>(*display, settings, data);
+            if (menu->ok()) {
+                menu->set_starting(true);
+                menu->tick();
+                display->present_again();  // Give the window a picture before the renderer and audio initialise.
+            }
+        }
         // The render resolution: auto is the smallest whole multiple whose 480 picture lines fill the
         // window as it is now (full screen: the screen). The renderer keeps it for the run.
         int window_w = 0, window_h = 0;
@@ -688,6 +700,7 @@ int main(int argc, char** argv) {
         if (billy::enhance::frame_rate_supported()) billy::enhance::set_frame_rate(settings.frame_rate, 0);
         else rt::log("frame rate: the game's own (pictures between frames aren't in this build)");
         if (scale_override) scale = static_cast<unsigned>(std::clamp(*scale_override, 1, 8));
+        rt::log("initialising the renderer on %s", display->device_name().c_str());
         renderer = std::make_unique<billy::Renderer>(display->gpu(), scale, settings.anisotropy, settings.msaa);
         static billy::Renderer* saving = nullptr;  // what was compiled since the last save, kept for next time
         saving = renderer.get();
@@ -698,8 +711,7 @@ int main(int argc, char** argv) {
                 display->gpu().dynamic_blend ? "; blend state set per draw (no pipeline to build for a new one)" : "",
                 display->gpu().present_wait ? "; waits for each frame to reach the screen" : "");
         renderer_scale = scale;
-        if (!offscreen) {
-            menu = std::make_unique<billy::Menu>(*display, settings, data);
+        if (menu) {
             menu->set_running_scale(scale);
             if (!settings_problems.empty()) {
                 std::string text;
@@ -717,6 +729,7 @@ int main(int argc, char** argv) {
         qilin::host::AudioOut::Options ao;
         ao.device = settings.sound_device, ao.output = settings.sound_output, ao.latency_ms = settings.sound_latency_ms;
         ao.exclusive = settings.sound_exclusive;
+        rt::log("opening the sound device");
         audio = std::make_unique<qilin::host::AudioOut>(ao);
         rt::log("sound: %s, %s; %.0f ms queued ahead of a %.1f ms device period%s", audio->device_name().c_str(),
                 audio->surround() ? "5.1 decoded from Dolby Surround" : "stereo", audio->target_ms(), audio->device_period_ms(),
@@ -1122,7 +1135,7 @@ int main(int argc, char** argv) {
             display->set_picture(billy::picture_of(settings));
             was_unlimited = false;
         }
-        bool frame_came = false, frame_drawn = false;
+        bool frame_came = false;
         billy::gx::set_copy_kept(!between);  // (the game's own rate: the picture shown is always the real copy's)
         // Draw what the guest recorded, then show what VI shows.
         for (int i = 0; i < 2; ++i)  // what's queued (two at most), then on to showing
@@ -1134,7 +1147,6 @@ int main(int argc, char** argv) {
                     return input_due > now && input_due - now < 4'000'000 ? (input_due - now) / 1000 : 4000;
                 }() : 0, vi_ahead)) {
                 if (!f->confirming) ++taken;  // (BILLY_LATENCY numbers the passes' frames)
-                frame_drawn = true;
                 main_doing("drawing a frame of the game (the GPU, or compiling a pipeline new to this run)");
                 billy::enhance::frame_taken(f->serial);  // (its shape: 4:3, or wide with a scene in it)
                 for (const auto& c : f->copies)
@@ -1177,7 +1189,7 @@ int main(int argc, char** argv) {
         // Until the game's first picture, the window isn't left empty: the menu's "Starting..."
         // with its seconds, over black, four times a second. (The game's start-up can take a
         // minute or more before it draws anything, and a black window looked like a hang.)
-        if (menu && menu->ok() && !frame_drawn && g_pictures_shown.load(std::memory_order_relaxed) == 0) {
+        if (menu && menu->ok() && g_pictures_shown.load(std::memory_order_relaxed) == 0) {
             static uint64_t next_starting_ms = 0;
             if (const uint64_t now_ms = SDL_GetTicks(); now_ms >= next_starting_ms) {
                 next_starting_ms = now_ms + 250;
@@ -1284,15 +1296,15 @@ int main(int argc, char** argv) {
             }
             if (!x) continue;  // (no picture of it yet)
             renderer->set_shown(x);  // (kept for the menu and a capture: renderer.hpp)
-            display->present_image(x->image, x->view, x->width, x->height, billy::enhance::shown_aspect(),
-                                   vi_h ? vi_h : x->height / renderer->scale());
+            if (!display->present_image(x->image, x->view, x->width, x->height, billy::enhance::shown_aspect(),
+                                        vi_h ? vi_h : x->height / renderer->scale())) continue;
             billy::latency::presented(taken);  // (blended or whole, the newest frame is in it)
             if ((billy::latency::checking() || billy::latency::hashing()) && !display->sdl_window()) {
                 const std::vector<uint8_t> px = display->read_back();
                 if (billy::latency::checking()) billy::latency::check_picture(px, dump_w, dump_h);
                 if (billy::latency::hashing()) billy::latency::hash_picture(px, billy::frame_count() / 60.0, "shown");
             }
-            g_pictures_shown.fetch_add(1, std::memory_order_relaxed);
+            picture_presented();
             if (frame_came) steer_to_vblank();
             if (menu) menu->frame_shown();  // (F9: a capture takes it)
         } else {
@@ -1310,26 +1322,26 @@ int main(int argc, char** argv) {
                 // FSR 3's frame generation: the frame made between the last one and this, a refresh before it.
                 if (const qilin::host::Image* m = renderer->take_made(xfb)) {
                     renderer->set_shown(m);
-                    display->present_image(m->image, m->view, m->width, m->height, billy::enhance::shown_aspect(), h);
-                    g_pictures_shown.fetch_add(1, std::memory_order_relaxed);
+                    if (display->present_image(m->image, m->view, m->width, m->height, billy::enhance::shown_aspect(), h))
+                        picture_presented();
                 }
                 renderer->set_shown(x);
-                display->present_image(x->image, x->view, x->width, x->height, billy::enhance::shown_aspect(), h);
+                if (!display->present_image(x->image, x->view, x->width, x->height, billy::enhance::shown_aspect(), h)) continue;
                 if (const auto it = xfb_frame.find(xfb & 0x1FFFFFFFu); it != xfb_frame.end()) billy::latency::presented(it->second);
                 if ((billy::latency::checking() || billy::latency::hashing()) && !display->sdl_window()) {
                     const std::vector<uint8_t> px = display->read_back();
                     if (billy::latency::checking()) billy::latency::check_picture(px, dump_w, dump_h);
                     if (billy::latency::hashing()) billy::latency::hash_picture(px, billy::frame_count() / 60.0, "shown");
                 }
-                g_pictures_shown.fetch_add(1, std::memory_order_relaxed);
+                picture_presented();
                 steer_to_vblank();
                 if (menu) menu->frame_shown();  // (F9: a capture takes it)
             } else {
                 uint64_t s2 = sequence - 1;
                 if (billy::take_frame(&s2, 0, rgba, w, h)) {
                     renderer->set_shown(nullptr);
-                    display->present(w, h, rgba.data(), billy::enhance::shown_aspect(), h);
-                    g_pictures_shown.fetch_add(1, std::memory_order_relaxed);
+                    if (!display->present(w, h, rgba.data(), billy::enhance::shown_aspect(), h)) continue;
+                    picture_presented();
                     if (menu) menu->frame_shown();
                 }
             }

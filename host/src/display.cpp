@@ -1303,9 +1303,9 @@ bool Display::Impl::show(VkImage src, VkImageView view, uint32_t sw, uint32_t sh
     return true;
 }
 
-void Display::present(uint32_t width, uint32_t height, const uint8_t* rgba, float aspect, uint32_t lines) {
+bool Display::present(uint32_t width, uint32_t height, const uint8_t* rgba, float aspect, uint32_t lines) {
     Impl& d = *impl_;
-    if (d.background) return;  // iPadOS: no GPU work in the background (not even the upload)
+    if (d.background) return false;  // iPadOS: no GPU work in the background (not even the upload)
     check(vkWaitForFences(d.gpu.device, 1, &d.done, VK_TRUE, UINT64_MAX), "vkWaitForFences");
     const VkDeviceSize bytes = VkDeviceSize{width} * height * 4;
     if (d.staging.size < bytes) {
@@ -1317,13 +1317,17 @@ void Display::present(uint32_t width, uint32_t height, const uint8_t* rgba, floa
         d.frame = Image::create(d.gpu, width, height, kFrameFormat, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
     }
     std::memcpy(d.staging.mapped, rgba, bytes);
-    d.counted(d.show(VK_NULL_HANDLE, VK_NULL_HANDLE, width, height, aspect, lines));
+    const bool shown = d.show(VK_NULL_HANDLE, VK_NULL_HANDLE, width, height, aspect, lines);
+    d.counted(shown);
+    return shown;
 }
 
-void Display::present_image(VkImage image, VkImageView view, uint32_t width, uint32_t height, float aspect, uint32_t lines) {
+bool Display::present_image(VkImage image, VkImageView view, uint32_t width, uint32_t height, float aspect, uint32_t lines) {
     Impl& d = *impl_;
     check(vkWaitForFences(d.gpu.device, 1, &d.done, VK_TRUE, UINT64_MAX), "vkWaitForFences");
-    d.counted(d.show(image, view, width, height, aspect, lines));
+    const bool shown = d.show(image, view, width, height, aspect, lines);
+    d.counted(shown);
+    return shown;
 }
 
 Display::PresentStats Display::take_present_stats() {
@@ -1340,6 +1344,7 @@ void Display::present_again() {
     if (!d.shown_any) {  // nothing yet: black
         static const uint8_t black[4] = {0, 0, 0, 255};
         present(1, 1, black, 4.0f / 3.0f, 0);
+        d.counting = false;  // The startup picture is not a game frame either.
         return;
     }
     d.show(d.last_image, d.last_view, d.last_w, d.last_h, d.last_aspect, d.last_lines);
