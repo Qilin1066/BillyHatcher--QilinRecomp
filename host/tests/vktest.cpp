@@ -255,9 +255,18 @@ int main() {
     o.width = 64;
     o.height = 36;
     qilin::host::Display d(o);
+    d.present_again();  // Before the first game picture, the startup overlay has a black background.
+    const auto startup = d.read_back();
+    if (startup.size() != 64 * 36 * 4 || startup[0] || startup[1] || startup[2]) {
+        std::puts("vktest: the startup picture is not black");
+        return 1;
+    }
     std::vector<uint8_t> frame(8 * 4 * 4);
     for (size_t i = 0; i < frame.size(); i += 4) frame[i] = 255, frame[i + 1] = 0, frame[i + 2] = 0, frame[i + 3] = 255;  // red
-    d.present(8, 4, frame.data(), 2.0f, 4);  // 64x32 inside 64x36: bars of 2 rows
+    if (!d.present(8, 4, frame.data(), 2.0f, 4)) {  // 64x32 inside 64x36: bars of 2 rows
+        std::puts("vktest: the first game picture was rejected");
+        return 1;
+    }
     const std::vector<uint8_t> px = d.read_back();
     auto at = [&](int x, int y) { return &px[static_cast<size_t>(y * 64 + x) * 4]; };
     int failures = 0;
