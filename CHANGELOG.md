@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [0.5.3] - 2026-12-20
+
+- Show the startup message before the game renderer and audio initialise. Keep showing it until Vulkan accepts a game picture, including when the first presentation is skipped.
+- Log the SDL video backend, renderer and audio startup stages, and the first accepted game picture to help diagnose black screens.
+
 ## [0.5.2] - 2026-12-18
 
 - Start with defaults when the settings directory cannot be created because a file already occupies its path. The memory card regression test now checks the contents of the retained save.
