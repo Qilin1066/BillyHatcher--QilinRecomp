@@ -141,7 +141,7 @@ jobs:
             -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14 \
             "-DQILIN_GRAPHICS_TEST_ENV=LD_PRELOAD=$(gcc-14 -print-file-name=libasan.so):$lvp"
       - name: Build
-        run: cmake --build build --parallel 4
+        run: cmake --build build --parallel 1
       - name: Test
         env:
           # Whole stacks through code built without frame pointers (the driver's), symbolised by LLVM's.
