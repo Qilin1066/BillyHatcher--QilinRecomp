@@ -1,4 +1,4 @@
-// qilin-disc: a GameCube disc image (.iso, .gcm, .ciso) or extracted folder, inspected and unpacked.
+// qilin-disc: a GameCube disc image (.iso, .gcm, .ciso, .gcz, .wia, .rvz) or extracted folder, inspected and unpacked.
 //
 //   qilin-disc info    <image|folder> [--json]    id, title, revision, the DOL's size and SHA-256, the file counts
 //   qilin-disc list    <image|folder>             every entry: offset, size, path (directories end in '/')
@@ -35,15 +35,15 @@ namespace fs = std::filesystem;
 
 namespace {
 
-int usage() {
-    std::print(stderr, "usage:\n"
+int usage(std::FILE* to = stderr) {
+    std::print(to, "usage:\n"
                        "  qilin-disc info    <image|folder> [--json]\n"
                        "  qilin-disc list    <image|folder>\n"
                        "  qilin-disc extract <image|folder> <new folder>\n"
                        "  qilin-disc dol     <image|folder> <main.dol to write>\n"
                        "  qilin-disc verify  <image|folder>\n"
-                       "An image is a GameCube .iso, .gcm or .ciso; a folder is one extracted in Dolphin's layout.\n");
-    return 2;
+                       "An image is a GameCube .iso, .gcm, .ciso, .gcz, .wia or .rvz; a folder is one extracted in Dolphin's layout.\n");
+    return to == stderr ? 2 : 0;
 }
 
 int error(const std::string& message) {
@@ -132,6 +132,7 @@ int cmd_verify(const disc::Disc& d) {
 int run(const std::vector<fs::path>& args) {
     if (args.empty()) return usage();
     const std::string command = disc::show(args[0]);
+    if (args.size() == 1 && (command == "--help" || command == "-h")) return usage(stdout);
     std::vector<fs::path> paths;
     bool json = false;
     for (size_t i = 1; i < args.size(); ++i) {

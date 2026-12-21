@@ -12,11 +12,12 @@
 
 namespace qilin::disc {
 
+std::filesystem::path native_path(const std::filesystem::path& path);
 std::string show(const std::filesystem::path& path);  // UTF-8, for messages
 std::string hex(uint64_t value);                      // "0x1F700"
 std::unexpected<std::string> fail(std::string message);
 // Whether an FST name can be a file's name on every host: printable ASCII,
-// none of / \ : * ? " < > |, not "." or "..", no space or full stop last.
+// none of / \ : * ? " < > |, no trailing space or full stop, and no device names.
 bool host_safe_name(std::string_view name);
 std::string lower(std::string_view text);  // ASCII letters only, as the console compares paths
 

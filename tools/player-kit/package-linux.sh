@@ -12,7 +12,7 @@
 # (-mcpu=baseline), not this computer's. Then lays out:
 #   BillyHatcher--QilinRecomp/Play Billy Hatcher, README.txt, LICENSES/
 #   BillyHatcher--QilinRecomp/kit/  qilin, qilin-disc, qilin-dsp,
-#                   lib/libbilly_kit.a, include/, plan.tsv, build-flags.txt,
+#                   lib/libbilly_kit.a, include/, plan.tsv, plans/GEZE8P/plan.tsv, build-flags.txt,
 #                   game.txt, files.txt, VERSION, icon.png,
 #                   toolchain/zig/ (the zig release, less other systems' C libraries)
 # Nothing in it is made from the game: the player's computer lifts the code
@@ -32,15 +32,19 @@ root=$(cd "$here/../.." && pwd)
 zig_dir=$(cd "${ZIG_DIR:?set ZIG_DIR to the unpacked zig release}" && pwd)
 build=${BUILD_DIR:-$root/build-player-kit-linux}
 stage=$(mktemp -d)
+trap 'rm -rf "$stage"; if [ -n "${archive_stage:-}" ]; then rm -rf "$archive_stage"; fi' EXIT
 pkg="$stage/$PACKAGE"
 exe=${EXE%.exe}   # no .exe on Linux
 
 # zig as CMake's compilers and archiver, through wrappers (CMake wants one
 # program per tool).
+mkdir -p "$build"
+build=$(cd "$build" && pwd -P)
 tools="$build/zig-tools"
 mkdir -p "$tools"
+zig_program=$(printf '%s' "$zig_dir/zig" | sed "s/'/'\\\\''/g")
 wrap() {
-    printf '#!/bin/sh\nexec %s %s "$@"\n' "'$zig_dir/zig'" "$2" > "$tools/$1"
+    printf '#!/bin/sh\nexec %s %s "$@"\n' "'$zig_program'" "$2" > "$tools/$1"
     chmod 755 "$tools/$1"
 }
 wrap zig-cc "cc -mcpu=baseline"
@@ -55,12 +59,13 @@ cmake -S "$root" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
       -DQILIN_PLAYER_KIT=ON -DQILIN_WERROR=ON ${CMAKE_EXTRA:-}
 cmake --build "$build" --target qilin qilin_disc_tool qilin-dsp qilin_launcher billy_kit billy_kit_link_check --parallel
 cmake --install "$build" --component player --prefix "$pkg"
-for f in kit/qilin kit/qilin-disc kit/qilin-dsp kit/lib/libbilly_kit.a kit/build-flags.txt kit/plan.tsv \
+for f in kit/qilin kit/qilin-disc kit/qilin-dsp kit/lib/libbilly_kit.a kit/build-flags.txt kit/plan.tsv kit/plans/GEZE8P/plan.tsv \
          kit/include/dsp_core.hpp kit/include/qilin/rt/system.hpp; do
     [ -f "$pkg/$f" ] || { echo "package-linux.sh: $f is missing from the kit" >&2; exit 1; }
 done
 
 cp "$build/qilin_launcher" "$pkg/Play $TITLE"
+cp "$root/recomplauncher.json" "$pkg/recomplauncher.json"
 chmod 755 "$pkg/Play $TITLE" "$pkg/kit/qilin" "$pkg/kit/qilin-disc" "$pkg/kit/qilin-dsp"
 
 # zig, without the C libraries and headers of systems it won't compile for
@@ -90,11 +95,12 @@ lic="$pkg/LICENSES"
 # places in its folder: libc++, libc++abi and libunwind (the LLVM licence),
 # glibc's and musl's notices for their headers and stubs.
 mkdir -p "$lic/zig"
-(cd "$z" && find . -type f \( -iname 'LICENSE*' -o -iname 'COPYING*' -o -iname 'COPYRIGHT*' -o -iname 'NOTICE*' \) | LC_ALL=C sort) |
+(cd "$z" && find . -type f \( -iname 'LICENSE*' -o -iname 'COPYING*' -o -iname 'COPYRIGHT*' -o -iname 'NOTICE*' \)) > "$stage/zig-licenses.raw"
+LC_ALL=C sort "$stage/zig-licenses.raw" > "$stage/zig-licenses.txt"
 while read -r f; do
     mkdir -p "$lic/zig/$(dirname "$f")"
     cp "$z/$f" "$lic/zig/$f"
-done
+done < "$stage/zig-licenses.txt"
 [ -s "$lic/zig/LICENSE" ] && [ -s "$lic/zig/lib/libcxx/LICENSE.TXT" ] || { echo "zig's licences weren't found" >&2; exit 1; }
 cat > "$lic/zig/README.txt" <<'EOF'
 zig (kit/toolchain/zig) is under the MIT licence: LICENSE.
@@ -109,11 +115,16 @@ EOF
 # Every file the release holds (itself too): the launcher removes anything
 # else from kit/ and LICENSES/, which an older version unpacked over this one
 # left behind (tools/player-kit/launcher/tidy.hpp).
-(cd "$pkg" && { find . -type f | sed 's|^\./||'; echo kit/files.txt; } | LC_ALL=C sort -u > kit/files.txt)
+# Build the manifest only after a complete file scan.
+(cd "$pkg" && find . -type f) > "$stage/files.raw"
+printf '%s\n' './kit/files.txt' >> "$stage/files.raw"
+LC_ALL=C sort -u "$stage/files.raw" > "$stage/files.sorted"
+sed -e 's|^\./||' "$stage/files.sorted" > "$pkg/kit/files.txt"
 
 # Readable by everyone, writable by the owner; programs stay runnable.
 chmod -R u+rwX,go+rX,go-w "$pkg"
-rm -f "$out"
-(cd "$stage" && tar --owner=0 --group=0 --numeric-owner -cf - "$PACKAGE" | gzip -9 > "$out")
-rm -rf "$stage"
+# Let tar check creation and compressor status before replacing the previous archive.
+archive_stage=$(mktemp -d "$(dirname "$out")/.qilin-package.XXXXXXXX")
+(cd "$stage" && tar --owner=0 --group=0 --numeric-owner -I 'gzip -9' -cf "$archive_stage/package.tar.gz" "$PACKAGE")
+mv -fT "$archive_stage/package.tar.gz" "$out"
 echo "Packaged $out ($(du -h "$out" | cut -f1))"

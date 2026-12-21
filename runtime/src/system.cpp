@@ -26,6 +26,9 @@
 #endif
 #include <windows.h>
 #endif
+#if defined(__ANDROID__)
+#include <android/log.h>
+#endif
 
 namespace qilin::rt {
 namespace {
@@ -35,7 +38,8 @@ std::atomic<void (*)(const char*)> g_show_fatal{nullptr};  // on_fatal
 thread_local Cpu* tl_cpu = nullptr;
 thread_local const char* tl_role = nullptr;  // set_thread_role
 std::string g_log_path;
-std::atomic<const char*> g_build{nullptr};  // set_build
+std::atomic<const char*> g_build{nullptr};  // set_build: g_build_text, once written
+char g_build_text[256];
 // The log file stops taking ordinary lines at 64 MiB (said there once), so that a message repeated
 // without end can't fill the disk; a fatal error or a crash is still written (tl_last_words).
 constexpr uint64_t kLogMost = uint64_t{64} << 20;
@@ -58,6 +62,12 @@ void vemit(const char* format, va_list args) {
     va_end(again);
     if (n < 0) text = format;
     std::fputs(text, stderr);
+#if defined(__ANDROID__)
+    // An app's stderr goes nowhere on Android: the log's lines go to logcat as well, so what was
+    // said before billy.log opened (or where it can't be written) and a crash's last words can be
+    // read (adb logcat). (liblog: the app links it.)
+    __android_log_write(tl_last_words ? ANDROID_LOG_ERROR : ANDROID_LOG_INFO, "billy", text);
+#endif
     if (std::FILE* f = g_log_file.load(std::memory_order_acquire)) {
         const uint64_t length = std::strlen(text), before = g_log_bytes.fetch_add(length, std::memory_order_relaxed);
         if (before + length <= kLogMost || tl_last_words) std::fputs(text, f);
@@ -122,9 +132,10 @@ void vreport(Cpu* c, const char* format, va_list args);
 // 0xCC000000-0xCC008FFF) and CPU reads from the EFB depth aperture go
 // to the MMIO handlers; anything else stops the runtime.
 uint8_t* slow_ptr(Cpu& c, uint32_t a, unsigned size) {
-    if (a >= 0xC0000000u && a + size <= 0xC0000000u + kMem1Size)
+    const uint64_t end = uint64_t{a} + size;
+    if (a >= 0xC0000000u && end <= 0xC0000000u + kMem1Size)
         return c.mem + (a - 0x40000000u);
-    if (a >= kLockedCache && a + size <= kLockedCache + kLockedCacheSize) return c.mem + a;
+    if (a >= kLockedCache && end <= kLockedCache + kLockedCacheSize) return c.mem + a;
     return nullptr;
 }
 bool is_hardware(uint32_t a) { return a >= 0xCC000000u && a < 0xCC009000u; }
@@ -327,7 +338,11 @@ void set_log_file(std::FILE* file) {
 void set_thread_cpu(Cpu* c) { tl_cpu = c; }
 Cpu* thread_cpu() { return tl_cpu; }
 void set_log_path(const char* path) { g_log_path = path ? path : ""; }
-void set_build(const char* text) { g_build.store(text, std::memory_order_release); }
+void set_build(const char* text) {
+    std::snprintf(g_build_text, sizeof g_build_text, "%s (%s)", text, platform());
+    g_build.store(g_build_text, std::memory_order_release);
+}
+const char* build() { return g_build.load(std::memory_order_acquire); }
 
 void set_thread_role(const char* role) {
     tl_role = role;

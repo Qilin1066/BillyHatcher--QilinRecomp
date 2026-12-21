@@ -37,6 +37,20 @@ std::string show(const std::filesystem::path& path) {
     }
 }
 
+std::filesystem::path native_path(const std::filesystem::path& path) {
+#if defined(_WIN32)
+    std::error_code ec;
+    const std::wstring text = std::filesystem::absolute(path, ec).lexically_normal().make_preferred().wstring();
+    if (ec || text.starts_with(L"\\\\?\\") || text.starts_with(L"\\\\.\\")) return path;
+    // Always prefixed, not only when long: a short folder can still hold a
+    // file whose whole path passes the limit.
+    if (text.starts_with(L"\\\\")) return std::filesystem::path(L"\\\\?\\UNC\\" + text.substr(2));  // \\server\share\...
+    return std::filesystem::path(L"\\\\?\\" + text);
+#else
+    return path;
+#endif
+}
+
 std::string hex(uint64_t value) {
     static constexpr char kDigits[] = "0123456789ABCDEF";
     std::string digits;
@@ -73,7 +87,12 @@ std::string last_error() { return std::error_code(static_cast<int>(GetLastError(
 Result<File> File::open(const std::filesystem::path& path) {
     File file;
     file.name_ = show(path);
-    const HANDLE handle = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+    const auto native = native_path(path);
+    // Shared with writers and renames too, as the C library's streams share (the launcher's checks
+    // read through those): a disc image another program also holds open for writing (a download
+    // manager, a sync client, a copy still being made) is read, not refused with a sharing violation
+    // that a player would be told meant a damaged image.
+    const HANDLE handle = CreateFileW(native.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
                                       FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
     if (handle == INVALID_HANDLE_VALUE) return fail(file.name_ + ": cannot open: " + last_error());
     file.handle_ = reinterpret_cast<intptr_t>(handle);
@@ -118,13 +137,19 @@ Result<File> File::open(const std::filesystem::path& path) {
     File file;
     file.name_ = show(path);
     int fd;
-    do fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    // O_NONBLOCK: a named pipe (or a FIFO a script left in the disc's place) given as the disc
+    // waited in open() for a writer, forever: the game or the build stood still with no word.
+    // Opened without waiting, it is refused below; a regular file reads as ever.
+    do fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     while (fd < 0 && errno == EINTR);
     if (fd < 0) return fail(file.name_ + ": cannot open: " + last_error());
     file.handle_ = fd;
     struct stat info;
     if (::fstat(fd, &info) != 0) return fail(file.name_ + ": cannot tell its size: " + last_error());
+    if (S_ISFIFO(info.st_mode) || S_ISSOCK(info.st_mode) || S_ISCHR(info.st_mode))
+        return fail(file.name_ + ": a pipe or a device, not a disc image file");
     if (!S_ISREG(info.st_mode)) return fail(file.name_ + ": not a regular file");
+    if (const int flags = ::fcntl(fd, F_GETFL); flags >= 0) (void)::fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
     file.size_ = static_cast<uint64_t>(info.st_size);
     return file;
 }

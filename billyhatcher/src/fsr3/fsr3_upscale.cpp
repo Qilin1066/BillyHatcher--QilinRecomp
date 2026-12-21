@@ -401,7 +401,8 @@ bool make_image(Image& r, const ResDesc& d, uint32_t w, uint32_t h) {
     alloc.memoryTypeIndex = memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     res = vkAllocateMemory(g.dev.device, &alloc, nullptr, &r.memory);
     if (res != VK_SUCCESS) return say("vkAllocateMemory", res), false;
-    vkBindImageMemory(g.dev.device, r.image, r.memory, 0);
+    res = vkBindImageMemory(g.dev.device, r.image, r.memory, 0);
+    if (res != VK_SUCCESS) return say("vkBindImageMemory", res), false;
     VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
     vi.image = r.image;
     vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
@@ -452,9 +453,24 @@ VkSampler make_sampler(VkFilter filter) {
     return s;
 }
 
-// The samplers, the host buffer (constants and the Lanczos table), made once.
+// The samplers, the host buffer (constants and the Lanczos table), made once. A failure part way
+// undoes what was made: the buffer without its memory (or unmapped) was taken as made by the next
+// call, which wrote the constants through a null pointer; a sampler made again was leaked.
+void undo_shared() {
+    if (g.host) vkDestroyBuffer(g.dev.device, g.host, nullptr);
+    if (g.host_memory) vkFreeMemory(g.dev.device, g.host_memory, nullptr);
+    if (g.point) vkDestroySampler(g.dev.device, g.point, nullptr);
+    if (g.linear) vkDestroySampler(g.dev.device, g.linear, nullptr);
+    g.host = VK_NULL_HANDLE, g.host_memory = VK_NULL_HANDLE, g.point = g.linear = VK_NULL_HANDLE, g.host_data = nullptr;
+}
+bool make_shared_parts();
 bool make_shared() {
-    if (g.host) return true;
+    if (g.host_data) return true;
+    if (make_shared_parts()) return true;
+    undo_shared();
+    return false;
+}
+bool make_shared_parts() {
     g.point = make_sampler(VK_FILTER_NEAREST);
     g.linear = make_sampler(VK_FILTER_LINEAR);
     if (!g.point || !g.linear) return false;
@@ -470,7 +486,8 @@ bool make_shared() {
     alloc.memoryTypeIndex = memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
     r = vkAllocateMemory(g.dev.device, &alloc, nullptr, &g.host_memory);
     if (r != VK_SUCCESS) return say("vkAllocateMemory", r), false;
-    vkBindBufferMemory(g.dev.device, g.host, g.host_memory, 0);
+    r = vkBindBufferMemory(g.dev.device, g.host, g.host_memory, 0);
+    if (r != VK_SUCCESS) return say("vkBindBufferMemory", r), false;
     void* p = nullptr;
     r = vkMapMemory(g.dev.device, g.host_memory, 0, VK_WHOLE_SIZE, 0, &p);
     if (r != VK_SUCCESS) return say("vkMapMemory", r), false;

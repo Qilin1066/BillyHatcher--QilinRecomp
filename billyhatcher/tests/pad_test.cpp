@@ -2,11 +2,13 @@
 // coming and going through the SDK's reset protocol, the status PADRead
 // assembles from the host's GcPad, rumble, and the serial interface's type
 // queries (a controller or nothing: no Game Boy Advance is ever fitted).
+#include <cstdlib>
 #include <cstring>
 
 #include "boot.hpp"
 #include "input.hpp"
 #include "device_harness.hpp"
+#include "builds.hpp"
 
 namespace rt = qilin::rt;
 using namespace harness;
@@ -21,6 +23,14 @@ void gc_rumble(int port, bool on) { rumble[port] = on; }
 }
 
 int main() {
+    qilin::set_running_build(qilin::pinned_build());  // (the places of GEZE8P, the build these tests are written for: builds.cpp)
+    // PADRead watches BILLY_WATCH's words (later.cpp): a list with a trailing comma, or spaces around
+    // an item, reads as one without (it stopped the game, '' isn't an address).
+#if defined(_WIN32)
+    _putenv("BILLY_WATCH=80100000:2, ,");
+#else
+    setenv("BILLY_WATCH", "80100000:2, ,", 1);
+#endif
     rt::init({{}, {}});
     auto cpu = rt::new_cpu();
     constexpr uint32_t status = 0x80100000;

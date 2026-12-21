@@ -16,6 +16,10 @@
 #include <limits>
 #include <unordered_map>
 
+#include "qilin/path.hpp"
+#include "qilin/rt/file.hpp"
+#include "qilin/rt/system.hpp"
+
 namespace billy::interp {
 
 namespace {
@@ -233,9 +237,15 @@ struct Probe {
     }
 };
 Probe* const g_probe = [] () -> Probe* {
-    const char* path = std::getenv("BILLY_INTERP_LOG");
-    FILE* f = path && *path ? std::fopen(path, "w") : nullptr;
-    if (!f) return nullptr;
+    // (A path, not the variable's bytes: one outside the ANSI code page opens on Windows too. And
+    // one that can't be written is said, rather than no log and no word why.)
+    const auto path = qilin::rt::environment_path("BILLY_INTERP_LOG");
+    if (path.empty()) return nullptr;
+    FILE* f = qilin::rt::open_file(path, "w");
+    if (!f) {
+        qilin::rt::log("BILLY_INTERP_LOG: can't write %s: no interpolation log", qilin::utf8_path(path).c_str());
+        return nullptr;
+    }
     auto* p = new Probe;
     p->out = f;
     return p;

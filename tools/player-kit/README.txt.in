@@ -7,19 +7,19 @@ own program translated into C++ and compiled for your PC, drawn with Vulkan.
 The game boots and reaches the start of the first stage. See the project's
 README for what works.
 
-No game data is included. You need your own copy of the game: @RELEASE@,
-as a disc image: .iso, .gcm or .ciso. Compressed images don't work: convert
-an .rvz or .gcz to ISO in Dolphin first (right-click the game, Convert
-File), and an NKit image back to the original with NKit.
+No game data is included. You need your own copy of the game: @RELEASE@, as
+a disc image: .iso, .gcm, .ciso, .gcz, .rvz or .wia, read by this download
+itself (nothing needs installing). WIA and RVZ also support bzip2 compression.
+Convert NKit images back to full images with NKit.
 
 
 Playing
 -------
 1. Unzip the download anywhere. Building the game needs about 2 GB free.
 2. Open the folder and double-click "Play @TITLE@.exe".
-3. Click "Choose your disc" and pick your disc image, or drag the file onto
-   the window. It tells you straight away if the disc is the wrong game or
-   another revision.
+3. Choose the disc image or the extracted folder containing sys/ and
+   files/, or drag it onto the window. The launcher checks the game and
+   release before building.
 4. Wait for the first build: a few minutes (up to 15 on a slower PC). Your
    game files never leave your PC.
 5. Click Play. The window hides while the game runs. "Add a desktop
@@ -58,17 +58,15 @@ a button pressed; the keyboard plays the first.
   C-stick               right stick          I K J L
   D-pad                 D-pad                T G F H
 
+A PlayStation controller's buttons are the Xbox ones in the same places. A
+Switch Pro controller's or Joy-Cons' A, B, X and Y are the GameCube's
+buttons of the same letter.
+
 Back + Start together, or F1 or Esc: the settings menu (the game pauses):
 controls for each player (set by pressing them), the picture (size, render
 resolution, SMAA, FSR 1, a CRT look), full screen, sound.
 F3: frame times. F9: capture frames for a bug report. Alt+Enter or F11:
 full screen.
-
-Controller or performance trouble? Double-click "Check controls and
-performance.bat" once the game is built: it starts the game with every
-button press logged, shows a checklist to go through, and when you quit
-leaves the log, a performance summary and your settings in a new folder
-under "Hardware checks", to send with your report. Nothing is uploaded.
 
 Settings, memory card saves and billy.log are kept in
 %LOCALAPPDATA%\qilin\@GAME@, with the disc you chose and the build's cache of
@@ -82,13 +80,13 @@ kit\qilin-disc.exe  reads your disc: copies its main.dol out
 kit\qilin.exe       the recompiler: turns main.dol and the disc's movie module
                     into C++, and says whether a disc is the right one
 kit\qilin-dsp.exe   the same for the sound processor's program inside main.dol
-kit\plan.tsv        which parts of the game are recompiled, and which run natively
+kit\plans\          which parts of the game are recompiled, and which run natively:
+                    the USA release's plan (GEZE8P\plan.tsv), which the build moves by
+                    shape to a European or Japanese disc (kit\plan.tsv: the same plan)
 kit\lib, include    the prebuilt rest of the game: its runtime, the renderer,
                     sound, the window and controls (SDL3), the menu (Dear ImGui)
 kit\toolchain       LLVM-MinGW, a C++ compiler for Windows (Clang)
 kit\files.txt       every file this release holds (see below)
-Check controls and performance.bat, kit\check-controls.ps1
-                    the hardware check (above)
 work\               made when building: the game (@EXE@), built from your
                     disc, the recompiled code, the build's files and the logs
 LICENSES\           the licences of everything included

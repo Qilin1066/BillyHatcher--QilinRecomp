@@ -27,6 +27,11 @@
 *.apk
 *.aab
 *.keystore
+*.jks
 local.properties
 .gradle/
 .cxx/
+# Python's bytecode caches (the tests and tools/player-kit/android's scripts make them).
+__pycache__/
+# Check controls and performance.bat's reports from a source checkout (check-controls.ps1).
+/Hardware checks/

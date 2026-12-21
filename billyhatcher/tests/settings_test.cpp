@@ -1,5 +1,6 @@
 // The settings file (billyhatcher/src/settings.cpp): what it writes reads back
 // the same, edits are read, and mistakes are reported with their line.
+#include <array>
 #include <chrono>
 #include <clocale>
 #include <cstdio>
@@ -28,7 +29,7 @@ void check(bool ok, const char* what) {
 }
 
 bool same(const billy::Settings& a, const billy::Settings& b) {
-    if (a.preset != b.preset || a.fullscreen != b.fullscreen || a.monitor != b.monitor || a.aspect_w != b.aspect_w ||
+    if ( a.fullscreen != b.fullscreen || a.monitor != b.monitor || a.aspect_w != b.aspect_w ||
         a.aspect_h != b.aspect_h || a.hud != b.hud || a.hud_placement != b.hud_placement || a.hud_inset_x != b.hud_inset_x ||
         a.hud_inset_y != b.hud_inset_y || a.scaling != b.scaling || a.smooth != b.smooth || a.smaa != b.smaa ||
         a.fsr != b.fsr || a.sharpness != b.sharpness || a.fsr3 != b.fsr3 || a.fsr3_frame_generation != b.fsr3_frame_generation || a.look != b.look || a.scanlines != b.scanlines || a.mask != b.mask ||
@@ -64,8 +65,42 @@ bool error_has(const std::string& text, const char* part) { return error_of(text
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc > 1 && std::string(argv[1]) == "--billy-ini-is-a-folder") {
+        // billyhatcher_settings_folder_test: a folder where billy.ini goes stops the game saying so
+        // (it said only "cannot read"), rather than playing on and writing over what is there.
+        const std::filesystem::path folder = std::filesystem::temp_directory_path() / "billy-settings-folder-test";
+        std::error_code ec;
+        std::filesystem::remove_all(folder, ec);
+        std::filesystem::create_directories(folder / "billy.ini", ec);
+        (void)billy::load_settings(folder);
+        std::puts("FAIL: a folder called billy.ini was read as settings");
+        return 1;
+    }
+    {
+        billy::Settings display;
+        display.scale = 3;
+        display.anisotropy = 8;
+        display.scaling = qilin::host::Scaling::stretch;
+        const std::string saved = billy::settings_text(display);
+        billy::set_original_display(display, true);
+        check(display.scaling == qilin::host::Scaling::fit, "Original keeps the console picture's shape");
+        check(display.scale == 1 && display.anisotropy == 1, "Original uses native resolution and filtering");
+        check(billy::settings_text(display) == saved, "Original does not change the saved picture settings");
+        billy::set_original_display(display, false);
+        check(display.scaling == qilin::host::Scaling::stretch, "leaving Original restores stretch scaling");
+        check(display.scale == 3 && display.anisotropy == 8, "leaving Original restores the enhanced settings");
+    }
     test_cross_game_settings();
+    {
+        std::vector<std::string> errors;
+        const auto settings = billy::parse_settings_keeping_going("[display]\nvsync = invalid\nvsync = false\nvsync = true\n", errors);
+        check(!settings.vsync && errors.size() == 2 && errors.back().find("set twice") != std::string::npos,
+              "settings recovery keeps the first valid declaration of a key");
+        errors.clear();
+        const auto recovered = billy::parse_settings_keeping_going("[old]\nfuture = \"unterminated\n  [display]\nvsync = false\n", errors);
+        check(!recovered.vsync && errors.size() == 1, "recovery skips unknown section contents until the next header");
+    }
     test_settings_locale();
     using billy::Binding;
     namespace host = qilin::host;
@@ -175,7 +210,7 @@ int main() {
     // [display]
     check(error_of("[display]\nrender_resolution = 9\n").rfind("line 2: render_resolution is a whole number from 1 to 8", 0) == 0,
           "a resolution out of range");
-    check(error_has("[display]\nrender_resolution = 2x\n", "whole number") && error_has("[display]\nrender_resolution = -1\n", "whole number") &&
+    check(error_has("[display]\nrender_resolution = 2y\n", "whole number") && error_has("[display]\nrender_resolution = -1\n", "whole number") &&
               error_has("[display]\nrender_resolution =\n", "whole number") && error_has("[display]\nrender_resolution = 99999\n", "whole number"),
           "a resolution that isn't a number");
     {
@@ -219,7 +254,7 @@ int main() {
         billy::Settings s;
         std::string e;
         const bool ok = billy::parse_settings("[display]\npreset = desktop\nanisotropy = 4\n", s, e);
-        check(ok && s.scale == 0 && s.anisotropy == 4 && s.preset == "desktop", "a preset, then a key that overrides it");
+        check(ok && s.scale == 0 && s.anisotropy == 4, "a preset, then a key that overrides it");
         check(!billy::parse_settings("[display]\npreset = huge\n", s, e) && e.find("presets are") != std::string::npos,
               "an unknown preset");
         check(error_has("[display]\nanisotropy = 3\n", "1, 2, 4, 8 or 16") && error_has("[display]\nanisotropy = 32\n", "from 1 to 16"),
@@ -261,8 +296,8 @@ int main() {
               "desktop: the window's resolution (1080 lines: 3x), 16x filtering; what it doesn't set is kept");
         for (const char* p : {"original", "low-end", "desktop"}) {
             billy::Settings a = billy::default_settings(), back;
-            billy::apply_preset(a, p);
-            check(billy::parse_settings(billy::settings_text(a), back, eo) && same(back, a) && back.preset == p,
+            check(billy::parse_settings(std::string("[display]\npreset = ") + p + "\n", a, eo), "loads a legacy preset");
+            check(billy::parse_settings(billy::settings_text(a), back, eo) && same(back, a),
                   (std::string("the ") + p + " preset reads back as written").c_str());
         }
     }
@@ -392,8 +427,16 @@ int main() {
         check(billy::parse_settings("[console]\nlanguage = English\nsound = mono\n", s, e) && s.language == 0 && s.sound == 0,
               "the console's settings");
     }
-    check(error_has("[console]\nlanguage = german\n", "language is english"), "a language not on the disc");
-    check(error_has("[console]\nlanguage = 1\n", "language is english"), "nor a number for one");
+    {
+        // The European disc's languages: the file is shared between the releases (a disc without
+        // the one chosen reads its own: os.cpp's set_console).
+        billy::Settings s;
+        std::string e;
+        check(billy::parse_settings("[console]\nlanguage = german\npal60 = true\n", s, e) && s.language == 1 && s.eu_rgb60,
+              "a European language and the 60 Hz mode");
+    }
+    check(error_has("[console]\nlanguage = dutch\n", "language is english, german"), "a language no disc has");
+    check(error_has("[console]\nlanguage = 1\n", "language is english, german"), "nor a number for one");
     check(error_has("[console]\nsound = surround\n", "sound is mono or stereo"), "the console's sound is mono or stereo");
     {
         // Progressive scan is always on (vi.cpp): an earlier version's keys for it are read past,
@@ -469,11 +512,11 @@ int main() {
     check(error_has("[display]\nfullscreen\n", "expected name = value"), "a line that isn't a setting");
     {
         billy::Settings s = d;
-        s.preset = "desktop", s.fullscreen = true, s.monitor = "\"Odd\" #1 monitor ", s.aspect_w = 64, s.aspect_h = 27, s.hud = billy::Hud::stretched;
+        s.fullscreen = true, s.monitor = "\"Odd\" #1 monitor ", s.aspect_w = 64, s.aspect_h = 27, s.hud = billy::Hud::stretched;
         s.hud_placement = billy::HudPlacement::custom, s.hud_inset_x = 7, s.hud_inset_y = 9;
         s.scaling = host::Scaling::integer, s.smooth = false, s.smaa = true, s.fsr = true, s.sharpness = 35, s.look = host::Look::crt;
         s.fsr3 = billy::Fsr3::balanced, s.fsr3_frame_generation = true;
-        s.scanlines = 80, s.mask = 0, s.scale = 5, s.anisotropy = 8, s.msaa = 8, s.true_color = false, s.vsync = false;
+        s.scanlines = 80, s.mask = 0, s.scale = 5, s.anisotropy = 8, s.draw_distance = 16, s.msaa = 8, s.true_color = false, s.vsync = false;
         s.frame_rate = billy::FrameRate::unlimited, s.low_latency = false, s.gpu = "AMD Radeon RX 6600", s.performance_overlay = true;
         s.match_refresh = false, s.variable_refresh = true;
         s.texture_dump = true, s.texture_load = false;
@@ -491,7 +534,7 @@ int main() {
         s.players[3].controls[billy::kCtlCUp] = {{Binding::kMouse, 0, {}}, {Binding::kPad, host::kPadRSDown, {}}, {Binding::kKey, 0, "#"}};
         s.players[3].controller = "guid:n:23#:0", s.gpu = " #GPU";
         s.players[2].controls[billy::kCtlStart].clear();
-        s.sound = 0;
+        s.sound = 0, s.language = 3, s.eu_rgb60 = true;
         s.reset = {{Binding::kKey, 0, "Right Ctrl"}, {Binding::kPad, host::kPadGuide, {}}, {Binding::kMouse, 0, {}}};
         billy::Settings back;
         std::string e;
@@ -512,7 +555,7 @@ int main() {
         const auto written = keys(billy::settings_text(s)), defaults = keys(billy::settings_text(d));
         std::string unchanged;
         for (const auto& [key, value] : defaults)
-            if (key != "[console]language" && (!written.contains(key) || written.at(key) == value)) unchanged += " " + key;  // (english alone)
+            if (!written.contains(key) || written.at(key) == value) unchanged += " " + key;
         check(!defaults.empty() && unchanged.empty(), ("every key of the file is in that check (unchanged:" + unchanged + ")").c_str());
         check(billy::settings_text(back) == billy::settings_text(s), "and every one is written back as it was read");
     }
@@ -549,6 +592,23 @@ int main() {
         const billy::Settings again = billy::save_settings(dir, changed) ? billy::load_settings(dir) : s;
         check(again.look == host::Look::crt && same(again, changed), "saving, then loading, keeps a change");
         check(!std::filesystem::exists(dir / "billy.ini.tmp"), "the temporary file is gone");
+        {
+            const auto legacy_stage = dir / "billy.ini.tmp";
+            { std::ofstream(legacy_stage, std::ios::binary) << "another writer"; }
+            const bool saved = billy::save_settings(dir, changed);
+            {
+                std::ifstream staged(legacy_stage, std::ios::binary);
+                const std::string bytes{std::istreambuf_iterator<char>(staged), {}};
+                check(saved && bytes == "another writer", "a settings save leaves another writer's staging file untouched");
+            }
+            std::filesystem::remove(legacy_stage);
+
+            const auto old_temporary = dir / "billy.ini.tmp";
+            std::filesystem::create_directory(old_temporary);
+            check(billy::save_settings(dir, changed) && std::filesystem::is_directory(old_temporary),
+                  "saving uses a fresh temporary without consuming an existing .tmp path");
+            std::filesystem::remove(old_temporary);
+        }
         {
             // billy.ini held for a moment while it's replaced (a virus scanner or the search indexer reading
             // it, as they do a file just written; the C runtime's open doesn't share deletion, as theirs
@@ -596,7 +656,77 @@ int main() {
                   return billy::parse_settings(std::string(std::istreambuf_iterator<char>(in), {}), reread, e) && same(reread, kept);
               }(),
               "and billy.ini is written back clean");
+        {
+            // Values with the units the menu shows them in ("80%", "4x", "40 ms") read; a wrong unit doesn't.
+            billy::Settings units;
+            std::string why;
+            check(billy::parse_settings("[display]\nanisotropy = 4x\nmsaa = 2x\nrender_resolution = 3x\nsharpness = 70 %\n"
+                                        "[sound]\nvolume = 80%\nlatency = 40 ms\n",
+                                        units, why) &&
+                      units.anisotropy == 4 && units.msaa == 2 && units.scale == 3 && units.sharpness == 70 && units.volume == 80 &&
+                      units.sound_latency_ms == 40,
+                  "values with the menu's units read");
+            check(!billy::parse_settings("[sound]\nvolume = 80x\n", units, why) && !billy::parse_settings("[display]\nanisotropy = 4%\n", units, why) &&
+                      !billy::parse_settings("[sound]\nvolume = %\n", units, why),
+                  "a wrong unit, or a unit alone, doesn't");
+        }
+        {
+            // Saved by Notepad as "Unicode" (UTF-16, either byte order, with its mark), or with CR alone
+            // between lines: read as the same settings, not every line refused and the defaults written.
+            const std::string plain = "[display]\r\nlook = crt\r\n[sound]\r\nvolume = 40\r\n# \xC3\x84 comment\r\n";
+            const auto utf16 = [&](bool big) {
+                std::string out = big ? std::string("\xFE\xFF") : std::string("\xFF\xFE");
+                const std::u16string wide = u"[display]\r\nlook = crt\r\n[sound]\r\nvolume = 40\r\n# \u00C4 comment\r\n";
+                for (const char16_t c : wide) {
+                    const char lo = static_cast<char>(c & 0xFF), hi = static_cast<char>(c >> 8);
+                    out += big ? hi : lo;
+                    out += big ? lo : hi;
+                }
+                return out;
+            };
+            check(billy::settings_text_from_file(utf16(false)) == billy::settings_text_from_file(plain) &&
+                      billy::settings_text_from_file(utf16(true)) == billy::settings_text_from_file(plain),
+                  "UTF-16 (either byte order) reads as the same text as UTF-8");
+            check(billy::settings_text_from_file("a\rb\r\nc\r") == "a\nb\nc\n", "CR alone and CR LF both end a line");
+            check(billy::settings_text_from_file(std::string("\xFF\xFE\x3D\xD8\x00\xDE", 6)) == "\xF0\x9F\x98\x80" &&
+                      billy::settings_text_from_file(std::string("\xFF\xFE\x3D\xD8", 4)) == "\xEF\xBF\xBD",
+                  "a surrogate pair is one character; half of one is U+FFFD");
+            for (const std::string& file : {utf16(false), utf16(true), std::string("[display]\rlook = crt\r[sound]\rvolume = 40\r")}) {
+                { std::ofstream(dir / "billy.ini", std::ios::binary) << file; }
+                std::vector<std::string> encoding_problems;
+                const billy::Settings read = billy::load_settings(dir, &encoding_problems);
+                std::ifstream after(dir / "billy.ini", std::ios::binary);
+                check(read.look == host::Look::crt && read.volume == 40 && encoding_problems.empty() &&
+                          std::string(std::istreambuf_iterator<char>(after), {}) == file,
+                      "billy.ini in UTF-16 or with CR line ends is read, and left as it is");
+            }
+        }
         std::filesystem::remove_all(dir);
+    }
+    {
+        // A controller's face buttons by the letters printed on them (pad.hpp, face_buttons; given
+        // south, east, west, north). SDL's buttons are by position only.
+        using L = host::FaceLabel;
+        using Faces = std::array<uint32_t, 4>;
+        const Faces by_position{host::kPadA, host::kPadB, host::kPadX, host::kPadY};
+        check(host::face_buttons({L::a, L::b, L::x, L::y}) == by_position, "an Xbox pad's buttons are by position");
+        check(host::face_buttons({L::b, L::a, L::y, L::x}) == Faces{host::kPadX, host::kPadA, host::kPadY, host::kPadB},
+              "a Switch controller's by their letters: B (south) is the GameCube's B, A (east) its A");
+        check(host::face_buttons({L::a, L::x, L::b, L::y}) == by_position,
+              "a GameCube controller's letters are where the defaults put them: by position, unchanged");
+        check(host::face_buttons({L::other, L::other, L::other, L::other}) == by_position &&
+                  host::face_buttons({L::unknown, L::unknown, L::unknown, L::unknown}) == by_position &&
+                  host::face_buttons({L::a, L::b, L::x, L::unknown}) == by_position,
+              "a PlayStation pad's shapes, or letters not known, are by position");
+        check(host::face_buttons({L::b, L::a, L::a, L::x}) == by_position, "a letter twice: by position");
+        // The defaults on a Switch controller: each GameCube letter on the button with that letter.
+        billy::Settings s = billy::default_settings();
+        billy::default_controls(s, 1);
+        const auto& c = s.players[1].controls;
+        const Faces sw = host::face_buttons({L::b, L::a, L::y, L::x});  // south, east, west, north
+        const auto on = [&](billy::Control k, std::size_t face) { return !c[k].empty() && c[k][0].kind == Binding::kPad && c[k][0].pad == sw[face]; };
+        check(on(billy::kCtlA, 1) && on(billy::kCtlB, 0) && on(billy::kCtlX, 3) && on(billy::kCtlY, 2),
+              "the defaults put the GameCube's A on a Switch controller's A (east), B on B (south), X on X (north), Y on Y (west)");
     }
     std::printf("%s\n", g_failures ? "FAILED" : "all passed");
     return g_failures ? 1 : 0;

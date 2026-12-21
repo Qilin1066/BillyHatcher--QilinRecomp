@@ -1,9 +1,11 @@
 // `qilin identify` (recomp/src/identify.hpp), the downloads' launcher's
 // contract, against disc images made here: the supported build as a plain
 // image and as a CISO (exit 0), another revision, region, game and a changed
-// main.dol, a Wii disc and the wrong known build (exit 3), and what can't be
-// read: RVZ, WIA and GCZ images, a folder, a missing file, a two-byte file
-// with a Unicode name, a cut-short image and an unknown --build (exit 2).
+// main.dol, a Wii disc and the wrong known build (exit 3), the supported
+// build and others as GCZ, WIA and RVZ images (written by
+// compressed_disc_test.hpp), and what can't be read: a damaged
+// image, a folder, a missing file, a two-byte file with a Unicode name, a
+// cut-short image and an unknown --build (exit 2).
 // Every message is a sentence without the file's path. No game files (runs in CI).
 #include <algorithm>
 #include <cstdlib>
@@ -17,6 +19,12 @@
 #include <string_view>
 #include <vector>
 
+#if !defined(_WIN32)
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+#include "compressed_disc_test.hpp"
 #include "identify.hpp"
 #include "qilin/disc/disc.hpp"
 #include "sha256.hpp"
@@ -123,7 +131,7 @@ void check_shape(const Identity& i, const fs::path& scratch) {
     CHECK(!has(i.message, std::string(where.begin(), where.end())));
     const std::string json = to_json(i);
     CHECK(json.starts_with(i.ok ? "{\"ok\": true, " : "{\"ok\": false, ") && json.ends_with("}\n"));
-    for (const char* key : {"\"title\": ", "\"id\": ", "\"version\": ", "\"message\": "}) CHECK(has(json, key));
+    for (const char* key : {"\"title\": ", "\"id\": ", "\"version\": ", "\"checked\": ", "\"message\": "}) CHECK(has(json, key));
 }
 
 }  // namespace
@@ -149,6 +157,7 @@ int main() {
     const Bytes right = disc_image("GEZE8P", 0, 1);
     const Bytes rev1 = disc_image("GEZE8P", 1, 2);
     const Bytes europe = disc_image("GEZP8P", 0, 3);
+    const Bytes europe1 = disc_image("GEZP8P", 1, 7);
     const Bytes other = disc_image("GALE01", 0, 4);
     const Bytes changed = disc_image("GEZE8P", 0, 5);
     const Bytes wii = disc_image("RMCE01", 0, 6, 0x5D1C9EA3u);
@@ -179,6 +188,12 @@ int main() {
     }
     // Without --build, any known build is right.
     CHECK(identify(scratch / "right.iso", "", builds).code == 0);
+    {
+        const Identity wrong_id = run(at("mixed-id.iso", disc_image("ZZZZ01", 0, 1)));
+        const Identity wrong_revision = run(at("mixed-revision.iso", disc_image("GEZE8P", 2, 1)));
+        CHECK(wrong_id.code == 3 && wrong_id.id == "ZZZZ01" && has(wrong_id.message, "but main.dol belongs to"));
+        CHECK(wrong_revision.code == 3 && !wrong_revision.checked && wrong_revision.version == "2" && has(wrong_revision.message, "finds its places"));
+    }
     // A known build, but not the one this download wants.
     {
         const Identity i = run(at("rev1.iso", rev1));
@@ -190,12 +205,26 @@ int main() {
         Bytes rev2 = disc_image("GEZE8P", 2, 7);
         const Identity i = run(at("rev2.iso", rev2));
         CHECK(i.code == 3 && i.version == "2");
-        CHECK(i.message == "This is Billy Hatcher and the Giant Egg (USA), disc GEZE8P revision 2. This download is for revision 0 of that disc.");
+        CHECK(!i.checked && has(i.message, "revision 2 (main.dol SHA-256 " + dol_sha(rev2) + ")"));
+        CHECK(has(i.message, "finds its places by the shape of GEZE8P's code, but not all of them"));
     }
     // Another region, another game, a changed main.dol, a Wii disc.
     {
+        // The European release is described without a map (builds.hpp): its places are looked for by
+        // shape, which a synthetic main.dol hasn't, so it is refused naming what wasn't found.
         const Identity i = run(at("europe.iso", europe));
-        CHECK(i.code == 3 && i.id == "GEZP8P" && has(i.message, "Billy Hatcher and the Giant Egg for Europe and Australia (GEZP8P)."));
+        CHECK(i.code == 3 && !i.checked && i.id == "GEZP8P" && i.title == "Billy Hatcher and the Giant Egg (Europe)");
+        CHECK(has(i.message, "This is Billy Hatcher and the Giant Egg (Europe), disc GEZP8P revision 0 (main.dol SHA-256 " + dol_sha(europe) + ")"));
+        CHECK(has(i.message, "finds its places by the shape of GEZE8P's code, but not all of them") && has(i.message, "Please report it"));
+        // A different revision uses the same checks and retains its actual revision in the diagnostic.
+        const Identity r1 = run(at("europe1.iso", europe1));
+        CHECK(r1.code == 3 && !r1.checked && r1.id == "GEZP8P" && r1.version == "1");
+        CHECK(has(r1.message, "disc GEZP8P revision 1 (main.dol SHA-256 " + dol_sha(europe1) + ")"));
+        CHECK(has(r1.message, "finds its places by the shape of GEZE8P's code, but not all of them"));
+        // The other releases' titles name this game's download.
+        CHECK(run(at("europe.iso", europe), "Billy Hatcher and the Giant Egg (Europe)").code == 3);
+        CHECK(run(at("right.iso", right), "Giant Egg: Billy Hatcher no Daibouken (Japan)").code == 0);
+        CHECK(identify(at("right.iso", right), "Synthetic Kart (USA)", builds).code == 2);
     }
     {
         const Identity i = run(at("other.iso", other));
@@ -215,18 +244,28 @@ int main() {
         CHECK(run(at("game.wbfs", wbfs)).code == 3);
     }
 
-    // What can't be read: compressed images, with the way to convert them.
-    for (const char* magic : {"RVZ\x01", "WIA\x01"}) {
-        Bytes image = right;
-        put(image, 0, std::string_view(magic, 4));
-        const Identity i = run(at("compressed.rvz", image));
-        CHECK(i.code == 2 && has(i.message, "RVZ or WIA") && has(i.message, "Convert it in Dolphin"));
-    }
+    // GCZ, WIA and RVZ images: read as a plain image is.
     {
-        Bytes image = right;
-        put(image, 0, std::string_view("\x01\xC0\x0B\xB1", 4));
-        const Identity i = run(at("compressed.gcz", image));
-        CHECK(i.code == 2 && has(i.message, "GCZ") && has(i.message, "Convert it in Dolphin"));
+        namespace t = qilin::compressed::testing;
+        t::Source source;
+        source.iso = right;
+        t::Source other_region;
+        other_region.iso = europe;
+        for (const fs::path& p : {at("right.gcz", t::write_gcz(right, 0x4000)), at("right.wia", t::write_wia(source, {false, t::kLzma2, 0x200000})),
+                                  at("right.rvz", t::write_wia(source, {true, t::kZstd, 0x8000})),
+                                  at("bzip2.wia", t::write_wia(source, {false, t::kBzip2, 0x200000}))}) {
+            const Identity i = run(p);
+            CHECK(i.code == 0 && i.ok && i.id == "GEZE8P" && i.version == "0" && i.title == want);
+            CHECK(i.message == "This is Billy Hatcher and the Giant Egg (USA), disc GEZE8P revision 0: the right disc.");
+        }
+        const Identity e = run(at("europe.rvz", t::write_wia(other_region, {true, t::kZstd, 0x8000})));
+        CHECK(e.code == 3 && e.id == "GEZP8P" && has(e.message, "Billy Hatcher and the Giant Egg (Europe), disc GEZP8P revision 0"));
+        const Identity w = run(at("wii.rvz", t::write_wia(t::wii_sample(), {true, t::kZstd, 0x8000})));
+        CHECK(w.code == 3 && w.id == "RQLE01" && has(w.message, "a Wii disc, as an RVZ image."));
+        Bytes damaged = right;
+        put(damaged, 0, std::string_view("RVZ\x01", 4));
+        const Identity d = run(at("damaged.rvz", damaged));
+        CHECK(d.code == 2 && has(d.message, "This RVZ image can't be read"));
     }
     {
         Bytes image = right;
@@ -239,24 +278,69 @@ int main() {
         fs::create_directories(scratch / "extracted" / "sys");
         write(scratch / "extracted" / "sys" / "main.dol", std::span(right).subspan(kDolAt, kDolSize));
         const Identity i = run(scratch / "extracted");
-        CHECK(i.code == 2 && has(i.message, "extracted into a folder"));
+        CHECK(i.code == 2 && has(i.message, "sys/boot.bin"));
+        const auto extracted = scratch / "extracted";
+        const auto bytes = std::span(right);
+        write(extracted / "sys" / "boot.bin", bytes.first(disc::kBootSize));
+        write(extracted / "sys" / "bi2.bin", bytes.subspan(disc::kBi2Offset, disc::kBi2Size));
+        write(extracted / "sys" / "apploader.img", bytes.subspan(disc::kApploaderOffset, 0x80));
+        write(extracted / "sys" / "fst.bin", bytes.subspan(kFstAt, disc::kFstEntrySize + 1));
+        fs::create_directories(extracted / "files");
+        CHECK(run(extracted).ok);
+        fs::remove(extracted / "sys" / "bi2.bin");
+        const Identity incomplete = run(extracted);
+        CHECK(incomplete.code == 2 && has(incomplete.message, "bi2.bin"));
         fs::create_directories(scratch / "empty");
         CHECK(run(scratch / "empty").code == 2);
     }
     {
         const Identity i = run(scratch / "missing.iso");
-        CHECK(i.code == 2 && has(i.message, "missing.iso"));
+        CHECK(i.code == 2 && has(i.message, "missing.iso") && has(i.message, "moved or deleted"));
+        // In a folder this account can't look into: not "moved or deleted" (it's there), but why.
+        // (POSIX, by its mode; root may look anywhere, so the check is skipped for it. Windows: by
+        // a deny entry, checked by hand.)
+#if !defined(_WIN32)
+        fs::create_directories(scratch / "closed");
+        write(scratch / "closed" / "game.iso", right);
+        fs::permissions(scratch / "closed", fs::perms::none);
+        if (geteuid() != 0) {
+            const Identity closed = run(scratch / "closed" / "game.iso");
+            CHECK(closed.code == 2 && has(closed.message, "game.iso") && !has(closed.message, "moved or deleted") &&
+                  has(closed.message, "allowed to open"));
+        }
+        fs::permissions(scratch / "closed", fs::perms::owner_all);
+        // A named pipe given as the disc: said so, at once (reading it waited for a writer, forever).
+        if (::mkfifo((scratch / "pipe.iso").c_str(), 0600) == 0) {
+            const Identity pipe = run(scratch / "pipe.iso");
+            CHECK(pipe.code == 2 && has(pipe.message, "a pipe or a device"));
+        }
+#endif
     }
     {
         const fs::path unicode = scratch / fs::path(u8"ディスク été.iso");
         write(unicode, Bytes{0x09, 0x00});
         const Identity i = run(unicode);
-        CHECK(i.code == 2 && i.message == "This isn't a GameCube disc image. Choose your disc's .iso, .gcm or .ciso file.");
+        CHECK(i.code == 2 && i.message.starts_with("This isn't a GameCube disc image.") &&
+              has(i.message, "extracted folder with sys/ and files/"));
     }
     {
         const Bytes cut(right.begin(), right.begin() + 0x2610);  // the header and part of the DOL's header
         const Identity i = run(at("cut.iso", cut));
         CHECK(i.code == 2 && has(i.message, "can't be read"));
+    }
+    // A copy or download that never finished: an empty file, one of zeros (space set aside and
+    // never written), a CISO with its block map and nothing after it.
+    {
+        const Identity empty = run(at("empty.iso", Bytes{}));
+        CHECK(empty.code == 2 && has(empty.message, "empty (0 bytes)") && has(empty.message, "didn't finish"));
+        const Identity zeros = run(at("zeros.iso", Bytes(0x10000)));
+        CHECK(zeros.code == 2 && has(zeros.message, "only zeros") && has(zeros.message, "didn't finish"));
+        Bytes map_only = ciso(right);
+        map_only.resize(0x8000);
+        const Identity cut = run(at("cut.ciso", map_only));
+        CHECK(cut.code == 2 && has(cut.message, "CISO image is cut short") && has(cut.message, "didn't finish"));
+        // A real disc's header isn't taken for one of these.
+        CHECK(run(at("right again.iso", right)).code == 0);
     }
     // An unknown --build: a broken download, said plainly.
     CHECK(run(scratch / "right.iso", "Billy Hatcher and the Giant Egg (Mars)").code == 2);
@@ -267,7 +351,7 @@ int main() {
         i.code = 3;
         i.title = "a \"b\" \\ c\n\t";
         i.message = "\xC3\xA9t\xC3\xA9.";
-        CHECK(to_json(i) == "{\"ok\": false, \"title\": \"a \\\"b\\\" \\\\ c\\n\\t\", \"id\": \"\", \"version\": \"\", \"message\": \"\xC3\xA9t\xC3\xA9.\"}\n");
+        CHECK(to_json(i) == "{\"ok\": false, \"title\": \"a \\\"b\\\" \\\\ c\\n\\t\", \"id\": \"\", \"version\": \"\", \"checked\": false, \"message\": \"\xC3\xA9t\xC3\xA9.\"}\n");
     }
 
     fs::remove_all(scratch, ec);

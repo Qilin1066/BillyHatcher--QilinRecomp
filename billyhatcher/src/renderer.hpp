@@ -53,6 +53,8 @@ public:
     // one in use.
     void request_scale(unsigned scale);
     unsigned scale() const;
+    // The scale last asked for: scale() is lower where the GPU can't make an EFB that large.
+    unsigned requested_scale() const;
     // The picture is shown `times` as wide as the game drew it for (1 to 3; enhance::widening()):
     // from the next frame drawn the EFB has enough whole columns for each of the console's that
     // the stretch doesn't blur it (scale x times, rounded up; width_scale() says how many).

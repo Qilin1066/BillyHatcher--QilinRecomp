@@ -27,6 +27,26 @@ void play(qilin::host::AudioOut& out, const std::atomic<bool>& stop, int gap_at 
         if (const uint64_t now = SDL_GetTicksNS(); next > now) SDL_DelayPrecise(next - now);
     }
 }
+// The stats from now on, added up: over at least `least_ms`, then until the device has called back,
+// at most 5 s more. (A fixed wait failed under load: the device's thread can get no time for 100 ms
+// and more, so the callbacks read 0. Nothing is pushed here: the pushes are counted, and pushing
+// with no callback for a second would take the device for lost.)
+qilin::host::AudioOut::Stats stats_after(qilin::host::AudioOut& out, unsigned least_ms) {
+    qilin::host::AudioOut::Stats total{};
+    double queued_ms = 0;
+    const uint64_t start = SDL_GetTicksNS(), least = uint64_t(least_ms) * 1'000'000, most = least + 5'000'000'000;
+    for (uint64_t waited = 0; waited < least || (total.callbacks == 0 && waited < most); waited = SDL_GetTicksNS() - start) {
+        SDL_Delay(10);
+        const auto s = out.take_stats();
+        queued_ms += s.average_ms * s.pushes;
+        total.max_ms = s.max_ms > total.max_ms ? s.max_ms : total.max_ms;
+        total.ratio = s.ratio;
+        total.dropped_ms += s.dropped_ms;
+        total.pushes += s.pushes, total.empty += s.empty, total.dropped += s.dropped, total.callbacks += s.callbacks;
+    }
+    total.average_ms = total.pushes ? queued_ms / total.pushes : 0;
+    return total;
+}
 }  // namespace
 
 int main() {
@@ -93,8 +113,7 @@ int main() {
         AudioOut out(options);
         std::atomic<bool> stop{false};
         std::thread producer([&] { play(out, stop); });
-        SDL_Delay(300);
-        const auto s = out.take_stats();
+        const auto s = stats_after(out, 300);
         stop.store(true);
         producer.join();
         if (out.exclusive() || s.callbacks == 0) {
@@ -117,8 +136,7 @@ int main() {
         for (unsigned i = 0; i < 200; ++i) { out.set_volume(i % 101, i % 3 == 0); SDL_Delay(1); }
         producer.join(); second.join();
         out.push(samples.data(), 8192, 32000);
-        SDL_Delay(60);
-        const auto stats = out.take_stats();
+        const auto stats = stats_after(out, 60);
         if (stats.callbacks == 0 || stats.dropped == 0 || stats.pushes != 401 || stats.ratio < .995 || stats.ratio > 1.005) {
             std::printf("FAIL callbacks=%u drops=%u pushes=%u ratio=%f\n", stats.callbacks, stats.dropped, stats.pushes, stats.ratio);
             return 1;
@@ -150,15 +168,14 @@ int main() {
             return 1;
         }
         out.take_stats();
-        SDL_Delay(300);
-        const auto stats = out.take_stats();
+        const auto stats = stats_after(out, 300);
         stop.store(true);
         producer.join();
         if (stats.callbacks == 0 || stats.pushes == 0) {
             std::printf("FAIL the new device doesn't play: callbacks=%u pushes=%u\n", stats.callbacks, stats.pushes);
             return 1;
         }
-        std::printf("a lost device: %s; then %u callbacks in 300 ms\n", note.c_str(), stats.callbacks);
+        std::printf("a lost device: %s; then %u callbacks in 300 ms or more\n", note.c_str(), stats.callbacks);
     }
     // SDL moves a stream on the default device to the new default when the system's changes, and
     // that device takes its sound in pieces of its own size: the queue's target follows the period

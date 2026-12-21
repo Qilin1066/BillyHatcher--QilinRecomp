@@ -11,15 +11,24 @@
 set -eu
 dmg=$1
 here=$(cd "$(dirname "$0")" && pwd)
+. "$here/smoke-flags.sh"
 root=$(cd "$here/../.." && pwd)
 . "$here/game.sh"
 EXE=${EXE%.exe}
 fail() { echo "check-macos: $*" >&2; exit 1; }
 
 mnt=$(mktemp -d)
+scratch=
+attached=false
+cleanup() {
+    if $attached; then hdiutil detach "$mnt" -force >/dev/null 2>&1 || true; fi
+    rmdir "$mnt" 2>/dev/null || true
+    if [ -n "$scratch" ]; then rm -rf "$scratch"; fi
+}
+trap cleanup EXIT
 scratch=$(mktemp -d)
 hdiutil attach -nobrowse -readonly -noautoopen -mountpoint "$mnt" "$dmg" >/dev/null
-trap 'hdiutil detach "$mnt" -force >/dev/null 2>&1 || true; rm -rf "$scratch"' EXIT
+attached=true
 app="$mnt/$TITLE.app"
 contents="$app/Contents"
 kit="$contents/Resources/kit"
@@ -28,7 +37,7 @@ ios_kit="$contents/Resources/ios-kit"
 # The layout.
 for f in "$mnt/README.txt" "$contents/Info.plist" "$contents/MacOS/Play $TITLE" "$contents/Frameworks/libMoltenVK.dylib" \
          "$contents/Resources/AppIcon.icns" "$kit/qilin" "$kit/qilin-disc" "$kit/qilin-dsp" "$kit/lib/libbilly_kit.a" \
-         "$kit/include/qilin/rt/system.hpp" "$kit/include/dsp_core.hpp" "$kit/plan.tsv" \
+         "$kit/include/qilin/rt/system.hpp" "$kit/include/dsp_core.hpp" "$kit/plan.tsv" "$kit/plans/GEZE8P/plan.tsv" \
          "$kit/build-flags.txt" "$kit/game.txt" "$kit/files.txt" "$kit/VERSION" \
          "$contents/Resources/LICENSES/$PACKAGE/LICENSE.txt" "$contents/Resources/LICENSES/SDL3/LICENSE.txt" \
          "$contents/Resources/LICENSES/Western font/font-licenses.txt" \
@@ -85,29 +94,29 @@ set -e
 
 # The game's build, as the launcher does it (build.cpp): from work/, the
 # flags with $kit for the kit's folder, this Mac's own `<name>.<arch>`.
-arch=x86_64
-[ "$(sysctl -n hw.optional.arm64 2>/dev/null || echo 0)" = 1 ] && arch=arm64
+# The compiler follows this process architecture, including under Rosetta.
+arch=$(uname -m)
+case $arch in arm64|x86_64) ;; *) fail "unsupported macOS architecture: $arch" ;; esac
+flags_file="$kit/build-flags.txt"
 flags() {
-    for key in "$1" "$1.$arch"; do
-        sed -n "s/^$key = //p" "$kit/build-flags.txt"
-    done
+    smoke_flag_value "$1" "$flags_file" || true
+    smoke_flag_value "$1.$arch" "$flags_file" || true
 }
+native_flags=$(smoke_flag_value "native.$arch" "$flags_file") ||
+    native_flags=$(smoke_flag_value native "$flags_file") ||
+    native_flags=-march=native
+compile_flags="$(flags cxxflags) $native_flags"
+link_flags=$(flags ldflags)
+link_libs=$(flags libs)
 cp "$here/link_check.cpp" "$scratch/link_check.cpp"
 cp "$root/billyhatcher/src/dsp_no_ucode.cpp" "$scratch/dsp_ucode.cpp"
 for s in link_check dsp_ucode; do
     # Arguments one by one, $kit made the kit's path after splitting (paths have spaces).
-    set --
-    for f in $(flags cxxflags) $(flags native); do set -- "$@" "$(printf '%s' "$f" | sed "s|\\\$kit|$kit|g")"; done
-    [ $# -gt 3 ] || fail "build-flags.txt has no cxxflags or native.$arch"
-    echo "> /usr/bin/clang++ $* -c $s.cpp"
-    (cd "$scratch" && /usr/bin/clang++ "$@" -c "$s.cpp" -o "$s.o")
+    [ -n "$(flags cxxflags)" ] || fail "build-flags.txt has no cxxflags"
+    echo "> /usr/bin/clang++ $compile_flags -c $s.cpp"
+    (cd "$scratch" && smoke_build "$kit" "$game" "$compile_flags" '' /usr/bin/clang++ '' -c "$s.cpp" -o "$s.o")
 done
-set --
-for f in $(flags ldflags); do set -- "$@" "$f"; done
-set -- "$@" -o "$EXE" link_check.o dsp_ucode.o
-for f in $(flags libs); do set -- "$@" "$(printf '%s' "$f" | sed "s|\\\$kit|$kit|g")"; done
-echo "> /usr/bin/clang++ $*"
-(cd "$scratch" && /usr/bin/clang++ "$@")
+(cd "$scratch" && smoke_build "$kit" "$game" "$link_flags" "$link_libs" /usr/bin/clang++ '' -o "$EXE" link_check.o dsp_ucode.o)
 file "$scratch/$EXE"
 lipo -archs "$scratch/$EXE" | grep -qx "$arch" || fail "the game isn't built for $arch only"
 otool -L "$scratch/$EXE"

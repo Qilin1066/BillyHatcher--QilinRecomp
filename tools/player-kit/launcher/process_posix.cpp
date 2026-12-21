@@ -13,6 +13,7 @@
 #include <sys/prctl.h>
 #endif
 
+#include <atomic>
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
@@ -42,6 +43,12 @@ std::string shell_quote(std::string_view s) {
 // The build tools still running (each its own process group).
 std::mutex g_mutex;
 std::set<int> g_tools;
+// Counts stop_build_tools() calls: a tool forked while one ran (before it was in g_tools) is
+// stopped as soon as it is added, as Windows' generation check does.
+std::atomic<unsigned> g_stops{0};
+#if !defined(__linux__)
+std::mutex g_fork_mutex;  // pipe + its flags + fork, one worker at a time (start())
+#endif
 
 }  // namespace
 
@@ -61,6 +68,7 @@ std::string describe_exit(unsigned long code) {
 }
 
 std::expected<Process, std::string> Process::start(const Command& command) {
+    if (command.exe.empty()) return std::unexpected("no program was specified");
     if (auto valid = detail::validate_command(command); !valid) return std::unexpected(valid.error());
     // Everything the child needs is made before the fork: after it, in a
     // program with threads, only async-signal-safe calls are allowed.
@@ -85,13 +93,25 @@ std::expected<Process, std::string> Process::start(const Command& command) {
     for (std::string& e : env_text) envp.push_back(e.data());
     envp.push_back(nullptr);
 
+    // A program that can't be started leaves its logs as they were (the last run's errors are
+    // what the player needs then), as on Windows, which empties them only once it has started.
+    {
+        std::filesystem::path program = command.exe;
+        if (program.is_relative() && !command.cwd.empty()) program = command.cwd / program;
+        if (access(program.c_str(), X_OK) != 0) {
+            const int e = errno;
+            return std::unexpected("can't start " + command.exe.filename().string() + ": " + std::strerror(e));
+        }
+    }
     const int flags = O_WRONLY | O_CREAT | O_CLOEXEC | (command.append ? O_APPEND : O_TRUNC);
+    // Standard input is /dev/null, never the launcher's own (as on Windows).
     const int in = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    if (in < 0) return std::unexpected(std::string("can't open /dev/null: ") + std::strerror(errno));
     const int out = command.out.empty() ? open("/dev/null", O_WRONLY | O_CLOEXEC) : open(command.out.c_str(), flags, 0644);
     if (out < 0) {
         const int e = errno;
-        if (in >= 0) close(in);
-        return std::unexpected("can't write " + command.out.string() + ": " + std::strerror(e));
+        close(in);
+        return std::unexpected("can't write " + (command.out.empty() ? std::string("/dev/null") : command.out.string()) + ": " + std::strerror(e));
     }
     int err = out;
     if (!command.err.empty() && command.err != command.out) {
@@ -99,18 +119,42 @@ std::expected<Process, std::string> Process::start(const Command& command) {
         if (err < 0) {
             const int e = errno;
             close(out);
-            if (in >= 0) close(in);
+            close(in);
             return std::unexpected("can't write " + command.err.string() + ": " + std::strerror(e));
         }
     }
     const std::string cwd = command.cwd.string();
     // A pipe that closes on exec: the child writes errno into it if exec fails.
+    // It must be close-on-exec from the start: the build's workers start
+    // compilers at once, and one forked between another's pipe() and its
+    // fcntl() would keep that pipe's write end for its whole compile, so the
+    // other's read below would wait for it. Linux makes it so in one call;
+    // macOS has no pipe2, so pipe, flags and fork happen under one lock.
     int report[2];
-    if (pipe(report) != 0) return std::unexpected(std::string("can't start a program: ") + std::strerror(errno));
+#if defined(__linux__)
+    std::unique_lock<std::mutex> fork_lock;
+    if (pipe2(report, O_CLOEXEC) != 0) {
+        const int e = errno;
+        close(in);
+        close(out);
+        if (err != out) close(err);
+        return std::unexpected(std::string("can't start a program: ") + std::strerror(e));
+    }
+#else
+    std::unique_lock fork_lock(g_fork_mutex);
+    if (pipe(report) != 0) {
+        const int e = errno;
+        close(in);
+        close(out);
+        if (err != out) close(err);
+        return std::unexpected(std::string("can't start a program: ") + std::strerror(e));
+    }
     fcntl(report[0], F_SETFD, FD_CLOEXEC);
     fcntl(report[1], F_SETFD, FD_CLOEXEC);
+#endif
 
     const pid_t parent = getpid();
+    const unsigned stops = g_stops.load();
     const pid_t pid = fork();
     if (pid == 0) {
         if (command.build_tool) {
@@ -121,9 +165,12 @@ std::expected<Process, std::string> Process::start(const Command& command) {
 #endif
         }
         if (command.low_priority) setpriority(PRIO_PROCESS, 0, 10);
-        if (in >= 0) dup2(in, 0);
+        dup2(in, 0);
         dup2(out, 1);
         dup2(err, 2);
+        // dup2 onto itself (a launcher started with 0, 1 or 2 closed, so open() gave it out)
+        // keeps close-on-exec: the program would start without it.
+        for (int fd = 0; fd <= 2; ++fd) fcntl(fd, F_SETFD, 0);
         if (!cwd.empty() && chdir(cwd.c_str()) != 0) {
             const int e = errno;
             (void)!write(report[1], &e, sizeof e);
@@ -136,8 +183,9 @@ std::expected<Process, std::string> Process::start(const Command& command) {
     }
     (void)parent;
     const int fork_errno = errno;
+    if (fork_lock.owns_lock()) fork_lock.unlock();
     close(report[1]);
-    if (in >= 0) close(in);
+    close(in);
     close(out);
     if (err != out) close(err);
     if (pid < 0) {
@@ -148,6 +196,7 @@ std::expected<Process, std::string> Process::start(const Command& command) {
         setpgid(pid, pid);  // as the child does: whichever runs first
         const std::lock_guard lock(g_mutex);
         g_tools.insert(pid);
+        if (g_stops.load() != stops) kill(-pid, SIGKILL);  // stopped while it was being started
     }
     int child_errno = 0;
     ssize_t got;
@@ -194,7 +243,9 @@ void forget_tool(int pid) {
 bool Process::running() {
     if (pid_ < 0 || done_) return false;
     int status = 0;
-    const pid_t r = waitpid(pid_, &status, WNOHANG);
+    pid_t r;
+    do r = waitpid(pid_, &status, WNOHANG);
+    while (r < 0 && errno == EINTR);  // a signal isn't its end (as wait() has it)
     if (r == 0) return true;
     done_ = true;
     code_ = r == pid_ ? exit_code(status) : 255;
@@ -234,6 +285,7 @@ std::expected<unsigned long, std::string> run(const Command& command) {
 
 void stop_build_tools() {
     const std::lock_guard lock(g_mutex);
+    ++g_stops;
     for (const int pid : g_tools) kill(-pid, SIGKILL);
 }
 

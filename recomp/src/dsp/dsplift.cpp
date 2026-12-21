@@ -19,6 +19,7 @@
 // The instruction encodings are the publicly documented ones (the "GameCube
 // DSP User's Manual" kept with Dolphin); the table is this file's own.
 #include <algorithm>
+#include <charconv>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -30,6 +31,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
 #include "command_line.hpp"
@@ -910,7 +912,8 @@ uint32_t ector_hash(const std::vector<uint8_t>& data) {
     return h;
 }
 std::vector<Known> known() {
-    // Billy Hatcher USA revision 0. This signature identifies the image in the local DOL.
+    // Billy Hatcher USA revision 0 (at axDspSlave there). This signature identifies the image in the
+    // local DOL; another release's is looked for by it in its data (the same SDK's AX microcode).
     // IRAM tables for mailbox commands, voice mixing, and voice decoding.
     return {{0xE2136399u, "billyhatcher-usa", 0x8026E900u, 0x1EC0u,
              {{0x0C8B, 20}, {0x0EF3, 4}, {0x0C9F, 112}, {0x0D0F, 3}}, {}}};
@@ -935,23 +938,39 @@ std::string lift_one(const std::vector<uint16_t>& words, const std::vector<uint1
     return text;
 }
 
+uint16_t parse_word(std::string_view word, std::string_view where) {
+    const auto first = word.find_first_not_of(" \t\r\n");
+    const auto last = word.find_last_not_of(" \t\r\n");
+    if (first == std::string_view::npos) fail(std::string(where) + ": empty hexadecimal word");
+    auto digits = word.substr(first, last - first + 1);
+    if (digits.starts_with("0x") || digits.starts_with("0X")) digits.remove_prefix(2);
+    uint16_t value = 0;
+    const auto end = digits.data() + digits.size();
+    const auto [next, error] = std::from_chars(digits.data(), end, value, 16);
+    if (error != std::errc{} || next != end)
+        fail(std::string(where) + ": '" + std::string(word) + "' is not a 16-bit hexadecimal word");
+    return value;
+}
+
 std::vector<uint16_t> parse_words(const std::string& path) {
-    std::ifstream in(qilin::native_path(path));
+    std::ifstream in(qilin::native_path(path), std::ios::binary);
     if (!in) fail("can't read " + path);
     std::vector<uint16_t> words;
     std::string line;
     while (std::getline(in, line)) {
+        if (line.find('\0') != std::string::npos) fail(path + ": image contains a NUL byte");
         const auto cut = line.find(';');
         if (cut != std::string::npos) line.erase(cut);
         std::istringstream ls(line);
         std::string tok;
         while (ls >> tok) {
-            char* end = nullptr;
-            const unsigned long v = std::strtoul(tok.c_str(), &end, 16);
-            if (*end || v > 0xFFFF) fail(path + ": '" + tok + "' is not a 16-bit hexadecimal word");
-            words.push_back(static_cast<uint16_t>(v));
+            // Instruction RAM holds 0x1000 16-bit words.
+            if (words.size() == 0x1000) fail(path + ": image exceeds instruction RAM");
+            words.push_back(parse_word(tok, path));
         }
     }
+    if (!in.eof() || in.bad()) fail("can't finish reading " + path);
+    if (words.empty()) fail(path + ": image contains no words");
     return words;
 }
 
@@ -970,7 +989,8 @@ int main(int raw_argc, char** raw_argv) {
     } catch (const std::exception& e) {
         fail(e.what());
     }
-    std::string input, output, roots_text;
+    std::string input, output;
+    std::optional<std::string_view> roots_text;
     bool raw = false;
     if (argc < 2 || std::string_view(argv[1]) != "lift") {
         std::fprintf(stderr, "usage: qilin-dsp lift <main.dol> -o <out.cpp>\n"
@@ -979,13 +999,26 @@ int main(int raw_argc, char** raw_argv) {
     }
     for (int i = 2; i < argc; ++i) {
         const std::string_view a = argv[i];
-        if ((a == "-o" || a == "--out") && i + 1 < argc) output = argv[++i];
-        else if (a == "--words" && i + 1 < argc) raw = true, input = argv[++i];
-        else if (a == "--roots" && i + 1 < argc) roots_text = argv[++i];
-        else if (input.empty()) input = argv[i];
-        else fail("unexpected argument " + std::string(a));
+        if (a == "-o" || a == "--out" || a == "--words" || a == "--roots") {
+            if (i + 1 == argc) fail("missing argument for " + std::string(a));
+            const std::string_view value = argv[++i];
+            if (a == "--words") {
+                if (!input.empty()) fail("more than one input image");
+                raw = true;
+                input = value;
+            } else if (a == "--roots") {
+                roots_text = value;
+            } else {
+                output = value;
+            }
+        } else if (input.empty()) {
+            input = a;
+        } else {
+            fail("unexpected argument " + std::string(a));
+        }
     }
     if (input.empty() || output.empty()) fail("an input and -o <out.cpp> are needed");
+    if (roots_text && !raw) fail("--roots requires --words");
 
     std::ostringstream out;
     out << "// Generated by qilin-dsp from the player's own files: the game's DSP microcode as C++.\n"
@@ -997,9 +1030,15 @@ int main(int raw_argc, char** raw_argv) {
         std::vector<uint8_t> bytes;
         for (uint16_t w : words) bytes.push_back(static_cast<uint8_t>(w >> 8)), bytes.push_back(static_cast<uint8_t>(w));
         std::vector<uint16_t> roots;
-        std::istringstream rs(roots_text);
-        for (std::string tok; std::getline(rs, tok, ',');)
-            if (!tok.empty()) roots.push_back(static_cast<uint16_t>(std::strtoul(tok.c_str(), nullptr, 16)));
+        if (roots_text) {
+            auto remaining = *roots_text;
+            for (;;) {
+                const auto comma = remaining.find(',');
+                roots.push_back(parse_word(remaining.substr(0, comma), "--roots"));
+                if (comma == std::string_view::npos) break;
+                remaining.remove_prefix(comma + 1);
+            }
+        }
         std::string summary;
         out << lift_one(words, roots, input, "run_words", &summary) << "\n";
         char row[160];
@@ -1010,11 +1049,22 @@ int main(int raw_argc, char** raw_argv) {
         auto dol = qilin::Dol::load(qilin::native_path(input));
         if (!dol) fail(dol.error());
         unsigned found = 0;
-        for (const Known& k : known()) {
-            if (!dol->mapped(k.dol_address, k.bytes)) continue;
-            const auto image = dol->image().subspan(k.dol_address - dol->base(), k.bytes);
-            const std::vector<uint8_t> bytes(image.begin(), image.end());
-            if (ector_hash(bytes) != k.hash) continue;
+        for (Known k : known()) {
+            // At its place in GEZE8P (builds.cpp's axDspSlave), else wherever another release's
+            // main.dol has it: the same image at any 32-byte boundary of its data.
+            const auto image_at = [&](uint32_t at) {
+                const auto image = dol->image().subspan(at - dol->base(), k.bytes);
+                return std::vector<uint8_t>(image.begin(), image.end());
+            };
+            if (!dol->mapped(k.dol_address, k.bytes) || ector_hash(image_at(k.dol_address)) != k.hash) {
+                uint32_t found_at = 0;
+                for (const qilin::DolSection& s : dol->sections)
+                    for (uint32_t at = (s.address + 31) & ~31u; !s.text && !found_at && at + k.bytes <= s.end(); at += 32)
+                        if (ector_hash(image_at(at)) == k.hash) found_at = at;
+                if (!found_at) continue;
+                k.dol_address = found_at;
+            }
+            const std::vector<uint8_t> bytes = image_at(k.dol_address);
             std::vector<uint16_t> words(k.bytes / 2);
             for (size_t i = 0; i < words.size(); ++i) words[i] = static_cast<uint16_t>((bytes[2 * i] << 8) | bytes[2 * i + 1]);
             char fn[32];
@@ -1042,7 +1092,10 @@ int main(int raw_argc, char** raw_argv) {
 
     const std::string text = out.str();
     const std::filesystem::path path = qilin::native_path(output);
-    if (path.has_parent_path()) std::filesystem::create_directories(path.parent_path());
+    // (A folder that can't be made, its name taken by a file say, is a message, not an uncaught
+    // exception ending the program.)
+    if (std::error_code ec; path.has_parent_path() && !std::filesystem::create_directories(path.parent_path(), ec) && ec)
+        fail("can't make the folder for " + output + ": " + ec.message());
     {   // Leave an unchanged file alone, so nothing rebuilds for it.
         std::ifstream old(path, std::ios::binary);
         std::stringstream have;
@@ -1051,6 +1104,7 @@ int main(int raw_argc, char** raw_argv) {
     }
     std::ofstream f(path, std::ios::binary);
     f << text;
+    f.close();
     if (!f) fail("can't write " + output);
     return 0;
 }

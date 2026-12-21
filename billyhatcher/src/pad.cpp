@@ -13,11 +13,13 @@
 // as not ready; a disabled port reads as "no controller", which is what makes
 // the game reset it again, so a controller plugged in later is found on the
 // game's next try. One that goes away is disabled by the read that misses it.
+#include <vector>
 #include <algorithm>
 #include <cstring>
 #include <iterator>
 #include <utility>
 
+#include "build.hpp"
 #include "boot.hpp"
 #include "input.hpp"
 #include "later.hpp"
@@ -223,24 +225,27 @@ void SIGetTypeAsync(Cpu& c) {
 void SISetSamplingRate(Cpu&) {}
 void SIRefreshSamplingRate(Cpu&) {}
 
-const rt::Provided kReplacements[] = {
-    {0x801E1DCCu, "PADReset", PADReset},
-    {0x801E1ECCu, "PADRecalibrate", PADRecalibrate},
-    {0x801E1FD0u, "PADInit", PADInit},
-    {0x801E21E8u, "PADRead", PADRead},
-    {0x801E2594u, "PADControlAllMotors", PADControlAllMotors},
-    {0x801E264Cu, "PADControlMotor", PADControlMotor},
-    {0x801E26F0u, "PADSetSpec", PADSetSpec},
-    {0x8023B390u, "SIInit", SIInit},
-    {0x8023C5E4u, "SISetSamplingRate", SISetSamplingRate},
-    {0x8023C6DCu, "SIRefreshSamplingRate", SIRefreshSamplingRate},
-    {0x8023C118u, "SIGetType", SIProbe},
-    {0x8023C310u, "SIGetTypeAsync", SIGetTypeAsync},
-    {0x8023C5B8u, "SIProbe", SIProbe},
+const build::Native kReplacements[] = {
+    {"PADReset", PADReset},
+    {"PADRecalibrate", PADRecalibrate},
+    {"PADInit", PADInit},
+    {"PADRead", PADRead},
+    {"PADControlAllMotors", PADControlAllMotors},
+    {"PADControlMotor", PADControlMotor},
+    {"PADSetSpec", PADSetSpec},
+    {"SIInit", SIInit},
+    {"SISetSamplingRate", SISetSamplingRate},
+    {"SIRefreshSamplingRate", SIRefreshSamplingRate},
+    {"SIGetType", SIProbe},
+    {"SIGetTypeAsync", SIGetTypeAsync},
+    {"SIProbe", SIProbe},
 };
 
 }  // namespace
 
-std::span<const rt::Provided> pad_replacements() { return kReplacements; }
+std::span<const rt::Provided> pad_replacements() {
+    static std::vector<rt::Provided> at;  // (the running build's addresses)
+    return build::resolve(kReplacements, at);
+}
 
 }  // namespace billy

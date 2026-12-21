@@ -4,13 +4,12 @@ on:
   pull_request:
 permissions:
   contents: read
-# A newer push to a branch or pull request replaces the run of the one before it. Every commit on
-# main is checked to its end: its runs each have a group of their own (in one group a run still
-# waiting would be dropped for a newer one, cancel-in-progress or not). Each job has a time limit
-# (a hung test or download would otherwise hold its runner for six hours).
+# A newer run replaces older work for the same branch or pull request.
+# Release tags and manually dispatched runs each keep their own group.
+# Job timeouts prevent a hung test or download from holding a runner.
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.workflow }}-${{ (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')) && github.run_id || github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') && github.event_name != 'workflow_dispatch' }}
 jobs:
   # The committed SPIR-V (billyhatcher/src/shaders.inc, host/src/*shaders.inc) made from the GLSL as it is:
   # tools/build_shaders.py --check compares the sources' hashes and compiles every shader.
@@ -21,6 +20,7 @@ jobs:
       - uses: actions/checkout@v5
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq glslang-tools
       - run: python3 tools/build_shaders.py --check
+      - run: python3 tools/tests/shader_build_test.py  # the generator's file modes and messages
   # Everything that builds without game data (billyhatcher_runtime_check, the tools and every
   # test), then every test. Warnings are errors where the tree is known to be clean of them
   # (not GCC 14: QILIN_WERROR off there).
@@ -98,6 +98,19 @@ jobs:
       # with no download, SDK or game data.
       - name: Android builder recovery, downloads and licence prompts
         run: python tools/tests/android_builder_test.py
+      # billy.sh (the Linux and macOS source build) with stand-in tools: its messages and the remembered
+      # disc, under Linux's dash and macOS's bash 3.2.
+      - name: billy.sh
+        if: runner.os != 'Windows'
+        run: python3 tools/tests/billy_sh_test.py
+      # The Android app's touch controls and disc check message on the runner's JDK (the Android
+      # workflows run only for a release or by hand, so these were otherwise never checked on a push).
+      - name: Android touch layout and disc check
+        if: matrix.sweep
+        run: python3 tools/tests/android_touch_test.py
+      - name: Toolchain pins alike (LLVM-MinGW, zig, the NDK)
+        if: matrix.sweep
+        run: python3 tools/tests/pins_test.py
   # Every test with AddressSanitizer (and LeakSanitizer, but for the render test) and
   # UndefinedBehaviorSanitizer: GCC 14, the first report fails the run. The render test draws with
   # Mesa's lavapipe under Xvfb, as the build job's does; what the graphics stack and SDL keep until

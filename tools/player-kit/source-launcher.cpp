@@ -108,8 +108,8 @@ std::expected<std::string, std::string> build_identity(const Kit& kit) {
 }
 
 // Built from the remembered disc, at this commit (a build made by the script alone counts).
-bool up_to_date(const Kit& kit, const std::string& identity) {
-    const fs::path disc = remembered_disc(kit);
+bool up_to_date(const Kit& kit, const std::string& identity, const fs::path& input) {
+    const fs::path disc = input.empty() ? remembered_disc(kit) : input;
     const auto recorded = read_file(kit.work / "source-revision.txt");
     return !disc.empty() && !built_game(disc).empty() && (!recorded || trim(*recorded) == identity);
 }
@@ -149,12 +149,26 @@ std::string show_bytes(std::uintmax_t bytes) {
     return std::to_string(bytes / (1024 * 1024)) + " MB";
 }
 
+// A disc image's identity, for disc_image.cpp's extraction (from launcher 20 on): its contents'
+// digest, as launcher/build.cpp's for an image file. Defined here, or that build.cpp would come
+// into the link with it and clash with the definitions above.
+std::expected<std::string, std::string> build_input_identity(const fs::path& input, const std::atomic<bool>* cancel, FileDigests*) {
+    return sha256_file(input, cancel);
+}
+
 std::expected<UpdateCheck, std::string> check_for_update(const Kit& kit) {
     if (const auto fetched = git(kit, {"fetch", "--quiet"}); !fetched) return std::unexpected(fetched.error());
     const auto head = git(kit, {"rev-parse", "HEAD"});
     if (!head) return std::unexpected(head.error());
+    // A checkout on a tag or a commit (no branch), or on a branch of its own that follows none on
+    // GitHub, has nothing to update from: said so, not as git's "fatal: no upstream configured".
+    if (const auto branch = git(kit, {"symbolic-ref", "--quiet", "--short", "HEAD"}); !branch)
+        return std::unexpected("The checkout isn't on a branch (a tag or a commit is checked out), so there is nothing to update it "
+                               "from. Check out main with Git (git checkout main), then check for updates again.");
     const auto upstream = git(kit, {"rev-parse", "@{upstream}"});
-    if (!upstream) return std::unexpected(upstream.error());
+    if (!upstream)
+        return std::unexpected("The checkout's branch follows no branch on GitHub, so there is nothing to update it from. Switch to "
+                               "main with Git (git checkout main), or set the branch's upstream (git branch -u origin/main).");
     if (*head == *upstream) return UpdateCheck{std::nullopt, "Your checkout is up to date."};
     const auto base = git(kit, {"merge-base", "HEAD", *upstream});
     if (!base || *base != *head) return std::unexpected("The checkout can't be fast-forwarded: it has commits of its own. Update it with Git.");
@@ -176,10 +190,9 @@ void clean_after_update(const Kit&) {}
 
 // The relaunch after an update: build-billy.ps1 waits for this launcher to
 // close, builds the launcher again from the new code and opens it.
-bool start_detached(const fs::path& launcher, const fs::path& cwd) {
+bool start_detached(const fs::path& launcher) {
     auto command = build_script({"-Launcher", "-WaitFor", std::to_string(GetCurrentProcessId())},
                                 launcher.parent_path() / "launcher-update.log");
-    command.cwd = cwd;
     command.build_tool = false;
     return Process::start(command).has_value();
 }

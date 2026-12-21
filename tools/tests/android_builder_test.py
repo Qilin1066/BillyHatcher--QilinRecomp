@@ -58,7 +58,35 @@ class InstallerTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "could not be verified"):
                     setup.download(dict(url="https://example.test/tool.zip", sha256="0" * 64), target)
             self.assertFalse(target.exists())
-            self.assertFalse(target.with_suffix(".zip.part").exists())
+            self.assertEqual(list(target.parent.iterdir()), [])
+
+    def test_two_downloads_use_separate_partial_files(self):
+        data = b"complete dependency"
+        spec = dict(url="https://example.test/tool.zip", sha256=hashlib.sha256(data).hexdigest())
+        with tempfile.TemporaryDirectory() as temporary:
+            target = Path(temporary) / "tool.zip"
+
+            def finish_other_download(*args, **kwargs):
+                with patch.object(setup.urllib.request, "urlopen", return_value=response(data)):
+                    setup.download(spec, target, lambda *a, **k: None)
+
+            with patch.object(setup.urllib.request, "urlopen", return_value=response(data)):
+                setup.download(spec, target, finish_other_download)
+            self.assertEqual(target.read_bytes(), data)
+            self.assertEqual(list(target.parent.iterdir()), [target])
+
+    def test_download_with_invalid_length_still_reports_progress(self):
+        data = b"complete dependency"
+        spec = dict(url="https://example.test/tool.zip", sha256=hashlib.sha256(data).hexdigest())
+        stream = response(data)
+        stream.headers["Content-Length"] = "unknown"
+        with tempfile.TemporaryDirectory() as temporary:
+            target = Path(temporary) / "tool.zip"
+            events = []
+            with patch.object(setup.urllib.request, "urlopen", return_value=stream):
+                setup.download(spec, target, lambda event, **fields: events.append((event, fields)))
+            self.assertEqual(target.read_bytes(), data)
+            self.assertEqual(events, [("download", dict(received=len(data), total=0))])
 
     def test_archives_cannot_escape_tools_directory(self):
         for name in ("../outside", "/outside", "C:/outside", "..\\outside"):
@@ -109,6 +137,35 @@ class InstallerTests(unittest.TestCase):
                 _, sdk = setup.choose_paths(root / "managed")
                 self.assertEqual(sdk, root / "managed/sdk")
 
+    def test_complete_sdk_root_is_reused_when_android_home_is_partial(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            complete = root / "complete"
+            with patch.dict(os.environ, {"ANDROID_HOME": str(root / "partial"), "ANDROID_SDK_ROOT": str(complete)}), \
+                 patch.object(setup, "java17", return_value=False), \
+                 patch.object(setup, "sdk_missing", side_effect=lambda sdk: [] if sdk == complete else ["SDK"]):
+                _, sdk = setup.choose_paths(root / "managed")
+                self.assertEqual(sdk, complete)
+
+    def test_blank_version_files_do_not_match(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            kit, tools = root / "kit", root / "tools"
+            kit.mkdir()
+            tools.mkdir()
+            (kit / "VERSION").write_text("  \n", encoding="utf-8")
+            (tools / "VERSION").write_text("  \n", encoding="utf-8")
+            with patch.object(setup, "KIT", kit):
+                self.assertIn("desktop tools matching this kit's version", setup.check(root, tools)["missing"])
+
+    def test_missing_device_list_does_not_select_startup_output(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            result = subprocess.CompletedProcess([], 0, "*\nstartup-message\tdevice\n", "")
+            with patch.object(setup.subprocess, "run", return_value=result), patch.object(setup, "stream_command") as install:
+                with self.assertRaisesRegex(RuntimeError, "device list"):
+                    setup.install_apk(Path(temporary), Path(temporary) / "personal.apk")
+                install.assert_not_called()
+
     def test_no_random_phone_is_selected(self):
         with tempfile.TemporaryDirectory() as temporary:
             result = subprocess.CompletedProcess([], 0, "List of devices attached\na\tdevice\nb\tdevice\n", "")
@@ -126,7 +183,9 @@ class InstallerTests(unittest.TestCase):
 
     def test_install_targets_the_single_authorised_phone(self):
         with tempfile.TemporaryDirectory() as temporary:
-            result = subprocess.CompletedProcess([], 0, "List of devices attached\nphone-serial\tdevice\n", "")
+            result = subprocess.CompletedProcess(
+                [], 0, "startup-message\tdevice\nList of devices attached\nphone-serial\tdevice\n", ""
+            )
             with patch.object(setup.subprocess, "run", return_value=result), patch.object(setup, "stream_command") as install, contextlib.redirect_stdout(io.StringIO()):
                 setup.install_apk(Path(temporary), Path(temporary) / "personal.apk")
                 args = install.call_args.args[0]
@@ -141,10 +200,10 @@ class BuildTests(unittest.TestCase):
         self.kit.mkdir(); self.tools.mkdir()
         self.disc = self.root / "my disc & unicode-\u00e9.iso"; self.disc.write_bytes(b"synthetic disc")
         self.work = self.root / "personal project & build"
-        for folder in ("app/src", "gradle/wrapper", "lib", "include"):
+        for folder in ("app/src", "gradle/wrapper", "lib", "include", "plans/GEZE8P"):
             (self.kit / folder).mkdir(parents=True)
         for name in ("VERSION", "plan.tsv", "build.gradle", "settings.gradle", "gradle.properties",
-                     "gradle/wrapper/gradle-wrapper.jar", "lib/libbilly_android_kit.a", "include/example.hpp"):
+                     "gradle/wrapper/gradle-wrapper.jar", "lib/libbilly_android_kit.a", "include/example.hpp", "plans/GEZE8P/plan.tsv"):
             (self.kit / name).write_text("fixture")
         for name in ("VERSION", "qilin", "qilin-disc", "qilin-dsp"):
             (self.tools / (name + (".exe" if os.name == "nt" and name != "VERSION" else ""))).write_text("fixture")
@@ -172,9 +231,9 @@ class BuildTests(unittest.TestCase):
             self.assertIn("assembleRelease", args)
             apk = self.work / "app/build/outputs/apk/release/app-release.apk"; apk.parent.mkdir(parents=True, exist_ok=True); apk.write_bytes(b"synthetic APK")
 
-    def invoke(self, resume=False):
+    def invoke(self, resume=False, identified='{"ok":true}'):
         args = ["build-apk.py", str(self.disc), "--tools", str(self.tools), "--work", str(self.work)] + (["--resume"] if resume else [])
-        result = subprocess.CompletedProcess([], 0, '{"ok":true}', "")
+        result = subprocess.CompletedProcess([], 0, identified, "")
         with patch.object(build, "__file__", str(self.kit / "build-apk.py")), patch.object(sys, "argv", args), \
                 patch.dict(os.environ, {"JAVA_HOME": str(self.root / "Java 17"), "ANDROID_HOME": str(self.root / "sdk")}), \
                 patch.object(build.subprocess, "run", return_value=result), patch.object(build, "run", side_effect=self.fake_run), \
@@ -191,6 +250,30 @@ class BuildTests(unittest.TestCase):
         self.assertEqual(Path(self.calls[0][0]).stem, "java")
         self.assertEqual(Path(self.calls[0][self.calls[0].index("-classpath") + 1]).resolve(),
                          (self.work / "gradle/wrapper/gradle-wrapper.jar").resolve())
+
+    def test_compressed_images_are_taken(self):
+        # The kit's qilin-disc and qilin, and the game, read GCZ, RVZ and WIA by their contents, as the desktop does.
+        for suffix in (".gcz", ".rvz", ".wia", ".RVZ"):
+            self.disc = self.root / ("compressed" + suffix); self.disc.write_bytes(b"synthetic disc")
+            self.invoke()
+            self.assertEqual((self.work / "BillyHatcher-Android.apk").read_bytes(), b"synthetic APK")
+            shutil.rmtree(build.file_path(self.work)); self.calls.clear()
+
+    def test_other_files_are_still_refused(self):
+        for name in ("game.wbfs", "game.zip", "game"):
+            self.disc = self.root / name; self.disc.write_bytes(b"synthetic")
+            with self.assertRaises(SystemExit) as stop:
+                self.invoke()
+            self.assertEqual(stop.exception.code, 2)
+        self.assertEqual(self.calls, [])
+
+    def test_a_disc_check_without_an_answer_is_a_message(self):
+        # A JSON value that isn't an object (or no output at all) is said plainly, not a Python traceback.
+        for output in ("[]", "null", "", "3"):
+            with self.assertRaises(SystemExit) as stop:
+                self.invoke(identified=output)
+            self.assertEqual(stop.exception.code, 2)
+        self.assertEqual(self.calls, [])
 
     def test_empty_folder_from_the_folder_picker_is_accepted(self):
         self.work.mkdir(); self.invoke(resume=True)
@@ -278,6 +361,17 @@ class BuildTests(unittest.TestCase):
 
     def test_wrong_game_does_not_download_tools(self):
         self.create_app(wrong_disc=True)
+
+    def test_compressed_image_is_taken_by_the_desktop_setup(self):
+        self.disc = self.root / "my disc.rvz"; self.disc.write_bytes(b"synthetic disc")
+        self.create_app(already_ready=True)
+
+    def test_setup_says_plainly_when_the_disc_check_gives_no_answer(self):
+        for output in ("", "[]", "null"):
+            with patch.object(setup.subprocess, "run", return_value=subprocess.CompletedProcess([], 1, output, "")):
+                with self.assertRaises(RuntimeError) as failure:
+                    setup.validate_disc(self.disc, self.tools)
+            self.assertIn("could not be read", str(failure.exception))
 
 
 if __name__ == "__main__":

@@ -19,14 +19,15 @@ with zipfile.ZipFile(a.kit) as z:
     top = tops.pop() + '/'
     required = ['lib/libbilly_android_kit.a', 'include/qilin/rt/system.hpp', 'include/dsp_core.hpp',
                 'app/src/main/java/org/libsdl/app/SDLActivity.java', 'app/src/main/java/io/github/qilin1066/billy/GameActivity.java',
-                'gradlew', 'gradlew.bat', 'gradle/wrapper/gradle-wrapper.jar', 'build-apk.py', 'plan.tsv', 'VERSION',
+                'gradlew', 'gradlew.bat', 'gradle/wrapper/gradle-wrapper.jar', 'build-apk.py', 'plan.tsv', 'plans/GEZE8P/plan.tsv', 'VERSION',
                 'README.txt', 'android_setup.py', 'dependencies.json', 'LICENSE.txt', 'LICENSES/Gradle-LICENSE.txt']
     for n in required:
         assert len(z.read(top + n)) > 0, n
     for n in names:
         path = PurePosixPath(n)
         assert '..' not in path.parts and not path.is_absolute(), n
-        assert path.suffix.lower() not in ('.dol', '.iso', '.gcm', '.ciso', '.apk'), n
+        # (Every disc image type the builders take: a compressed image is game data as much as an ISO.)
+        assert path.suffix.lower() not in ('.dol', '.iso', '.gcm', '.ciso', '.gcz', '.rvz', '.wia', '.rel', '.apk'), n
         assert 'generated' not in path.parts and not path.name.startswith('lifted_'), n
     ns = '{http://schemas.android.com/apk/res/android}'
     manifest = ET.fromstring(z.read(top + 'app/src/main/AndroidManifest.xml'))

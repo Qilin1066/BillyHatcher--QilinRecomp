@@ -54,7 +54,12 @@ final class TouchControls extends View {
         layout.mode(enabled,menu);
         int action=event.getActionMasked(), at=event.getActionIndex();
         if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) {
-            if (!layout.down(event.getPointerId(at),event.getX(at),event.getY(at)) && action == MotionEvent.ACTION_DOWN) return false;
+            // The gesture's first finger is taken even off the controls (a thumb resting on the left
+            // half beside the stick): Android sends a gesture's later fingers only to the view that
+            // took its first, so declining it left every button and the stick dead until that
+            // finger lifted. The layer is shown only while the controls are (invisible with the
+            // menu open or touch off), so nothing else wanted that finger.
+            layout.down(event.getPointerId(at),event.getX(at),event.getY(at));
         } else if (action == MotionEvent.ACTION_MOVE) {
             for (int i=0;i<event.getPointerCount();++i) layout.move(event.getPointerId(i),event.getX(i),event.getY(i));
         } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_POINTER_UP) {

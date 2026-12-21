@@ -3,6 +3,7 @@
 
 #include <filesystem>
 #include <span>
+#include <string>
 
 #include "qilin/rt/system.hpp"
 
@@ -12,7 +13,7 @@ class Disc;  // qilin/disc/disc.hpp
 
 namespace billy {
 
-// Open the game's disc (an image, .iso, .gcm or .ciso, or an extracted folder
+// Open the game's disc (an image: .iso, .gcm, .ciso, .gcz, .wia or .rvz; or an extracted folder
 // with sys/ and files/), put its main.dol (checked against the supported
 // build) into MEM1, and the boot information in low memory.
 void load_game(const std::filesystem::path& disc);
@@ -25,11 +26,17 @@ const qilin::disc::Disc& game_disc();
 // Each library's replacements (os.cpp, ...).
 std::span<const qilin::rt::Provided> os_replacements();
 std::span<const qilin::rt::Provided> dvd_replacements();
+// For the log of a game that stands still (dvd.cpp): the last file it opened and how long ago
+// (any thread), and the drive's state (the guest's running thread only).
+std::string dvd_last_open();
+void log_dvd_state();
 std::span<const qilin::rt::Provided> vi_replacements();
 // The console settings the game reads from SRAM (os.cpp), from the settings
-// file; before the game starts. `language` is SRAM's: 0 English, 1 German,
-// 2 French, 3 Spanish, 4 Italian, 5 Dutch.
-void set_console(unsigned language, bool stereo, bool progressive);
+// file; after main.dol has chosen the build, before the game starts. `language`
+// is SRAM's: 0 English, 1 German, 2 French, 3 Spanish, 4 Italian, 5 Dutch (one
+// the disc hasn't reads as its default); `progressive` counts on an NTSC
+// build, `eurgb60` (60 Hz) on a PAL one.
+void set_console(unsigned language, bool stereo, bool progressive, bool eurgb60);
 std::span<const qilin::rt::Provided> pad_replacements();
 std::span<const qilin::rt::Provided> card_replacements();
 std::span<const qilin::rt::Provided> exi_replacements();

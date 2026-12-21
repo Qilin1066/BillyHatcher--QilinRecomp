@@ -1,18 +1,9 @@
-name: Experimental Android download
+name: Legacy Android kit validation
 
-# The experimental Android kit (tools/player-kit/android.cmake, as Mario Kart:
-# Double Dash!! QilinRecomp's): the runtime cross-compiled with the NDK for
-# arm64-v8a and linked as the APK links it, packaged with the app's Gradle
-# project (package-android.py), and an APK assembled from synthetic tables to
-# check the packaging (never uploaded). Then the Windows setup download:
-# the Android kit with this version's desktop disc and recompiler tools and the
-# setup window (android-builder). On a version tag (vX.Y.Z) both are attached
-# to the release. No game data is used or included: players build a personal
-# APK from their own disc.
+# Build and smoke-test the older PC-assisted Android kit on demand.
+# GitHub Actions stores the validation artifacts. Players can download
+# the on-device APK from the dedicated Android preview release.
 on:
-  push:
-    branches: ['**']
-    tags: ['v*']
   workflow_dispatch:
     inputs:
       source_ref:
@@ -21,7 +12,7 @@ on:
         type: string
         default: ''
 permissions:
-  contents: write
+  contents: read
 concurrency:
   group: android-${{ github.ref }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
@@ -96,27 +87,6 @@ jobs:
           name: android-arm64-experimental
           path: ${{ env.ASSET }}
           retention-days: 14
-      - name: Attach experimental kit to versioned release
-        if: startsWith(github.ref, 'refs/tags/v')
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          # Other platform workflows create the release; retry if concurrent.
-          for attempt in 1 2 3 4 5; do
-            if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-              gh release upload "$GITHUB_REF_NAME" "$ASSET" --clobber
-              gh release view "$GITHUB_REF_NAME" --json body --jq .body > android-release-notes.txt
-              if ! grep -Fq 'Experimental Android kit' android-release-notes.txt; then
-                printf '\n\n%s\n' 'Experimental Android kit: Android 13+, ARM64 and a Vulkan 1.3 GPU driver are required. Touch controls laid out as the GameCube controller (the stick, A, B, X, Y, Z, L, R, Start, and a camera drag for the C-stick) can be switched off in the launcher for a controller; Settings opens a touch-operated F1 menu. The maintainer has not tested a physical Android device. Build a personal APK from your own disc with the included README; no game code or playable APK is distributed.' >> android-release-notes.txt
-                gh release edit "$GITHUB_REF_NAME" --notes-file android-release-notes.txt
-              fi
-              exit 0
-            fi
-            sleep 20
-          done
-          gh release create "$GITHUB_REF_NAME" "$ASSET" --title "Billy Hatcher QilinRecomp $VERSION" \
-            --notes 'Experimental Android kit: Android 13+, ARM64 and a Vulkan 1.3 GPU driver are required. Touch controls laid out as the GameCube controller (the stick, A, B, X, Y, Z, L, R, Start, and a camera drag for the C-stick) can be switched off in the launcher for a controller; Settings opens a touch-operated F1 menu. The maintainer has not tested a physical Android device. Build a personal APK from your own disc with the included README; no game code or playable APK is distributed. See README.md and CHANGELOG.md for all platforms.'
-
   windows-builder:
     needs: android
     runs-on: windows-2022
@@ -166,11 +136,3 @@ jobs:
           name: android-windows-builder
           path: ${{ env.WINDOWS_ASSET }}
           retention-days: 14
-      - name: Attach Windows Android builder
-        if: startsWith(github.ref, 'refs/tags/v') && hashFiles('tools/player-kit/android-builder/build.ps1') != ''
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release upload "$env:GITHUB_REF_NAME" "$env:WINDOWS_ASSET" --clobber
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }

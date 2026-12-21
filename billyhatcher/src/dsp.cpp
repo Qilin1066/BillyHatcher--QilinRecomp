@@ -57,8 +57,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -68,6 +70,9 @@
 #include "dsp_core.hpp"
 #include "hw.hpp"
 #include "os.hpp"
+#include "qilin/path.hpp"
+#include "qilin/rt/file.hpp"
+#include "qilin/rt/options.hpp"
 #include "qilin/rt/report.hpp"
 
 namespace billy {
@@ -122,6 +127,7 @@ uint32_t g_dma_rate = 32000;
 // AI.
 uint32_t g_ai_control = 0, g_ai_volume = 0, g_ai_counter = 0, g_ai_timing = 0;
 uint64_t g_ai_counter_t0 = 0;
+std::atomic<uint64_t> g_ai_counter_read_at{0};  // time base of the last read of the counter (ai_counter_next_step)
 
 // Lateness, to tell a busy host from a fault of ours (time-base ticks; the worst since last asked):
 // the longest stretch without the timers being polled at all (the game's thread not running, or
@@ -129,7 +135,8 @@ uint64_t g_ai_counter_t0 = 0;
 // took from the AI DMA interrupt to sending the DSP the next frame's command list.
 uint64_t g_last_poll = 0, g_poll_gap_worst = 0, g_dma_late_worst = 0, g_aid_raised = 0, g_request_worst = 0;
 
-uint64_t dma_end() { return g_dma_t0 + uint64_t(g_dma_blocks) * 8 * kTimerHz / g_dma_rate; }
+uint64_t dma_duration() { return uint64_t(g_dma_blocks) * 8 * kTimerHz / g_dma_rate; }
+uint64_t dma_end() { return g_dma_t0 + dma_duration(); }
 unsigned ai_stream_rate() { return (g_ai_control & 2) ? 48000 : 32000; }
 
 // --- interrupts ---
@@ -404,7 +411,7 @@ bool rom_entry(void*, dsp::Core& core, uint16_t address) {
 // BILLY_DSP_CAPTURE_AT'th (default 2000: ten seconds in), and that frame's mails.
 // BILLY_DSP_CAPTURE_AT may list several frames, in order ("2000,9000"): each goes to
 // <file> with "-<frame>" before its extension.
-std::string g_capture_path;
+std::filesystem::path g_capture_path;  // (a path, not the variable's bytes: one outside the ANSI code page opens on Windows too)
 std::vector<uint64_t> g_capture_at;  // the frames still to capture
 bool g_capture_several = false;
 FILE* g_capture = nullptr;  // (open while a frame's mails are written)
@@ -413,14 +420,15 @@ unsigned g_capture_mails = 0;
 void capture_mail(uint32_t mail) {
     if (!g_capture) {
         if ((mail & 0xFFFF0000u) != kAxListMail || g_ucode != Microcode::Loaded || g_stats.ax_lists + 1 != g_capture_at.front()) return;
-        std::string path = g_capture_path;
+        std::filesystem::path path = g_capture_path;
         if (g_capture_several) {
-            const size_t dot = path.find_last_of('.'), slash = path.find_last_of("/\\");
-            const size_t at = dot != std::string::npos && (slash == std::string::npos || dot > slash) ? dot : path.size();
-            path.insert(at, "-" + std::to_string(g_capture_at.front()));
+            std::filesystem::path name = path.stem();
+            name += "-" + std::to_string(g_capture_at.front());
+            name += path.extension();
+            path.replace_filename(name);
         }
-        g_capture = std::fopen(path.c_str(), "wb");
-        if (!g_capture) rt::fatal(nullptr, "BILLY_DSP_CAPTURE: can't write %s", path.c_str());
+        g_capture = rt::open_file(path, "wb");
+        if (!g_capture) rt::fatal(nullptr, "BILLY_DSP_CAPTURE: can't write %s", qilin::utf8_path(path).c_str());
         g_capture_mails = 0;
         const auto put = [](const void* p, size_t n) {
             if (std::fwrite(p, 1, n, g_capture) != n) rt::fatal(nullptr, "BILLY_DSP_CAPTURE: the file couldn't be written");
@@ -435,9 +443,10 @@ void capture_mail(uint32_t mail) {
         put(aram_base(), kAramSize);
         put(&dsp::kCaptureMails, sizeof dsp::kCaptureMails);
     }
-    std::fwrite(&mail, 4, 1, g_capture);
+    // (Checked, as the state before it is: a capture short of its mails reads as another's.)
+    if (std::fwrite(&mail, 4, 1, g_capture) != 1) rt::fatal(nullptr, "BILLY_DSP_CAPTURE: the file couldn't be written");
     if (++g_capture_mails == dsp::kCaptureMails) {
-        std::fclose(g_capture);
+        if (std::fclose(g_capture) != 0) rt::fatal(nullptr, "BILLY_DSP_CAPTURE: the file couldn't be written");
         g_capture = nullptr;
         rt::log("dsp: captured AX frame %llu (BILLY_DSP_CAPTURE)", static_cast<unsigned long long>(g_capture_at.front()));
         g_capture_at.erase(g_capture_at.begin());
@@ -618,7 +627,9 @@ uint16_t dsp_read16(Cpu& c, uint32_t off) {
         case 0x3A: {
             if (!dma_on()) return 0;
             const uint64_t now = time_base();
-            const uint64_t played = now <= g_dma_t0 ? 0 : (now - g_dma_t0) * g_dma_rate / (8 * kTimerHz);
+            const uint64_t elapsed = now <= g_dma_t0 ? 0 : now - g_dma_t0;
+            if (elapsed >= dma_duration()) return 0;
+            const uint64_t played = elapsed * g_dma_rate / (8 * kTimerHz);
             const uint64_t left = played >= g_dma_blocks ? 0 : g_dma_blocks - played;
             return static_cast<uint16_t>(left > 0 ? left - 1 : 0);
         }
@@ -654,6 +665,7 @@ void dsp_write16(Cpu& c, uint32_t off, uint16_t v) {
                 g_dma_blocks = v & 0x7FFF;
                 if (!g_dma_blocks) rt::fatal(&c, "the audio DMA was started with 0 blocks");
                 g_dma_t0 = time_base();
+                g_last_poll = g_dma_t0;
                 note_deadline(dma_end());  // the poll clock: set by the game's code, not an interrupt
                 if (g_trace) dsp::trace::event("audio DMA started: source", g_dma_source), dsp::trace::event("audio DMA started: blocks", g_dma_blocks);
                 raise_flag(kAid);
@@ -692,7 +704,12 @@ void dsp_write(Cpu& c, uint32_t a, uint32_t v, unsigned size) {
 
 uint32_t ai_counter() {
     uint32_t n = g_ai_counter;
-    if (g_ai_control & 1) n += static_cast<uint32_t>((time_base() - g_ai_counter_t0) * ai_stream_rate() / kTimerHz);
+    if (g_ai_control & 1) {
+        const uint64_t ticks = time_base() - g_ai_counter_t0;
+        const unsigned rate = ai_stream_rate();
+        const uint64_t frames = ticks / kTimerHz * rate + ticks % kTimerHz * rate / kTimerHz;
+        n += static_cast<uint32_t>(frames);
+    }
     return n;
 }
 void ai_counter_restart(uint32_t value) {
@@ -704,7 +721,9 @@ uint32_t ai_read(Cpu& c, uint32_t a, unsigned size) {
     switch (a & 0x1F) {
         case 0x00: return g_ai_control;
         case 0x04: return g_ai_volume;
-        case 0x08: return ai_counter();
+        case 0x08:
+            g_ai_counter_read_at.store(time_base(), std::memory_order_relaxed);
+            return ai_counter();
         case 0x0C: return g_ai_timing;
         default: rt::fatal(&c, "load from AI register %08X: not handled", a);
     }
@@ -738,18 +757,32 @@ void ai_write(Cpu& c, uint32_t a, uint32_t v, unsigned size) {
 
 }  // namespace
 
+uint64_t ai_counter_next_step() {
+    if (!(g_ai_control & 1)) return UINT64_MAX;
+    const uint64_t now = time_base(), read = g_ai_counter_read_at.load(std::memory_order_relaxed);
+    if (now - read > kTimerHz / 10000) return UINT64_MAX;  // not read in the last 100 us: no loop is timing it
+    // The tick at which the count (frames since t0 at the stream rate) goes up by one.
+    const uint64_t rate = ai_stream_rate(), since = now - g_ai_counter_t0;
+    const uint64_t frames = since / kTimerHz * rate + since % kTimerHz * rate / kTimerHz + 1;
+    return g_ai_counter_t0 + frames / rate * kTimerHz + (frames % rate * kTimerHz + rate - 1) / rate;
+}
+
 namespace dsp {
 uint8_t* physical(Cpu* c, uint32_t address, uint32_t size) {
     const uint32_t a = address & 0x1FFFFFFFu;  // the DSP's DMA ignores the cached/uncached segment bits
-    const uint32_t end = a + size;
-    if (a < 0x01800000u && end <= 0x01800000u) return rt::guest_ptr(0x80000000u | a);
+    constexpr uint32_t main_size = 0x01800000u;
+    if (a < main_size && size <= main_size - a) return rt::guest_ptr(0x80000000u | a);
     rt::fatal(c, "the DSP reached %u bytes at %08X: outside main memory", size, address);
 }
 }  // namespace dsp
 
 namespace dsp::trace {
 Lateness take_lateness() {
-    const auto us = [](uint64_t ticks) { return static_cast<uint32_t>(ticks * 1000000 / kTimerHz); };
+    const auto us = [](uint64_t ticks) {
+        constexpr uint64_t max_ticks = uint64_t{UINT32_MAX} * kTimerHz / 1'000'000;
+        if (ticks > max_ticks) return UINT32_MAX;
+        return static_cast<uint32_t>(ticks * 1'000'000 / kTimerHz);
+    };
     return {us(std::exchange(g_poll_gap_worst, 0)), us(std::exchange(g_dma_late_worst, 0)), us(std::exchange(g_request_worst, 0))};
 }
 }  // namespace dsp::trace
@@ -783,14 +816,19 @@ void init_audio() {
     };
     g_core.rom = rom_entry;
     g_trace = dsp::trace::init();
-    if (const char* path = std::getenv("BILLY_DSP_CAPTURE"); path && *path && g_capture_path.empty()) {
-        g_capture_path = path;
+    if (auto path = rt::environment_path("BILLY_DSP_CAPTURE"); !path.empty() && g_capture_path.empty()) {
+        g_capture_path = std::move(path);
         const char* at = std::getenv("BILLY_DSP_CAPTURE_AT");
-        for (const char* p = at && *at ? at : "2000"; *p;) {
-            char* end = nullptr;
-            g_capture_at.push_back(std::strtoull(p, &end, 10));
-            if (end == p || (*end && *end != ',')) rt::fatal(nullptr, "BILLY_DSP_CAPTURE_AT: \"%s\" is not a list of frame numbers", at);
-            p = *end ? end + 1 : end;
+        // Frame numbers from 1, in increasing order: the capture waits for the first of them, so one
+        // out of order (or a "-1", which strtoull read as 2^64 - 1) was never reached, and nor was any after it.
+        for (std::string_view list = at && *at ? at : "2000";;) {
+            const size_t comma = list.find(',');
+            const auto frame = rt::parse_integer<uint64_t>(list.substr(0, comma));
+            if (!frame || *frame == 0 || (!g_capture_at.empty() && *frame <= g_capture_at.back()))
+                rt::fatal(nullptr, "BILLY_DSP_CAPTURE_AT: \"%s\" is not a list of frame numbers from 1, in increasing order", at);
+            g_capture_at.push_back(*frame);
+            if (comma == list.npos) break;
+            list.remove_prefix(comma + 1);
         }
         g_capture_several = g_capture_at.size() > 1;
     }

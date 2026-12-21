@@ -1,16 +1,29 @@
 Billy Hatcher for Android — setup guide
 =======================================
 
-START HERE: ON YOUR WINDOWS PC
+START HERE: THE APK (NO PC NEEDED)
+Each release has BillyHatcher--QilinRecomp-<version>-android.apk. It builds
+the game on the phone itself from your own disc image. Your phone needs
+Android 13+, ARM64 and a Vulkan 1.3 GPU driver, and free storage for a copy
+of the image plus the build's files (the app checks the room first).
+1. Download the APK on the phone and tap it to install (allow installs from
+   your browser or file manager if Android asks).
+2. Open Billy Hatcher, tap Choose game image and pick your image: .iso, .gcm,
+   .ciso, .gcz, .rvz or .wia, including bzip2-compressed RVZ and WIA.
+   The app copies the image and checks it.
+3. Tap Build game. The screen stays on while it builds; keep the app open.
+4. Tap Play.
+
+OLDER: BUILD THE APP ON A WINDOWS PC
 Requires a 64-bit Intel/AMD Windows PC, an internet connection, several GB
-of free storage, and your own USA game image (GEZE8P, revision 0).
+of free storage, and your own USA game image (GEZE8P, revision 0); the European
+(GEZP8P) and Japanese (GEZJ8P) revision 0 images are taken too, untested.
 Your phone needs Android 13+, ARM64 and a Vulkan 1.3 GPU driver.
 This is an experimental Android build; physical-device testing is needed.
 
 1. Download the release's android-setup-windows-x64.zip and extract the
    WHOLE ZIP. Open Set up Billy Hatcher for Android.exe on your Windows PC.
-2. Choose your game image (.iso, .gcm or .ciso). Convert RVZ/WIA to ISO
-   with Dolphin first.
+2. Choose your game image (.iso, .gcm, .ciso, .gcz, .rvz or .wia).
 3. Click Create Android app. Missing tools are installed automatically:
    this first setup downloads Python, Java and the Android build tools
    from their official sources; allow time for it to finish.
@@ -44,10 +57,12 @@ GameCube controller as the PC game maps it: the stick at the bottom left;
 A, with B, X and Y around it, at the bottom right and Z above them; L and R
 at the sides; Start at the top. Put a finger down anywhere else on the right
 half and drag it to turn the camera (the C-stick). Several fingers work at
-once. Tap Settings in-game for the touch-operated settings menu. Controls &
+once. Tap Settings in-game (or use Android's Back) for the touch-operated
+settings menu, which pauses the game and has Quit the game. Controls &
 setup help has the details. Switch off "Use touch controls" in the app's
 start screen to play with a controller only.
-Reset and restoring a save close the app; open it again to restart.
+The game's reset and restoring a save close the game for a moment and open
+it again.
 
 MANUAL BUILD: WINDOWS, LINUX OR MACOS
 Advanced users can download android-arm64.zip instead of the Windows setup.

@@ -32,6 +32,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -41,6 +42,9 @@
 #include "recorder.hpp"
 #include "texture.hpp"
 #include "video.hpp"
+#include "qilin/path.hpp"
+#include "qilin/rt/file.hpp"
+#include "qilin/rt/options.hpp"
 #include "qilin/rt/report.hpp"
 
 namespace billy {
@@ -388,20 +392,36 @@ struct DffCapture {
     std::string prims;  // <file>.prims: each primitive's serial and where it is, for tools/analysis/dff_cut.py
 };
 DffCapture* g_dff = [] () -> DffCapture* {
-    const char* e = std::getenv("BILLY_DFF");
-    if (!e || !*e) return nullptr;
-    auto* d = new DffCapture;
-    const std::string spec = e;
+    const std::string spec = qilin::utf8_path(rt::environment_path("BILLY_DFF"));
+    if (spec.empty()) return nullptr;
+    const auto invalid = []() -> DffCapture* {
+        std::fprintf(stderr, "BILLY_DFF: invalid capture path or schedule\n");
+        return nullptr;
+    };
     const size_t atsign = spec.rfind('@');
+    if (atsign == 0) return invalid();
+    auto d = std::make_unique<DffCapture>();
     d->path = spec.substr(0, atsign);
-    if (atsign != std::string::npos) d->at = std::atof(spec.c_str() + atsign + 1);
-    if (const size_t eq = spec.find('=', atsign); atsign != std::string::npos && eq != std::string::npos) {
-        d->when_address = uint32_t(std::strtoul(spec.c_str() + atsign + 1, nullptr, 16));
-        d->when_value = uint32_t(std::strtoul(spec.c_str() + eq + 1, nullptr, 16));
-        const size_t plus = spec.find('+', eq);
-        d->at = plus == std::string::npos ? 0.0 : std::atof(spec.c_str() + plus + 1);
+    if (atsign == spec.npos) return d.release();
+    const std::string_view schedule = std::string_view(spec).substr(atsign + 1);
+    const auto equal = schedule.find('=');
+    if (equal != schedule.npos) {
+        const auto address = rt::parse_integer<uint32_t>(schedule.substr(0, equal), 16);
+        const auto value_and_delay = schedule.substr(equal + 1);
+        const auto plus = value_and_delay.find('+');
+        const auto value = rt::parse_integer<uint32_t>(value_and_delay.substr(0, plus), 16);
+        const auto delay = plus == value_and_delay.npos ? std::optional<double>(0.0)
+                                                       : rt::parse_finite_real(value_and_delay.substr(plus + 1));
+        if (!address || !*address || !value || !delay || *delay < 0.0) return invalid();
+        d->when_address = *address;
+        d->when_value = *value;
+        d->at = *delay;
+    } else {
+        const auto seconds = rt::parse_finite_real(schedule);
+        if (!seconds || *seconds < 0.0) return invalid();
+        d->at = *seconds;
     }
-    return d;
+    return d.release();
 }();
 
 }  // namespace
@@ -412,7 +432,7 @@ namespace {
 struct LoadedDff {
     std::vector<uint8_t> file, commands;
     uint64_t bp_at = 0, cp_at = 0;
-    uint32_t u32(uint64_t at) const { uint32_t v = 0; if (at + 4 <= file.size()) std::memcpy(&v, file.data() + at, 4); return v; }
+    uint32_t u32(uint64_t at) const { uint32_t v = 0; if (at <= file.size() && file.size() - at >= 4) std::memcpy(&v, file.data() + at, 4); return v; }
     void registers() const {
         for (int b = 0; b < 256; ++b) g_bp[size_t(b)] = u32(bp_at + 4ull * b), g_cpmem[size_t(b)] = u32(cp_at + 4ull * b);
         cp_written();
@@ -421,26 +441,30 @@ struct LoadedDff {
 LoadedDff load_dff(const char* dff_path) {
     LoadedDff out;
     std::vector<uint8_t>& file = out.file;
-    if (FILE* f = std::fopen(dff_path, "rb")) {
-        uint8_t buf[1 << 16];
-        for (size_t n; (n = std::fread(buf, 1, sizeof buf, f)) > 0;) file.insert(file.end(), buf, buf + n);
-        std::fclose(f);
-    }
-    const auto u32 = [&](uint64_t at) { uint32_t v = 0; if (at + 4 <= file.size()) std::memcpy(&v, file.data() + at, 4); return v; };
-    const auto u64 = [&](uint64_t at) { uint64_t v = 0; if (at + 8 <= file.size()) std::memcpy(&v, file.data() + at, 8); return v; };
+    FILE* f = qilin::rt::open_file(qilin::native_path(dff_path), "rb");
+    if (!f) rt::fatal(nullptr, "cannot open FIFO log %s", dff_path);
+    uint8_t buf[1 << 16];
+    for (size_t n; (n = std::fread(buf, 1, sizeof buf, f)) > 0;) file.insert(file.end(), buf, buf + n);
+    const bool complete = std::feof(f) && !std::ferror(f);
+    if (std::fclose(f) != 0 || !complete) rt::fatal(nullptr, "cannot finish reading FIFO log %s", dff_path);
+    // Whether `size` bytes at `at` lie in the file: the log's own offsets and sizes are taken as
+    // they come, and a sum of two (a damaged file's) could wrap past 2^64 to a small one.
+    const auto inside = [&](uint64_t at, uint64_t size) { return at <= file.size() && size <= file.size() - at; };
+    const auto u32 = [&](uint64_t at) { uint32_t v = 0; if (inside(at, 4)) std::memcpy(&v, file.data() + at, 4); return v; };
+    const auto u64 = [&](uint64_t at) { uint64_t v = 0; if (inside(at, 8)) std::memcpy(&v, file.data() + at, 8); return v; };
     if (file.size() < 128 || u32(0) != 0x0d01f1f0u) rt::fatal(nullptr, "%s isn't a FIFO log", dff_path);
     const uint64_t bp_at = u64(12), cp_at = u64(24), xfm_at = u64(36), xfr_at = u64(48), frame_at = u64(60);
     out.bp_at = bp_at, out.cp_at = cp_at;
     const uint64_t fifo_at = u64(frame_at), upd_at = u64(frame_at + 20);
     const uint32_t fifo_size = u32(frame_at + 8), updates = u32(frame_at + 28);
-    if (fifo_at + fifo_size > file.size()) rt::fatal(nullptr, "%s is cut short", dff_path);
+    if (!inside(fifo_at, fifo_size) || !inside(upd_at, 24ull * updates)) rt::fatal(nullptr, "%s is cut short", dff_path);
     // The memory as the frame starts, then the later updates (their order in
     // the frame doesn't matter for timing).
     for (uint32_t i = 0; i < updates; ++i) {
         const uint64_t e = upd_at + 24ull * i;
         const uint32_t address = u32(e + 4), size = u32(e + 16);
         const uint64_t data = u64(e + 8);
-        if (data + size > file.size()) rt::fatal(nullptr, "%s is cut short", dff_path);
+        if (!inside(data, size)) rt::fatal(nullptr, "%s is cut short", dff_path);
         if (gx::in_memory(address, size)) std::memcpy(rt::guest_ptr(0x80000000u | address), file.data() + data, size);
     }
     out.registers();
@@ -536,7 +560,7 @@ int bench_recording(const char* dff_path, unsigned times) {
 namespace {
 
 void dff_write(const DffCapture& d) {
-    FILE* f = std::fopen(d.path.c_str(), "wb");
+    FILE* f = rt::open_file(qilin::native_path(d.path), "wb");
     if (!f) rt::fatal(nullptr, "BILLY_DFF: can't write %s", d.path.c_str());
     auto u32le = [&](uint32_t v) { std::fwrite(&v, 4, 1, f); };
     auto u64le = [&](uint64_t v) { std::fwrite(&v, 8, 1, f); };
@@ -575,14 +599,16 @@ void dff_write(const DffCapture& d) {
     }
     std::fwrite(d.mem1.data(), 1, kMem1, f);
     for (const auto& u : d.updates) std::fwrite(u.bytes.data(), 1, u.bytes.size(), f);
-    std::fclose(f);
+    const bool complete = !std::ferror(f);
+    if (std::fclose(f) != 0 || !complete) rt::fatal(nullptr, "BILLY_DFF: can't finish writing %s", d.path.c_str());
     size_t updated = 0;
     for (const auto& u : d.updates) updated += u.bytes.size();
     rt::log("BILLY_DFF: wrote %s (%llu bytes of commands; %llu memory updates, %llu bytes)", d.path.c_str(),
             static_cast<unsigned long long>(d.bytes.size()), static_cast<unsigned long long>(d.updates.size()),
             static_cast<unsigned long long>(updated));
     // The primitives' places, and the frame's last XFB copy (the registers a cut log ends with).
-    if (FILE* pf = std::fopen((d.path + ".prims").c_str(), "w")) {
+    // (As a path, as the capture itself: one outside the ANSI code page opens on Windows too.)
+    if (FILE* pf = rt::open_file(qilin::native_path(d.path + ".prims"), "w")) {
         std::fprintf(pf, "# serial kind(fifo: offset in the commands; dl: physical address) location size\n%s", d.prims.c_str());
         std::fprintf(pf, "xfb %06X %06X %06X %06X %06X %06X\n", g_bp[0x49], g_bp[0x4A], g_bp[0x4B], g_bp[0x4D], g_bp[0x4E], g_bp[0x52]);
         std::fclose(pf);
@@ -692,6 +718,13 @@ void decode(Cpu& c, const uint8_t* data, size_t size, size_t& used, bool in_disp
                     g_xf[addr + i] = v;
                 }
             if (addr + count > g_xf.size()) [[unlikely]] xf_past_end(addr, count);
+            // The matrix indices, XF's 0x1018 and 0x1019, are the CP's 0x30 and 0x40 as well: a vertex
+            // without indices of its own takes the last written of either (as Dolphin's XF state has it).
+            for (uint32_t i = 0; i < count; ++i)
+                if (addr + i == 0x1018 || addr + i == 0x1019) {
+                    const uint32_t reg = addr + i == 0x1018 ? 0x30 : 0x40;
+                    if (g_cpmem[reg] != g_xf[addr + i]) g_cpmem[reg] = g_xf[addr + i], cp_register_written(reg);
+                }
             // (The same values again change nothing, but for a position matrix's: whose they are changes.)
             if (changed || addr < 120) gx::xf_changed(addr, count);
             if (addr < 120 && count == 12) {  // a position matrix: with its tag, if the loader gave one

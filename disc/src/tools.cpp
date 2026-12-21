@@ -3,6 +3,7 @@
 #include <fstream>
 #include <system_error>
 #include <unordered_set>
+#include <vector>
 
 #include "file.hpp"
 #include "qilin/disc/disc.hpp"
@@ -13,21 +14,29 @@ namespace fs = std::filesystem;
 
 namespace {
 
-// `size` bytes of the disc from `offset`, into a new file.
+// `size` bytes of the disc from `offset`, into a new file. A copy that fails partway (a read
+// error in a damaged image, a full drive) takes its file with it: a main.dol cut short must not
+// be left where the next step (the lift) would take it for the whole one.
 Result<void> copy_out(const Disc& disc, uint64_t offset, uint64_t size, const fs::path& file) {
     std::ofstream out(file, std::ios::binary | std::ios::trunc);
     if (!out) return fail(show(file) + ": cannot create");
+    const auto discard = [&](std::string message) {
+        out.close();
+        std::error_code ec;
+        fs::remove(file, ec);
+        return fail(std::move(message));
+    };
     std::vector<uint8_t> buffer(static_cast<size_t>(std::min<uint64_t>(size, 1u << 20)));
     while (size) {
         const std::span<uint8_t> part = std::span(buffer).first(static_cast<size_t>(std::min<uint64_t>(size, buffer.size())));
-        if (auto r = disc.read(offset, part); !r) return r;
+        if (auto r = disc.read(offset, part); !r) return discard(std::move(r.error()));
         out.write(reinterpret_cast<const char*>(part.data()), static_cast<std::streamsize>(part.size()));
         if (!out) break;
         offset += part.size();
         size -= part.size();
     }
     out.close();
-    if (!out) return fail(show(file) + ": cannot write (is the drive full?)");
+    if (!out) return discard(show(file) + ": cannot write (is the drive full?)");
     return {};
 }
 
@@ -46,20 +55,51 @@ Result<void> write_dol(const Disc& disc, const fs::path& file) {
     return copy_out(disc, disc.dol_range().offset, disc.dol_range().size, file);
 }
 
+namespace {
+Result<void> extract_into(const Disc& disc, const fs::path& folder, bool& owned);
+}  // namespace
+
 Result<void> extract(const Disc& disc, const fs::path& folder) {
     std::error_code ec;
-    if (fs::exists(folder, ec)) {
+    const bool existed = fs::exists(folder, ec), made_here = !existed && !ec;
+    if (existed) {
         if (!fs::is_directory(folder, ec)) return fail(show(folder) + ": exists and is not a folder");
         if (!fs::is_empty(folder, ec) || ec) return fail(show(folder) + ": is not empty: extract into a new folder");
     }
+    bool owned = false;  // this call made sys/: what is in the folder is its own
+    auto done = extract_into(disc, folder, owned);
+    if (!done && owned) {
+        // Nothing half-extracted is left to be taken for the disc: what this call wrote goes, and
+        // the folder too when it made it. (Not when another extraction took the folder first.)
+        std::error_code ignored;
+        fs::remove_all(folder / "sys", ignored);
+        fs::remove_all(folder / "files", ignored);
+        if (made_here) fs::remove(folder, ignored);
+    }
+    return done;
+}
+
+namespace {
+Result<void> extract_into(const Disc& disc, const fs::path& folder, bool& owned) {
+    std::error_code ec;
     // Names first: nothing is written for a disc that cannot be written whole.
-    for (const Entry& e : std::span(disc.entries()).subspan(1))
+    std::unordered_set<std::string> paths;
+    for (const Entry& e : std::span(disc.entries()).subspan(1)) {
         if (!host_safe_name(e.name))
             return fail(show(disc.path()) + ": \"" + e.path + "\" cannot be a file's name on every system: not extracted");
+        if (!paths.insert(lower(e.path)).second)
+            return fail(show(disc.path()) + ": two entries are named " + e.path + " without regard to case: not extracted");
+    }
 
+    fs::create_directories(folder, ec);
+    if (ec) return fail(show(folder) + ": cannot create: " + ec.message());
+    const auto create = [&](const fs::path& path) -> Result<void> {
+        if (fs::create_directory(path, ec)) return {};
+        return fail(show(path) + (ec ? ": cannot create: " + ec.message() : ": already exists"));
+    };
     const fs::path sys = folder / "sys";
-    fs::create_directories(sys, ec);
-    if (ec) return fail(show(sys) + ": cannot create: " + ec.message());
+    if (auto r = create(sys); !r) return r;
+    owned = true;
     const Header& h = disc.header();
     if (auto r = copy_out(disc, 0, kBootSize, sys / "boot.bin"); !r) return r;
     if (auto r = copy_out(disc, kBi2Offset, kBi2Size, sys / "bi2.bin"); !r) return r;
@@ -69,8 +109,7 @@ Result<void> extract(const Disc& disc, const fs::path& folder) {
 
     std::vector<fs::path> folders{folder / "files"};  // by depth: the directory being walked
     std::vector<uint32_t> ends{static_cast<uint32_t>(disc.entries().size())};
-    fs::create_directory(folders.back(), ec);
-    if (ec) return fail(show(folders.back()) + ": cannot create: " + ec.message());
+    if (auto r = create(folders.back()); !r) return r;
     for (uint32_t i = 1; i < disc.entries().size(); ++i) {
         const Entry& e = disc.entries()[i];
         while (ends.back() == i) ends.pop_back(), folders.pop_back();
@@ -79,13 +118,13 @@ Result<void> extract(const Disc& disc, const fs::path& folder) {
             if (auto r = copy_out(disc, e.offset, e.size, target); !r) return r;
             continue;
         }
-        fs::create_directory(target, ec);
-        if (ec) return fail(show(target) + ": cannot create: " + ec.message());
+        if (auto r = create(target); !r) return r;
         folders.push_back(std::move(target));
         ends.push_back(e.end);
     }
     return {};
 }
+}  // namespace
 
 std::vector<std::string> verify(const Disc& disc) {
     std::vector<std::string> problems;
@@ -136,9 +175,12 @@ std::vector<std::string> verify(const Disc& disc) {
     }
     if (!entry_in_text) problems.push_back("main.dol's entry point " + hex(entry) + " is in none of its text sections");
     std::ranges::stable_sort(sections, {}, &Area::offset);
-    for (size_t i = 1; i < sections.size(); ++i)
-        if (sections[i].offset < sections[i - 1].offset + sections[i - 1].size)
-            problems.push_back(describe(sections[i - 1]) + " and " + describe(sections[i]) + " overlap in the file");
+    const Area* farthest = nullptr;
+    for (const Area& section : sections) {
+        if (farthest && section.offset < farthest->offset + farthest->size)
+            problems.push_back(describe(*farthest) + " and " + describe(section) + " overlap in the file");
+        if (!farthest || section.offset + section.size > farthest->offset + farthest->size) farthest = &section;
+    }
     return problems;
 }
 

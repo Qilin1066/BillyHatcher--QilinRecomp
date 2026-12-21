@@ -39,5 +39,32 @@ int main(int argc, char** argv) {
     catch (const std::bad_alloc&) { failed = true; }
     limited = false;
     if (failed) std::fprintf(stderr,"oversized DOL was allocated or accepted before checking its size\n");
+
+    // An entry outside aligned text must be rejected before allocating BSS.
+    put(0xd8, qilin::kMem1Base + 0x2000);
+    put(0xdc, 8u << 20);
+    for (const uint32_t entry : {qilin::kMem1Base + 0x1001, qilin::kMem1Base + 0x2000}) {
+        put(0xe0, entry);
+        {
+            std::ofstream file(root / "bad-entry.dol", std::ios::binary);
+            file.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+        }
+        limited = true;
+        try {
+            const auto invalid = qilin::Dol::load(root / "bad-entry.dol");
+            if (invalid || !invalid.error().contains("entry point")) failed = true;
+        } catch (const std::bad_alloc&) {
+            std::fprintf(stderr, "invalid DOL entry allocated the guest image\n");
+            failed = true;
+        }
+        limited = false;
+    }
+
+    // Valid entry points still load code and zero the declared BSS.
+    put(0xe0, qilin::kMem1Base + 0x1000);
+    put(0xdc, 4);
+    const auto with_bss = qilin::Dol::parse(bytes);
+    if (!with_bss || with_bss->u32(with_bss->entry) != 0x4e800020 ||
+        with_bss->u32(qilin::kMem1Base + 0x2000) != 0) failed = true;
     return failed ? 1 : 0;
 }

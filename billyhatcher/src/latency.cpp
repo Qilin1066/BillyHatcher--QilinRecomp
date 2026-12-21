@@ -10,8 +10,12 @@
 #include <mutex>
 #include <random>
 #include <string>
+#include <string_view>
 #include <vector>
 
+#include "qilin/path.hpp"
+#include "qilin/rt/file.hpp"
+#include "qilin/rt/options.hpp"
 #include "qilin/rt/system.hpp"
 
 namespace billy::latency {
@@ -34,16 +38,37 @@ struct Config {
 const Config& config() {
     static const Config c = [] {
         Config cfg;
-        const char* e = std::getenv("BILLY_LATENCY");
-        if (!e) return cfg;
-        cfg.on = true;
-        cfg.start = std::atof(e);
-        if (const char* colon = std::strchr(e, ':')) {
-            const std::string b = colon + 1;
-            cfg.fixed = b == "Stick" ? kStick : b == "A" ? uint16_t{kGcA} : b == "B" ? uint16_t{kGcB} : b == "Start" ? uint16_t{kGcStart}
-                      : b == "Left" ? uint16_t{kGcLeft} : b == "Right" ? uint16_t{kGcRight} : b == "Up" ? uint16_t{kGcUp} : uint16_t{kGcDown};
+        const char* option = std::getenv("BILLY_LATENCY");
+        if (!option) return cfg;
+        const std::string_view text(option);
+        const size_t colon = text.find(':');
+        const auto start_text = text.substr(0, colon);
+        if (!start_text.empty()) {
+            const auto start = rt::parse_finite_real(start_text);
+            if (!start || *start < 0) {
+                rt::log("BILLY_LATENCY: expected nonnegative seconds");
+                return cfg;
+            }
+            cfg.start = *start;
         }
-        if (const char* k = std::getenv("BILLY_LATENCY_AHEAD")) cfg.ahead = unsigned(std::atoi(k));
+        if (colon != text.npos) {
+            constexpr struct {
+                std::string_view name;
+                uint16_t bit;
+            } buttons[] = {
+                {"Stick", kStick}, {"A", kGcA}, {"B", kGcB}, {"Start", kGcStart},
+                {"Left", kGcLeft}, {"Right", kGcRight}, {"Up", kGcUp}, {"Down", kGcDown},
+            };
+            const auto name = text.substr(colon + 1);
+            for (const auto& button : buttons)
+                if (button.name == name) cfg.fixed = button.bit;
+            if (!cfg.fixed) {
+                rt::log("BILLY_LATENCY: unknown button name");
+                return cfg;
+            }
+        }
+        cfg.on = true;
+        cfg.ahead = rt::env_integer<unsigned>("BILLY_LATENCY_AHEAD").value_or(cfg.ahead);
         return cfg;
     }();
     return c;
@@ -168,14 +193,15 @@ bool checking() {
     static const bool on = std::getenv("BILLY_LATENCY_CHECK") != nullptr;
     return on && (g_following.load(std::memory_order_relaxed) || g_pictures.load(std::memory_order_relaxed) <= g_check_tail.load(std::memory_order_relaxed));
 }
-void check_picture(const uint8_t* rgba, uint32_t width, uint32_t height) {
+void check_picture(std::span<const uint8_t> rgba, uint32_t width, uint32_t height) {
+    if (!width || !height || rgba.size() % 4 != 0 || rgba.size() / 4 != uint64_t{width} * height) return;
     static uint64_t last[64] = {};
     uint64_t cells[64] = {};
     for (uint32_t y = 0; y < height; ++y)
         for (uint32_t x = 0; x < width; ++x) {
-            uint64_t& h = cells[(y * 8 / height) * 8 + x * 8 / width];
+            uint64_t& h = cells[(uint64_t{y} * 8 / height) * 8 + uint64_t{x} * 8 / width];
             uint32_t px;
-            std::memcpy(&px, rgba + (size_t{y} * width + x) * 4, 4);
+            std::memcpy(&px, rgba.data() + (size_t{y} * width + x) * 4, 4);
             h = (h ^ px) * 0x100000001B3ull;
         }
     std::string changed;
@@ -198,6 +224,7 @@ bool hashing_frames() {
     return on;
 }
 void hash_picture(const std::vector<uint8_t>& rgba, double game_seconds, const char* what) {
+    if (rgba.empty() || rgba.size() % 4 != 0) return;
     uint64_t h = 0xCBF29CE484222325ull;
     for (const uint8_t b : rgba) h = (h ^ b) * 0x100000001B3ull;
     static uint64_t n = 0;
@@ -205,25 +232,27 @@ void hash_picture(const std::vector<uint8_t>& rgba, double game_seconds, const c
     // BILLY_HASH_DUMP=<folder>:<from>:<to>: the pictures hashed between those game seconds, saved
     // by hash (raw RGBA, as read back), to look at where two runs' hashes part.
     static const struct Window {
-        std::string folder;
+        std::filesystem::path folder;
         double from = 0, to = -1;
     } dump = [] {
         Window w;
-        const char* e = std::getenv("BILLY_HASH_DUMP");
-        if (!e) return w;
-        std::string s = e;
+        const std::string s = qilin::utf8_path(rt::environment_path("BILLY_HASH_DUMP"));
         const size_t b = s.rfind(':'), a = b == std::string::npos || b == 0 ? std::string::npos : s.rfind(':', b - 1);
         if (a == std::string::npos || a == 0) return w;
-        w.folder = s.substr(0, a), w.from = std::atof(s.c_str() + a + 1), w.to = std::atof(s.c_str() + b + 1);
+        const auto from = rt::parse_finite_real(std::string_view(s).substr(a + 1, b - a - 1));
+        const auto to = rt::parse_finite_real(std::string_view(s).substr(b + 1));
+        if (!from || !to || *from < 0.0 || *to < *from) return w;
+        w.folder = qilin::native_path(std::string_view(s).substr(0, a));
+        w.from = *from;
+        w.to = *to;
         return w;
     }();
     if (game_seconds >= dump.from && game_seconds <= dump.to) {
         char name[32];
-        std::snprintf(name, sizeof name, "/%016llX.rgba", static_cast<unsigned long long>(h));
-        if (FILE* f = std::fopen((dump.folder + name).c_str(), "wb")) {
-            std::fwrite(rgba.data(), 1, rgba.size(), f);
-            std::fclose(f);
-        }
+        std::snprintf(name, sizeof name, "%016llX.rgba", static_cast<unsigned long long>(h));
+        const auto path = dump.folder / name;
+        if (!rt::write_file_atomically(path, {reinterpret_cast<const char*>(rgba.data()), rgba.size()}))
+            rt::log("BILLY_HASH_DUMP: can't write %s", qilin::utf8_path(path).c_str());
     }
 }
 }  // namespace billy::latency

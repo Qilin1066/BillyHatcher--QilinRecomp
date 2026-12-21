@@ -9,7 +9,7 @@
 #                       Frameworks/libMoltenVK.dylib  Vulkan over Metal
 #                       Resources/AppIcon.icns, LICENSES/
 #                       Resources/kit/  qilin, qilin-disc, qilin-dsp,
-#                                       lib/libbilly_kit.a, include/, plan.tsv,
+#                                       lib/libbilly_kit.a, include/, plan.tsv, plans/GEZE8P/plan.tsv,
 #                                       build-flags.txt, game.txt, files.txt, VERSION
 #                       Resources/ios-kit/  the iOS kit, for the launcher's "Play on
 #                                       iPad" (package-ios-kit.sh, README-ios.txt)
@@ -42,6 +42,7 @@ build=${BUILD_DIR:-$root/build-player-kit-macos}
 moltenvk="${MOLTENVK:?set MOLTENVK to the unpacked MoltenVK-macos.tar}/MoltenVK"
 notices=${MOLTENVK_NOTICES:?set MOLTENVK_NOTICES to the folder of MoltenVK contents licences}
 stage=$(mktemp -d)
+trap 'rm -rf "$stage"; if [ -n "${archive_stage:-}" ]; then rm -rf "$archive_stage"; fi' EXIT
 image="$stage/image"
 app="$image/$TITLE.app"
 contents="$app/Contents"
@@ -54,7 +55,7 @@ cmake -S "$root" -B "$build" -DCMAKE_BUILD_TYPE=Release "-DCMAKE_OSX_ARCHITECTUR
 cmake --build "$build" --target qilin qilin_disc_tool qilin-dsp qilin_launcher billy_kit billy_kit_link_check --parallel
 mkdir -p "$contents/MacOS" "$contents/Frameworks" "$contents/Resources"
 cmake --install "$build" --component player --prefix "$contents/Resources"
-for f in qilin qilin-disc qilin-dsp lib/libbilly_kit.a build-flags.txt plan.tsv include/dsp_core.hpp include/qilin/rt/system.hpp; do
+for f in qilin qilin-disc qilin-dsp lib/libbilly_kit.a build-flags.txt plan.tsv plans/GEZE8P/plan.tsv include/dsp_core.hpp include/qilin/rt/system.hpp; do
     [ -f "$kit/$f" ] || { echo "package-macos.sh: kit/$f is missing" >&2; exit 1; }
 done
 # The iOS kit: built for iPadOS and iOS (a CMake build of its own), as it is.
@@ -150,7 +151,11 @@ EOF
 # Every file the release holds (itself too), relative to the app: the launcher
 # removes anything else from Resources/kit and Resources/LICENSES
 # (tools/player-kit/launcher/tidy.hpp).
-(cd "$app" && { find . -type f | sed 's|^\./||'; echo Contents/Resources/kit/files.txt; } | LC_ALL=C sort -u > Contents/Resources/kit/files.txt)
+# Build the manifest only after a complete file scan.
+(cd "$app" && find . -type f) > "$stage/files.raw"
+printf '%s\n' './Contents/Resources/kit/files.txt' >> "$stage/files.raw"
+LC_ALL=C sort -u "$stage/files.raw" > "$stage/files.sorted"
+sed -e 's|^\./||' "$stage/files.sorted" > "$app/Contents/Resources/kit/files.txt"
 
 # Signed ad hoc, the parts inside first, then the whole app (which seals every
 # file in it). Not notarised: that needs a paid Apple developer account.
@@ -160,15 +165,26 @@ codesign --force --sign - "$app"
 codesign --verify --deep --strict --verbose=2 "$app"
 
 # The disk image: the app, a link to /Applications to drag it onto, the readme.
+cp "$root/recomplauncher.json" "$image/recomplauncher.json"
 ln -s /Applications "$image/Applications"
-rm -f "$out"
+if [ -d "$out" ]; then
+    echo "Archive output path must be a file: $out" >&2
+    exit 1
+fi
+# Create beside the destination so a failed build leaves its previous image intact.
+archive_stage=$(mktemp -d "$(dirname "$out")/.qilin-package.XXXXXXXX")
 made=no
 for attempt in 1 2 3; do
     # hdiutil is known to fail now and then on a busy machine ("Resource busy").
-    if hdiutil create -volname "$TITLE" -srcfolder "$image" -fs HFS+ -format UDZO -ov "$out"; then made=yes; break; fi
+    if hdiutil create -volname "$TITLE" -srcfolder "$image" -fs HFS+ -format UDZO -ov "$archive_stage/package.dmg"; then made=yes; break; fi
     echo "hdiutil create failed (attempt $attempt)" >&2
     sleep 5
 done
 [ "$made" = yes ] || { echo "can't make the disk image" >&2; exit 1; }
-rm -rf "$stage"
+# Package both files before replacing either existing download.
+zip_out="${out%.dmg}-universal.zip"
+rm "$image/Applications"
+ditto -c -k "$image" "$archive_stage/package.zip"
+mv -f "$archive_stage/package.zip" "$zip_out"
+mv -f "$archive_stage/package.dmg" "$out"
 echo "Packaged $out ($(du -h "$out" | cut -f1))"

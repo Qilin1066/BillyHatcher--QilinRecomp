@@ -20,8 +20,12 @@ namespace billy {
 // Run just before the program ends without destructors (the game leaving,
 // a reset, the window closing): main.cpp saves the pipeline cache there.
 inline void (*g_before_exit)() = nullptr;
+// The same for the sound dump (BILLY_AUDIO_DUMP, dsp_trace.cpp): its WAV header finished, as the
+// atexit it registered never runs past std::_Exit (up to 5 s of sound were left out of the header).
+inline void (*g_before_exit_audio)() = nullptr;
 inline void before_exit() {
     if (g_before_exit) g_before_exit();
+    if (g_before_exit_audio) g_before_exit_audio();
 }
 // Run as the program starts itself again (restart.cpp), after before_exit: main.cpp lets go of
 // the data folder's lock there, which the new process waits for.
@@ -82,6 +86,8 @@ inline std::atomic<bool> g_component_cable{true};
 // otherwise. The main loop takes it (exchange with -1) and writes it to the settings file, as the
 // console keeps it in SRAM.
 inline std::atomic<int> g_game_set_stereo{-1};
+// The same for SRAM's EuRGB60 flag (OSSetEuRgb60Mode: a PAL build's 50 or 60 Hz).
+inline std::atomic<int> g_game_set_eurgb60{-1};
 // The console's reset switch, held or not: the host sets it; the game reads
 // it through OSGetResetSwitchState.
 inline std::atomic<bool> g_reset_button{false};

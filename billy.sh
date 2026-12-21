@@ -4,13 +4,16 @@
 # are "Play Billy Hatcher.bat" and "Update Billy Hatcher.bat"; the downloads
 # (README.md, "Play") need none of this.
 #
-#   ./billy.sh                    start the game; build it first if it isn't built
+#   ./billy.sh                    start the game; build it first if it isn't built, or the
+#                                 checkout has changed since (a git pull by hand)
 #   ./billy.sh update             get the latest code (git pull), rebuild what changed, start
 #   ./billy.sh build              build (or rebuild what changed) without starting
 #   ./billy.sh --disc <image>     use this disc image (remembered for next time)
 #
-# The disc is your own copy of the game (USA, GEZE8P, revision 0) as an image:
-# .iso, .gcm or .ciso. The build reads main.dol and the movie module from it.
+# The disc is your own copy of the game (USA, GEZE8P, revision 0; the European
+# GEZP8P and Japanese GEZJ8P revision 0 untested, found by shape) as an image:
+# .iso, .gcm, .ciso, .gcz, .rvz or .wia. The build reads main.dol and the movie
+# module from it.
 # It is optimised for this machine's own CPU (QILIN_NATIVE) and runs as many
 # compiles at once as the memory allows (about 1.5 GB each: a 4 GB Pi 4 runs
 # two), so the first build takes 10 to 20 minutes on a desktop and about an
@@ -28,7 +31,7 @@ while [ $# -gt 0 ]; do
         build) mode=build ;;
         play) mode=play ;;
         --disc) [ $# -ge 2 ] || { echo "--disc needs the disc image" >&2; exit 2; }; disc=$2; shift ;;
-        -h|--help) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) awk 'NR > 1 && !/^#/ { exit } NR > 1' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "unknown argument: $1 (see ./billy.sh --help)" >&2; exit 2 ;;
     esac
     shift
@@ -39,13 +42,23 @@ stop() { printf '\nStopped: %s\n' "$1" >&2; exit 1; }
 json_message() { tr -d '\r' | sed -n 's/.*"message": *"\(.*\)".*/\1/p' | sed 's/\\\(.\)/\1/g'; }
 
 # The disc: given, or the one used last.
-if [ -z "$disc" ] && [ -f "$disc_file" ]; then disc=$(cat "$disc_file"); fi
-[ -n "$disc" ] || stop "which disc? Run ./billy.sh --disc <your disc image (.iso, .gcm or .ciso)>"
+remembered=""
+if [ -z "$disc" ] && [ -f "$disc_file" ]; then disc=$(cat "$disc_file"); remembered=yes; fi
+[ -n "$disc" ] || stop "which disc? Run ./billy.sh --disc <your disc image (.iso, .gcm, .ciso, .gcz, .rvz or .wia)>"
+if [ ! -f "$disc" ] && [ -n "$remembered" ]; then
+    stop "the disc used last isn't there any more ($disc): moved, renamed, or on a drive that isn't plugged in? Plug it in, or choose it again with ./billy.sh --disc <path>"
+fi
+[ ! -d "$disc" ] || stop "$disc is a folder: the build needs the disc image itself (.iso, .gcm, .ciso, .gcz, .rvz or .wia), not a folder extracted from it"
 [ -f "$disc" ] || stop "the disc image isn't there: $disc"
 disc=$(cd "$(dirname "$disc")" && pwd)/$(basename "$disc")
 
 exe="$build/billyhatcher"
-if [ "$mode" = play ] && [ -x "$exe" ] && [ -f "$disc_file" ] && [ "$(cat "$disc_file")" = "$disc" ]; then
+# The checkout's commit (none outside a Git checkout): a game built from an older one, after a
+# `git pull` by hand, is built again before it starts, not started as it was.
+revision_file="$build/built-revision.txt"
+revision() { git -C "$root" rev-parse HEAD 2>/dev/null || true; }
+if [ "$mode" = play ] && [ -x "$exe" ] && [ -f "$disc_file" ] && [ "$(cat "$disc_file")" = "$disc" ] &&
+   [ "$(cat "$revision_file" 2>/dev/null || true)" = "$(revision)" ]; then
     exec "$exe" "$disc"
 fi
 
@@ -56,16 +69,37 @@ fi
 
 # Tools: CMake 3.25+, and GCC 14+ or Clang 19+.
 command -v cmake >/dev/null || stop "CMake isn't installed (Debian, Ubuntu, Raspberry Pi OS: sudo apt install cmake)"
+# CMake's default generator here runs make (CMAKE_GENERATOR=Ninja for Ninja): without it, the configure
+# fails with CMake's "CMAKE_MAKE_PROGRAM is not set", which doesn't say what to install.
+if [ -z "${CMAKE_GENERATOR:-}" ] && ! command -v make >/dev/null; then
+    stop "make isn't installed (Debian, Ubuntu, Raspberry Pi OS: sudo apt install make; macOS: xcode-select --install)"
+fi
 if [ -z "${CXX:-}" ]; then
     for c in g++-14 g++-15 clang++-19 clang++-20 clang++ g++; do
         command -v "$c" >/dev/null && { CXX=$c; break; }
     done
 fi
 [ -n "${CXX:-}" ] || stop "no C++ compiler: sudo apt install g++-14 (GCC 14 or newer, or Clang 19 or newer)"
+# A plain g++ or clang++ may be too old for C++23 (Debian 12 and Raspberry Pi OS 12 have GCC 12):
+# said now, not as pages of errors deep in the first build.
+cxx_major=$("$CXX" -dumpversion 2>/dev/null | cut -d. -f1) || cxx_major=""
+case "$cxx_major" in
+    ''|*[!0-9]*) ;;  # (unknown: let CMake judge it)
+    *)
+        hint="install one (Debian, Ubuntu, Raspberry Pi OS: sudo apt install g++-14, or clang-19), or name it: CXX=g++-14 ./billy.sh"
+        if "$CXX" --version 2>/dev/null | grep -q "Apple clang"; then
+            need=16; what="Apple Clang"; hint="update Xcode, or its Command Line Tools (Software Update)"
+        elif "$CXX" --version 2>/dev/null | grep -q clang; then need=19; what=Clang
+        else need=14; what=GCC; fi
+        [ "$cxx_major" -ge "$need" ] || stop "$CXX is $what $cxx_major, and the game needs $what $need or newer (C++23): $hint"
+        ;;
+esac
 if [ -z "${CC:-}" ]; then
 case "$CXX" in
     *clang++*) CC=$(echo "$CXX" | sed 's/clang++/clang/') ;;
-    *) CC=$(echo "$CXX" | sed 's/g++/gcc/') ;;
+    *g++*) CC=$(echo "$CXX" | sed 's/g++/gcc/') ;;
+    *c++*) CC=$(echo "$CXX" | sed 's/c++/cc/') ;;  # (the system's c++: its C compiler is cc, not "c++" again)
+    *) CC=cc ;;
 esac
 fi
 export CC CXX
@@ -94,6 +128,13 @@ if [ -r /proc/meminfo ]; then
                [ "$mem_kb" -le "$left" ] || mem_kb=$left ;;
         esac
     fi
+elif [ "$(uname -s)" = Darwin ]; then
+    # macOS has no /proc: its physical memory, in bytes (an 8 GB Mac with 8 cores would
+    # otherwise run 8 compiles of up to 1.5 GB each and swap for the whole build).
+    bytes=$(sysctl -n hw.memsize 2>/dev/null || true)
+    case "$bytes" in ""|*[!0-9]*) ;; *) mem_kb=$((bytes / 1024)) ;; esac
+fi
+if [ -n "${mem_kb:-}" ]; then
     by_mem=$((mem_kb / 1500000))
     [ "$by_mem" -ge 1 ] || by_mem=1
     [ "$jobs" -le "$by_mem" ] || jobs=$by_mem
@@ -117,5 +158,6 @@ cmake --build "$build" --target billyhatcher --parallel "$jobs" || stop "the bui
 # the fast path start the old program with the new disc next time.
 printf '%s' "$disc" > "$disc_file.tmp"
 mv -f "$disc_file.tmp" "$disc_file"
+revision > "$revision_file"
 [ "$mode" = build ] && { echo "Built: $exe"; exit 0; }
 exec "$exe" "$disc"

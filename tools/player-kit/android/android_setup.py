@@ -59,9 +59,12 @@ def choose_paths(root):
         java = Path(os.environ["JAVA_HOME"])
     sdk = root / "sdk"
     # Reuse a complete SDK, but leave a partial external SDK untouched.
-    external = os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT")
-    if external and sdk_missing(sdk) and not sdk_missing(Path(external)):
-        sdk = Path(external)
+    if sdk_missing(sdk):
+        for variable in ("ANDROID_HOME", "ANDROID_SDK_ROOT"):
+            external = os.environ.get(variable)
+            if external and not sdk_missing(Path(external)):
+                sdk = Path(external)
+                break
     return java, sdk
 
 
@@ -85,9 +88,11 @@ def check(root, tools):
     if any(not (tools / (name + suffix)).is_file() for name in ("qilin", "qilin-disc", "qilin-dsp")):
         missing.append("matching desktop tools (use the complete Android Windows download)")
     try:
-        if (tools / "VERSION").read_text().strip() != (KIT / "VERSION").read_text().strip():
+        version = (KIT / "VERSION").read_text(encoding="utf-8").strip()
+        tools_version = (tools / "VERSION").read_text(encoding="utf-8").strip()
+        if not version or tools_version != version:
             missing.append("desktop tools matching this kit's version")
-    except OSError:
+    except (OSError, UnicodeError):
         missing.append("kit version files")
     if not (KIT / "lib/libbilly_android_kit.a").is_file():
         missing.append("Android runtime (use a packaged kit, not the source folder)")
@@ -122,23 +127,30 @@ def download(spec, destination, report=emit):
     destination.parent.mkdir(parents=True, exist_ok=True)
     if destination.is_file() and sha256(destination) == spec["sha256"]:
         return destination
-    temporary = destination.with_suffix(destination.suffix + ".part")
-    try:
+    with tempfile.TemporaryDirectory(prefix=".download-", dir=file_path(destination.parent)) as stage:
+        temporary = Path(stage) / "archive.zip"
         request = urllib.request.Request(spec["url"], headers={"User-Agent": "Qilin-Android-Builder/1.0"})
         with urllib.request.urlopen(request, timeout=90) as source, temporary.open("wb") as out:
-            total, received, reported = int(source.headers.get("Content-Length", 0)), 0, -1
+            try:
+                total = max(0, int(source.headers.get("Content-Length", 0)))
+            except ValueError:
+                total = 0
+            received, reported = 0, None
             for chunk in iter(lambda: source.read(1024 * 1024), b""):
                 out.write(chunk)
                 received += len(chunk)
-                percent = received * 100 // total if total else -1
-                if percent != reported:
-                    report("download", received=received, total=total)
+                percent = min(100, received * 100 // total) if total else -1
+                if percent != reported or not total:
+                    report("download", received=received, total=max(total, received) if total else 0)
                     reported = percent
         if sha256(temporary) != spec["sha256"]:
             raise RuntimeError("The download could not be verified. Click Try again to download it again.")
-        os.replace(temporary, destination)
-    finally:
-        temporary.unlink(missing_ok=True)
+        try:
+            os.replace(temporary, file_path(destination))
+        except PermissionError:
+            # Windows can lock the archive while another builder extracts it.
+            if not destination.is_file() or sha256(destination) != spec["sha256"]:
+                raise
     return destination
 
 
@@ -278,9 +290,11 @@ def validate_disc(disc, tools):
     try:
         identified = json.loads(result.stdout)
     except ValueError:
-        raise RuntimeError("The game image could not be read. Choose a complete ISO, GCM or CISO image.") from None
+        identified = None
+    if not isinstance(identified, dict):
+        raise RuntimeError("The game image could not be read. Choose a complete ISO, GCM, CISO, GCZ, RVZ or WIA image.")
     if result.returncode or not identified.get("ok"):
-        raise RuntimeError(identified.get("message", "Choose the USA GEZE8P revision 0 game image."))
+        raise RuntimeError(identified.get("message", "Choose your Billy Hatcher disc image (GEZE8P, GEZP8P or GEZJ8P). USA revision 0 is verified."))
 
 
 def install_apk(root, apk):
@@ -289,7 +303,10 @@ def install_apk(root, apk):
     result = subprocess.run([str(adb), "devices"], capture_output=True, text=True, creationflags=hidden(), timeout=30)
     if result.returncode:
         raise RuntimeError("ADB could not connect: " + result.stderr.strip())
-    rows = [line.split() for line in result.stdout.splitlines()[1:] if line.strip()]
+    lines = iter(result.stdout.splitlines())
+    if not any(line.strip() == "List of devices attached" for line in lines):
+        raise RuntimeError("ADB did not return its device list.")
+    rows = [line.split() for line in lines if line.strip() and not line.lstrip().startswith("*")]
     if any(len(r) >= 2 and r[1] == "unauthorized" for r in rows):
         raise RuntimeError("Unlock your phone and accept its USB debugging prompt, then try again.")
     devices = [r[0] for r in rows if len(r) >= 2 and r[1] == "device"]
@@ -322,8 +339,8 @@ def main():
             raise RuntimeError("Build an APK first.")
         install_apk(root, args.apk.resolve())
     else:
-        if not args.disc or not args.disc.is_file() or args.disc.suffix.lower() not in (".iso", ".gcm", ".ciso"):
-            raise RuntimeError("Choose your USA game image (.iso, .gcm or .ciso) first. Convert RVZ/WIA to ISO with Dolphin.")
+        if not args.disc or not args.disc.is_file() or args.disc.suffix.lower() not in (".iso", ".gcm", ".ciso", ".gcz", ".rvz", ".wia"):
+            raise RuntimeError("Choose your USA game image (.iso, .gcm, .ciso, .gcz, .rvz or .wia) first.")
         if args.action == "create":
             emit("status", message="Checking your game image...")
             validate_disc(args.disc, tools)

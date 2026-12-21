@@ -6,8 +6,10 @@
 #   powershell -ExecutionPolicy Bypass -File tools\build-billy.ps1 [-Disc <image>] [-Run] [-Pull] [-ChooseDisc] [-Play]
 #                [-Compiler auto|clang|msvc] [-Jobs <n>] [-Clean] [-Launcher [-WaitFor <process id>]]
 #
-# The disc is your own copy (USA, GEZE8P, revision 0) as an image: .iso, .gcm or
-# .ciso. The build reads main.dol and the movie module from it (README.md).
+# The disc is your own copy (USA, GEZE8P, revision 0; the European GEZP8P and
+# Japanese GEZJ8P revision 0 untested, found by shape) as an image: .iso, .gcm,
+# .ciso, .gcz, .rvz or .wia. The build reads main.dol and the movie module from
+# it (README.md).
 #
 # On Windows, "Play Billy Hatcher.bat" and "Update Billy Hatcher.bat" in the
 # project's folder run it for you: double-click them. It needs Visual Studio
@@ -57,23 +59,44 @@ $otherBuild = Join-Path $root "build-game"
 $useClang = $onWindows -and $Compiler -ne "msvc"
 $build = if ($useClang) { $clangBuild } else { $otherBuild }
 function Find-Game([string]$dir) {
-    return @((Join-Path $dir "Release/billyhatcher$exe"), (Join-Path $dir "billyhatcher$exe")) | Where-Object { Test-Path $_ -PathType Leaf } | Select-Object -First 1
+    return @((Join-Path $dir "Release/billyhatcher$exe"), (Join-Path $dir "billyhatcher$exe")) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
 }
 
+# The checkout's commit, or "" (no Git found, or not a Git checkout): a game built from another
+# commit (a git pull by hand) is built again before -Play starts it (built-revision.txt).
+function Get-Revision {
+    if (-not (Get-Command git -ErrorAction SilentlyContinue)) { return "" }
+    $saved = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"   # (Windows PowerShell 5.1 turns redirected error output into errors)
+    $revision = & git -C $root rev-parse HEAD 2>$null
+    $code = $LASTEXITCODE
+    $ErrorActionPreference = $saved
+    if ($code -ne 0 -or -not $revision) { return "" }
+    return "$revision".Trim()
+}
 if ($Play -and -not $Disc -and -not $ChooseDisc -and -not $Pull) {
     # This compiler's build, else (auto) the other one if that's the one built.
     $folders = if ($onWindows -and $Compiler -eq "auto") { @($clangBuild, $otherBuild) } else { @($build) }
+    $now = Get-Revision
+    $changed = $false
     foreach ($dir in $folders) {
         $built = Find-Game $dir
         $remembered = Join-Path $dir "disc-image.txt"
-        if ($built -and (Test-Path $remembered -PathType Leaf)) {
-            $last = (Get-Content $remembered -Raw).Trim()
+        $builtFrom = Join-Path $dir "built-revision.txt"
+        $sameCode = -not $now -or ((Test-Path -LiteralPath $builtFrom -PathType Leaf) -and (Get-Content -LiteralPath $builtFrom -Raw).Trim() -eq $now)
+        if ($built -and (Test-Path -LiteralPath $remembered -PathType Leaf) -and -not $sameCode) {
+            $changed = $true
+            break
+        }
+        if ($built -and (Test-Path -LiteralPath $remembered -PathType Leaf)) {
+            $last = (Get-Content -LiteralPath $remembered -Raw).Trim()
             if (-not (Test-Path -LiteralPath $last)) { throw "The remembered disc has moved ($last): use -ChooseDisc to select it again." }
             Start-Process -FilePath $built -ArgumentList "`"$last`"" -WorkingDirectory (Split-Path -Parent $built)
             exit 0
         }
     }
-    Write-Host "Billy Hatcher isn't built yet: building it now. The first build takes 10 to 40 minutes."
+    if ($changed) { Write-Host "The code has changed since the game was built: building what changed first." }
+    else { Write-Host "Billy Hatcher isn't built yet: building it now. The first build takes 10 to 40 minutes." }
 }
 if ($Play) { $Run = $true }
 
@@ -87,7 +110,7 @@ function Invoke-Step([string]$what, [string]$program, [string[]]$arguments) {
 function Add-Tool([string]$name, [string[]]$folders) {
     if (Get-Command $name -ErrorAction SilentlyContinue) { return $true }
     foreach ($f in $folders) {
-        if ($f -and (Test-Path (Join-Path $f "$name.exe"))) {
+        if ($f -and (Test-Path -LiteralPath (Join-Path $f "$name.exe"))) {
             $env:PATH = "$f;$env:PATH"
             return $true
         }
@@ -97,11 +120,19 @@ function Add-Tool([string]$name, [string[]]$folders) {
 if ($onWindows) {
     $vs = ""
     $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
-    if (Test-Path $vswhere) { $vs = & $vswhere -latest -products * -property installationPath | Select-Object -First 1 }
+    $vsMajor = ""
+    if (Test-Path -LiteralPath $vswhere) {
+        # The newest Visual Studio with the C++ compiler (not one without "Desktop development with
+        # C++" that happens to be newer), and its major version, for the generator below.
+        $found = @(& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -format value -property installationPath)
+        if ($found.Count) { $vs = $found[0] }
+        $versions = @(& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -format value -property installationVersion)
+        if ($versions.Count) { $vsMajor = ($versions[0] -split "\.")[0] }
+    }
     $ide = if ($vs) { Join-Path $vs "Common7\IDE\CommonExtensions\Microsoft" } else { "" }
     $haveCmake = Add-Tool "cmake" @($(if ($ide) { Join-Path $ide "CMake\CMake\bin" }), (Join-Path $env:ProgramFiles "CMake\bin"))
     $haveGit = Add-Tool "git" @((Join-Path $env:ProgramFiles "Git\cmd"), $(if ($ide) { Join-Path $ide "TeamFoundation\Team Explorer\Git\cmd" }))
-    if (-not $vs) { throw "Visual Studio 2022 wasn't found. Install it (the free Community edition) with 'Desktop development with C++'." }
+    if (-not $vs) { throw "Visual Studio 2022 or newer with its C++ compiler wasn't found. Install it (the free Community edition) with 'Desktop development with C++', or add that in the Visual Studio Installer." }
     if (-not $haveCmake) { throw "CMake wasn't found. In the Visual Studio Installer, add 'C++ CMake tools for Windows'." }
     if (-not $haveGit) { throw "Git wasn't found. Install Git for Windows (git-scm.com), or add 'Git for Windows' in the Visual Studio Installer." }
 } elseif (-not (Get-Command cmake -ErrorAction SilentlyContinue)) {
@@ -119,7 +150,7 @@ function Get-LlvmMingw {
     $name = "llvm-mingw-$llvmMingw-ucrt-x86_64"
     $folder = Join-Path $clangBuild "toolchain"
     $bin = Join-Path $folder "$name\bin"
-    if (Test-Path (Join-Path $bin "x86_64-w64-mingw32-clang++.exe")) { return $bin }
+    if (Test-Path -LiteralPath (Join-Path $bin "x86_64-w64-mingw32-clang++.exe")) { return $bin }
     Write-Host "== Getting Clang (LLVM-MinGW $llvmMingw from GitHub, about 180 MB, once)" -ForegroundColor Cyan
     $zip = Join-Path $folder "$name.zip"
     $unpack = Join-Path $folder "unpacking"
@@ -133,7 +164,7 @@ function Get-LlvmMingw {
         } finally { $ProgressPreference = $progress }
         $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLowerInvariant()
         if ($hash -ne $llvmMingwSha256) { throw "the download isn't the release expected (its SHA-256 is $hash)" }
-        if (Test-Path $unpack) { Remove-Item -Recurse -Force $unpack }
+        if (Test-Path -LiteralPath $unpack) { Remove-Item -Recurse -Force -LiteralPath $unpack }
         Add-Type -AssemblyName System.IO.Compression.FileSystem
         [System.IO.Compression.ZipFile]::ExtractToDirectory($zip, $unpack)   # (not Expand-Archive: much slower)
         # Only x86_64 Windows programs are built: the other targets' libraries stay out (about 400 MB).
@@ -147,13 +178,13 @@ function Get-LlvmMingw {
         Remove-Item -Force -LiteralPath $zip -ErrorAction SilentlyContinue
         Remove-Item -Recurse -Force -LiteralPath $unpack -ErrorAction SilentlyContinue
     }
-    if (Test-Path (Join-Path $bin "x86_64-w64-mingw32-clang++.exe")) { return $bin }
+    if (Test-Path -LiteralPath (Join-Path $bin "x86_64-w64-mingw32-clang++.exe")) { return $bin }
     Write-Host "LLVM-MinGW was unpacked, but it has no x86_64-w64-mingw32-clang++.exe." -ForegroundColor Yellow
     return ""
 }
 $clang = ""
 if ($useClang) {
-    if (-not $ninja -or -not (Test-Path $ninja)) {
+    if (-not $ninja -or -not (Test-Path -LiteralPath $ninja)) {
         Write-Host "Ninja wasn't found (Visual Studio's 'C++ CMake tools for Windows' bring it)." -ForegroundColor Yellow
     } else {
         $clang = Get-LlvmMingw
@@ -178,8 +209,8 @@ if ($Pull) {
 function Select-Disc {
     Add-Type -AssemblyName System.Windows.Forms
     $dialog = New-Object System.Windows.Forms.OpenFileDialog
-    $dialog.Title = "Choose your Billy Hatcher and the Giant Egg disc image (.iso, .gcm, .ciso)"
-    $dialog.Filter = "GameCube disc images (*.iso;*.gcm;*.ciso)|*.iso;*.gcm;*.ciso|All files (*.*)|*.*"
+    $dialog.Title = "Choose your Billy Hatcher and the Giant Egg disc image (.iso, .gcm, .ciso, .gcz, .rvz, .wia)"
+    $dialog.Filter = "GameCube disc images (*.iso;*.gcm;*.ciso;*.gcz;*.rvz;*.wia)|*.iso;*.gcm;*.ciso;*.gcz;*.rvz;*.wia|All files (*.*)|*.*"
     if ($dialog.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) { return "" }
     return $dialog.FileName
 }
@@ -201,16 +232,33 @@ function Test-Disc([string]$tool, [string]$path) {
 # LLVM-MinGW: lifted code compiled with AVX (-march=native on an AVX2 PC) loses stores and
 # crashes in qilin_seqtest (2026-12-02, LLVM-MinGW 20261104), so x86-64's baseline there.
 $native = if ($useClang) { "OFF" } else { "ON" }
+# A build folder made with another LLVM-MinGW (this file pins a newer one, as for a miscompile) is
+# made again: CMake keeps the compiler it was first configured with, so the new one would be fetched
+# and named above but never used.
+$cache = Join-Path $build "CMakeCache.txt"
+if ($useClang -and (Test-Path -LiteralPath $cache)) {
+    $wantedCompiler = $clang.Replace("\", "/") + "/x86_64-w64-mingw32-clang++.exe"
+    $cached = Select-String -LiteralPath $cache -Pattern "^CMAKE_CXX_COMPILER:[A-Z]+=(.*)$" | Select-Object -First 1
+    if ($cached -and $cached.Matches[0].Groups[1].Value -ne $wantedCompiler) {
+        Write-Host "The compiler has changed (now LLVM-MinGW $llvmMingw): the game is compiled again from scratch." -ForegroundColor Yellow
+        Remove-Item -Force -LiteralPath $cache
+        Remove-Item -Recurse -Force -LiteralPath (Join-Path $build "CMakeFiles") -ErrorAction SilentlyContinue
+    }
+}
 $configure = @("-S", $root, "-B", $build, "-DQILIN_NATIVE=$native")
-if ($useClang -and -not (Test-Path (Join-Path $build "CMakeCache.txt"))) {
+if ($useClang -and -not (Test-Path -LiteralPath (Join-Path $build "CMakeCache.txt"))) {
     # Programs linked statically (no LLVM-MinGW DLLs needed beside them), as the download's.
     $tool = $clang.Replace("\", "/")
     $make = $ninja.Replace("\", "/")
     $configure += @("-G", "Ninja", "-DCMAKE_MAKE_PROGRAM=$make", "-DCMAKE_BUILD_TYPE=Release",
         "-DCMAKE_C_COMPILER=$tool/x86_64-w64-mingw32-clang.exe", "-DCMAKE_CXX_COMPILER=$tool/x86_64-w64-mingw32-clang++.exe",
         "-DCMAKE_RC_COMPILER=$tool/x86_64-w64-mingw32-windres.exe", "-DCMAKE_EXE_LINKER_FLAGS=-static")
-} elseif ($onWindows -and -not (Test-Path (Join-Path $build "CMakeCache.txt"))) {
-    $configure += @("-G", "Visual Studio 17 2022", "-A", "x64")
+} elseif ($onWindows -and -not (Test-Path -LiteralPath (Join-Path $build "CMakeCache.txt"))) {
+    # Visual Studio's compiler, through the generator of the version installed: 2026's is 18 (a PC set up
+    # now gets 2026, which "Visual Studio 17 2022" can't find), else CMake's own choice.
+    $generator = switch ($vsMajor) { "17" { "Visual Studio 17 2022" } "18" { "Visual Studio 18 2026" } default { "" } }
+    if ($generator) { $configure += @("-G", $generator) }
+    $configure += @("-A", "x64")
 }
 if (-not $onWindows) { $configure += "-DCMAKE_BUILD_TYPE=Release" }
 # How many files are compiled at once: one per core, but no more than the memory free now
@@ -236,10 +284,10 @@ if ($Launcher) {
         Invoke-Step "Building the launcher" "cmake" (@("--build", $build, "--config", "Release", "--target", "billyhatcher_launcher") + $parallel)
     } catch {
         # After an update, the launcher from before it rather than none.
-        if ($WaitFor -gt 0 -and (Test-Path $launcherExe)) { Start-Process -FilePath $launcherExe -WorkingDirectory (Split-Path -Parent $launcherExe) }
+        if ($WaitFor -gt 0 -and (Test-Path -LiteralPath $launcherExe)) { Start-Process -FilePath $launcherExe -WorkingDirectory (Split-Path -Parent $launcherExe) }
         throw
     }
-    if (-not (Test-Path $launcherExe)) { throw "built, but $launcherExe isn't there" }
+    if (-not (Test-Path -LiteralPath $launcherExe)) { throw "built, but $launcherExe isn't there" }
     if ($NoStart) { Write-Host "Built: $launcherExe" -ForegroundColor Green; exit 0 }
     Write-Host "Opening $launcherExe"
     Start-Process -FilePath $launcherExe -WorkingDirectory (Split-Path -Parent $launcherExe)
@@ -247,13 +295,13 @@ if ($Launcher) {
 }
 Invoke-Step "Configuring" "cmake" $configure
 Invoke-Step "Building the recompiler" "cmake" (@("--build", $build, "--config", "Release", "--target", "qilin") + $parallel)
-$qilin = @((Join-Path $build "Release/qilin$exe"), (Join-Path $build "qilin$exe")) | Where-Object { Test-Path $_ } | Select-Object -First 1
+$qilin = @((Join-Path $build "Release/qilin$exe"), (Join-Path $build "qilin$exe")) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
 if (-not $qilin) { throw "built, but qilin$exe isn't where it should be" }
 
 # The disc: the one used last (by either build), else ask (until one is the supported game).
 if (-not $Disc -and -not $ChooseDisc) {
     foreach ($remembered in @($discFile, (Join-Path $clangBuild "disc-image.txt"), (Join-Path $otherBuild "disc-image.txt"))) {
-        if (Test-Path $remembered -PathType Leaf) { $Disc = (Get-Content $remembered -Raw).Trim(); break }
+        if (Test-Path -LiteralPath $remembered -PathType Leaf) { $Disc = (Get-Content -LiteralPath $remembered -Raw).Trim(); break }
     }
 }
 while ($true) {
@@ -261,14 +309,16 @@ while ($true) {
         $why = Test-Disc $qilin $Disc
         if (-not $why) { break }
         Write-Host "$Disc can't be used: $why" -ForegroundColor Yellow
+    } elseif ($Disc -and (Test-Path -LiteralPath $Disc -PathType Container)) {
+        Write-Host "$Disc is a folder: the build needs the disc image itself (.iso, .gcm, .ciso, .gcz, .rvz or .wia), not a folder extracted from it." -ForegroundColor Yellow
     } elseif ($Disc) {
-        Write-Host "$Disc isn't a disc image there." -ForegroundColor Yellow
+        Write-Host "$Disc isn't there: moved, renamed, or on a drive that isn't plugged in?" -ForegroundColor Yellow
     }
-    if (-not $onWindows) { throw "give the disc image with -Disc <.iso, .gcm or .ciso>" }
+    if (-not $onWindows) { throw "give the disc image with -Disc <.iso, .gcm, .ciso, .gcz, .rvz or .wia>" }
     $Disc = Select-Disc
     if (-not $Disc) { throw "no disc chosen" }
 }
-$Disc = (Resolve-Path -LiteralPath $Disc).Path
+$Disc = (Resolve-Path -LiteralPath $Disc).ProviderPath   # (.Path of a network share is "Microsoft.PowerShell.Core\FileSystem::\\server\...")
 # The build reads main.dol and the movie module from the image (CMakeLists.txt's QILIN_DISC_IMAGE).
 Invoke-Step "Configuring for the game" "cmake" ($configure + "-DQILIN_DISC_IMAGE=$Disc")
 $finish = @()
@@ -286,6 +336,7 @@ if (-not $game) { throw "built, but billyhatcher$exe isn't where it should be" }
 # Remember the disc only once the game is built from it.
 Set-Content -LiteralPath "$discFile.tmp" -Value $Disc -Encoding UTF8
 Move-Item -LiteralPath "$discFile.tmp" -Destination $discFile -Force
+Set-Content -LiteralPath (Join-Path $build "built-revision.txt") -Value (Get-Revision) -Encoding ASCII
 Write-Host "Built: $game" -ForegroundColor Green
 if ($Run) {
     Write-Host "Starting Billy Hatcher..."

@@ -70,8 +70,11 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <string_view>
+#include <vector>
 
 #include "enhance.hpp"
+#include "build.hpp"
 #include "hud.hpp"
 
 namespace billy::enhance {
@@ -81,13 +84,18 @@ using rt::Cpu;
 
 namespace {
 
-constexpr uint32_t kSetPerspective = 0x8020CD80u;  // (fov r3, aspect f1, near f2, far f3)
-constexpr uint32_t kInView = 0x800070E0u;          // (cameras r3, point r4, view point out r5, depth f1, radius f2)
-constexpr uint32_t kLifeBar = 0x8004C128u;         // (bar r3, point r4, f1, its width f2): 1 if shown
-constexpr uint32_t kDoorways = 0x8004FEA8u;        // (frustum out r3, fov r4, aspect f1, near f2, far f3)
-constexpr uint32_t kScreenTexture = 0x801DA638u;   // C_MTXLightPerspective (out r3, fov f1, aspect f2, scale and offset f3-f6)
+// The wrapped functions, at the running build's places (builds.cpp; looked up once: some run
+// for every object drawn).
+uint32_t place(std::string_view name, uint32_t& cached) { return cached ? cached : (cached = build::at(name)); }
+uint32_t g_set_perspective = 0, g_in_view = 0, g_life_bar = 0, g_doorways = 0, g_screen_texture = 0;
+#define kSetPerspective place("game_SetPerspective", g_set_perspective)  // (fov r3, aspect f1, near f2, far f3)
+#define kInView place("game_InView", g_in_view)        // (cameras r3, point r4, view point out r5, depth f1, radius f2)
+#define kLifeBar place("game_LifeBar", g_life_bar)     // (bar r3, point r4, f1, its width f2): 1 if shown
+#define kDoorways place("game_Doorways", g_doorways)   // (frustum out r3, fov r4, aspect f1, near f2, far f3)
+#define kScreenTexture place("C_MTXLightPerspective", g_screen_texture)  // (out r3, fov f1, aspect f2, scale and offset f3-f6)
 constexpr float kOriginal = 4.0f / 3.0f;           // the shape the unwidened frame is shown at
 
+std::atomic<unsigned> g_distance{1};
 std::atomic<float> g_wanted{1.0f};  // the settings' widening (main thread)
 std::atomic<float> g_shown{1.0f};   // the widening of the newest frame taken (main thread)
 
@@ -108,7 +116,16 @@ void frame_shown(uint64_t serial, float widening) {
 }
 float wanted() { return g_wanted.load(std::memory_order_relaxed); }
 
+void extend_depth(Cpu& c, unsigned reg) {
+    const unsigned multiplier = g_distance.load(std::memory_order_relaxed);
+    const float depth = float(c.ps0[reg]);
+    const float extended = depth * float(multiplier);
+    if (multiplier > 1 && depth > 0.0f && std::isfinite(extended))
+        c.ps0[reg] = c.ps1[reg] = extended;
+}
+
 void set_perspective(Cpu& c) {
+    extend_depth(c, 3);
     // Every caller loads f1 with lfs, which fills both halves; the setter reads ps0. At 4:3
     // nothing is touched.
     if (wanted() != 1.0f) c.ps0[1] = c.ps1[1] = widened(float(c.ps0[1]));
@@ -116,6 +133,8 @@ void set_perspective(Cpu& c) {
 }
 
 void in_view(Cpu& c) {
+    // The test rejects points whose absolute view-space Z exceeds f1.
+    extend_depth(c, 1);
     const float w = wanted();
     const uint32_t cam = w == 1.0f ? 0 : current_camera(c.r[3]);
     if (cam == 0) return rt::wrapped(kInView)(c);
@@ -134,8 +153,8 @@ void in_view(Cpu& c) {
 // Nothing it calls reads them; they are put back as it returns.
 void life_bar(Cpu& c) {
     const float w = wanted();
-    const uint32_t cam = w == 1.0f ? 0 : current_camera(rt::peek32(kCameraBlock));
-    const uint32_t mode = rt::peek32(kRenderMode);
+    const uint32_t cam = w == 1.0f ? 0 : current_camera(rt::peek32(camera_block()));
+    const uint32_t mode = rt::peek32(render_mode());
     const bool in_main = mode >= 0x80000000u && mode <= 0x81800000u - 8;
     const uint16_t width = cam != 0 && in_main ? rt::peek16(mode + 4) : uint16_t(0);
     const uint32_t wide = width != 0 ? widened_width(width, w) : 0;
@@ -155,6 +174,7 @@ void life_bar(Cpu& c) {
 // camera's aspect into f1 with lfs) and C_MTXLightPerspective (801DA638; every caller loads a
 // camera's aspect into f2 with lfs): the aspect widened as the setter's.
 void doorways(Cpu& c) {
+    extend_depth(c, 3);
     if (wanted() != 1.0f) c.ps0[1] = c.ps1[1] = widened(float(c.ps0[1]));
     rt::wrapped(kDoorways)(c);
 }
@@ -169,12 +189,12 @@ void screen_texture(Cpu& c) {
 // (mtxtag.cpp: the return address with bit 1 set).
 bool screen_space(const gx::Draw& d) { return mtxtag::on_screen(gx::draw_tag(d)); }
 
-const rt::Provided kWrappers[] = {
-    {0x8020CD80u, "the perspective setter (the cameras' aspect)", set_perspective},
-    {kInView, "the cameras' visibility test (what is drawn at the sides)", in_view},
-    {kLifeBar, "an enemy's life bar (shown and placed at the sides)", life_bar},
-    {kDoorways, "the frustum the stage's doorways are tested against (rooms at the sides)", doorways},
-    {kScreenTexture, "C_MTXLightPerspective (texture coordinates from the screen)", screen_texture},
+const build::Native kWrappers[] = {
+    {"game_SetPerspective", set_perspective, "the perspective setter (the cameras' aspect)"},
+    {"game_InView", in_view, "the cameras' visibility test (what is drawn at the sides)"},
+    {"game_LifeBar", life_bar, "an enemy's life bar (shown and placed at the sides)"},
+    {"game_Doorways", doorways, "the frustum the stage's doorways are tested against (rooms at the sides)"},
+    {"C_MTXLightPerspective", screen_texture, "C_MTXLightPerspective (texture coordinates from the screen)"},
 };
 
 }  // namespace
@@ -197,6 +217,10 @@ float widened(float aspect) {
     return w == 1.0f ? aspect : aspect * w;
 }
 
+void set_draw_distance(unsigned multiplier) {
+    g_distance.store(std::clamp(multiplier, 1u, 16u), std::memory_order_relaxed);
+}
+
 void set_aspect(float aspect, Hud hud) {
     g_wanted.store(std::clamp(aspect / kOriginal, 1.0f, 3.0f), std::memory_order_relaxed);  // 4:1 over 4:3 is 3
     hud::set_place(hud == Hud::edges ? hud::Place::edges : hud == Hud::middle ? hud::Place::middle : hud::Place::stretched);
@@ -215,6 +239,18 @@ void frame_taken(uint64_t serial) {
 float shown_aspect() { return kOriginal * g_shown.load(std::memory_order_relaxed); }
 float widening() { return wanted(); }
 
-std::span<const rt::Provided> replacements() { return kWrappers; }
+std::span<const rt::Provided> replacements() {
+    static std::vector<rt::Provided> at;  // (the running build's addresses)
+    return build::resolve(kWrappers, at);
+}
+
+uint32_t camera_block() {
+    static const uint32_t a = build::at("game_Cameras");  // (once: any thread may ask)
+    return a;
+}
+uint32_t render_mode() {
+    static const uint32_t a = build::at("game_RenderMode");
+    return a;
+}
 
 }  // namespace billy::enhance

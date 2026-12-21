@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -44,7 +45,11 @@ public:
 
     size_t size() const { return (data_.size() - head_) / 2; }
     bool playing() const { return playing_; }
-    void set_limits(size_t target_frames, size_t cap_frames) { target_ = std::max(size_t{1}, target_frames), cap_ = std::max(cap_frames, target_); }
+    void set_limits(size_t target_frames, size_t cap_frames) {
+        target_ = std::max(size_t{1}, target_frames);
+        cap_ = std::max(cap_frames, target_);
+        if (const size_t queued = size(); queued > cap_) head_ += (queued - target_) * 2;
+    }
 
     // Add sound. Over the cap, the oldest goes, down to the target: returns how many frames that was.
     size_t push(const int16_t* lr, size_t frames) {
@@ -174,7 +179,7 @@ class SurroundDecoder {
 public:
     void set_rate(unsigned rate) {
         rate_ = rate ? rate : 32000;
-        delay_.assign(size_t(rate_) / 100, 0.0f);  // 10 ms
+        delay_.assign(std::max<size_t>(1, size_t(rate_) / 100), 0.0f);  // 10 ms (a sample at least: none below 100 Hz read past an empty line)
         at_ = 0, low_ = 0.0f;
         // One pole at 7 kHz.
         const double x = 2.0 * 3.14159265358979323846 * 7000.0 / double(rate_);
@@ -244,6 +249,9 @@ public:
     std::string keep_playing();
     // Tests: the device stops asking for sound, as an unplugged one does.
     void stop_device_for_test();
+    // SDL removed device `which` (its event watch, any thread): if the stream plays on it, keep_playing opens the
+    // system's default (Toy Commander's).
+    void device_removed(uint32_t which);
     // Tests: the queue's limits set for a device that takes `period_ms` at a time, as after SDL moved
     // the stream to another device (keep_playing reads the device's own period again).
     void set_device_period_for_test(double period_ms);
@@ -293,6 +301,10 @@ private:
 #endif
     std::atomic<uint64_t> feeds_{0};  // the device's callbacks so far
     std::atomic<bool> lost_{false};   // SDL failed on the stream (lose): keep_playing opens a device again
+    // The device the stream plays on (SDL's id; 0 with none, or exclusive). A device chosen by name and unplugged goes
+    // on taking the sound and dropping it (SDL's zombie device), so its callback never stops: SDL says so only by an
+    // event (audio.cpp's removal_watch).
+    std::atomic<uint32_t> stream_device_{0};
     uint64_t feeds_seen_ = 0, checked_ns_ = 0, retry_ns_ = 0;  // keep_playing's own
     unsigned silent_ = 0;
     bool paused_ = false;  // set_paused's (the main thread's, as keep_playing)
@@ -330,6 +342,7 @@ inline AudioLimits audio_limits(double latency_ms, double period_ms) {
 // 0.5% faster when over, slower when under; 0.4% per target's worth of error,
 // so 40 ms too much drains in about 10 s.
 inline double audio_rate_ratio(double smoothed_ms, double target_ms) {
+    if (!std::isfinite(smoothed_ms) || !std::isfinite(target_ms) || target_ms <= 0.0) return 1.0;
     const double err = (smoothed_ms - target_ms) / target_ms;
     return 1.0 + std::clamp(0.004 * err, -0.005, 0.005);
 }

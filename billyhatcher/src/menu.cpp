@@ -1,5 +1,6 @@
 // The settings menu (menu.hpp). Runtime code: no std::format.
 #include "menu.hpp"
+#include "builds.hpp"
 
 #include <cmath>
 
@@ -12,6 +13,7 @@
 #include <array>
 #include <cstdio>
 #include <ctime>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -22,6 +24,7 @@
 #include "qilin/host/capture.hpp"
 #include "qilin/host/pacing.hpp"
 #include "qilin/path.hpp"
+#include "qilin/rt/report.hpp"
 #include "qilin/rt/system.hpp"
 
 #ifndef BILLY_VERSION
@@ -205,7 +208,13 @@ void Menu::notify(const std::string& text, uint64_t ms) {
 
 void Menu::save() {
     s_.fullscreen = display_.fullscreen();
-    if (!save_settings(folder_, s_)) qilin::rt::log("the settings can't be saved to %s", qilin::utf8_path(settings_file(folder_)).c_str());
+    if (!save_settings(folder_, s_)) {
+        const std::string where = qilin::utf8_path(settings_file(folder_));
+        qilin::rt::log("the settings can't be saved to %s", where.c_str());
+        // On screen too: a full disk, or the file held by a sync client or a virus scanner, and the player thought the
+        // changes kept (as Toy Commander's).
+        notify("The settings couldn't be saved to " + where + ": they last until the game closes. Change one again to retry.");
+    }
 }
 
 bool Menu::handle(const void* event) {
@@ -236,6 +245,10 @@ bool Menu::handle(const void* event) {
     const bool shown = open_ || opening_;
     switch (e.type) {
         case SDL_EVENT_KEY_DOWN:
+            // Escape with a list open (or text being typed) closes that, not the whole menu (as
+            // Mario Kart: Double Dash!! QilinRecomp's).
+            if (e.key.key == SDLK_ESCAPE && open_ &&
+                (ImGui::GetIO().WantTextInput || ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup))) break;
             if (!e.key.repeat && (e.key.key == SDLK_F1 || e.key.key == SDLK_ESCAPE)) {
                 toggle();
                 return true;
@@ -248,7 +261,7 @@ bool Menu::handle(const void* event) {
             if (!e.key.repeat && e.key.key == SDLK_F9) {  // a capture of the next frames, for a report
                 if (!frames_wanted_) {
                     frames_wanted_ = kCaptureFrames, frames_.clear();
-                    capture_asked_ms_ = SDL_GetTicks(), capture_asked_frame_ = frame_count();
+                    capture_last_frame_ms_ = SDL_GetTicks();
                 }
                 return true;
             }
@@ -347,7 +360,7 @@ void Menu::tick() {
     ImGuiIO& io = ImGui::GetIO();
     if (open_ && capture_ >= 0) {
         // A pad's button, stick or trigger, or a click, pressed since it began sets the control.
-        const uint32_t held = display_.buttons();
+        const uint32_t held = display_.buttons_for_menu();
         const uint32_t fresh = held & ~capture_held_;
         capture_held_ &= held;  // let go, a button counts again
         if (fresh) {
@@ -359,24 +372,15 @@ void Menu::tick() {
         }
     }
     // The mouse and the pad's navigation come back once the press that set a control is let go.
-    if (wait_release_ && display_.buttons() == 0) {
+    if (wait_release_ && display_.buttons_for_menu() == 0) {
         io.ConfigFlags = (io.ConfigFlags | ImGuiConfigFlags_NavEnableGamepad) & ~ImGuiConfigFlags_NoMouse;
         wait_release_ = false;
     }
-    // A capture asked for while the game stands still: the picture under the menu, once.
-    if (open_ && frames_wanted_) {
-        take_capture_frame();
-        frames_wanted_ = 0;
-        finish_capture();
-    }
-    // A capture of a game that has stopped drawing (stuck: what a report most needs): no new
-    // frame a second after F9, so the picture on the screen now, with the log so far.
-    if (!open_ && frames_wanted_ && SDL_GetTicks() - capture_asked_ms_ > 1000 && frames_.empty() &&
-        frame_count() == capture_asked_frame_) {
-        take_capture_frame();
-        frames_wanted_ = 0;
-        capture_stuck_ = true;
-        qilin::rt::log("F9: the game has drawn no new frame since it was pressed: capturing the picture as it is");
+    // A paused or stalled game may stop before all requested frames arrive.
+    if (frames_wanted_ && (open_ || SDL_GetTicks() - capture_last_frame_ms_ >= 1000)) {
+        capture_stuck_ = !open_;
+        if (capture_stuck_) qilin::rt::log("F9: no new frame for a second: finishing the capture");
+        if (frames_.empty()) take_capture_frame();
         finish_capture();
         capture_stuck_ = false;
     }
@@ -397,11 +401,12 @@ void Menu::tick() {
         return;
     }
     const bool hint = SDL_GetTicks() < hint_until_ || SDL_GetTicks() < banner_until_;
-    if (hint || s_.performance_overlay) {
+    if (hint || starting_ || s_.performance_overlay) {
         follow_scale(static_cast<SDL_Window*>(display_.sdl_window()), dpi_);
         ImGui_ImplVulkan_NewFrame();
         ImGui_ImplSDL3_NewFrame();
         ImGui::NewFrame();
+        if (starting_) draw_starting();
         if (hint) draw_hint();
         if (s_.performance_overlay) draw_frame_times();
         ImGui::Render();
@@ -415,19 +420,29 @@ bool Menu::frame_times_shown() const { return s_.performance_overlay; }
 
 void Menu::frame_shown() {
     if (!ok_ || !frames_wanted_) return;
+    capture_last_frame_ms_ = SDL_GetTicks();
     take_capture_frame();
     if (--frames_wanted_ == 0) finish_capture();
 }
 
 void Menu::take_capture_frame() {
-    uint32_t w = 0, h = 0;
-    const std::vector<uint8_t> rgba = display_.capture(w, h);
-    if (!rgba.empty()) frames_.push_back(host::png_rgb(rgba.data(), w, h));
+    // A large window's pictures (8K: 130 MB each as RGBA, then the PNG) can be more than the memory
+    // left: the capture goes on without that one and says so, rather than the allocation's
+    // exception ending the game (it was thrown out of the main loop).
+    try {
+        uint32_t w = 0, h = 0;
+        const std::vector<uint8_t> rgba = display_.capture(w, h);
+        auto png = host::png_rgb(rgba, w, h);
+        if (!png.empty()) frames_.push_back(std::move(png));
+    } catch (const std::bad_alloc&) {
+        if (frames_lost_++ == 0) qilin::rt::log("F9: not enough memory for a picture of the capture: it goes on without");
+    }
 }
 
 // captures/capture-<date>-<time>.tar in the data folder: the pictures, the
 // log so far, the settings, and what the program knows of the machine.
 void Menu::finish_capture() {
+    frames_wanted_ = 0;
     std::fflush(nullptr);  // the log, as far as it has got
     char stamp[32] = "unknown";
     const std::time_t now = std::time(nullptr);
@@ -444,9 +459,9 @@ void Menu::finish_capture() {
     for (size_t i = 0; i < frames_.size(); ++i)
         tar.add(name + "/frame_" + std::to_string(i + 1) + ".png", frames_[i].data(), frames_[i].size());
     const std::string settings = settings_text(s_);
-    tar.add(name + "/billy.ini", settings.data(), settings.size());
-    tar.add_file(name + "/billy.log", folder_ / "billy.log");  // (a run with BILLY_SAVE_DIR elsewhere has none here: left out)
-    std::string info = std::string("Billy Hatcher and the Giant Egg QilinRecomp ") + BILLY_VERSION + "\n";
+    tar.add_text(name + "/billy.ini", settings);
+    tar.add_text_file(name + "/billy.log", folder_ / "billy.log");  // (a run with BILLY_SAVE_DIR elsewhere has none here: left out)
+    std::string info = std::string("Billy Hatcher and the Giant Egg QilinRecomp ") + BILLY_VERSION + " (" + qilin::rt::platform() + ")\n";
     info += "graphics device: " + display_.device_name() + "\n";
     info += "render resolution: " + std::to_string(running_scale_) + "x\n";
     char line[160];
@@ -459,12 +474,14 @@ void Menu::finish_capture() {
     for (const std::string& detail : frame_details_) info += detail + "\n";
     info += "frames captured: " + std::to_string(frames_.size()) +
             (open_            ? " (the settings menu was open: the paused picture)\n"
-             : capture_stuck_ ? " (the game drew no new frame for a second after F9: stuck? the picture as it was)\n"
+             : capture_stuck_ ? " (the game stopped drawing before capture completed)\n"
                               : "\n");
+    if (frames_lost_) info += "pictures left out for lack of memory: " + std::to_string(frames_lost_) + "\n";
     info += "game frames so far: " + std::to_string(frame_count()) + "\n";
-    tar.add(name + "/info.txt", info.data(), info.size());
+    tar.add_text(name + "/info.txt", info);
     const bool ok = tar.close();
     frames_.clear();
+    frames_lost_ = 0;
     banner_ = ok ? "Captured for a report: " + qilin::utf8_path(file) : "The capture couldn't be written to " + qilin::utf8_path(file);
     banner_until_ = SDL_GetTicks() + kBannerMs;
     qilin::rt::log("%s", banner_.c_str());
@@ -517,6 +534,27 @@ void Menu::draw_hint() {
     ImGui::End();
 }
 
+void Menu::set_starting(bool starting) {
+    if (!ok_ || starting == starting_) return;
+    starting_ = starting;
+    if (starting) starting_since_ = SDL_GetTicks();
+    else hint_until_ = SDL_GetTicks() + kHintMs;  // (the hint's seconds from the first picture: before it, nobody saw them)
+}
+
+void Menu::draw_starting() {
+    ImVec2 at, size;
+    usable_area(static_cast<SDL_Window*>(display_.sdl_window()), at, size);
+    ImGui::SetNextWindowPos(ImVec2(at.x + size.x * 0.5f, at.y + size.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowBgAlpha(0.6f);
+    ImGui::Begin("##starting", nullptr,
+                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoInputs |
+                     ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoSavedSettings);
+    const unsigned seconds = static_cast<unsigned>((SDL_GetTicks() - starting_since_) / 1000);
+    ImGui::Text("Starting Billy Hatcher... %u s", seconds);
+    if (seconds >= 10) ImGui::TextUnformatted("This takes longer while the PC is busy with other work.");
+    ImGui::End();
+}
+
 void Menu::draw_menu() {
     ImVec2 at, size;
     usable_area(static_cast<SDL_Window*>(display_.sdl_window()), at, size);
@@ -534,7 +572,23 @@ void Menu::draw_menu() {
     if (right >= ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x + st.ItemSpacing.x) ImGui::SameLine(right);
     if (ImGui::Button("Close (Esc)")) close_asked_ = true;  // tick() closes it, once the frame is built
     ImGui::SameLine();
-    if (ImGui::Button("Quit the game")) quit_ = true;
+    // Asked first: the button sits beside Close, where a controller's press or a slip of the mouse lands, and
+    // quitting loses what the game hasn't saved (as Captain Toad's).
+    if (ImGui::Button("Quit the game")) ImGui::OpenPopup("Quit the game?");
+    if (ImGui::BeginPopupModal("Quit the game?", nullptr,
+                               ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoMove)) {
+        ImGui::TextUnformatted("Quit Billy Hatcher? Progress since the game last saved is lost.");
+        if (ImGui::Button("Keep playing") || ImGui::IsKeyPressed(ImGuiKey_Escape, false) ||
+            ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false))
+            ImGui::CloseCurrentPopup();
+        ImGui::SetItemDefaultFocus();  // (the controller's first press keeps playing)
+        ImGui::SameLine();
+        if (ImGui::Button("Quit")) {
+            quit_ = true;
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
     ImGui::Separator();
     ImGui::PushItemWidth(ImGui::GetContentRegionAvail().x * 0.45f);
     if (ImGui::BeginTabBar("pages")) {
@@ -674,7 +728,7 @@ void Menu::controls_page() {
             if (ImGui::SmallButton("Add")) {
                 capture_ = int(c);
                 capture_until_ = SDL_GetTicks() + kCaptureMs;
-                capture_held_ = display_.buttons();
+                capture_held_ = display_.buttons_for_menu();
                 note_.clear();
                 // The mouse and the pad's navigation are the control's to take until it's set.
                 io.ConfigFlags = (io.ConfigFlags & ~ImGuiConfigFlags_NavEnableGamepad) | ImGuiConfigFlags_NoMouse;
@@ -717,7 +771,7 @@ void Menu::controls_page() {
         if (ImGui::SmallButton("Add##reset")) {
             capture_ = kCaptureReset;
             capture_until_ = SDL_GetTicks() + kCaptureMs;
-            capture_held_ = display_.buttons();
+            capture_held_ = display_.buttons_for_menu();
             note_.clear();
             io.ConfigFlags = (io.ConfigFlags & ~ImGuiConfigFlags_NavEnableGamepad) | ImGuiConfigFlags_NoMouse;
         }
@@ -746,7 +800,8 @@ void Menu::controls_page() {
         note_.clear();
     }
     ImGui::TextWrapped("Pad inputs are the player's own controller's, by an Xbox pad's names; by default its buttons are the GameCube's by "
-                       "position (pad X is B, pad B is X), a shoulder button is Z and the triggers are L and R. A stick or trigger on the "
+                       "position (pad X is B, pad B is X); a Switch controller's lettered buttons are the GameCube's of the same letter. "
+                       "A shoulder button is Z and the triggers are L and R. A stick or trigger on the "
                        "sticks, L or R is analogue; a key or button there presses all the way. A key presses one control.");
     ImGui::TextWrapped("Reset is the console's button: held while pressed, and the game's own reset follows (back to its start; anything "
                        "not yet saved is lost). Unused by default for that reason.");
@@ -754,6 +809,12 @@ void Menu::controls_page() {
 }
 
 void Menu::display_page() {
+    bool original = bool(s_.enhanced_display);
+    if (ImGui::Checkbox("Original", &original)) set_original_display(s_, original);
+    if (original) {
+        ImGui::TextWrapped("Resume the game to compare. Untick Original to use your display settings.");
+        return;
+    }
 #if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)  // iPadOS and Android: the whole screen, always
     ImGui::SeparatorText("Window");
     bool full = display_.fullscreen();
@@ -929,12 +990,6 @@ void Menu::display_page() {
     ImGui::TextDisabled("(any key or button comes back)");
 
     ImGui::SeparatorText("Enhancements");
-    static constexpr const char* kPresets[] = {"original", "low-end", "desktop"};
-    if (ImGui::BeginCombo("Preset", s_.preset.c_str())) {
-        for (const char* p : kPresets)
-            if (ImGui::Selectable(p, s_.preset == p)) apply_preset(s_, p);
-        ImGui::EndCombo();
-    }
     const float limit = display_.gpu().max_anisotropy;
     ImGui::BeginDisabled(limit <= 1.0f);
     static constexpr unsigned kAniso[] = {1, 2, 4, 8, 16};
@@ -967,15 +1022,22 @@ void Menu::display_page() {
     {  // AMD FSR 3: each mode where the render resolution gives the scene it takes twice the console's lines
         static constexpr const char* kFsr3[] = {"Off", "Native (anti-aliasing)", "Quality (1.5x upscaling)", "Balanced (1.7x upscaling)",
                                                 "Performance (2x upscaling)"};
+        // The render resolution as set above (taken up as the menu closes), not only the one drawing
+        // now: raised there, the modes it allows are offered at once.
+        const unsigned scale = s_.scale ? std::min(s_.scale, 8u) : running_scale_;
+        // Pictures between frames turn FSR 3 off: as main.cpp has it, at a display above 60 Hz, unlimited or a number.
+        const bool between = enhance::frame_rate_supported() &&
+                             (s_.frame_rate == FrameRate::unlimited || s_.frame_rate == FrameRate::custom ||
+                              (s_.frame_rate == FrameRate::display && g_display_hz.load(std::memory_order_relaxed) > 60.5));
         if (ImGui::BeginCombo("AMD FSR 3", kFsr3[unsigned(s_.fsr3)])) {
             for (unsigned m = 0; m < 5; ++m) {
                 const unsigned need = fsr3_min_scale(Fsr3(m));
-                ImGui::BeginDisabled(running_scale_ < need);
+                ImGui::BeginDisabled(scale < need);
                 if (ImGui::Selectable(kFsr3[m], unsigned(s_.fsr3) == m)) s_.fsr3 = Fsr3(m);
                 ImGui::EndDisabled();
-                if (running_scale_ < need) {
+                if (scale < need) {
                     ImGui::SameLine();
-                    ImGui::TextDisabled("(raise internal resolution to %ux for FSR 3)", need);
+                    ImGui::TextDisabled("(raise Render resolution to %ux for FSR 3)", need);
                 }
             }
             ImGui::EndCombo();
@@ -983,9 +1045,9 @@ void Menu::display_page() {
         const unsigned need = fsr3_min_scale(s_.fsr3);
         if (s_.fsr3 == Fsr3::off)
             ImGui::TextDisabled("Temporal anti-aliasing and upscaling of the 3D scene, before the effects and the HUD.");
-        else if (running_scale_ < need)
-            ImGui::TextDisabled("Raise internal resolution to %ux for FSR 3: until then MSAA is used.", need);
-        else if (s_.frame_rate != FrameRate::original && enhance::frame_rate_supported())
+        else if (scale < need)
+            ImGui::TextDisabled("Raise Render resolution to %ux for FSR 3: until then MSAA is used.", need);
+        else if (between)
             ImGui::TextDisabled("FSR 3 works at the game's own frame rate (60): with pictures between frames, MSAA is used.");
         else
             ImGui::TextDisabled("Temporal anti-aliasing of the 3D scene, before the effects and the HUD, in MSAA's place.");
@@ -995,12 +1057,19 @@ void Menu::display_page() {
             ImGui::TextDisabled("(a frame made between each two; a display of 120 Hz or more)");
         }
     }
+    char distance_label[24];
+    std::snprintf(distance_label, sizeof distance_label, s_.draw_distance == 1 ? "Original (1x)" : "%ux", s_.draw_distance);
+    if (ImGui::BeginCombo("Draw distance", distance_label)) {
+        for (const unsigned distance : {1u, 2u, 4u, 8u, 16u}) {
+            std::snprintf(distance_label, sizeof distance_label, distance == 1 ? "Original (1x)" : "%ux", distance);
+            if (ImGui::Selectable(distance_label, s_.draw_distance == distance)) s_.draw_distance = distance;
+        }
+        ImGui::EndCombo();
+    }
     float lod = float(s_.lod_bias) / 4.0f;
     if (ImGui::SliderFloat("Texture LOD bias", &lod, -2.0f, 2.0f, s_.lod_bias == 0 ? "0 (the game's)" : "%+.2f", ImGuiSliderFlags_AlwaysClamp))
         s_.lod_bias = int(std::lround(lod * 4.0f));
     ImGui::TextDisabled("Below 0: sharper textures in the distance (they may shimmer); above, blurrier.");
-    ImGui::Checkbox("True colour", &s_.true_color);
-    ImGui::TextDisabled(s_.true_color ? "24-bit colour: smooth gradients." : "The console's 18-bit colour and its dither pattern, where the game draws that way.");
 
     ImGui::SeparatorText("Graphics device");
     const std::string chosen = s_.gpu.empty() ? "The best one" : s_.gpu;
@@ -1053,16 +1122,27 @@ void Menu::game_page() {
 #if defined(_WIN32)
     ImGui::Checkbox("Exclusive sound: the device for the game alone, less lag (from the next start)", &s_.sound_exclusive);
 #endif
-    if (ImGui::BeginCombo("Language (from the next start)", "English")) {
-        ImGui::Selectable("English", true);  // the only one on the USA disc
-        ImGui::EndCombo();
+    {
+        // The disc's languages (builds.hpp): English alone on the USA disc, five on the European one.
+        static constexpr const char* kShown[] = {"English", "German", "French", "Spanish", "Italian"};
+        const qilin::Build* disc = qilin::running_build();
+        const auto offered = [&](unsigned code) { return disc ? disc->offers_language(code) : code == 0; };
+        const unsigned now = s_.language < kLanguageNames.size() && offered(s_.language) ? s_.language : 0;
+        if (ImGui::BeginCombo("Language (from the next start)", kShown[now])) {
+            for (unsigned code = 0; code < kLanguageNames.size(); ++code)
+                if (offered(code) && ImGui::Selectable(kShown[code], code == now)) s_.language = code;
+            ImGui::EndCombo();
+        }
     }
 
     ImGui::SeparatorText("The GameCube's own settings (read the next time the game starts)");
     static constexpr const char* kSound[] = {"Mono", "Stereo"};
     int sound = std::clamp(int(s_.sound), 0, 1);
     if (ImGui::Combo("Sound", &sound, kSound, 2)) s_.sound = unsigned(sound);
-    ImGui::TextDisabled("The picture is always progressive scan (480p); the game doesn't ask.");
+    if (const qilin::Build* disc = qilin::running_build(); disc && disc->video == qilin::Video::Pal)
+        ImGui::Checkbox("60 Hz (EuRGB60) rather than 50 Hz", &s_.eu_rgb60);
+    else
+        ImGui::TextDisabled("The picture is always progressive scan (480p); the game doesn't ask.");
 
     ImGui::SeparatorText("Save recovery");
     ImGui::TextWrapped("The five latest previous copies of each save are kept. Restore restarts the game; the current save is backed up first.");

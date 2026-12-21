@@ -43,7 +43,7 @@ function Get-Summary([string]$log) {
             $row = [ordered]@{ retraces = [int]$Matches[1]; shown = [int]$Matches[2]; fps = $null; low1 = $null; worst = $null;
                                work = $null; late4 = $null; behind = $null; sound_late = $null }
         } elseif (-not $row) {
-        } elseif ($text -match "frame times \(last 5 s\): ([\d.]+) fps \(([\d.]+) ms\), 1% low ([\d.]+) fps, 0\.1% low ([\d.]+) fps, worst ([\d.]+) ms") {
+        } elseif ($text -match "frame times \(last [\d.]+ s\): ([\d.]+) fps \(([\d.]+) ms\), 1% low ([\d.]+) fps, 0\.1% low ([\d.]+) fps, worst ([\d.]+) ms") {
             $row.fps = [double]::Parse($Matches[1], $culture); $row.low1 = [double]::Parse($Matches[3], $culture); $row.worst = [double]::Parse($Matches[5], $culture)
         } elseif ($text -match "the game's threads: ([\d.]+) ms of work a retrace") {
             $row.work = [double]::Parse($Matches[1], $culture)
@@ -84,7 +84,10 @@ function Get-Summary([string]$log) {
 }
 
 if ($Summarise) {
-    Get-Summary $Summarise | ForEach-Object { Write-Output $_ }
+    # (A relative path is PowerShell's current folder's: .NET's ReadAllLines would take the process's,
+    # which a cd in the window doesn't change.)
+    if (-not (Test-Path -LiteralPath $Summarise -PathType Leaf)) { Write-Host "No log at $Summarise" -ForegroundColor Red; exit 1 }
+    Get-Summary (Resolve-Path -LiteralPath $Summarise).ProviderPath | ForEach-Object { Write-Output $_ }
     exit 0
 }
 
@@ -131,11 +134,15 @@ if (-not $Disc) {
 }
 if (-not $Disc) { Stop-Check "No disc is remembered: start the game once with Play Billy Hatcher, then run this again." }
 if (-not (Test-Path -LiteralPath $Disc -PathType Leaf)) { Stop-Check "The disc remembered isn't there any more ($Disc): choose it again in Play Billy Hatcher." }
+# Full paths: the game starts in its own folder (a -Disc relative to this window's folder would be
+# looked for there), and .NET's process start takes a relative -Game from the process's folder.
+$Game = (Resolve-Path -LiteralPath $Game).ProviderPath
+$Disc = (Resolve-Path -LiteralPath $Disc).ProviderPath
 
 # The folder for this check.
 if (-not $Reports) { $Reports = Join-Path $top ("Hardware checks\" + (Get-Date -Format "yyyyMMdd-HHmmss")) }
 New-Item -ItemType Directory -Force -Path $Reports | Out-Null
-$Reports = (Resolve-Path -LiteralPath $Reports).Path
+$Reports = (Resolve-Path -LiteralPath $Reports).ProviderPath   # (.Path of a network share is "Microsoft.PowerShell.Core\FileSystem::\\server\...")
 $version = "unknown"
 if ($download -and (Test-Path -LiteralPath (Join-Path $here "VERSION"))) {
     $version = (Get-Content -LiteralPath (Join-Path $here "VERSION") | Select-Object -First 1).Trim()

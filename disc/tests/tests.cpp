@@ -14,6 +14,11 @@
 #include <thread>
 #include <vector>
 
+#if !defined(_WIN32)
+#include <sys/stat.h>
+#endif
+
+#include "compressed_disc_test.hpp"
 #include "qilin/disc/disc.hpp"
 
 using namespace qilin::disc;
@@ -452,8 +457,27 @@ void test_malformed(const fs::path& dir, const Bytes& good, const Node& root, co
     CHECK(problems([](Bytes& d) { put32(d, kDolAt + 0x48, 0x81800000); }).contains("text0 loads at 0x81800000"));
     CHECK(problems([](Bytes& d) { put32(d, kDolAt + 0x1C, 0x110); }).contains("overlap in the file"));
     CHECK(problems([](Bytes& d) { put32(d, kDolAt + 0x00, 0x80); }).contains("inside the header"));
+    CHECK(problems([](Bytes& d) {
+        put32(d, kDolAt + 0x04, 0x108);
+        put32(d, kDolAt + 0x94, 4);
+        put32(d, kDolAt + 0x1C, 0x110);
+    }).contains("main.dol's text0 (0x100 to 0x120) and main.dol's data0"));
+    with([](Bytes& d) {
+        put32(d, kDolAt, 0xE0);
+        put32(d, kDolAt + 0x1C, 0xF0);
+    });
+    REFUSED(iso, "no sections beyond its header");
     CHECK(problems([](Bytes& d) { put32(d, 0x42C, 16); }).contains("more than the maximum"));
     CHECK(problems([&](Bytes& d) { d[kFstAt + 12 * count + (get32(d, entry("b.bin")) & 0xFFFFFF)] = 'A'; }).contains("two entries are named"));
+    {
+        const auto disc = Disc::open(iso);
+        const auto output = dir / "case collision";
+        CHECK(disc);
+        if (disc) {
+            const auto done = extract(*disc, output);
+            CHECK(!done && done.error().contains("without regard to case") && !fs::exists(output));
+        }
+    }
     // A file past a disc's end can only be told in a CISO (a plain image would have to be that long),
     // and one with blocks large enough for its map to reach there.
     {
@@ -508,6 +532,38 @@ void test_malformed(const fs::path& dir, const Bytes& good, const Node& root, co
     const auto at = [&](std::string_view path) { return 12 * index_of(reference, path); };
     fs::create_directories(dir / "no disc here");
     REFUSED(dir / "no disc here", "no sys folder");
+    {
+        const auto mixed = dir / "mixed case folder";
+        write_folder(mixed, good, root);
+        const auto rename_case = [&](const fs::path& from, const fs::path& to) {
+            const auto temporary = mixed / "case rename temporary";
+            fs::rename(mixed / from, temporary);
+            fs::rename(temporary, mixed / to);
+        };
+        rename_case("sys", "SYS");
+        rename_case("SYS/boot.bin", "SYS/BOOT.BIN");
+        rename_case("SYS/main.dol", "SYS/MAIN.DOL");
+        rename_case("files", "FILES");
+        rename_case("FILES/Course", "FILES/COURSE");
+        rename_case("FILES/COURSE/Luigi.arc", "FILES/COURSE/LUIGI.ARC");
+        const auto boot = extracted_boot_path(mixed);
+        CHECK(boot && boot->filename() == "BOOT.BIN");
+        {
+            const auto disc = Disc::open(mixed);
+            CHECK(disc);
+            if (disc) check_same(*disc, reference, good);
+        }
+        if (!fs::exists(mixed / "FILES/COURSE/luigi.arc")) {
+            fs::copy_file(mixed / "FILES/COURSE/LUIGI.ARC", mixed / "FILES/COURSE/luigi.arc");
+            REFUSED(mixed, "more than one file or folder matches this name ignoring case");
+            fs::copy_file(mixed / "FILES/COURSE/LUIGI.ARC", mixed / "FILES/COURSE/Luigi.arc");
+            CHECK(Disc::open(mixed));
+        }
+        rename_case("FILES", "ROOT");
+        const auto rooted = Disc::open(mixed);
+        CHECK(rooted);
+        if (rooted) check_same(*rooted, reference, good);
+    }
     folder_with([&] { fs::remove(bad / "sys" / "boot.bin"); });
     REFUSED(bad, "boot.bin");
     folder_with([&] { write(bad / "sys" / "boot.bin", Bytes(100)); });
@@ -544,15 +600,87 @@ void test_malformed(const fs::path& dir, const Bytes& good, const Node& root, co
         const auto done = disc ? extract(*disc, dir / "never") : Result<void>{};
         CHECK(!done && done.error().contains("cannot be a file's name") && !fs::exists(dir / "never"));
     }
+    // Device names have the same restriction as other nonportable names.
+    with([&](Bytes& d) {
+        const size_t name = kFstAt + 12 * count + (get32(d, entry("a.bin")) & 0xFFFFFF);
+        put(d, name, "NuL.x");
+    });
+    {
+        const auto disc = Disc::open(iso);
+        const auto output = dir / "device destination";
+        CHECK(disc && disc->find("nul.x"));
+        if (disc) {
+            const auto done = extract(*disc, output);
+            CHECK(!done && done.error().contains("cannot be a file's name") && !fs::exists(output));
+        }
+    }
+    // Lazy file opens are rooted at the original directory.
+    folder_with([] {});
+    {
+        const auto original = fs::current_path();
+        fs::current_path(dir);
+        const auto disc = Disc::open(bad.filename());
+        fs::current_path(original);
+        CHECK(disc && reads(*disc, good, 0x4000, 100) && reads(*disc, good, kDolAt, 32));
+    }
+    // Concurrent attempts to use the same empty folder must have one owner.
+    {
+        const auto output = dir / "parallel extraction";
+        fs::create_directory(output);
+        bool first = false, second = false;
+        std::thread left([&] { first = extract(reference, output).has_value(); });
+        std::thread right([&] { second = extract(reference, output).has_value(); });
+        left.join();
+        right.join();
+        CHECK(first != second);
+        const auto disc = Disc::open(output);
+        CHECK(disc && reads(*disc, good, 0x4000, 100));
+    }
     // A file that changes under an open folder is an error when read, not zeros.
     folder_with([] {});
     {
         const auto disc = Disc::open(bad);
         CHECK(disc);
         write(bad / "files" / "a.bin", Bytes(10));
+        CHECK(disc && disc->read(0x4001, {}) && disc->read(disc->size(), {}) &&
+              !disc->read(disc->size() + 1, {}));
         uint8_t bytes[100];
         const auto r = disc ? disc->read(0x4000, bytes) : Result<void>{};
         CHECK(!r && r.error().contains("a.bin"));
+    }
+    // A copy that fails partway leaves nothing behind to be taken for a whole one: write_dol's
+    // main.dol, extract's new folder, or what it put in the empty folder it was given.
+    folder_with([] {});
+    {
+        const auto disc = Disc::open(bad);
+        CHECK(disc);
+        write(bad / "sys" / "main.dol", Bytes(0x20));  // changed after it was opened: its reads fail
+        const fs::path dol = dir / "partial main.dol";
+        const auto written = disc ? write_dol(*disc, dol) : Result<void>{};
+        CHECK(!written && written.error().contains("main.dol") && !fs::exists(dol));
+        const fs::path fresh = dir / "partial extraction";
+        const auto extracted = disc ? extract(*disc, fresh) : Result<void>{};
+        CHECK(!extracted && extracted.error().contains("main.dol") && !fs::exists(fresh));
+        const fs::path given = dir / "given empty folder";
+        fs::create_directory(given);
+        const auto into = disc ? extract(*disc, given) : Result<void>{};
+        CHECK(!into && fs::is_directory(given) && fs::is_empty(given));
+    }
+    // An image another program holds open for writing (a download manager, a sync client) is read.
+    {
+        with([](Bytes&) {});
+        std::ofstream writer(iso, std::ios::binary | std::ios::app);
+        const auto disc = Disc::open(iso);
+        if (!disc) std::println(stderr, "held open: {}", disc.error());
+        CHECK(writer && disc && reads(*disc, good, 0x4000, 100));
+    }
+    // A compressed image of a disc too short for its header says the disc's size, not the file's.
+    {
+        namespace t = qilin::compressed::testing;
+        Bytes tiny(good.begin(), good.begin() + 0x1000);
+        const fs::path small = dir / "tiny.gcz";
+        write(small, t::write_gcz(tiny, 0x800));
+        REFUSED(small, "the disc in this image is 4096 bytes: too short");
     }
 }
 
@@ -577,6 +705,34 @@ int main() {
     CHECK(fs::file_size(dir / "disc.ciso") <= 0x8000 + (18 - 5) * kBlock);
     write_folder(dir / "folder", image, root);
 
+#if defined(_WIN32)
+    // Create the fixture using native paths, then open it with the ordinary
+    // paths a player or installer would pass to the disc reader.
+    const fs::path long_root = dir / "long input fixture";
+    fs::path deep = long_root;
+    while (deep.native().size() <= 280) deep /= L"disc files in a nested folder";
+    const fs::path extended = fs::path(L"\\\\?\\" + deep.native());
+    fs::create_directories(extended);
+    write(extended / "disc.iso", image);
+    write_folder(extended / "folder", image, root);
+    {
+        const auto long_iso = Disc::open(deep / "disc.iso");
+        const auto long_folder = Disc::open(deep / "folder");
+        CHECK(long_iso && reads(*long_iso, image, 0x4000, 100));
+        CHECK(long_folder && reads(*long_folder, image, 0x4000, 100));
+    }
+    fs::remove_all(fs::path(L"\\\\?\\" + long_root.native()));
+#endif
+
+#if !defined(_WIN32)
+    // A named pipe in the disc's place is refused at once (its open waited for a writer, forever).
+    if (::mkfifo((dir / "pipe.iso").c_str(), 0600) == 0) {
+        const auto pipe = Disc::open(dir / "pipe.iso");
+        CHECK(!pipe && pipe.error().find("a pipe or a device") != std::string::npos);
+        fs::remove(dir / "pipe.iso");
+    }
+#endif
+
     {
         auto iso = Disc::open(dir / "disc.iso");
         auto ciso = Disc::open(dir / "disc.ciso");
@@ -592,6 +748,53 @@ int main() {
         check_same(*iso, *iso, image);
         check_same(*ciso, *iso, image);
         check_same(*folder_disc, *iso, image);
+
+        // The same disc as GCZ, WIA and RVZ images (written by compressed_disc_test.hpp), read
+        // as the others are and extracted to the same folder; the reader's own tests first.
+        {
+            namespace t = qilin::compressed::testing;
+            failures += t::run_compressed_disc_tests();
+            t::Source source;
+            source.iso = image;
+            const std::pair<const char*, Bytes> packed[] = {{"disc.gcz", t::write_gcz(image, 0x4000)},
+                                                            {"disc.wia", t::write_wia(source, {false, t::kLzma2, 0x200000})},
+                                                            {"disc.rvz", t::write_wia(source, {true, t::kZstd, 0x8000})},
+                                                            {"purged.wia", t::write_wia(source, {false, t::kPurge, 0x200000})},
+                                                            {"lzma.rvz", t::write_wia(source, {true, t::kLzma, 0x10000})},
+                                                            {"bzip2.wia", t::write_wia(source, {false, t::kBzip2, 0x200000})}};
+            const Format formats[] = {Format::gcz, Format::wia, Format::rvz, Format::wia, Format::rvz, Format::wia};
+            for (size_t k = 0; k < std::size(packed); ++k) {
+                write(dir / packed[k].first, packed[k].second);
+                const auto disc = Disc::open(dir / packed[k].first);
+                if (!disc) {
+                    std::println(stderr, "cannot open {}: {}", packed[k].first, disc.error());
+                    ++failures;
+                    continue;
+                }
+                CHECK(disc->format() == formats[k]);
+                check_same(*disc, *iso, image);
+                const fs::path out = dir / (std::string("extracted ") + packed[k].first);
+                CHECK(extract(*disc, out) && contents(out) == contents(dir / "folder"));
+            }
+            CHECK(name(Format::gcz) == "gcz" && name(Format::wia) == "wia" && name(Format::rvz) == "rvz");
+            // A GCZ whose last block (the disc ends 0x1007 bytes into it) was compressed whole,
+            // padding and all: read as the disc, the padding dropped.
+            {
+                Bytes padded = image;
+                padded.resize((image.size() + 0x3FFF) / 0x4000 * 0x4000, 0);
+                Bytes gcz = t::write_gcz(padded, 0x4000);
+                for (int i = 0; i < 8; ++i) gcz[16 + i] = static_cast<uint8_t>(uint64_t{image.size()} >> (8 * i));
+                write(dir / "padded.gcz", gcz);
+                const auto disc = Disc::open(dir / "padded.gcz");
+                if (!disc) std::println(stderr, "cannot open padded.gcz: {}", disc.error());
+                CHECK(disc && disc->format() == Format::gcz);
+                if (disc) check_same(*disc, *iso, image);
+            }
+            // A Wii disc in one is refused, as a Wii ISO is.
+            write(dir / "wii.rvz", t::write_wia(t::wii_sample(), {true, t::kZstd, 0x8000}));
+            const auto wii = Disc::open(dir / "wii.rvz");
+            CHECK(!wii && wii.error().contains("Wii disc") && wii.error().contains("wii.rvz"));
+        }
 
         // Extracted from each, the folder is the one written here; and a disc moved is still a disc.
         const auto original = contents(dir / "folder");

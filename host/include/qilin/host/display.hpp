@@ -49,6 +49,8 @@ public:
     // The buttons held on all of them together and the mouse's left button
     // (PadButton bits), as of the last poll.
     uint32_t buttons() const;
+    // Physical mouse input also remains available to the settings controls.
+    uint32_t buttons_for_menu() const;
     // Whose controller is whose: four places, each with a controller of its
     // own. A place set to a device's identity (Controller::key) is that
     // device's; one left empty is automatic: the controllers nobody named,
@@ -88,14 +90,14 @@ public:
     void rumble_off();
     // Show a frame of RGBA8 pixels, at `aspect` (displayed width / height);
     // `lines`: the console picture's height in its own pixels (whole
-    // multiples and the CRT's raster go by it). Black around it.
-    void present(uint32_t width, uint32_t height, const uint8_t* rgba, float aspect, uint32_t lines);
+    // multiples and the CRT's raster go by it). Black around it. False if the window could not accept the picture.
+    bool present(uint32_t width, uint32_t height, const uint8_t* rgba, float aspect, uint32_t lines);
     // Show an image drawn on this display's GPU (in TRANSFER_SRC_OPTIMAL
     // layout, with sampled usage and a colour view, its work submitted to the
     // same queue before this call), the same way. It's left as it was given.
     // The display keeps the handles for present_again and capture: the image
     // must stay alive, in that layout, until the next present or present_image.
-    void present_image(VkImage image, VkImageView view, uint32_t width, uint32_t height, float aspect, uint32_t lines);
+    bool present_image(VkImage image, VkImageView view, uint32_t width, uint32_t height, float aspect, uint32_t lines);
     // Show the last picture again (for a menu over a paused game). Not
     // counted in frame_times().
     void present_again();

@@ -17,9 +17,15 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+
+#include <csignal>
+#include <cstdint>
 #else
 #include <csignal>
 #include <cstring>
+#endif
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
 #endif
 
 namespace qilin::rt {
@@ -60,6 +66,19 @@ LONG WINAPI on_exception(EXCEPTION_POINTERS* e) {
     report_crash(what);
     std::_Exit(70);
 }
+// abort() (a failed check in a library, a pure virtual call) and the C runtime's check of its
+// arguments end the program without an exception the filter above sees: before these, such an end
+// left no report and no line in the log.
+void on_abort(int) {
+    report_crash("an abort (abort() was called: a check that failed, or a pure virtual call)");
+    std::_Exit(70);
+}
+#if defined(_MSC_VER) || defined(_UCRT)
+void on_invalid_parameter(const wchar_t*, const wchar_t*, const wchar_t*, unsigned, uintptr_t) {
+    report_crash("an invalid argument given to the C runtime");
+    std::_Exit(70);
+}
+#endif
 #else
 void on_signal(int sig, siginfo_t* info, void*) {
     const char* kind = sig == SIGSEGV ? "a segmentation fault"
@@ -79,6 +98,11 @@ void install_crash_handler() {
     std::set_terminate(on_terminate);
 #if defined(_WIN32)
     SetUnhandledExceptionFilter(on_exception);
+    std::signal(SIGABRT, on_abort);
+#if defined(_MSC_VER) || defined(_UCRT)
+    _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);  // (no dialog, no Watson: the report is ours)
+    _set_invalid_parameter_handler(on_invalid_parameter);
+#endif
 #else
     struct sigaction sa;
     std::memset(&sa, 0, sizeof sa);
@@ -118,6 +142,32 @@ void prepare_crash_stack() {
     thread_local AltStack stack;
     (void)stack;
 #endif
+}
+
+// (Compiled into each platform's kit, and once for each architecture of the macOS one: the
+// player's own build of the game says what it runs on.)
+const char* platform() {
+#if defined(_WIN32)
+#define QILIN_PLATFORM_OS "Windows"
+#elif defined(__ANDROID__)
+#define QILIN_PLATFORM_OS "Android"
+#elif defined(__APPLE__) && TARGET_OS_IPHONE
+#define QILIN_PLATFORM_OS "iOS"
+#elif defined(__APPLE__)
+#define QILIN_PLATFORM_OS "macOS"
+#else
+#define QILIN_PLATFORM_OS "Linux"
+#endif
+#if defined(__x86_64__) || defined(_M_X64)
+#define QILIN_PLATFORM_ARCH "x86-64"
+#elif defined(__aarch64__) || defined(_M_ARM64)
+#define QILIN_PLATFORM_ARCH "ARM64"
+#else
+#define QILIN_PLATFORM_ARCH "(another CPU)"
+#endif
+    return QILIN_PLATFORM_OS " " QILIN_PLATFORM_ARCH;
+#undef QILIN_PLATFORM_OS
+#undef QILIN_PLATFORM_ARCH
 }
 
 }  // namespace qilin::rt

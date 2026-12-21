@@ -26,6 +26,7 @@
 #include <span>
 #include <vector>
 
+#include "build.hpp"
 #include "gx.hpp"
 #include "qilin/rt/system.hpp"
 #include "settings.hpp"
@@ -44,11 +45,15 @@ inline bool follows_world(const gx::Frame&, const gx::Draw& draw) { return gx::d
 bool camera_heading(float& x, float& z);
 // Tests (input scripts' Goto): where the first player is, x and z. False before a stage.
 bool player_position(float& x, float& z);
-// The game's 2D drawn through the perspective (80217248: a screen-space matrix that lands on
-// the same pixels whatever the camera): the tag of its load (the call at 8021730C, bit 1 set).
-// Not blended between frames, and flat for the HUD's placing (enhance.cpp).
-constexpr uint32_t kScreenSpaceTag = 0x80217310u | 2u;
-constexpr bool on_screen(uint32_t tag) { return tag == kScreenSpaceTag; }
+// The game's 2D drawn through the perspective (game_ScreenSpaceMatrix, GEZE8P 80217248: a
+// screen-space matrix that lands on the same pixels whatever the camera): the tag of its load
+// (the call at +0xC4, GEZE8P 8021730C, its return address with bit 1 set; mtxtag.cpp). Not
+// blended between frames, and flat for the HUD's placing (enhance.cpp).
+inline uint32_t screen_space_tag() {
+    static const uint32_t tag = (build::at("game_ScreenSpaceMatrix") + 0xC8) | 2u;  // (once: the render thread asks too)
+    return tag;
+}
+inline bool on_screen(uint32_t tag) { return tag == screen_space_tag(); }
 }  // namespace billy::mtxtag
 
 namespace billy::interp {

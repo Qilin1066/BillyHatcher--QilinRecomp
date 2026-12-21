@@ -48,7 +48,9 @@
 #include "qilin/host/display.hpp"
 #include "qilin/host/image.hpp"
 #include "qilin/host/vulkan.hpp"
+#include "qilin/rt/options.hpp"
 #include "qilin/rt/system.hpp"
+#include "builds.hpp"
 
 namespace rt = qilin::rt;
 namespace host = qilin::host;
@@ -1299,6 +1301,24 @@ void indexed_matrices(Target& t, Stream& st) {
           "a position matrix loaded by index from an array moves the quad: " + std::to_string(lit(px, 200, 100, 300, 200)) + " lit of 10000");
 }
 
+// The matrix indices of vertices without their own: XF's registers 0x1018 and 0x1019 set them as
+// the CP's 0x30 and 0x40 do, the last written of either counting (as Dolphin's XF state has it).
+void xf_matrix_indices(Target& t, Stream& st) {
+    stream_begin(st);
+    st.xff(3 * 4, {1, 0, 0, 200, 0, 1, 0, 0, 0, 0, 1, 0});          // the position matrix at row 3: 200 to the right
+    st.xf(0x1018, {3u | (30u << 6)});                               // XF: the position matrix at row 3
+    stream_quad(st, 0, 100, 100, 200, -0.5f, 0xFFFFFFFFu);
+    st.cp(0x30, 30u << 6);                                          // the CP's again: matrix 0
+    stream_quad(st, 0, 300, 100, 400, -0.5f, 0xFFFFFFFFu);
+    st.end_frame();
+    st.send();
+    const auto px = t.shown();
+    const int moved = lit(px, 200, 100, 300, 200), stayed = lit(px, 0, 300, 100, 400);
+    check(moved == 10000 && lit(px, 0, 100, 200, 200) == 0 && stayed == 10000 && lit(px, 200, 300, 300, 400) == 0,
+          "matrix indices written to XF's registers, then to the CP's: the last written is the vertices' (" + std::to_string(moved) + " and " +
+              std::to_string(stayed) + " lit of 10000)");
+}
+
 // GXSetZCompLoc: with Z compared before texturing a pixel the alpha test drops
 // has written its depth all the same (24 of Mario Kart's alpha-tested materials
 // are set so); compared after, it hasn't. A green quad that fails its alpha
@@ -1327,12 +1347,13 @@ void z_before_alpha_test(Target& t, Stream& st) {
 void lod_bias(Target& t, Stream& st) {
     constexpr uint32_t kMip = 0x00960000u;
     std::memset(guest(kMip), 0xFF, 256), std::memset(guest(kMip + 256), 0x00, 64);  // I8 16x16, then 8x8
+    std::memset(guest(kMip + 320), 0x80, 32);                                       // and 4x4 (one 8x4 tile)
     int got[2] = {};
     for (int biased = 0; biased < 2; ++biased) {
         stream_begin(st);
         st.texture(kMip, 16, 16, 1);
         st.bp(0x80, 1u | (1u << 2) | (1u << 5) | (biased ? 32u << 9 : 0u));  // repeat; the nearest level, nearest texel
-        st.bp(0x84, 16u << 8);                                            // levels 0 to 1
+        st.bp(0x84, 32u << 8);                                            // levels 0 to 2
         st.bp(0xC0, 8u | (15u << 4) | (15u << 8) | (15u << 12) | (1u << 19));
         stream_quad(st, 0, 0, 320, 320, -0.5f, 0xFFFFFFFFu, true, 20.0f, 20.0f);
         st.end_frame();
@@ -1342,7 +1363,7 @@ void lod_bias(Target& t, Stream& st) {
         // level of detail there; one texel a pixel is just where a slip picks the next level.)
         got[biased] = at(t.shown(), 80, 240)[0];
     }
-    check(got[0] == 255 && got[1] == 0, "a LOD bias of +1 samples the next mip level: " + std::to_string(got[0]) + " without, " +
+    check(got[0] == 255 && got[1] == 0, "a LOD bias of +1 samples the next mip level (once, not the third): " + std::to_string(got[0]) + " without, " +
                                             std::to_string(got[1]) + " with");
 }
 
@@ -1541,7 +1562,7 @@ void between_copies_and_screen(Target& t, Stream& st) {
         const Mat left = model_at(n ? -1.8f : -2.0f, 2.0f), right = model_at(n ? 2.2f : 2.0f, 2.0f);
         object(st, cam, n ? right : left, 0x80300000u);
         object(st, cam, n ? left : right, 0x80300000u);
-        object(st, cam, model_at(n ? 0.6f : 0.0f, -3.0f), billy::mtxtag::kScreenSpaceTag);  // (on the screen: no camera to take off)
+        object(st, cam, model_at(n ? 0.6f : 0.0f, -3.0f), billy::mtxtag::screen_space_tag());  // (on the screen: no camera to take off)
         st.end_frame();
         st.send();
         return t.shown(true);
@@ -2328,7 +2349,9 @@ int pack_test() {
     check(!gx::parse_pack_name("c4b1ffd06c9b3d39_I8_32x16.jpg", parsed) && !gx::parse_pack_name("c4b1ffd06c9b3d3_I8_32x16.png", parsed) &&
               !gx::parse_pack_name("c4b1ffd06c9b3d39_I9_32x16.png", parsed) && !gx::parse_pack_name("c4b1ffd06c9b3d39_I8_32y16.png", parsed) &&
               !gx::parse_pack_name("c4b1ffd06c9b3d39_C8_32x16.png", parsed) && !gx::parse_pack_name("c4b1ffd06c9b3d39_I8_32x16_0000000000000000.png", parsed) &&
-              !gx::parse_pack_name("c4b1ffd06c9b3d39_I8_32x16x.png", parsed) && !gx::parse_pack_name("notes.txt", parsed),
+              !gx::parse_pack_name("c4b1ffd06c9b3d39_I8_4294967297x16.png", parsed) &&
+              !gx::parse_pack_name("c4b1ffd06c9b3d39_I8_32x4294967297.png", parsed) &&
+              !gx::parse_pack_name("c4b1ffd06c9b3d39_I8_+32x16.png", parsed) && !gx::parse_pack_name("c4b1ffd06c9b3d39_I8_32x16x.png", parsed) && !gx::parse_pack_name("notes.txt", parsed),
           "packs: other names aren't a texture's");
 
     // PNG files.
@@ -3383,7 +3406,21 @@ int pe_interrupts() {
     return g_failures ? 1 : 0;
 }
 
+// A count of times (loops, frames) given to a benchmark or replay: a whole number from 1, or the
+// default without one. Before, atoi read "0" (an empty set of times: a median of nothing, a
+// division by zero), "-1" (four billion loops) and "ten" (0) as given.
+unsigned count_argument(int argc, char** argv, int at, unsigned fallback) {
+    if (argc <= at) return fallback;
+    const auto n = rt::parse_integer<unsigned>(argv[at]);
+    if (!n || *n == 0) {
+        std::fprintf(stderr, "render_test %s: \"%s\" isn't a count: give a whole number from 1\n", argv[1], argv[at]);
+        std::exit(2);
+    }
+    return *n;
+}
+
 int main(int argc, char** argv) {
+    qilin::set_running_build(qilin::pinned_build());  // (the places of GEZE8P, the build these tests are written for: builds.cpp)
     if (argc >= 2 && std::strcmp(argv[1], "--watch-test") == 0) return watch_test();  // (no GPU needed)
     rt::init({kNoFunctions, {}, kWrapped});  // guest memory, for textures
     // (These need no GPU either.)
@@ -3399,7 +3436,7 @@ int main(int argc, char** argv) {
     }
     if (argc >= 3 && std::strcmp(argv[1], "--bench-dff") == 0) {
         gx::set_rendering(true);
-        return bench_dff(argv[2], argc >= 4 ? unsigned(std::atoi(argv[3])) : 200);
+        return bench_dff(argv[2], count_argument(argc, argv, 3, 200));
     }
     if (argc >= 3 && std::strcmp(argv[1], "--place-dff") == 0) {
         gx::set_rendering(true);
@@ -3410,18 +3447,19 @@ int main(int argc, char** argv) {
             std::atexit([] { sampler.report(); });
         }
 #endif
-        const int code = place_dff(argv[2], argc >= 4 ? unsigned(std::max(1, std::atoi(argv[3]))) : 2000, argc >= 5 && std::strcmp(argv[4], "scroll") == 0,
+        const int code = place_dff(argv[2], count_argument(argc, argv, 3, 2000), argc >= 5 && std::strcmp(argv[4], "scroll") == 0,
                                    argc >= 5 && std::strcmp(argv[4], "together") == 0);
         if (std::getenv("BILLY_PROFILE")) std::exit(code);
         std::_Exit(code);
     }
     if (argc >= 3 && std::strcmp(argv[1], "--hash-dff") == 0) {
         gx::set_rendering(true);
-        return hash_dff(argv[2], argc >= 4 ? unsigned(std::max(1, std::atoi(argv[3]))) : 3);
+        return hash_dff(argv[2], count_argument(argc, argv, 3, 3));
     }
     if (argc >= 3 && std::strcmp(argv[1], "--bench-pipe") == 0) {  // gpu.hpp's bench_handover, the GPU thread running
+        const unsigned times = count_argument(argc, argv, 3, 200);  // (before the GPU thread starts)
         billy::init_gpu();
-        const int code = billy::bench_handover(argv[2], argc >= 4 ? unsigned(std::atoi(argv[3])) : 200);
+        const int code = billy::bench_handover(argv[2], times);
         std::fflush(nullptr);
         std::_Exit(code);  // (the GPU thread is detached and waiting)
     }
@@ -3433,7 +3471,7 @@ int main(int argc, char** argv) {
             std::atexit([] { sampler.report(); });
         }
 #endif
-        return bench_render_dff(argv[2], argc >= 4 ? unsigned(std::max(1, std::atoi(argv[3]))) : 200);
+        return bench_render_dff(argv[2], count_argument(argc, argv, 3, 200));
     }
     if (argc >= 3 && std::strcmp(argv[1], "--bench-between-dff") == 0) {
 #if defined(_MSC_VER) && defined(_M_X64)
@@ -3443,13 +3481,13 @@ int main(int argc, char** argv) {
             std::atexit([] { sampler.report(); });
         }
 #endif
-        return bench_between_dff(argv[2], argc >= 4 ? unsigned(std::max(1, std::atoi(argv[3]))) : 200);
+        return bench_between_dff(argv[2], count_argument(argc, argv, 3, 200));
     }
     if (argc >= 4 && std::strcmp(argv[1], "--between-picture-dff") == 0)
         return between_picture_dff(argv[2], argv[3], argc >= 5 ? float(std::atof(argv[4])) : 0.5f,
                                    argc >= 6 ? unsigned(std::clamp(std::atoi(argv[5]), 1, 8)) : 1u);
     if (argc >= 4 && std::strcmp(argv[1], "--render-dff") == 0)
-        return render_dff(argv[2], argv[3], argc >= 5 ? unsigned(std::max(1, std::atoi(argv[4]))) : 1);
+        return render_dff(argv[2], argv[3], count_argument(argc, argv, 4, 1));
     host::Gpu gpu = host::Gpu::create({}, false);
     std::printf("device: %s (logic ops %s, wide lines %s, large points %s)\n", gpu.name.c_str(), gpu.logic_op ? "yes" : "no",
                 gpu.wide_lines ? "yes" : "no", gpu.large_points ? "yes" : "no");
@@ -3460,7 +3498,7 @@ int main(int argc, char** argv) {
         return g_failures ? 1 : 0;
     }
     if (argc >= 3 && std::strcmp(argv[1], "--zwait-dff") == 0) {
-        const int code = zwait_dff(gpu, argv[2], argc >= 4 ? unsigned(std::atoi(argv[3])) : 50);
+        const int code = zwait_dff(gpu, argv[2], count_argument(argc, argv, 3, 50));
         gpu.destroy();
         return code;
     }
@@ -3471,7 +3509,7 @@ int main(int argc, char** argv) {
         return code;
     }
     if (argc >= 2 && std::strcmp(argv[1], "--bench") == 0) {
-        const int code = bench(gpu, argc >= 3 ? unsigned(std::atoi(argv[2])) : 1, argc >= 4 ? unsigned(std::atoi(argv[3])) : 200,
+        const int code = bench(gpu, count_argument(argc, argv, 2, 1), count_argument(argc, argv, 3, 200),
                                argc >= 5 ? unsigned(std::atoi(argv[4])) : 5, argc >= 6 ? unsigned(std::atoi(argv[5])) : 0);
         gpu.destroy();
         return code;
@@ -3506,6 +3544,7 @@ int main(int argc, char** argv) {
         split_screen(t, st);
         wild_viewports(t, st);
         indexed_matrices(t, st);
+        xf_matrix_indices(t, st);
         lod_bias(t, st);
         z_before_alpha_test(t, st);
         address_bits(t, st);
@@ -3545,6 +3584,16 @@ int main(int argc, char** argv) {
         constant_alpha(t, st, "a second pass by stencil", 0x00C00000u);
         stream_begin(st), st.end_frame(), st.send();
         t.shown();
+    }
+    {
+        // As on a GPU whose images are 4096 pixels each way at most (a Pi 4's): 8x (528 x 8 = 4224
+        // lines) can't be made, so the renderer takes the largest that fits (7x is 3696 lines but
+        // 4480 across; 6x is 3840 by 3168).
+        host::Gpu small = gpu;
+        small.properties.limits.maxImageDimension2D = small.properties.limits.maxFramebufferWidth =
+            small.properties.limits.maxFramebufferHeight = 4096;
+        billy::Renderer renderer(small, 8, 1);
+        check(renderer.scale() == 6 && renderer.requested_scale() == 8, "an 8x EFB past the GPU's 4096 pixels is made at 6x");
     }
     gpu.destroy();
     std::printf("%s\n", g_failures ? "FAILED" : "all passed");

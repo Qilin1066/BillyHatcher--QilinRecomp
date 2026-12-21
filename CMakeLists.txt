@@ -4,7 +4,7 @@ cmake_minimum_required(VERSION 3.25)
 if(CMAKE_SYSTEM_NAME STREQUAL "iOS" AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
     set(CMAKE_OSX_DEPLOYMENT_TARGET 16.0 CACHE STRING "oldest iOS the runtime runs on")
 endif()
-project(BillyHatcherQilinRecomp VERSION 0.4.0 LANGUAGES C CXX)
+project(BillyHatcherQilinRecomp VERSION 0.5.3 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -68,12 +68,13 @@ else()
     set(QILIN_IOS OFF)
 endif()
 # Android (the NDK's toolchain): the experimental Android kit only, arm64-v8a
-# (tools/player-kit/android.cmake). QILIN_ANDROID is defined for every compile: the
+# (tools/player-kit/android.cmake), or x86_64 for the on-device builder's
+# self-test APK, which CI runs in an x86_64 emulator (build-android-apk.sh). QILIN_ANDROID is defined for every compile: the
 # host layer's Android side (the app's files folder, the whole screen), the game's
 # own thread and touch controller (billyhatcher/src/main.cpp, android_touch.cpp).
 if(ANDROID)
-    if(NOT CMAKE_ANDROID_ARCH_ABI STREQUAL "arm64-v8a")
-        message(FATAL_ERROR "the experimental Android kit supports arm64-v8a only")
+    if(NOT CMAKE_ANDROID_ARCH_ABI MATCHES "^(arm64-v8a|x86_64)$")
+        message(FATAL_ERROR "the experimental Android kit supports arm64-v8a (and x86_64, for CI's self-test) only")
     endif()
     set(CMAKE_POSITION_INDEPENDENT_CODE ON)
     add_compile_definitions(QILIN_ANDROID=1)
@@ -104,17 +105,80 @@ else()
     endif()
 endif()
 
-add_library(qilin_dol STATIC recomp/src/dol.cpp recomp/src/sha256.cpp)
+add_library(qilin_dol STATIC recomp/src/dol.cpp recomp/src/sha256.cpp recomp/src/builds.cpp recomp/src/sdk_match.cpp)
 target_include_directories(qilin_dol PUBLIC recomp/src)
 target_link_libraries(qilin_dol PRIVATE qilin_warnings)
 
+# ---- Compressed disc images (compressed_disc.hpp): GCZ, WIA and RVZ, read in place ----
+# The decompressors come from libchdr (BSD-3-Clause) v0.3.0, fetched and
+# pinned as in Toy Commander, of which only the libraries it bundles are built:
+# the LZMA SDK's decoder (public domain; LZMA, and LZMA2's chunks on top of
+# it), miniz (Unlicense; zlib, for GCZ) and zstd's decompressor (taken under
+# its BSD licence; RVZ). Its own CMake project is added by hand (SOURCE_SUBDIR
+# points nowhere) so its test programs stay out of the build; its CHD library
+# is never built (nothing links it). Runtime code: no std::format.
+include(FetchContent)
+FetchContent_Declare(libchdr
+    URL https://github.com/rtissera/libchdr/archive/93d8c239ff0d4e8d7722985992649fce12d2463b.tar.gz
+    URL_HASH SHA256=f38fb1b3e907c8927271a57ad6e3c02347eaa2d5803f910880b4b3c3021b3657
+    SOURCE_SUBDIR no-cmake)
+FetchContent_MakeAvailable(libchdr)
+set(qilin_saved_shared ${BUILD_SHARED_LIBS})
+set(BUILD_SHARED_LIBS OFF)
+set(WITH_SYSTEM_ZLIB OFF CACHE BOOL "" FORCE)
+set(WITH_SYSTEM_ZSTD OFF CACHE BOOL "" FORCE)
+set(WITH_LZMA_ASM OFF CACHE BOOL "" FORCE)  # plain C: no assembler needed on any target
+add_subdirectory(${libchdr_SOURCE_DIR} ${libchdr_BINARY_DIR} EXCLUDE_FROM_ALL SYSTEM)
+set(BUILD_SHARED_LIBS ${qilin_saved_shared})
+# bzip2 is a separate dependency for WIA and RVZ. Build the library only.
+FetchContent_Declare(bzip2
+    URL https://sourceware.org/pub/bzip2/bzip2-1.0.8.tar.gz
+    URL_HASH SHA256=ab5a03176ee106d3f0fa90e381da478ddae405918153cca248e682cd0c4a2269
+    SOURCE_SUBDIR no-cmake)
+FetchContent_MakeAvailable(bzip2)
+add_library(qilin_bzip2 STATIC
+    ${bzip2_SOURCE_DIR}/blocksort.c ${bzip2_SOURCE_DIR}/huffman.c
+    ${bzip2_SOURCE_DIR}/crctable.c ${bzip2_SOURCE_DIR}/randtable.c
+    ${bzip2_SOURCE_DIR}/compress.c ${bzip2_SOURCE_DIR}/decompress.c
+    ${bzip2_SOURCE_DIR}/bzlib.c)
+target_include_directories(qilin_bzip2 SYSTEM PUBLIC ${bzip2_SOURCE_DIR})
+# bzlib.h uses DLL function pointers on Windows unless BZ_EXPORT is defined.
+target_compile_definitions(qilin_bzip2 PUBLIC
+    $<$<PLATFORM_ID:Windows>:BZ_EXPORT;NOMINMAX>)
+configure_file("${bzip2_SOURCE_DIR}/LICENSE" "${CMAKE_BINARY_DIR}/_deps/bzip2-LICENSE.txt" COPYONLY)
+set(QILIN_DECOMPRESSORS chdr-lzma miniz zstd qilin_bzip2)
+foreach(library IN LISTS QILIN_DECOMPRESSORS)
+    set_target_properties(${library} PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    if(MSVC)
+        target_compile_options(${library} PRIVATE /W0)  # third-party code: its warnings aren't ours
+    else()
+        target_compile_options(${library} PRIVATE -w)
+    endif()
+endforeach()
+add_library(qilin_compressed STATIC disc/src/compressed_disc.cpp)
+target_include_directories(qilin_compressed PUBLIC disc/src)
+target_include_directories(qilin_compressed SYSTEM PRIVATE ${libchdr_SOURCE_DIR}/deps/lzma-25.01/include
+                           ${libchdr_SOURCE_DIR}/deps/miniz-3.1.1 ${libchdr_SOURCE_DIR}/deps/zstd-1.5.7)
+target_link_libraries(qilin_compressed PRIVATE ${QILIN_DECOMPRESSORS} qilin_warnings)
+set_target_properties(qilin_compressed PROPERTIES POSITION_INDEPENDENT_CODE ON)
+# What the disc library adds to the player kit's archive (its kit_libraries).
+set(QILIN_DISC_LIBRARIES qilin_compressed ${QILIN_DECOMPRESSORS})
+# zstd's licence text, which libchdr's copy of its code doesn't carry: for the
+# downloads' LICENSES folder (libchdr's LICENSE.txt, the LZMA SDK's LICENSE and
+# miniz's notice at the top of miniz.c are in ${libchdr_SOURCE_DIR}).
+set(QILIN_ZSTD_LICENSE "${CMAKE_BINARY_DIR}/_deps/zstd-LICENSE.txt")
+if(NOT EXISTS "${QILIN_ZSTD_LICENSE}")
+    file(DOWNLOAD https://raw.githubusercontent.com/facebook/zstd/v1.5.7/LICENSE "${QILIN_ZSTD_LICENSE}"
+         EXPECTED_HASH SHA256=7055266497633c9025b777c78eb7235af13922117480ed5c674677adc381c9d8)
+endif()
+
 add_library(qilin_disc STATIC disc/src/disc.cpp disc/src/file.cpp disc/src/tools.cpp)
 target_include_directories(qilin_disc PUBLIC disc/include)
-target_link_libraries(qilin_disc PRIVATE qilin_warnings)
+target_link_libraries(qilin_disc PRIVATE qilin_compressed qilin_warnings)
 
 add_library(qilin_identify STATIC recomp/src/identify.cpp)
 target_include_directories(qilin_identify PUBLIC recomp/src)
-target_link_libraries(qilin_identify PUBLIC qilin_dol qilin_disc PRIVATE qilin_warnings)
+target_link_libraries(qilin_identify PUBLIC qilin_dol qilin_disc PRIVATE qilin_compressed qilin_warnings)
 
 add_library(qilin_core STATIC recomp/src/dol_json.cpp recomp/src/decoder.cpp
     recomp/src/cfg.cpp recomp/src/lift.cpp recomp/src/idle.cpp recomp/src/rel.cpp)
@@ -123,6 +187,9 @@ target_link_libraries(qilin_core PUBLIC qilin_dol PRIVATE qilin_warnings)
 add_library(qilin_rt STATIC runtime/src/memory.cpp runtime/src/system.cpp runtime/src/report.cpp runtime/src/file.cpp)
 target_include_directories(qilin_rt PUBLIC runtime/include)
 target_link_libraries(qilin_rt PRIVATE qilin_warnings)
+if(ANDROID)
+    target_link_libraries(qilin_rt PUBLIC log)  # (system.cpp: the log's lines to logcat as well)
+endif()
 
 add_executable(qilin recomp/src/main.cpp)
 target_compile_definitions(qilin PRIVATE QILIN_VERSION="${PROJECT_VERSION}")
@@ -158,6 +225,10 @@ if(QILIN_DISC_IMAGE)
     if(BUILD_TESTING)
         add_test(NAME billyhatcher_identify_usa COMMAND qilin identify "${QILIN_DISC_IMAGE}"
             --json --build "Billy Hatcher and the Giant Egg (USA)")
+        # The shapes find every place of GEZE8P's table where it has it, also as another
+        # release would be found (builds.hpp, sdk_match.hpp; docs/design.md "Builds and regions").
+        add_test(NAME billyhatcher_sdk_usa COMMAND qilin sdk "${disc_dol}" -o "${CMAKE_CURRENT_BINARY_DIR}/billyhatcher/sdk-places.txt")
+        add_test(NAME qilin_build_test_usa COMMAND qilin_build_test "${disc_dol}")
     endif()
 endif()
 
@@ -242,6 +313,16 @@ if(BUILD_TESTING)
     add_test(NAME qilin_guest_clock_test COMMAND qilin_guest_clock_test)
     set_tests_properties(qilin_guest_clock_test PROPERTIES TIMEOUT 30)
 
+    # The runtime's file helpers and option parsing (saves, settings, frame dumps, BILLY_* values).
+    add_executable(qilin_rt_file_test runtime/tests/file_options_test.cpp)
+    target_link_libraries(qilin_rt_file_test PRIVATE qilin_rt qilin_warnings)
+    add_test(NAME qilin_rt_file_test COMMAND qilin_rt_file_test)
+    set_tests_properties(qilin_rt_file_test PROPERTIES TIMEOUT 60)
+    # The same run, judged by what it says: an option's value that doesn't read is told, by name.
+    add_test(NAME qilin_rt_option_messages_test COMMAND qilin_rt_file_test)
+    set_tests_properties(qilin_rt_option_messages_test PROPERTIES TIMEOUT 60 PASS_REGULAR_EXPRESSION
+        "QILIN_TEST_COUNT: \"10s\" isn't a whole number from 0: left at its default.*QILIN_TEST_SPEED: \"fast\" isn't a number")
+
     # The crash handler's report, from a host thread that says what it is: a bad access, and a stack
     # overflow (which needs the handler's own stack). Judged by the report; not under the sanitizers,
     # which take these faults themselves.
@@ -250,22 +331,32 @@ if(BUILD_TESTING)
         target_link_libraries(qilin_crash_report_test PRIVATE qilin_rt qilin_warnings)
         add_test(NAME qilin_crash_report_test_fault COMMAND qilin_crash_report_test fault)
         set_tests_properties(qilin_crash_report_test_fault PROPERTIES TIMEOUT 30
-            PASS_REGULAR_EXPRESSION "crashed: (an access violation|a segmentation fault|a bus error)[^\n]*\n  .not on a guest thread: on the test's thread[^\n]*\n  build: the test's build 1.2.3")
+            PASS_REGULAR_EXPRESSION "crashed: (an access violation|a segmentation fault|a bus error)[^\n]*\n  .not on a guest thread: on the test's thread[^\n]*\n  build: the test's build 1.2.3 \\((Windows|Linux|macOS) (x86-64|ARM64)\\)")
         add_test(NAME qilin_crash_report_test_overflow COMMAND qilin_crash_report_test overflow)
         set_tests_properties(qilin_crash_report_test_overflow PROPERTIES TIMEOUT 30
             PASS_REGULAR_EXPRESSION "crashed: (a stack overflow|a segmentation fault|a bus error)[^\n]*\n  .not on a guest thread: on the test's thread")
+        # abort() (a failed check, a pure virtual call): reported too, on Windows as well.
+        add_test(NAME qilin_crash_report_test_abort COMMAND qilin_crash_report_test abort)
+        set_tests_properties(qilin_crash_report_test_abort PROPERTIES TIMEOUT 30
+            PASS_REGULAR_EXPRESSION "crashed: an abort[^\n]*\n  .not on a guest thread: on the test's thread[^\n]*\n  build: the test's build 1.2.3")
         # The log file stops at 64 MiB, but for a crash report after it.
         add_test(NAME qilin_crash_report_test_log COMMAND qilin_crash_report_test log)
         set_tests_properties(qilin_crash_report_test_log PROPERTIES TIMEOUT 120)
     endif()
 
     add_executable(qilin_disc_tests disc/tests/tests.cpp)
-    target_link_libraries(qilin_disc_tests PRIVATE qilin_disc qilin_warnings Threads::Threads)
+    target_link_libraries(qilin_disc_tests PRIVATE qilin_disc qilin_compressed qilin_bzip2 qilin_warnings Threads::Threads)
     add_test(NAME qilin_disc_tests COMMAND qilin_disc_tests)
 
     add_executable(qilin_identify_test recomp/tests/identify_test.cpp)
-    target_link_libraries(qilin_identify_test PRIVATE qilin_identify qilin_warnings)
+    target_link_libraries(qilin_identify_test PRIVATE qilin_identify qilin_compressed qilin_bzip2 qilin_warnings)
+    target_include_directories(qilin_identify_test PRIVATE disc/tests)  # compressed_disc_test.hpp's image writers
     add_test(NAME qilin_identify_test COMMAND qilin_identify_test)
+
+    # The builds' descriptions: the pinned table, the releases found by shape, shared card files.
+    add_executable(qilin_build_test recomp/tests/build_test.cpp)
+    target_link_libraries(qilin_build_test PRIVATE qilin_dol qilin_warnings)
+    add_test(NAME qilin_build_test COMMAND qilin_build_test)
 
     add_executable(qilin_tests recomp/tests/tests.cpp)
     target_link_libraries(qilin_tests PRIVATE qilin_core qilin_rt qilin_warnings)
@@ -357,6 +448,10 @@ if(BUILD_TESTING)
             get_filename_component(name ${script} NAME_WE)
             add_test(NAME billyhatcher_sh_syntax_test_${name} COMMAND ${QILIN_SH} -n ${CMAKE_CURRENT_SOURCE_DIR}/${script})
         endforeach()
+        # ./billy.sh --help prints its header comment, and only that (not the script's first line of code).
+        add_test(NAME billyhatcher_sh_help_test COMMAND ${QILIN_SH} ${CMAKE_CURRENT_SOURCE_DIR}/billy.sh --help)
+        set_tests_properties(billyhatcher_sh_help_test PROPERTIES PASS_REGULAR_EXPRESSION "hour on a Pi 4"
+                             FAIL_REGULAR_EXPRESSION "set -eu")
     endif()
 endif()
 

@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "boot.hpp"
+#include "build.hpp"
 #include "qilin/disc/disc.hpp"
 #include "qilin/rt/report.hpp"
 #include "qilin/rt/system.hpp"
@@ -25,8 +26,6 @@ namespace rt = qilin::rt;
 using rt::Cpu;
 
 namespace {
-
-constexpr uint32_t kOSLink = 0x801D664Cu, kOSUnlink = 0x801D68A8u;
 
 struct Movie {
     std::vector<uint8_t> file;  // movie_module.rel as on the disc
@@ -42,7 +41,10 @@ const Movie& movie() {
         out.file.resize(entry->size);
         if (const auto read = disc.read_file(*entry, 0, out.file); !read)
             rt::fatal(nullptr, "can't read %s from the disc: %s", std::string(qilin::movie_rel::path).c_str(), read.error().c_str());
-        if (qilin::sha256_hex(out.file) != qilin::movie_rel::disc_sha256)
+        // The pinned build's module is the one it was lifted with; a build found by shape was
+        // lifted from its own disc's (recomp/src/main.cpp's load_movie_rel), whatever it is.
+        const std::string_view expected = build::current().movie_sha256;
+        if (!expected.empty() && qilin::sha256_hex(out.file) != expected)
             rt::fatal(nullptr, "%s differs from the module the game was lifted with", std::string(qilin::movie_rel::path).c_str());
         out.id = qilin::read_be32(out.file.data());
         return out;
@@ -55,7 +57,7 @@ uint32_t g_linked = 0;  // the movie module's address while it's linked, else 0
 // OSLink(module, bss) -> BOOL
 void OSLink(Cpu& c) {
     const uint32_t module = c.r[3], bss = c.r[4];
-    rt::wrapped(kOSLink)(c);
+    rt::wrapped(build::at("OSLink"))(c);
     if (!c.r[3] || rt::peek32(module) != movie().id) return;
     const auto linked = qilin::RelImage::link(movie().file, module, bss);
     if (!linked) rt::fatal(&c, "the movie module linked at %08X, BSS %08X: %s", module, bss, linked.error().c_str());
@@ -75,20 +77,23 @@ void OSLink(Cpu& c) {
 // OSUnlink(module) -> BOOL
 void OSUnlink(Cpu& c) {
     const uint32_t module = c.r[3];
-    rt::wrapped(kOSUnlink)(c);
+    rt::wrapped(build::at("OSUnlink"))(c);
     if (c.r[3] && module == g_linked) {
         rt::set_code_alias(0, 0, 0);
         g_linked = 0;
     }
 }
 
-const rt::Provided kWrappers[] = {
-    {kOSLink, "OSLink (the movie module's placement)", OSLink},
-    {kOSUnlink, "OSUnlink", OSUnlink},
+const build::Native kWrappers[] = {
+    {"OSLink", OSLink, "OSLink (the movie module's placement)"},
+    {"OSUnlink", OSUnlink},
 };
 
 }  // namespace
 
-std::span<const rt::Provided> rel_replacements() { return kWrappers; }
+std::span<const rt::Provided> rel_replacements() {
+    static std::vector<rt::Provided> at;  // (the running build's addresses)
+    return build::resolve(kWrappers, at);
+}
 
 }  // namespace billy

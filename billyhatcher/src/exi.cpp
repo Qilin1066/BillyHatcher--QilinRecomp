@@ -12,6 +12,9 @@
 // Every other EXI call stays lifted and unreached. One that were reached
 // would touch the bus's registers, which no device answers: the runtime stops
 // there and names the register.
+#include "build.hpp"
+#include <vector>
+
 #include "boot.hpp"
 #include "card.hpp"
 
@@ -49,13 +52,16 @@ void EXIGetID(Cpu& c) {
     c.r[3] = 1;
 }
 
-const rt::Provided kReplacements[] = {
-    {0x8023DB40u, "EXIInit", EXIInit},
-    {0x8023E020u, "EXIGetID", EXIGetID},
+const build::Native kReplacements[] = {
+    {"EXIInit", EXIInit},
+    {"EXIGetID", EXIGetID},
 };
 
 }  // namespace
 
-std::span<const rt::Provided> exi_replacements() { return kReplacements; }
+std::span<const rt::Provided> exi_replacements() {
+    static std::vector<rt::Provided> at;  // (the running build's addresses)
+    return build::resolve(kReplacements, at);
+}
 
 }  // namespace billy

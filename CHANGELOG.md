@@ -2,6 +2,126 @@
 
 ## [Unreleased]
 
+## [0.5.3] - 2026-12-20
+
+- Show the startup message before the game renderer and audio initialise. Keep showing it until Vulkan accepts a game picture, including when the first presentation is skipped.
+- Log the SDL video backend, renderer and audio startup stages, and the first accepted game picture to help diagnose black screens.
+
+## [0.5.2] - 2026-12-18
+
+- Start with defaults when the settings directory cannot be created because a file already occupies its path. The memory card regression test now checks the contents of the retained save.
+
+## [0.5.1] - 2026-12-18
+
+### Fixed
+
+- Android: Back (the edge swipe or the navigation bar's button) opens the settings menu, which has Quit the game, as it was meant to: SDL's view took it first as a key of its own, so the menu never opened. A controller's Back stays the game's button.
+- The disc reader no longer leaves a cut-short `main.dol` or a half-made extraction behind when a copy fails (a damaged image, a full drive): `qilin-disc dol` and `extract` remove what they wrote.
+- Windows: a disc image that another program also has open (a download manager, a sync client) is read, rather than refused as damaged.
+- GCZ images whose last block was compressed whole, padding included, are read.
+- The disc check says when a file is empty, holds only zeros where a disc starts, or is a CISO cut short: an unfinished copy or download, to copy again (it said "This isn't a GameCube disc image").
+- Windows: a crash through `abort()` (a failed check, a pure virtual call) or a bad argument to the C runtime is written to `billy.log` as a crash report, rather than the game closing without a word.
+- The recompiler tools give clearer errors: `qilin` won't write a listing over its input `main.dol`, `--build` without a title and plan rows with bad addresses are named, `qilin-dsp` no longer crashes on an output folder it can't make, and `--help` works for `qilin` and `qilin-disc`.
+- Source build on Windows: the disc picker shows `.gcz`, `.rvz` and `.wia` images, and a folder or a missing file given as the disc is said plainly. Visual Studio 2026 works for the Visual Studio compiler's build, and an installation without the C++ tools isn't picked.
+- `Update Billy Hatcher.bat` builds the launcher again too, so Play Billy Hatcher opens the updated one.
+- `./billy.sh` and `Play Billy Hatcher.bat -Play` build the game again first when the checkout has changed since it was built (a `git pull` by hand), instead of starting the old one.
+- `billy.sh`: a missing `make` says what to install; a folder given as `--disc` is said plainly; `CXX=c++` gets `cc` as its C compiler.
+- Source launcher: Check for updates on a tag, a commit, or a branch without an upstream says what to do, instead of git's error.
+- Android (experimental): a European or Japanese disc is lifted with its own plan on the phone; a refused disc image says why, in identify's words; an interrupted copy no longer leaves a disc-sized file behind, and a second copy can't start while one runs.
+- `check-controls.ps1`: relative paths work for `-Summarise`, `-Disc` and `-Game`.
+- The downloads' READMEs say what a Switch or PlayStation controller's buttons are, and that the build lifts with the kit's `plans` folder.
+- **When a save can't be written** (a full disk, the file held by another program, `save-backups` not writable), the game says why on screen, not only in `billy.log`.
+- Save files named in capitals (`SAVE.GCI`) are found on the memory card. A `.gcs` or `.sav` in the card folder is named in the log with how to convert it, and a `.gci` left off the card says why.
+- A save restore (`restore-save.txt`) that can't be carried out no longer stops the game: the saves stay as they were and a note says so.
+- A `billy.ini` that is a folder or can't be read is said, with the reason and what to do.
+- `billyhatcher --help` and `--version` work; an unknown option, two discs, or `--headless` with `--offscreen` gets a clear message instead of "disc not found".
+- `BILLY_AUDIO_DUMP`: the WAV file holds the whole recording (up to the last 5 s were cut off).
+- Developer variables are sturdier: spaces and trailing commas are taken in `BILLY_INPUT` and `BILLY_WATCH`; bad `BILLY_THREADS`, `BILLY_DSP_CAPTURE_AT` and `BILLY_SCALE` values are reported rather than misread; `BILLY_PROFILE` on macOS no longer stops the game.
+- A controller that refuses rumble is no longer asked again every frame, and rumble always stops when it should.
+- Starting the game minimised no longer breaks the settings menu.
+- The graphics driver's device and format lists are read reliably, a window surface lost meanwhile is made again, and a window with no usable pixel format gets a clear message. If the chosen GPU is present but can't run the game, the log says why; Vulkan errors such as `VK_ERROR_UNKNOWN` are named.
+- The shader cache is no longer cut short or overwritten when the driver's cache grows while it is saved.
+- The F3 frame times and the performance reports no longer count pictures while the window is minimised or hidden, and a desktop whose refresh rate the system doesn't report no longer switches the display mode in full screen.
+- A long F9 capture that runs out of memory leaves out the pictures that don't fit instead of crashing.
+- Windows: exclusive-mode sound no longer uses a whole CPU core when the device's wait fails.
+- Android (experimental): the PC's Android builder, `build-apk.py` and `android_setup.py` take `.gcz`, `.rvz` and `.wia` images as the app does, and a disc check that gives no answer is a plain message. The app checks the phone's free space before copying the image, shows "N of M MB copied", keeps the screen on while it copies and builds, and a build survives the launcher being re-created (rotating, a font or language change). Back opens the settings menu instead of closing the game; the game's reset reopens it; the PC-built APK runs the game in its own process. A thumb resting on the screen beside the controls no longer leaves the touch buttons dead. The game's log also goes to logcat. The in-app help and `README.txt` start with the APK and list every image type.
+- `billy.ini` saved by Notepad as "Unicode" (UTF-16) or with old Mac line ends is read, rather than every line failing; values written with the menu's units (`80%`, `4x`, `40 ms`) are taken.
+- Controllers: a button pressed and let go between two reads of the pad (a quick tap) and a trigger squeezed briefly are seen by the game.
+- The render scale is lowered to the largest the GPU can make (Raspberry Pi 4, many phones), and said once in the log, rather than asking it for a picture larger than it can make. FSR 3's setup is undone whole when part of it fails.
+- Saving is waited for by time (10 s), not by a count of polls that could end before a slow save finished; the same for the reset's wait.
+- Linux and macOS: a pipe or device given as the disc is refused with a message, rather than the game waiting for ever; a disc in a folder that can't be opened says so rather than "moved or deleted".
+- A developer or tuning variable (`BILLY_*`, `QILIN_*`) with a value that isn't a number is said in the log rather than silently ignored; `BILLY_INTERP_LOG`, `BILLY_SURVEY` and `BILLY_PROBE_DIR` take folders with any letters; `render_test` refuses a count of 0; `--offscreen` draws at the size of the pictures it saves (2x), not 3x.
+- Windows: a game started without `LOCALAPPDATA` in its environment uses the profile's `AppData\Local` rather than stopping; the last copy's lock still being deleted (a virus scanner) is waited for rather than the game running unlocked.
+- When the game stands still for 10 s, the log names the last file it opened, what the main loop was doing, and each game thread's wait and the drive's state.
+- The iPad README lists every image type the game reads.
+
+## [0.5.0] - 2026-12-17
+
+- The Windows download no longer carries `Check controls and performance.bat` and `kit\check-controls.ps1`: the maintainer's hardware checklist, which players didn't need and which could draw antivirus or SmartScreen prompts. It stays in the project for the maintainer, as APB QilinRecomp's.
+
+### Fixed
+
+- Tests no longer fail only because other builds are loading the computer: the guest clock's four-reader test waits with atomic wait/notify instead of spinning with yields (10 to 80 s under load, past its 30 s limit; now about 1 s); the thread model's safe-point checks loop until the alarm's thread has run (up to 30 s) instead of a fixed 100 ms; the thread tests' limit is 300 s (0.3 s idle, 107 s measured with every core busy).
+- **The game starts in about a second instead of a black window for 30 to 100 s.** The SDK's audio set-up (`AIInit`) times the audio sample counter's next step after a change of rate and tries again until the step lands within a few microseconds of where the console puts it. The wait for that step slept up to a millisecond, so every try came out wrong and it kept trying for half a minute on an idle PC (97 s on a busy one) before the game drew anything. A loop reading the counter now wakes at its next step. Measured offscreen from the disc image: the first file loaded after 32 s before, 0.9 to 1.2 s now.
+- **Until the game's first picture the window shows "Starting Billy Hatcher..." with the seconds so far**, rather than staying black (with a note after 10 s that a busy PC makes it slower). The settings hint's ten seconds now count from the first picture, when it can be seen.
+- **Windows: `billy.lock` is no longer left in the data folder after the game closes.** The lock that keeps a second copy of the game off the same folder is now deleted when it is let go, by the game or by Windows at the process's end, however it ends; it still works the same while the game runs.
+- GCZ, WIA and RVZ disc images are read directly, by the game, the launcher and `qilin-disc`: no converting to ISO first. WIA (LZMA, LZMA2, purge or uncompressed) and RVZ (Zstandard, LZMA or LZMA2) are read; only a `.wia` compressed with bzip2 is refused, with how to convert it to RVZ in Dolphin. Every byte read was checked against the ISO for each format, and the game was built and run from an `.rvz`. `qilin identify` names a GCZ, WIA or RVZ image's game, disc ID and revision as it does an ISO's. The decompressors come from libchdr (BSD-3-Clause); their licences are in the download's `LICENSES/libchdr`.
+- The launcher says plainly which discs work and what they need: an unsupported disc image or file is named with its game, disc ID, region, revision and format before anything is unpacked or built, a wrong file type says which types this download reads, and the identify answer for an unchanged file is kept, so a restart doesn't check the disc again.
+- The README has a "Your disc" section near the top: the exact release, disc ID and revision, the file types and what each needs, how to dump your own disc, and how a dump is checked.
+- **Settings changed in the menu are kept when the game is quit from the menu, or the window closed with it open**: only Close saved them.
+- **A settings file that can't be written (a full disk, the file held by a sync client or a virus scanner) is said on screen**, not only in `billy.log`, so the player knows the menu's changes last only until the game closes.
+- Android: after each rotation, resize or return to the app the swapchain is no longer rebuilt three more times (each with a wait for the GPU, a visible hitch): with the identity pre-transform Android calls every frame suboptimal, which is what is wanted.
+- **"Quit the game" in the settings menu asks first** ("Keep playing" is focused; Esc or the controller's cancel button keeps playing). It sits beside Close, where a controller press or a slip of the mouse lands, and quit at once, losing what the game hadn't saved.
+- **A sound device chosen in the settings and then unplugged (a USB or Bluetooth headset) no longer leaves the game silent.** SDL keeps such a device's stream running on a stand-in that throws the sound away, so the check for a device that stopped asking for sound never saw it go; the game now hears SDL's "device removed" and moves to the system's default.
+- **Quitting while the game is saving no longer loses the save.** Closing the window, or Quit in the settings menu, during "Saving..." used to end the program before the memory card write was committed (it is committed when the card's time is up, and the game stands still while the menu is open). The game now runs on, the menu closed, until the card has been quiet for half a second (five seconds at most), then closes.
+- **A picture the game made from the screen (an EFB copy) and shows again after ten seconds or more no longer comes back blank.** Such a copy exists only on the GPU and can't be made again from memory, so it is now kept until the game writes over its memory, as Dolphin does, instead of being dropped after 600 unused frames (as Wii Sports QilinRecomp's).
+- **Mipmapped textures are drawn at the console's level of detail.** The game's texture LOD bias was applied twice, once by the sampler and again in the pixel shader, so a texture with mip levels was drawn at double its bias. The player's own LOD bias setting is unchanged.
+- **Models that take their matrix from the transform unit's registers are drawn with the right matrix.** A write to XF's matrix-index registers (0x1018, 0x1019) now also sets the command processor's copy, as on the console, so vertices without their own indices no longer use a stale matrix.
+- **Resetting while the game is saving no longer loses the save.** The reset now lets a memory card write that is under way finish first, as the console's own card code does.
+- **A failed save restore (the save held open by another program) no longer costs a backup.** Its copy of the current save is taken back out and nothing is pruned. Saving an unchanged game no longer adds identical copies that push older backups out.
+- **Escape with one of the settings menu's lists open closes the list**, not the whole menu.
+- **The settings menu no longer says MSAA replaces AMD FSR 3 when FSR 3 is in fact on.** At frame rate 60, or "display" on a 60 Hz screen, FSR 3 is in effect, and only pictures between frames turn it off. The menu and the comment in `billy.ini` now say so. FSR 3's modes are also offered as soon as Render resolution is raised, without closing and reopening the menu.
+- **Frame pacing on displays above about 166 Hz:** the vblank target no longer depends on undefined behaviour (a clamp whose floor was above its ceiling).
+- **The previous run's log is no longer emptied when it can't be renamed to `billy.old.log`** (held open by a viewer or a virus scanner): the new run's log is added after it. A log that can't be opened now says why.
+- **Linux: a relative `XDG_DATA_HOME` is ignored**, as the XDG spec and the launcher already do, so saves no longer move with the folder the game was started from.
+- **macOS and Linux: a save's sync interrupted by a signal is tried again** instead of failing the save.
+- **No crash at start-up when the PC's clock can't be converted to a local time**: the console's clock then starts at 2000.
+- **A disc path that exists but can't be read (no permission, a drive that doesn't answer) is reported as such**, not as "no such file or folder".
+- **Windows: a disc image on a network share builds and plays.** The build script resolved its path to PowerShell's `Microsoft.PowerShell.Core\FileSystem::\\server\...` form, which broke the build.
+- **Windows: a build folder made with an older LLVM-MinGW is configured and compiled again** when the pinned version changes. Before, the new compiler was downloaded and named in the output, but the old one was still used.
+- Windows: each guest thread that ended no longer leaks a timer handle.
+- `Check controls and performance`: the performance table's fps, 1% low and worst-frame columns are filled for every report, not only the first.
+- Android (experimental, not yet tested on a device): on a rotated screen the swapchain is the window's way round, so the picture isn't squeezed.
+- The launcher: a build that fails because the drive filled up says so, naming the drive and its free space (it said only "failed (exit code 1)", with "No space left on device" in build.log), and its text wraps only between words (a file type such as `.wbfs` was split as "(." and "wbfs").
+
+### Changed
+
+- **Groundwork for the European (GEZP8P) and Japanese (GEZJ8P) releases.** Every place in the game's code or data the lifter and the runtime name (about 200 addresses in 21 files) now comes from one description per build, by the decomp's names (`recomp/src/builds.*`), checked against the build's own code (`verify_build`); the natives are placed after `main.dol` has chosen its build. A release without a map is found by shape: `qilin sdk` matches the functions of GEZE8P's table by their masked bytes (`recomp/src/sdk_match.*`, fingerprints made from GEZE8P's own `main.dol` with `qilin fingerprints`) and names whatever it can't find. The console follows the build: PAL's 50 Hz and EuRGB60 (`pal60` in `billy.ini`), the European disc's five languages, a Japanese console's font encoding. A memory card save of another region of the game is the game's own, so one save serves every release. GEZE8P's lift is byte-identical; the other releases are untested until a disc is at hand (docs/design.md, "Builds and regions").
+- **The European and Japanese discs are taken, untested.** `qilin identify` takes a GEZP8P or GEZJ8P revision 0 image when every place the port needs is found in its `main.dol` by shape (exit 0, with the new `"checked": false`, its SHA-256 to report), refuses one with places missing by their names, and names an unknown release's `main.dol` by its SHA-256; `--build` also takes those releases' titles. The downloads lift with `--plans {kit}/plans` (`kit/plans/GEZE8P/plan.tsv`, moved by shape to another release), the source build with `--plans data`, the Android app likewise; the launcher manifest, the player and Android READMEs and the README's "Your disc" (supported and untested rows, shared saves, the European console settings) say so.
+- **`billy.sh` on macOS runs as many compiles at once as the memory allows** (one per 1.5 GB), as it already did on Linux, rather than one per core, which made an 8 GB Mac swap. A remembered disc that has moved now gets a message saying so and how to choose it again.
+- Android: every release now has an APK (`-android.apk`) that builds the game on the phone from your own disc image, with no PC needed. It's signed with the same key every release, so updates install over it; the earlier on-device preview APK must be uninstalled first. The game is now linked without OpenGL ES (it draws with Vulkan), which the phone's build was missing and couldn't finish without. CI builds the APK and runs its on-device toolchain in an Android emulator before each release.
+
+## [0.4.8] - 2026-12-16
+
+### Changed
+
+- **The build's version and platform are now the first line of every log and crash report**, and come before command-line errors and the 'already running' message.
+- **Clearer errors.** The wrong disc and a modified `main.dol` say what to do, a failed reset says why and what to do, `billy.sh` stops early with a clear message when the compiler is too old for C++23, and the DVD log notes a read that recovered on retry.
+
+### Fixed
+
+- **A Switch Pro controller's or Joy-Cons' A, B, X and Y are the GameCube's buttons of the same letter.** SDL3 names a controller's buttons by position only, and the defaults put the GameCube's buttons by position on an Xbox pad, so a Switch controller's B (bottom) was A, Y (left) was B, A (right) was X and X (top) was Y. The host now reads the letters SDL says are printed on each controller (`SDL_GetGamepadButtonLabel`, again when the controller is remapped) and, on a controller with Nintendo's letters elsewhere than an Xbox pad's, takes each lettered button as the GameCube's button of that letter (`face_buttons` in `host/include/qilin/host/pad.hpp`). Xbox and PlayStation controllers, and GameCube controllers on an adapter (whose letters already sit where the defaults put them), are unchanged. `billy.ini` keeps its names (an Xbox pad's) and isn't changed: a Switch controller's B shows as pad X, its X as pad B. Anyone who swapped A, B, X or Y by hand in `billy.ini` or the Controls page for a Switch controller should set them back (Controls page: back to the defaults).
+- **A memory-card folder that can't be listed no longer makes every save disappear**, and one unreadable entry no longer ends the listing.
+- **A disc or checkout in a folder with brackets in its name (such as `Billy [GC]`) is found**, so Play works.
+- **Windows: a disc image or extracted folder at a path over 260 characters opens.**
+- **An extracted-folder disc opened with a relative path keeps working** after the working folder changes.
+- **Disc extraction refuses entries named after Windows devices** (NUL, CON, COM1, LPT1...), no longer silently overwrites files whose names differ only by case, and notices a target folder that already exists or is in use.
+
+## [0.4.7] - 2026-12-15
+
+- Format file timestamps portably in the Windows launcher and iOS transfers.
+- Keep DVD transfer counts in sync with file opens and reads.
+
 ### Added
 
 - **AMD FSR 3** (FidelityFX Super Resolution 3.1.6, from AMD's FidelityFX SDK v2.4.0, MIT): temporal anti-aliasing and upscaling of the 3D scene, before the effects that copy the EFB and the HUD (`fsr3 = native | quality | balanced | performance` and the settings menu's AMD FSR 3 list; off by default), and frame generation (`fsr3_frame_generation = on`: a frame made between each two, for a display of 120 Hz). A mode is offered only where the scene it is given has twice the console's resolution or more: render resolution 2x for native, 3x for quality, 4x for balanced and performance; below that the menu greys it and says how far to raise the render resolution, and MSAA is used. FSR 3 takes MSAA's place and works at the game's own frame rate. The projection comes from GX's projection registers; the motion vectors from the position matrices, which hold the camera's view: each draw of the scene that writes depth is drawn again with this frame's matrices and last frame's, paired as for the pictures between frames (`billyhatcher/src/fsr3/`, docs/design.md, "FSR 3"). The shaders are AMD's HLSL compiled once with DXC by `tools/fsr3_sdk.py`; the `.inc` files are committed.
@@ -12,6 +132,13 @@
 
 - **A retrace while the main thread waits for a frame is shown at once** (as Punch-Out!! Wii QilinRecomp's, `next_frame_us`'s stop test and `wake_frame_waiter`): VI's retrace wakes the main thread, which showed that picture only when a frame came or its wait ran out (up to 4 ms). From the retrace to the picture being taken, offscreen into stage 1, side by side with the wake turned off: a median of 0.3-2.1 ms before and 0.008 ms now, a mean of 0.9-2.3 ms before and 0.01-0.05 ms now; 10-600 retraces in 600 over 1 ms before (half of them in stage 1), 0-3 now.
 - **Three frames in flight on the GPU instead of two** (as Punch-Out!! Wii QilinRecomp's renderer; `BILLY_GPU_SLOTS=2` for two): a frame the GPU took longer over than usual had the main thread wait for it before recording the next. Offscreen in stage 1 at 8x with 8x MSAA and SMAA (alternated runs, the development PC's GPU shared with other programs): 279 and 289 frames shown in 300 retraces with three, against 180 and 272 with two; the main thread waited 0.1-3.7 ms a frame for the GPU against 12.5-25 ms. At 60 frames a second with the GPU keeping up, the third is never filled.
+
+## [0.4.2] - 2026-12-14
+
+- Keep guest clock readings consistent across pauses
+- Handle long Windows launcher input and tool paths
+- Fix Windows launcher reopening player kit files
+- Reject ambiguous native paths in cache and capture I/O
 
 ## [0.4.0] - 2026-12-10
 

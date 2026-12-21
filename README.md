@@ -1,10 +1,31 @@
 # BillyHatcher--QilinRecomp
 
-**Plays on Windows, macOS, Linux and iPad / iPhone (iOS).** The Mac download installs it on your iPad or iPhone. An experimental Android ARM64 kit builds a personal APK on your PC; its Windows download includes a guided setup that installs the tools it needs. Physical-device testing is still needed.
+**Plays on Windows, macOS, Linux and iPad / iPhone (iOS).** The Mac download installs it on your iPad or iPhone. An experimental Android app builds the game on the phone itself from your own disc, with no PC needed. Physical-device testing is still needed.
 
 A static recompilation of **Billy Hatcher and the Giant Egg** (SEGA, GameCube, 2003) into portable C++23 with a Vulkan 1.3 renderer, for 64-bit Windows, Linux and macOS on x86-64 or ARM64, and for the iPad through the Mac download. The game's own PowerPC code is translated ahead of time; there is no interpreter, JIT or emulator underneath.
 
-> **No game data is included, and none ever will be.** You need your own copy of the game: the USA release, disc `GEZE8P`, revision 0, as an `.iso`, `.gcm` or `.ciso` image or a folder extracted from one. The game's code is generated from it on your own computer and stays in your build folder.
+> **No game data is included, and none ever will be.** You need your own copy of the game: the USA release, disc `GEZE8P`, revision 0, as an `.iso`, `.gcm`, `.ciso`, `.gcz`, `.rvz` or `.wia` image or a folder extracted from one. The game's code is generated from it on your own computer and stays in your build folder.
+
+## Your disc
+
+The launcher can build and play from an extracted GameCube disc folder containing `sys` and `files` (or `root` in place of `files`). Folder and file names can use different capitalization when the match is unambiguous. Keep the folder for play and updates.
+
+| Game | Release | Disc ID | Revision | Standing | `main.dol` SHA-256 |
+|---|---|---|---|---|---|
+| Billy Hatcher and the Giant Egg | USA | `GEZE8P` | 0 | **supported**: played and checked | `15bc2615652c19624cf9c4ec9ddf97288f1bb335ed5bcf388cc647db13b7992f` |
+| Billy Hatcher and the Giant Egg | Europe | `GEZP8P` | 0 | **untested, found by shape** | any whose places are found |
+| Giant Egg: Billy Hatcher no Daibouken | Japan | `GEZJ8P` | 0 | **untested, found by shape** | any whose places are found |
+
+The USA release is the one this port is made from and played on. There is no map of the European or Japanese release (the only decompilation is of the USA one), so their addresses are found in their own `main.dol` by the shapes of the USA release's functions: `qilin identify` takes such a disc (`"checked": false`) when every place the port needs is found, says it is untested, and names its `main.dol`'s SHA-256; one with a place missing is refused with the places' names. They have never been run here, and anything found wrong stops with a message: please report how it goes, with that SHA-256, so the release can be pinned. Other revisions of these three disc IDs go through the same shape checks and remain untested. The download is the same for all three: the build lifts each with its own plan (`kit/plans/<disc ID>/plan.tsv`), or with the USA release's moved to it by shape.
+
+- **Saves are shared:** a release opens another region's save of the game when it has none of its own (`GEZE8P-*.gci`, `GEZP8P-*.gci`, `GEZJ8P-*.gci` in the card folder), so a save carries over; whether the data inside is the same on each release is untested.
+- **The European release:** the settings menu shows a **60 Hz (EuRGB60)** switch instead of the progressive-scan note, and five languages (English, German, French, Spanish, Italian). `billy.ini` has `[console] language = english|german|french|spanish|italian` and `pal60 = true|false`; the USA and Japanese discs read any language as their own.
+- **The Japanese release** uses a bundled Shift JIS replacement font for the console's memory card messages. The disc remains untested.
+
+- **File types:** a disc image, `.iso`, `.gcm`, `.ciso`, `.gcz`, `.rvz` or `.wia`, read by this download itself (GameCube discs aren't encrypted): no Dolphin or anything else to install, and nothing is uploaded.
+- **Not read:** an NKit image (convert it back to a full ISO with NKit), and a `.wbfs`, which holds a Wii game.
+- **From your own console:** dump your disc as in [Dolphin's guide to ripping games](https://dolphin-emu.org/docs/guides/ripping-games/) (Dolphin's Properties, Info tab, shows the disc's ID and revision).
+- **Checking a dump:** the launcher checks it when you choose it, and so can you, in the download folder: `kit\qilin.exe identify <image> --json --build "Billy Hatcher and the Giant Egg (USA)"` (`kit/qilin` on Linux and macOS). It checks the disc header and `main.dol`'s SHA-256 (above). The right disc says `This is Billy Hatcher and the Giant Egg (USA), disc GEZE8P revision 0: the right disc.`; an untested revision whose places are all found says `This is Billy Hatcher and the Giant Egg (Europe), disc GEZP8P revision 0: untested. This port has no map of it: every place it needs was found in its main.dol by the shape of GEZE8P's code, ...` with its SHA-256; if matching fails, the message gives the disc ID, revision, executable hash and which checks failed. `qilin sdk main.dol --game GEZP8P` lists the places found in a `main.dol` copied out of the disc (`kit/qilin-disc dol <image> main.dol`) or names what is missing.
 
 ## Features
 
@@ -13,6 +34,7 @@ A static recompilation of **Billy Hatcher and the Giant Egg** (SEGA, GameCube, 2
 - **Any aspect ratio:** 16:10, 16:9, 21:9, 32:9 or anything up to 4:1, or the screen's own; the cameras are widened (Hor+), so you see more at the sides, with the HUD at the edges, in the middle or stretched, and menus, loading screens and movies kept 4:3. The HUD can also be moved in from the screen's edges (HUD placement Custom: 0-25% across and down, at any shape).
 - **Higher resolution:** the game drawn at 1x to 8x the GameCube's 640x480, or at whatever fills the window line for line.
 - **Anti-aliasing and upscaling:** SMAA, MSAA at 2, 4 or 8 samples (smoothing leaves, grass and fences too), AMD FSR 1 upscaling with adjustable sharpening, and AMD FSR 3's temporal anti-aliasing, upscaling and frame generation of the 3D scene (the effects and the HUD drawn whole after it; from render resolution 2x).
+- **Draw distance:** Increase visibility for distant objects and rooms up to 16x under **F1 > Display > Draw distance**.
 - **Sharper textures and colour:** anisotropic filtering up to 16x, a texture LOD bias for sharper distances, and 24-bit colour in place of the console's 18-bit dither.
 - **Texture packs:** replacement textures as PNG files at any size, with a dump of the game's own to start from and a reload while the game runs.
 - **CRT look:** raster lines and phosphor stripes, if you want the old television back.
@@ -30,6 +52,8 @@ A static recompilation of **Billy Hatcher and the Giant Egg** (SEGA, GameCube, 2
 - **Settings menu:** in the game (F1 or Esc), pausing it, for every option above.
 - **Platforms:** Windows, Linux on x86-64 and ARM64 (Raspberry Pi 4 and 5 included), macOS on Apple silicon and Intel, and iPad or iPhone through the Mac download.
 
+In F1, tick **Original** to compare the original picture with your current display settings. Untick it to restore your settings.
+
 ## Status
 
 The game boots and gets as far as the start of the first stage:
@@ -41,7 +65,7 @@ The game boots and gets as far as the start of the first stage:
 
 The project also checks itself with runs with `--headless` (no window, GPU or sound) or `--offscreen` (drawn, but not shown), with the controller played by a script, read from logs and frame dumps.
 
-**Enhancements.** Wider pictures (Hor+, with the HUD, menus and movies kept in proportion) and frame rates above the game's own (pictures made between the game's frames: its logic is a fixed 1/60 s step, so it isn't run faster). The **original** preset keeps 4:3 at the console's rate.
+**Enhancements.** Wider pictures (Hor+, with the HUD, menus and movies kept in proportion) and frame rates above the game's own (pictures made between the game's frames: its logic is a fixed 1/60 s step, so it isn't run faster). The **Original** checkbox previews the console's 4:3 picture at its original frame rate.
 
 CI builds and tests everything except the game's own code (which needs the disc) on Windows, Linux and macOS.
 
@@ -49,7 +73,7 @@ CI builds and tests everything except the game's own code (which needs the disc)
 
 The game's code is built on your own computer from your own disc, and never distributed. There are two ways: a download with a launcher, which builds the game for you, or the source.
 
-Your disc must be an image: `.iso`, `.gcm` or `.ciso` (GameCube discs aren't encrypted, so nothing has to be extracted first). The build reads two files from it, `main.dol` and the movie module, and the game reads the rest as it runs. Compressed formats aren't read: convert an `.rvz` or `.gcz` to ISO with Dolphin (right-click the game, Convert File); an NKit image has to be converted back to the original with NKit. The launcher says which it is and what to do.
+Your disc must be an image: `.iso`, `.gcm`, `.ciso`, `.gcz`, `.rvz` or `.wia` (GameCube discs aren't encrypted, so nothing has to be extracted first, and the download reads each itself). The build reads two files from it, `main.dol` and the movie module, and the game reads the rest as it runs. WIA and RVZ also support bzip2 compression. Convert NKit images back to full images with NKit. The launcher says which it is and what to do.
 
 ### Downloads
 
@@ -62,19 +86,23 @@ Each tagged release (`vX.Y.Z`) is to have these attached, built by `.github/work
 | Linux ARM64 (Raspberry Pi 4 or 5, 64-bit Raspberry Pi OS) | `BillyHatcher--QilinRecomp-<version>-linux-arm64.tar.gz` | the same |
 | macOS 14.5 or newer, Apple silicon or Intel | `BillyHatcher--QilinRecomp-<version>-macos.dmg` | drag **Billy Hatcher.app** to Applications, open it |
 | iPad or iPhone, iOS 16 or newer | through the Mac download | build the game on the Mac, then **Play on iPad** |
-| Android 13 or newer, ARM64 (experimental) | `BillyHatcher--QilinRecomp-<version>-android-setup-windows-x64.zip` on Windows; `-android-arm64.zip` for manual builds | on Windows, extract and open **Set up Billy Hatcher for Android.exe**, choose your disc and click **Create Android app**; save **BillyHatcher-Android.apk** and install it on your phone; see the [Android instructions](tools/player-kit/android/README.txt) |
+| Android 13 or newer, ARM64 (experimental) | `BillyHatcher--QilinRecomp-<version>-android.apk` | install it on the phone, open **Billy Hatcher**, choose your disc image and tap **Build game**; see [Android](#android-experimental) |
 
-The launcher asks for your disc (or takes it dropped onto its window), checks it with `qilin identify`, and the first time builds the game from it with the bundled compiler (LLVM-MinGW on Windows, zig on Linux; on a Mac, Apple's own, which it offers to install): it copies out `main.dol`, lifts it and the movie module to C++, lifts the DSP microcode, and compiles that against the prebuilt rest. That takes a few minutes, much longer on a Raspberry Pi. After that Play starts the game at once, and Check for updates fetches a newer release. The download holds nothing made from the game. Each download's `README.txt` has the details, and `tools/player-kit/` how they are made (the launcher in `tools/player-kit/launcher` is the shared one from Toy Commander QilinRecomp). On a Mac with Xcode, the app can also build the game for an iPad and install it there (**Play on iPad**, with your own Apple ID, a free one included; it copies your disc image across), as Toy Commander QilinRecomp's does: the Mac app carries the runtime built for iPadOS (`tools/player-kit/package-ios-kit.sh`, `ios.cmake`, `ios/`).
+The launcher accepts your disc image, extracted folder, or the `sys/main.dol` inside that folder. It checks the disc with `qilin identify`, and the first time builds the game from it with the bundled compiler (LLVM-MinGW on Windows, zig on Linux; on a Mac, Apple's own, which it offers to install): it copies out `main.dol`, lifts it and the movie module to C++, lifts the DSP microcode, and compiles that against the prebuilt rest. That takes a few minutes, much longer on a Raspberry Pi. After that Play starts the game at once, and Check for updates fetches a newer release. The download holds nothing made from the game. Each download's `README.txt` has the details, and `tools/player-kit/` how they are made (the launcher in `tools/player-kit/launcher` is the shared one from Toy Commander QilinRecomp). On a Mac with Xcode, the app can also build the game for an iPad and install it there (**Play on iPad**, with your own Apple ID, a free one included; it copies your disc image across), as Toy Commander QilinRecomp's does: the Mac app carries the runtime built for iPadOS (`tools/player-kit/package-ios-kit.sh`, `ios.cmake`, `ios/`).
 
 ### Android (experimental)
 
-The two Android downloads are built by `.github/workflows/player-kit-android.yml` (as Mario Kart: Double Dash!! QilinRecomp's): the runtime cross-compiled with the Android NDK for ARM64 (`tools/player-kit/android.cmake`), the app's Gradle project, and on Windows a setup window (`tools/player-kit/android-builder`) with this version's disc and recompiler tools. Neither holds anything made from the game: the setup lifts the code from your own disc on your PC, downloads Python, Java and the Android build tools from their official sources (pinned in `dependencies.json`), and builds a personal APK, signed with your PC's own Android key. On the phone, the app copies in the same disc image and plays it.
+Each release has an APK, `BillyHatcher--QilinRecomp-<version>-android.apk`, that builds the game on the phone, with no PC step. Copy it to the phone (or download it there) and open it to install it; Android asks you to allow installs from your browser or file manager the first time. In the app, **Choose game image** copies in your own USA disc image (`.iso`, `.gcm`, `.ciso`, `.gcz`, `.rvz` or `.wia`, read as on the desktop; the phone needs free space for the copy, which the app checks first), and **Build game** recompiles it on the phone with the compiler the app carries; that takes a while, with the screen kept on, and after it **Play** starts the game at once. The APK holds nothing made from the game.
 
-A GPU driver with **Vulkan 1.3 is required**. This build is experimental and hasn't been tested on a physical Android device by the maintainer. The touch controls are the GameCube controller as the desktop game maps it, laid out for the game: the stick at the bottom left, A with B, X and Y around it at the bottom right and Z above them, L and R at the sides, Start at the top, and a drag anywhere else on the right half for the C-stick (the camera). They can be switched off in the app's launcher for a controller. A separate Settings button opens the settings menu (F1's), which works by touch. The game's reset, or a save restore, closes the app: open it again.
+The APK is signed with the project's own release key, the same for every release, so a newer release installs over an older one and keeps the built game and saves. The earlier on-device preview APK (`android-on-device-preview.1`) was signed with a different key: uninstall it before installing a release's APK. The APK is built by `.github/workflows/android-apk.yml` (`tools/player-kit/build-android-apk.sh`), which first runs the APK's toolchain on a test program in an Android emulator.
+
+The older PC-assisted route below is still in the source but no longer in the releases: the two Android downloads are built by `.github/workflows/player-kit-android.yml` (as Mario Kart: Double Dash!! QilinRecomp's): the runtime cross-compiled with the Android NDK for ARM64 (`tools/player-kit/android.cmake`), the app's Gradle project, and on Windows a setup window (`tools/player-kit/android-builder`) with this version's disc and recompiler tools. Neither holds anything made from the game: the setup lifts the code from your own disc on your PC, downloads Python, Java and the Android build tools from their official sources (pinned in `dependencies.json`), and builds a personal APK, signed with your PC's own Android key. On the phone, the app copies in the same disc image and plays it.
+
+A GPU driver with **Vulkan 1.3 is required**. This build is experimental and hasn't been tested on a physical Android device by the maintainer. The touch controls are the GameCube controller as the desktop game maps it, laid out for the game: the stick at the bottom left, A with B, X and Y around it at the bottom right and Z above them, L and R at the sides, Start at the top, and a drag anywhere else on the right half for the C-stick (the camera). They can be switched off in the app's launcher for a controller. A separate Settings button, or Android's Back, opens the settings menu (F1's), which works by touch and has Quit the game. The game's reset, or a save restore, closes the game for a moment and opens it again.
 
 ### From the source on Windows
 
-With Visual Studio 2022 (17.10 or newer, with "Desktop development with C++", which brings CMake and Ninja) and Git installed, in the project's folder:
+With Visual Studio 2022 (17.10 or newer) or 2026 (with "Desktop development with C++", which brings CMake and Ninja) and Git installed, in the project's folder:
 
 - **`Play Billy Hatcher.bat`** opens the launcher, the downloads' own (the first time it builds the launcher first): choose your disc there (or drop it onto the window), and it builds the game and starts it. Its Check for updates fast-forwards your checkout from GitHub and builds again. This launcher is `tools/player-kit/source-launcher.cpp` over the shared one, as Wind Waker HD QilinRecomp's.
 - **`Update Billy Hatcher.bat`** pulls the latest code, rebuilds what changed and starts the game.
@@ -85,7 +113,7 @@ The building is `tools/build-billy.ps1`'s (`Play Billy Hatcher.bat -ChooseDisc` 
 
 ```sh
 ./billy.sh --disc path/to/your/disc.iso    # the first time: builds, then starts
-./billy.sh                                 # after that
+./billy.sh                                 # after that (after a git pull by hand, it builds what changed first)
 ./billy.sh update                          # git pull, rebuild what changed, start
 ```
 
@@ -107,6 +135,7 @@ The build reads `main.dol` and `movie_module.rel` from the disc, lifts the game'
 billyhatcher [--headless | --offscreen] <disc image or extracted folder>
 ```
 
+- `--help` (or `-h`) prints this usage and `--version` the build; any other option is refused by name, rather than looked for as a disc.
 - `--headless`: no window, GPU or sound; the game runs and its frames are waited for but not drawn.
 - `--offscreen`: drawn by the GPU but not shown. With `BILLY_DUMP=<folder>`, every 60th frame shown is saved there as a PPM (`BILLY_DUMP_EVERY=<n>` changes the 60).
 - `BILLY_INPUT="Start@30,A@32"` plays the first controller port from a script, in seconds of game time (`BILLY_INPUT2` to `BILLY_INPUT4` the other ports); `billyhatcher/src/input_map.hpp` has the whole syntax.
@@ -115,17 +144,17 @@ billyhatcher [--headless | --offscreen] <disc image or extracted folder>
 
 ### Where things are kept
 
-Everything lives in `qilin/billy` in your per-user application data (Windows: `%LOCALAPPDATA%\qilin\billy`):
+Everything lives in `qilin/billy` in your per-user application data: on Windows `%LOCALAPPDATA%\qilin\billy`, on macOS `~/Library/Application Support/qilin/billy`, on Linux `~/.local/share/qilin/billy` (or under `$XDG_DATA_HOME` when that is set), on an iPad or iPhone `qilin/billy` in the app's Documents (which the Files app shows). To keep it somewhere else (a USB stick, a second set of saves), set `QILIN_SAVE_DIR` to that folder before starting (the launcher follows it too, and keeps its disc choice and build cache there), or `BILLY_SAVE_DIR` for the game alone; the folder is made if it isn't there. It holds:
 
 - `billy.ini`: the settings, written with every key and its comments the first time the game runs. The settings menu changes it; any text editor works too.
 - `card-a/`: the memory card in slot A, one `.gci` file per save. Slot B holds a card while a `card-b/` folder exists. `save-backups/` keeps the previous versions of each save.
 - `billy.log` (and `billy.old.log`, the run before): send it with any bug report.
 
-For controller or performance trouble on Windows, **`Check controls and performance.bat`** (in the download's folder and the project's, once the game is built; as APB QilinRecomp's) starts the game with the disc it remembers, logging every button change and the controllers' ports and rumble (`BILLY_INPUT_LOG`, `BILLY_DEVICES_LOG`), and shows a checklist. When the game ends, a new folder under `Hardware checks` holds the log (with its five-second performance reports), the settings, any F9 captures taken meanwhile, `system.txt` (Windows, the processor, the graphics driver) and `performance.txt` (the reports as a table, and the game's work a retrace, frame rates, late retraces and the sound's late buffers over the run). Nothing is uploaded. `tools/player-kit/check-controls.ps1 -Summarise <log>` makes that table from any log.
+For controller or performance trouble on Windows, the maintainer's **`Check controls and performance.bat`** (in the project's folder, kept out of the downloads as APB QilinRecomp's; copy it and `tools/player-kit/check-controls.ps1` into a download's folder, the script into `kit`, once the game is built) starts the game with the disc it remembers, logging every button change and the controllers' ports and rumble (`BILLY_INPUT_LOG`, `BILLY_DEVICES_LOG`), and shows a checklist. When the game ends, a new folder under `Hardware checks` holds the log (with its five-second performance reports), the settings, any F9 captures taken meanwhile, `system.txt` (Windows, the processor, the graphics driver) and `performance.txt` (the reports as a table, and the game's work a retrace, frame rates, late retraces and the sound's late buffers over the run). Nothing is uploaded. `tools/player-kit/check-controls.ps1 -Summarise <log>` makes that table from any log.
 
 ### Keys and the settings menu
 
-The keyboard plays the first port (X is A, Z is B, Enter is Start, the arrow keys the stick); controllers take the ports in the order each first has a button pressed. Everything can be rebound.
+The keyboard plays the first port (X is A, Z is B, Enter is Start, the arrow keys the stick); controllers take the ports in the order each first has a button pressed. Everything can be rebound. A controller's buttons are the GameCube's by position (an Xbox pad's A is A, its X is B, its B is X); a Nintendo controller with Switch letters (Switch Pro, Joy-Cons) is read by its letters instead, so its A is A, B is B, X is X and Y is Y. In `billy.ini` and the Controls page the inputs keep an Xbox pad's names, so a Switch controller's B shows as pad X and its X as pad B.
 
 | Key | What |
 |---|---|
@@ -134,7 +163,7 @@ The keyboard plays the first port (X is A, Z is B, Enter is Start, the arrow key
 | F9 | Capture the next frames for a bug report |
 | F11 or Alt+Enter | Full screen |
 
-The menu, carried over from the Mario Kart recompilation, has three pages: **Controls** (which controller plays which port, every control's inputs, dead zones, rumble, the console's reset button), **Display** (full screen, scaling, render resolution, SMAA, FSR 1, FSR 3 and its frame generation, a CRT look, vsync, anisotropic filtering, colour depth, the graphics device) and **Game** (volume, sound device, the console's own settings, previous saves).
+The menu, carried over from the Mario Kart recompilation, has three pages: **Controls** (which controller plays which port, every control's inputs, dead zones, rumble, the console's reset button), **Display** (full screen, scaling, render resolution, SMAA, FSR 1, FSR 3 and its frame generation, a CRT look, vsync, anisotropic filtering, the graphics device) and **Game** (volume, sound device, the console's own settings, previous saves). 24-bit colour is enabled by default.
 
 Some of the settings (each in `billy.ini` with its comment, and in the menu):
 
@@ -174,7 +203,8 @@ Each reads your own disc or its `main.dol`; none of their output belongs in the 
 build/qilin-disc info|list|extract|dol|verify <image or folder>   # the disc
 build/qilin identify <image> --json                              # is it the supported build?
 build/qilin info|insns|cfg|coverage|suspects path/to/main.dol     # sections, listing, functions, coverage
-build/qilin lift path/to/main.dol -o generated --plan data/GEZE8P/plan.tsv --movie-disc <image>
+build/qilin lift path/to/main.dol -o generated --plans data --movie-disc <image>   # its release's plan (data/<disc ID>/plan.tsv, or GEZE8P's moved by shape)
+build/qilin sdk path/to/main.dol [--game GEZP8P]                  # the places the port needs, found by shape, or what is missing
 build/qilin-dsp lift path/to/main.dol -o dsp_ucode.cpp            # the DSP microcode as C++
 ```
 

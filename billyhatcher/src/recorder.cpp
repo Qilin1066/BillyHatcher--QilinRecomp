@@ -32,6 +32,8 @@
 
 #include "gx.hpp"
 #include "hud.hpp"
+#include "qilin/path.hpp"
+#include "qilin/rt/file.hpp"
 #include "qilin/rt/system.hpp"
 #include "texture.hpp"
 
@@ -1029,7 +1031,7 @@ constexpr uint32_t derived_of(unsigned reg) {
     if (reg >= 0xE0 && reg <= 0xE7) return kDerTev;
     if (reg >= 0x06 && reg <= 0x0E) return kDerInd;
     if (reg >= 0xE8 && reg <= 0xF2) return kDerFog;  // (and the viewport's width, XF 0x101A)
-    return reg == 0xF4 ? kDerZtex : 0;
+    return reg == 0xF4 ? uint32_t{kDerZtex} : 0u;
 }
 void build_bp_derived(const Registers& r, State& s, uint32_t groups = ~0u);
 void build_whole(const Registers& r, State& s) {
@@ -1932,9 +1934,14 @@ struct Survey {
     uint64_t frames = 0, vertices[8] = {}, within[8] = {}, beyond[8] = {}, draws = 0;
 };
 Survey* const g_survey = [] () -> Survey* {
-    const char* path = std::getenv("BILLY_SURVEY");
-    FILE* f = path && *path ? std::fopen(path, "w") : nullptr;
-    if (!f) return nullptr;
+    // (As BILLY_INTERP_LOG: a path, so one outside the ANSI code page opens on Windows; and said if it can't.)
+    const auto path = qilin::rt::environment_path("BILLY_SURVEY");
+    if (path.empty()) return nullptr;
+    FILE* f = qilin::rt::open_file(path, "w");
+    if (!f) {
+        qilin::rt::log("BILLY_SURVEY: can't write %s: no survey", qilin::utf8_path(path).c_str());
+        return nullptr;
+    }
     auto* s = new Survey;
     s->out = f;
     return s;

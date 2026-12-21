@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "interp.hpp"
+#include "builds.hpp"
 
 // Only the Blender is exercised: no game matrix loader is installed.
 namespace billy::mtxtag {
@@ -187,6 +188,7 @@ void many_models() {
 }  // namespace
 
 int main() {
+    qilin::set_running_build(qilin::pinned_build());  // (the places of GEZE8P, the build these tests are written for: builds.cpp)
     texture_materials();
     changed_texgen();
     many_models();

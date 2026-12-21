@@ -138,8 +138,114 @@ int save_failures_test() {
     return failures;
 }
 
+// A Vulkan list that grows between counting and filling (VK_INCOMPLETE) is read again whole; one that
+// never settles fails, the list given before kept; an error is passed on.
+int enumeration_test() {
+    using qilin::host::detail::enumerate;
+    int failures = 0;
+    std::vector<uint32_t> entries{99};
+    unsigned counts = 0;
+    const auto grows = [&](uint32_t* count, uint32_t* values) {
+        if (!values) {
+            *count = ++counts;
+            return VK_SUCCESS;
+        }
+        values[0] = 10;
+        if (*count < 2) return VK_INCOMPLETE;
+        values[1] = 20;
+        return VK_SUCCESS;
+    };
+    if (enumerate(entries, grows) != VK_SUCCESS || entries != std::vector<uint32_t>{10, 20} || counts != 2)
+        std::puts("vktest: a list that grew between counting and filling wasn't read again"), ++failures;
+    const auto unstable = [](uint32_t* count, uint32_t* values) {
+        *count = 1;
+        return values ? VK_INCOMPLETE : VK_SUCCESS;
+    };
+    if (enumerate(entries, unstable) != VK_INCOMPLETE || entries != std::vector<uint32_t>{10, 20})
+        std::puts("vktest: a list that never settles isn't refused"), ++failures;
+    const auto failed = [](uint32_t* count, uint32_t* values) {
+        *count = 1;
+        return values ? VK_ERROR_OUT_OF_HOST_MEMORY : VK_SUCCESS;
+    };
+    if (enumerate(entries, failed) != VK_ERROR_OUT_OF_HOST_MEMORY) std::puts("vktest: a list's error is lost"), ++failures;
+    const auto empty = [](uint32_t* count, uint32_t*) {
+        *count = 0;
+        return VK_SUCCESS;
+    };
+    if (enumerate(entries, empty) != VK_SUCCESS || !entries.empty()) std::puts("vktest: an empty list isn't empty"), ++failures;
+    return failures;
+}
+
+// The pipeline cache's bytes for saving: a cache that grew between sizing and filling is asked
+// again (it was a failed save, and three stopped saving for the session); an empty one is nothing
+// to save, not a failure; a driver's error is.
+int pipeline_cache_bytes_test() {
+    using qilin::host::pipeline_cache_bytes;
+    int failures = 0;
+    std::vector<char> out;
+    size_t grown = 4;
+    unsigned asks = 0;
+    const auto growing = [&](size_t* size, void* data) {
+        ++asks;
+        if (!data) {
+            *size = grown;
+            return VK_SUCCESS;
+        }
+        if (*size < grown + 2) {  // (two more bytes by the time it's filled, the first time)
+            std::memset(data, 'a', *size);
+            grown += 2;
+            return VK_INCOMPLETE;
+        }
+        std::memset(data, 'b', grown);
+        *size = grown;
+        return VK_SUCCESS;
+    };
+    grown = 4;
+    const auto settles = [&](size_t* size, void* data) {
+        if (!data) {
+            *size = grown;
+            return VK_SUCCESS;
+        }
+        if (asks++ == 0) {
+            std::memset(data, 'a', *size);
+            grown += 2;
+            return VK_INCOMPLETE;
+        }
+        std::memset(data, 'b', grown);
+        *size = grown;
+        return VK_SUCCESS;
+    };
+    asks = 0;
+    if (!pipeline_cache_bytes(out, settles) || out != std::vector<char>(6, 'b'))
+        std::puts("vktest: a pipeline cache that grew while it was read wasn't read again"), ++failures;
+    grown = 4, asks = 0;
+    if (!pipeline_cache_bytes(out, growing) || out.empty() || out.size() > grown)
+        std::puts("vktest: a pipeline cache that keeps growing isn't saved as far as it got"), ++failures;
+    const auto nothing = [](size_t* size, void*) {
+        *size = 0;
+        return VK_SUCCESS;
+    };
+    if (!pipeline_cache_bytes(out, nothing) || !out.empty()) std::puts("vktest: an empty pipeline cache counts as a failed save"), ++failures;
+    const auto broken = [](size_t* size, void* data) {
+        *size = 8;
+        return data ? VK_ERROR_OUT_OF_HOST_MEMORY : VK_SUCCESS;
+    };
+    if (pipeline_cache_bytes(out, broken) || !out.empty()) std::puts("vktest: a driver's error reading the cache is taken for bytes"), ++failures;
+    return failures;
+}
+
+// Vulkan's results by name in the fatal message, not "an unknown result" for one a driver commonly gives.
+int result_name_test() {
+    int failures = 0;
+    for (const VkResult r : {VK_ERROR_UNKNOWN, VK_ERROR_FRAGMENTATION, VK_ERROR_INVALID_EXTERNAL_HANDLE, VK_ERROR_DEVICE_LOST})
+        if (std::strncmp(qilin::host::result_name(r), "VK_", 3) != 0) std::printf("vktest: result %d has no name\n", int(r)), ++failures;
+    return failures;
+}
+
 int main() {
-    if (const int failures = controller_db_test() + save_failures_test() + controller_key_test() + surface_format_test()) return failures;
+    if (const int failures = controller_db_test() + save_failures_test() + controller_key_test() + surface_format_test() +
+                             enumeration_test() + pipeline_cache_bytes_test() + result_name_test())
+        return failures;
     if (!vulkan_13_device()) {
         std::puts("vktest: no Vulkan 1.3 device here: skipped");
         return std::getenv("QILIN_REQUIRE_GRAPHICS") ? 1 : 77;
@@ -149,9 +255,18 @@ int main() {
     o.width = 64;
     o.height = 36;
     qilin::host::Display d(o);
+    d.present_again();  // Before the first game picture, the startup overlay has a black background.
+    const auto startup = d.read_back();
+    if (startup.size() != 64 * 36 * 4 || startup[0] || startup[1] || startup[2]) {
+        std::puts("vktest: the startup picture is not black");
+        return 1;
+    }
     std::vector<uint8_t> frame(8 * 4 * 4);
     for (size_t i = 0; i < frame.size(); i += 4) frame[i] = 255, frame[i + 1] = 0, frame[i + 2] = 0, frame[i + 3] = 255;  // red
-    d.present(8, 4, frame.data(), 2.0f, 4);  // 64x32 inside 64x36: bars of 2 rows
+    if (!d.present(8, 4, frame.data(), 2.0f, 4)) {  // 64x32 inside 64x36: bars of 2 rows
+        std::puts("vktest: the first game picture was rejected");
+        return 1;
+    }
     const std::vector<uint8_t> px = d.read_back();
     auto at = [&](int x, int y) { return &px[static_cast<size_t>(y * 64 + x) * 4]; };
     int failures = 0;

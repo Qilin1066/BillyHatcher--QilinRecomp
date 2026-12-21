@@ -13,11 +13,16 @@
 #include <optional>
 #include <random>
 #include <string>
+#include <vector>
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 
 #include "boot.hpp"
 #include "card.hpp"
 #include "save_history.hpp"
 #include "device_harness.hpp"
+#include "builds.hpp"
 
 namespace rt = qilin::rt;
 namespace fs = std::filesystem;
@@ -38,6 +43,7 @@ fs::path user_folder() { return folder; }
 }
 
 int main() {
+    qilin::set_running_build(qilin::pinned_build());  // (the places of GEZE8P, the build these tests are written for: builds.cpp)
     // A data folder named outside the system's code page (Japanese, accents), as a player's own
     // %LOCALAPPDATA% can be, and no UTF-8 manifest in this test: every card file and message goes
     // through it.
@@ -204,7 +210,10 @@ int main() {
     fs::rename(folder / "save-backups", folder / "saved-history");
     { std::ofstream obstruction(folder / "save-backups"); obstruction << "blocked"; }
     std::memset(rt::guest_ptr(buffer), 0x22, 0x2000);
+    check(billy::take_card_problem().empty(), "no save has failed yet: nothing to tell the player");
     check(write(info, buffer, 0x2000, 0) == -5 && bytes(save) == good, "if the old save can't be kept, the write fails and the save stays");
+    check(billy::take_card_problem().find("save-backups") != std::string::npos && billy::take_card_problem().empty(),
+          "and the player is told why (once), not only billy.log");
     fs::remove(folder / "save-backups");
     fs::rename(folder / "saved-history", folder / "save-backups");
     check(write(info, buffer, 0x2000, 0) == 0 && billy::save_backups(folder).size() == 2, "with the history back, the write goes through");
@@ -250,7 +259,9 @@ int main() {
     callbacks.clear();
     uint64_t t = now;
     check(call("CARDReadAsync", info, buffer2, 0x200, 0x100, cb) == -128 && callbacks.empty(), "a refused call returns its error and never calls back");
+    check(!billy::card_saving(0), "no save under way before the write");
     check(call("CARDWriteAsync", info, buffer, 0x2000, 0, cb) == 0 && now == t && callbacks.empty(), "an accepted one returns READY at once");
+    check(billy::card_saving(0), "a save is under way while it writes (a quit waits for it)");
     check(call("CARDFreeBlocks", 0, out, out + 4) == -1 && call("CARDReadAsync", info, buffer2, 0x200, 0, cb) == -1, "the card is busy meanwhile");
     fs::create_directories(folder / "card-b");
     check(call("CARDProbeEx", 1, out, out + 4) == 0 && call("CARDMountAsync", 1, buffer, detach_cb, cb2) == 0, "a card put in slot B mounts while A writes");
@@ -259,6 +270,7 @@ int main() {
     advance(cpu, ms(2));
     check(callbacks.size() == 2 && callbacks[0] == Callback{cb, 0, 0, t + ms(300)} && callbacks[1] == Callback{cb2, 1, 0, t + ms(300)},
           "both finish at 300 ms, in the order they began");
+    check(!billy::card_saving(0) && billy::card_saving(60'000'000'000), "after it, nothing under way, but it ended just now");
     callbacks.clear();
     t = now;
     set(name, "ghost");
@@ -323,11 +335,18 @@ int main() {
     check(callbacks.size() == 1 && callbacks[0] == Callback{detach_cb, 1, 0xFFFFFFFDu, t}, "and its detach callback says so");
     callbacks.clear();
     check(call("CARDFormatAsync", 1, done) == -3 && call("__CARDFormatRegionAsync", 1, 0, done) == -3, "there's no formatting an empty slot");
-    const size_t kept = billy::save_backups(folder).size();
+    std::vector<std::string> held;  // (a file the same as its newest backup already is in the history)
+    for (const auto& e : fs::directory_iterator(folder / "card-a"))
+        if (e.path().extension() == ".gci" && e.path().filename() != "broken.gci") held.push_back(bytes(e.path()));
     check(wait(call("CARDFormatAsync", 0, done), 0) == 0 && took == ms(750) && free_bytes() == 251 * 8192 && free_files() == 127 &&
           !fs::exists(folder / "card-a" / "public.gci") && !fs::exists(save), "formatting empties the card");
-    check(billy::save_backups(folder).size() == kept + 3 && fs::exists(folder / "card-a" / "broken.gci"),
-          "each file it held is in the history; what wasn't a card file is left alone");
+    bool all_kept = !held.empty();
+    for (const std::string& file : held) {
+        bool found = false;
+        for (const auto& b : billy::save_backups(folder)) found |= bytes(b.file) == file;
+        all_kept &= found;
+    }
+    check(all_kept && fs::exists(folder / "card-a" / "broken.gci"), "each file it held is in the history; what wasn't a card file is left alone");
     check(create(0, name, 0x2000, info) == 0 && wait(call("__CARDFormatRegionAsync", 0, 0, done), 0) == 0 && took == ms(750) &&
               free_bytes() == 251 * 8192,
           "__CARDFormatRegionAsync (with the encoding) formats as well");
@@ -352,6 +371,43 @@ int main() {
     check(wait(call("CARDDeleteAsync", 0, name2, done), 0) == 0 && call("CARDOpen", 0, name2, info) == -4 &&
               fs::exists(folder / "card-a" / "Copied (download).gci"),
           "deleting the save deletes it once; the copy left out stays in the folder");
+
+    // ---- a save whose extension is in capitals (SAVE.GCI, from a card manager) is on the card too;
+    // another manager's format (.gcs, .sav) is said and left alone
+    {
+        std::string save_file(64 + 8192, '\x66');
+        std::memset(save_file.data(), 0, 64);
+        std::memcpy(save_file.data(), "GEZE8P", 6);
+        std::memcpy(save_file.data() + 8, "Loud", 4);
+        save_file[0x34] = 4, save_file[0x39] = 1;
+        std::ofstream(folder / "card-a" / "LOUD.GCI", std::ios::binary) << save_file;
+        std::ofstream(folder / "card-a" / "other.gcs", std::ios::binary) << "a .gcs header and then a save";
+    }
+    call("CARDUnmount", 0);
+    set(name2, "Loud");
+    check(mount(0) == 0 && call("CARDOpen", 0, name2, info) == 0 && read(info, buffer2, 0x200, 0) == 0 && *rt::guest_ptr(buffer2) == 0x66,
+          "a .GCI file is read as a .gci");
+    check(wait(call("CARDDeleteAsync", 0, name2, done), 0) == 0 && !fs::exists(folder / "card-a" / "LOUD.GCI") &&
+              fs::exists(folder / "card-a" / "other.gcs"),
+          "and deleted as one; the .gcs is left in the folder");
+
+#if !defined(_WIN32)
+    // ---- a card folder that can't be listed (its permissions changed, a network share's hiccup): the
+    // saves stay as last seen, rather than the card reading as empty and the game offering a new save.
+    // (Not as root, whom permissions don't stop.)
+    if (geteuid() != 0) {
+        call("CARDUnmount", 0);
+        set(name2, "Copied");
+        check(mount(0) == 0 && call("CARDOpen", 0, name2, info) == 0 && read(info, buffer2, 0x200, 0) == 0 &&
+                  *rt::guest_ptr(buffer2) == 0x22,
+              "mounted again: the copy left out is now the save");
+        call("CARDUnmount", 0);
+        fs::permissions(folder / "card-a", fs::perms::none);
+        const bool mounted = mount(0) == 0, opened = call("CARDOpen", 0, name2, info) == 0;
+        fs::permissions(folder / "card-a", fs::perms::owner_all);
+        check(mounted && opened, "a card folder that can't be listed keeps the saves it was last seen with");
+    }
+#endif
 
     fs::remove_all(folder);
     std::printf("%s\n", failures ? "FAILED" : "all passed");

@@ -21,6 +21,7 @@
 #include "qilin/rt/system.hpp"
 #include "recorder.hpp"
 #include "texture.hpp"
+#include "builds.hpp"
 
 namespace {
 
@@ -646,8 +647,8 @@ constexpr uint32_t kMode = 0x80310000u;
 float g_bar_tangent = 0, g_bar_aspect = 0;
 uint32_t g_bar_width = 0;
 void life_bar_original(rt::Cpu& c) {
-    g_bar_width = rt::peek16(rt::peek32(enhance::kRenderMode) + 4);
-    const uint32_t block = rt::peek32(enhance::kCameraBlock);
+    g_bar_width = rt::peek16(rt::peek32(enhance::render_mode()) + 4);
+    const uint32_t block = rt::peek32(enhance::camera_block());
     c.r[3] = 0;  // (no camera: not shown, as the game's)
     if (block != kCameras) return;
     const uint32_t cam = block + 0x20 + 0x98 * rt::peek32(block + 0x3E4);
@@ -661,8 +662,8 @@ void test_life_bar() {
     const uint32_t cam = kCameras + 0x20 + 0x98;  // (the second, current one)
     rt::poke32(kCameras + 0x3E4, 1);
     rt::poke32(cam + 0x48, f2u(tangent)), rt::poke32(cam + 0x4C, f2u(aspect));
-    rt::poke32(enhance::kCameraBlock, kCameras);
-    rt::poke32(enhance::kRenderMode, kMode);
+    rt::poke32(enhance::camera_block(), kCameras);
+    rt::poke32(enhance::render_mode(), kMode);
     rt::poke16(kMode + 4, 640), rt::poke16(kMode + 6, 480), rt::poke16(kMode + 8, 480);
     const auto bar = enhance::replacements()[2].fn;
     const auto run = [&] {
@@ -686,9 +687,9 @@ void test_life_bar() {
         check(rt::peek32(cam + 0x48) == f2u(tangent) && rt::peek32(cam + 0x4C) == f2u(aspect) && rt::peek16(kMode + 4) == 640,
               at + "the camera's numbers and the frame width are put back");
     }
-    rt::poke32(enhance::kCameraBlock, 0);
+    rt::poke32(enhance::camera_block(), 0);
     check(run() == 0 && g_bar_width == 640 && rt::peek32(cam + 0x48) == f2u(tangent), "with no cameras the bar sees the game's own");
-    rt::poke32(enhance::kCameraBlock, kCameras);
+    rt::poke32(enhance::camera_block(), kCameras);
     check(enhance::widened_width(640, 3.0f) == 1920 && enhance::widened_width(40000, 3.0f) == 0, "a frame width past the halfword: none");
     enhance::set_aspect(4.0f / 3.0f, billy::Hud::edges);
 }
@@ -773,12 +774,24 @@ void test_texture_expiry() {
     for (unsigned i = 0; i < 300; ++i) gx::textures_end_frame(frame);
     check(!released(idle) && !released(idle_copy), "unused texture entries are retained for 600 frames");
     gx::textures_end_frame(frame);
-    check(released(idle) && released(idle_copy), "unused texture entries are released on frame 601");
+    check(released(idle), "unused texture entries are released on frame 601");
+    // An EFB copy exists only on the GPU (its memory never got the copy's texels): unused, it stays
+    // while its memory holds what it did.
+    check(!released(idle_copy), "an unused EFB copy whose memory is unchanged is kept");
     check(!released(active) && !released(active_copy), "refreshed texture entries keep their own deadline");
     for (unsigned i = 0; i < 299; ++i) gx::textures_end_frame(frame);
     check(!released(active) && !released(active_copy), "refreshed entries remain until 600 frames after their hit");
     gx::textures_end_frame(frame);
-    check(released(active) && released(active_copy), "refreshed entries expire on their new deadline");
+    check(released(active), "refreshed entries expire on their new deadline");
+    check(!released(active_copy), "a refreshed EFB copy with unchanged memory is kept past its deadline");
+    for (unsigned i = 0; i < 1200; ++i) gx::textures_end_frame(frame);
+    check(!released(idle_copy) && !released(active_copy), "unchanged EFB copies are kept however long they go unused");
+    // The game writes over one copy's memory: it can never be found again, so it goes at a sweep.
+    rt::guest_ptr(0x80000000u | (kBase + 192))[5] ^= 0x5Au;
+    for (unsigned i = 0; i < 601; ++i) gx::textures_end_frame(frame);
+    check(released(active_copy), "an unused EFB copy goes once its memory has changed");
+    check(!released(idle_copy), "...and only that one");
+    check(use(kBase + 128) == idle_copy, "an EFB copy kept unused is found again at its address");
 }
 
 void test_indexed_tiles() {
@@ -910,6 +923,7 @@ void test_rgba8_tiles() {
 }  // namespace
 
 int main() {
+    qilin::set_running_build(qilin::pinned_build());  // (the places of GEZE8P, the build these tests are written for: builds.cpp)
     test_rgba8_tiles();
     test_rgb16_tiles();
     test_cmpr_palette_modes();

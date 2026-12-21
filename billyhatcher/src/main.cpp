@@ -1,6 +1,6 @@
 // billyhatcher: the recompiled game.
 //
-//   billyhatcher [--headless | --offscreen] <the disc: an image (.iso, .gcm, .ciso) or an extracted folder (sys/, files/)>
+//   billyhatcher [--headless | --offscreen] <the disc: an image (.iso, .gcm, .ciso, .gcz, .wia, .rvz) or an extracted folder (sys/, files/)>
 //
 // The guest runs on threads of its own (threads.cpp); this thread owns the
 // window and the GPU: it handles the window's events, draws the frames the
@@ -19,6 +19,7 @@
 // shift them); input_map.hpp has the whole of it.
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -27,13 +28,17 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <optional>
 #include <span>
 #include <thread>
 #include <string>
+#include <string_view>
+#include <system_error>
 #include <unordered_map>
 #include <vector>
 
 #include "boot.hpp"
+#include "qilin/disc/disc.hpp"
 #include "audio.hpp"
 #include "hw.hpp"
 #include "gx.hpp"
@@ -44,6 +49,7 @@
 #include "input.hpp"
 #include "input_map.hpp"
 #include "latency.hpp"
+#include "card.hpp"
 #include "menu.hpp"
 #include "os.hpp"
 #include "priority.hpp"
@@ -54,6 +60,7 @@
 #include "qilin/host/paths.hpp"
 #include "qilin/path.hpp"
 #include "qilin/rt/file.hpp"
+#include "qilin/rt/options.hpp"
 #include "qilin/rt/report.hpp"
 #include "renderer.hpp"
 #include "recorder.hpp"
@@ -145,7 +152,9 @@ void steer_to_vblank() {
     double since = std::fmod(double(int64_t(now - vblank)), p);
     if (since < 0) since += p;
     const double slack = p - since;  // to the next vblank
-    g_vbl.target = std::clamp(1e6 + 4.0 * std::sqrt(g_vbl.var), 3.0e6, p / 2);
+    // (Above 166 Hz half a refresh is under the 3 ms floor: half a refresh then. std::clamp with
+    // its floor above its ceiling is undefined.)
+    g_vbl.target = std::clamp(1e6 + 4.0 * std::sqrt(g_vbl.var), std::min(3.0e6, p / 2), p / 2);
     double e = slack - g_vbl.target;
     if (e > p / 2) e -= p;
     if (e < -p / 2) e += p;
@@ -199,8 +208,11 @@ void match_retrace_to_display(qilin::host::Display& display) {
 }
 }  // namespace
 
-// Passes of the main loop, for the watchdog.
+// Passes of the main loop, for the watchdog, and what the loop is doing (a phrase that lives
+// for the program), for its report of a loop that has stopped.
 static std::atomic<uint64_t> g_main_passes{0};
+static std::atomic<const char*> g_main_doing{"starting"};
+static void main_doing(const char* what) { g_main_doing.store(what, std::memory_order_relaxed); }
 
 // A thread that only watches: says in the log when the game draws no new
 // frame for 10 s while not paused (stuck, or a long load), and when the main
@@ -220,15 +232,21 @@ static void start_watchdog() {
             if (f != frames || billy::game_parked()) {
                 if (game_still >= 10) rt::log("watchdog: the game draws again, after %u s without a new frame", game_still);
                 frames = f, game_still = 0;
-            } else if (++game_still == 10) {
-                rt::log("watchdog: the game has drawn no new frame for 10 s (stuck, or a long load)");
+            } else if (++game_still == 10 || game_still == 60) {
+                // With what the game was doing: its threads and the drive at the next retrace
+                // (vi.cpp), the last file it opened, and the main loop's state. (The line alone
+                // said nothing of where a player's game had stopped.)
+                rt::log("watchdog: the game has drawn no new frame for %u s (stuck, or a long load); %s; the main loop: %s", game_still,
+                        billy::dvd_last_open().c_str(), g_main_doing.load(std::memory_order_relaxed));
+                billy::request_stuck_report();
             }
             const uint64_t p = g_main_passes.load(std::memory_order_relaxed);
             if (p != passes) {
                 if (main_still >= 5) rt::log("watchdog: the main loop runs again, after %u s stopped", main_still);
                 passes = p, main_still = 0;
             } else if (++main_still == 5) {
-                rt::log("watchdog: the main loop (input, drawing, presenting) has been stopped for 5 s");
+                rt::log("watchdog: the main loop (input, drawing, presenting) has been stopped for 5 s, at: %s",
+                        g_main_doing.load(std::memory_order_relaxed));
             }
         }
     }).detach();
@@ -236,6 +254,9 @@ static void start_watchdog() {
 
 // Pictures presented (the game's frames, and those between them), for the readout.
 static std::atomic<uint64_t> g_pictures_shown{0};
+static void picture_presented() {
+    if (g_pictures_shown.fetch_add(1, std::memory_order_relaxed) == 0) qilin::rt::log("first game picture presented");
+}
 
 // The F3 readout's details (each second) and the timing log (each 5 s).
 // The paced presents (pictures between frames without vsync): how long before the present the wait
@@ -383,6 +404,10 @@ static int run(int argc, char** argv) {  // (main is at the end: iOS's disc from
 int main(int argc, char** argv) {
 #endif
     namespace rt = qilin::rt;
+    // The build (rt::build: the game, its version and the platform), first in the log and on a
+    // command-line error, and named in a fatal error's or a crash's report from here on (which may be
+    // sent on its own, or be all that is left of a log past its 64 MiB).
+    rt::set_build("Billy Hatcher and the Giant Egg QilinRecomp " BILLY_VERSION);
     billy::set_command_line(argc, argv);  // for the game's reset
     billy::start_profiler();              // BILLY_PROFILE, for development
 #if defined(_WIN32)
@@ -394,13 +419,21 @@ int main(int argc, char** argv) {
     // The main loop presents frames: ahead of shader compiles and cache saves.
     billy::set_this_thread_priority(billy::Priority::high);
     bool headless = false, offscreen = false;
+    const auto scale_override = rt::env_integer<int>("BILLY_SCALE");
     const char* folder = nullptr;
     // --bench-record <file.dff> [times]: time the recorder on a captured frame (gpu.hpp).
     const char* bench_dff = nullptr;
     unsigned bench_times = 200;
     if (argc >= 3 && std::strcmp(argv[1], "--bench-record") == 0) {
         bench_dff = argv[2];
-        if (argc >= 4) bench_times = unsigned(std::max(1, std::atoi(argv[3])));
+        if (argc >= 4) {
+            const auto times = rt::parse_integer<int>(argv[3]);
+            if (!times) {
+                std::fprintf(stderr, "%s\n--bench-record: invalid count: %s\n", rt::build(), argv[3]);
+                return 2;
+            }
+            bench_times = static_cast<unsigned>(std::max(1, *times));
+        }
         folder = argv[2];
         argc = 1;  // nothing else to read
     }
@@ -410,19 +443,53 @@ int main(int argc, char** argv) {
     unsigned render_loops = 1;
     if (argc >= 4 && std::strcmp(argv[1], "--render-dff") == 0) {
         render_dff = argv[2], render_out = argv[3];
-        if (argc >= 5) render_loops = unsigned(std::max(1, std::atoi(argv[4])));
+        if (argc >= 5) {
+            const auto loops = rt::parse_integer<int>(argv[4]);
+            if (!loops) {
+                std::fprintf(stderr, "%s\n--render-dff: invalid count: %s\n", rt::build(), argv[4]);
+                return 2;
+            }
+            render_loops = static_cast<unsigned>(std::max(1, *loops));
+        }
         folder = argv[2];
         argc = 1;
     }
+    constexpr const char* kUsage =
+        "usage: billyhatcher [--headless | --offscreen] <the disc: an image (.iso, .gcm, .ciso, .gcz, .wia, .rvz) or an extracted folder (sys/, files/)>\n"
+        "       billyhatcher --bench-record <file.dff> [times] | --render-dff <file.dff> <out.ppm> [loops]\n"
+        "       billyhatcher --help | --version\n";
+    // What is wrong with the command line, said before the usage (empty: only the usage).
+    std::string usage_error;
     for (int i = 1; i < argc; ++i) {
-        if (std::strcmp(argv[i], "--headless") == 0) headless = true;
-        else if (std::strcmp(argv[i], "--offscreen") == 0) offscreen = true;
-        else if (!folder) folder = argv[i];
-        else folder = nullptr, i = argc;  // too many: usage
+        const std::string_view arg = argv[i];
+        if (arg == "--headless") headless = true;
+        else if (arg == "--offscreen") offscreen = true;
+        else if (arg == "--help" || arg == "-h") {
+            // (Asked for: on stdout, and not an error. Before, --help was taken for the disc's name.)
+            std::printf("%s\n%s", rt::build(), kUsage);
+            return 0;
+        } else if (arg == "--version") {
+            std::printf("%s\n", rt::build());
+            return 0;
+        } else if (std::error_code exists_ec; arg.size() > 1 && arg[0] == '-' && !std::filesystem::exists(qilin::native_path(arg), exists_ec)) {
+            // An option this program hasn't (a typing mistake, an emulator's): said as such, rather than
+            // looked for as a disc image called "--fullscreen". (A file that is called so is still taken.)
+            usage_error = arg == "--bench-record" || arg == "--render-dff" ? std::string(arg) + " needs its file names"
+                                                                           : "unknown option " + std::string(arg);
+            folder = nullptr;
+            break;
+        } else if (!folder) folder = argv[i];
+        else {
+            usage_error = "one disc at a time: " + std::string(folder) + " and " + std::string(arg) + " were both given";
+            folder = nullptr;
+            break;
+        }
     }
-    if (!folder) {
-        std::fprintf(stderr, "usage: billyhatcher [--headless | --offscreen] <the disc: an image (.iso, .gcm, .ciso) or an extracted folder (sys/, files/)>\n"
-                             "       billyhatcher --bench-record <file.dff> [times] | --render-dff <file.dff> <out.ppm> [loops]\n");
+    if (usage_error.empty() && headless && offscreen) usage_error = "--headless and --offscreen are one or the other";
+    if (!folder || !usage_error.empty()) {
+        std::fprintf(stderr, "%s\n", rt::build());
+        if (!usage_error.empty()) std::fprintf(stderr, "billyhatcher: %s\n", usage_error.c_str());
+        std::fprintf(stderr, "%s", kUsage);
         return 2;
     }
 #if !defined(QILIN_IOS)
@@ -432,7 +499,7 @@ int main(int argc, char** argv) {
     if (!bench_dff && !render_dff && !qilin::host::lock_user_folder(3000)) {
         const std::string text = "Billy Hatcher is already running with the data folder " + qilin::utf8_path(qilin::host::user_folder()) +
                                  ". Close it first: two copies would overwrite each other's saves and settings.";
-        std::fprintf(stderr, "billyhatcher: %s\n", text.c_str());
+        std::fprintf(stderr, "%s\nbillyhatcher: %s\n", rt::build(), text.c_str());
         if (!headless && !offscreen) SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_WARNING, "Billy Hatcher", text.c_str(), nullptr);
         return 3;
     }
@@ -459,36 +526,41 @@ int main(int argc, char** argv) {
         // is open (SHARING_VIOLATION), so the "w" below emptied the old run's log, the reset's
         // reason with it. rename_file waits up to a second for it to be let go.
         qilin::rt::rename_file(log, dir / "billy.old.log", ec);
+        // Held longer than that (a log viewer, a virus scanner), the old log is added to rather than
+        // emptied: it may be the crash report the player is about to send. (Not a large one.)
+        std::error_code size_ec;
+        const bool append = ec && std::filesystem::file_size(log, size_ec) < (uint64_t{32} << 20) && !size_ec;
         static const std::string log_path = qilin::utf8_path(log);
-        if (std::FILE* f = qilin::rt::open_file(log, "w")) {
+        errno = 0;
+        if (std::FILE* f = qilin::rt::open_file(log, append ? "a" : "w")) {
             rt::set_log_file(f);  // open until the process ends
             rt::set_log_path(log_path.c_str());
+            if (append)
+                std::fputs("\n---- the run before's log (above) couldn't be kept as billy.old.log (held by another program); "
+                           "this run's follows\n\n", f);
         } else {
-            std::fprintf(stderr, "billyhatcher: the log %s can't be written: only here\n", log_path.c_str());
+            const int error = errno ? errno : EIO;
+            std::fprintf(stderr, "billyhatcher: the log %s can't be written (%s): only here\n", log_path.c_str(),
+                         std::generic_category().message(error).c_str());
         }
     }
 #endif
-    // The build, first in the log and named again in a fatal error's or a crash's report (which may
-    // be sent on its own, or be all that is left of a log past its 64 MiB).
-    rt::set_build("Billy Hatcher and the Giant Egg QilinRecomp " BILLY_VERSION);
-    rt::log("Billy Hatcher and the Giant Egg QilinRecomp %s", BILLY_VERSION);
+    rt::log("%s", rt::build());  // (the build, first in the log)
+    // BILLY_SCALE overrides the render resolution (1 to 8): a value that isn't one was used without
+    // a word (ignored, or clamped), and the picture wasn't what was asked for.
+    // (One that isn't a number at all is said by env_integer.)
+    if (const char* text = std::getenv("BILLY_SCALE"); text && scale_override && (*scale_override < 1 || *scale_override > 8))
+        rt::log("BILLY_SCALE=%s isn't a render resolution from 1 to 8: %s", text, *scale_override < 1 ? "1 is used" : "8 is used");
     rt::init({std::span(qilin::gen::kFunctions, qilin::gen::kFunctionCount),
               std::span(qilin::gen::kReplaced, qilin::gen::kReplacedCount),
               std::span(qilin::gen::kWrapped, qilin::gen::kWrappedCount)});
-    rt::provide(billy::os_replacements());
-    rt::provide(billy::dvd_replacements());
-    rt::provide(billy::vi_replacements());
-    rt::provide(billy::thread_replacements());
-    rt::provide(billy::pad_replacements());
-    rt::provide(billy::card_replacements());
-    rt::provide(billy::exi_replacements());
-    rt::provide(billy::ar_replacements());
-    rt::provide(billy::rel_replacements());  // the movie module, wherever the game links it
-    rt::provide(billy::enhance::replacements());  // the cameras' aspect (a wider picture)
-    rt::provide(billy::mtxtag::replacements());   // tagged matrix loads (pictures between frames)
     // BILLY_SPEED=n: the game's clock at n times the host's, for scripted test runs (os.hpp); never with a window or sound.
-    if (const char* e = std::getenv("BILLY_SPEED"); e && (headless || offscreen) && !std::getenv("BILLY_AUDIO")) billy::set_clock_speed(std::atof(e));
+    if (const auto speed = rt::env_finite_real("BILLY_SPEED"); speed && (headless || offscreen) && !std::getenv("BILLY_AUDIO"))
+        billy::set_clock_speed(*speed);
     billy::init_hardware();
+    // A recording replayed with no game (--bench-dff) is read with GEZE8P's places (its matrix
+    // tags name them); a game's build is chosen by its main.dol (load_game).
+    if (bench_dff) qilin::set_running_build(qilin::pinned_build());
     if (bench_dff) {  // then out at once: the GPU thread is waiting, and exit's destructors would wait for it
         const int code = billy::bench_recording(bench_dff, bench_times);
         std::fflush(nullptr);
@@ -510,7 +582,7 @@ int main(int argc, char** argv) {
         o.picture.smooth = false;
         qilin::host::Display display(o);
         unsigned scale = 1;
-        if (const char* e = std::getenv("BILLY_SCALE")) scale = static_cast<unsigned>(std::clamp(std::atoi(e), 1, 8));
+        if (scale_override) scale = static_cast<unsigned>(std::clamp(*scale_override, 1, 8));
         billy::Renderer renderer(display.gpu(), scale, 1);
         renderer.set_true_color(std::getenv("BILLY_TRUE_COLOR") != nullptr);  // (the console's 18 bits unless asked)
         // Shown at its own size, a pixel for a pixel (the game's frame buffer, in the middle of the
@@ -535,26 +607,42 @@ int main(int argc, char** argv) {
         if (shown_w > kReadW || shown_h > kReadH)
             rt::fatal(nullptr, "--render-dff: a %ux%u picture doesn't fit the %ux%u read back", shown_w, shown_h, kReadW, kReadH);
         const std::vector<uint8_t> px = display.read_back();
-        FILE* fp = std::fopen(render_out, "wb");
-        if (!fp) rt::fatal(nullptr, "--render-dff: %s can't be written", render_out);
-        std::fprintf(fp, "P6\n%u %u\n255\n", shown_w, shown_h);
-        const uint32_t x0 = (kReadW - shown_w) / 2, y0 = (kReadH - shown_h) / 2;
-        for (uint32_t y = 0; y < shown_h; ++y)
-            for (uint32_t x = 0; x < shown_w; ++x) std::fwrite(&px[(size_t(y0 + y) * kReadW + x0 + x) * 4], 1, 3, fp);
-        std::fclose(fp);
+        if (!rt::write_ppm(qilin::native_path(render_out), px, kReadW, kReadH, shown_w, shown_h))
+            rt::fatal(nullptr, "--render-dff: %s can't be written", render_out);
         std::fflush(nullptr);
         std::_Exit(0);
     }
+    // A save restore chosen in the menu, done before anything reads the card. One that can't be done
+    // stopped the game with it (and every start after, when its request couldn't be set aside
+    // either): the saves on the card are untouched by a failed restore, so the game plays on with
+    // them, and says so on screen with the settings' notes (below).
     std::string restore_error;
-    if (!billy::apply_save_restore(qilin::host::user_folder(), restore_error))
-        rt::fatal(nullptr, "save recovery: %s", restore_error.c_str());
+    std::vector<std::string> start_notes;
+    if (!billy::apply_save_restore(qilin::host::user_folder(), restore_error)) {
+        rt::log("save recovery: %s: the saves stay as they were", restore_error.c_str());
+        start_notes.push_back("The save chosen to restore couldn't be restored (" + restore_error + "): the saves are as they were.");
+    }
     billy::load_game(folder);
+    // The natives, at the places of the build main.dol has chosen (load_game; build.hpp).
+    rt::provide(billy::os_replacements());
+    rt::provide(billy::dvd_replacements());
+    rt::provide(billy::vi_replacements());
+    rt::provide(billy::thread_replacements());
+    rt::provide(billy::pad_replacements());
+    rt::provide(billy::card_replacements());
+    rt::provide(billy::exi_replacements());
+    rt::provide(billy::ar_replacements());
+    rt::provide(billy::rel_replacements());  // the movie module, wherever the game links it
+    rt::provide(billy::enhance::replacements());  // the cameras' aspect (a wider picture)
+    rt::provide(billy::mtxtag::replacements());   // tagged matrix loads (pictures between frames)
 
     const std::filesystem::path data = qilin::host::user_folder();
-    std::vector<std::string> settings_problems;  // (billy.ini's lines that didn't read: said on screen once the menu is there)
+    std::vector<std::string> settings_problems = std::move(start_notes);  // (billy.ini's lines that didn't read: said on screen once the menu is there)
     billy::Settings settings = billy::load_settings(data, &settings_problems);
-    // SRAM's language and sound mode; progressive scan always (its flag on, a component cable in: vi.cpp takes the yes).
-    billy::set_console(settings.language, settings.sound != 0, true);
+    billy::enhance::set_draw_distance(settings.draw_distance);
+    // SRAM's language and sound mode; progressive scan always on an NTSC build (its flag on, a component
+    // cable in: vi.cpp takes the yes), the saved 50 or 60 Hz on a PAL one.
+    billy::set_console(settings.language, settings.sound != 0, true, settings.eu_rgb60);
     // The picture's shape (enhance.hpp: the cameras' aspect widened); 4:3 by default.
     float aspect = 4.0f / 3.0f;
     std::unique_ptr<qilin::host::Display> display;
@@ -581,15 +669,25 @@ int main(int argc, char** argv) {
         o.fullscreen = settings.fullscreen;
         o.monitor = settings.monitor;
         o.picture = billy::picture_of(settings);
+        rt::log("starting Vulkan (%s)", offscreen ? "offscreen" : "windowed output");
         display = std::make_unique<qilin::host::Display>(o);
         if (!display->mode_note().empty()) rt::log("%s", display->mode_note().c_str());
-        if (auto* w = static_cast<SDL_Window*>(display->sdl_window()))
+        if (auto* w = static_cast<SDL_Window*>(display->sdl_window())) {
+            if (const char* backend = SDL_GetCurrentVideoDriver()) rt::log("SDL video driver: %s", backend);
             if (const SDL_DisplayMode* m = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(w)))
                 rt::log("display: %dx%d at %.2f Hz%s", m->w, m->h, double(m->refresh_rate), settings.variable_refresh ? " (variable refresh)" : "");
+            menu = std::make_unique<billy::Menu>(*display, settings, data);
+            if (menu->ok()) {
+                menu->set_starting(true);
+                menu->tick();
+                display->present_again();  // Give the window a picture before the renderer and audio initialise.
+            }
+        }
         // The render resolution: auto is the smallest whole multiple whose 480 picture lines fill the
         // window as it is now (full screen: the screen). The renderer keeps it for the run.
         int window_w = 0, window_h = 0;
         if (auto* w = static_cast<SDL_Window*>(display->sdl_window())) SDL_GetWindowSizeInPixels(w, &window_w, &window_h);
+        else window_w = int(o.width), window_h = int(o.height);  // offscreen: its picture's (2x for 960 lines, not the 3x of no size)
         unsigned scale = billy::render_scale(settings, window_h);
         if (settings.scale == 0) rt::log("render resolution auto: %ux for a window %d pixels high", scale, window_h);
         if (billy::enhance::aspect_supported()) {
@@ -603,18 +701,19 @@ int main(int argc, char** argv) {
         }
         if (billy::enhance::frame_rate_supported()) billy::enhance::set_frame_rate(settings.frame_rate, 0);
         else rt::log("frame rate: the game's own (pictures between frames aren't in this build)");
-        if (const char* e = std::getenv("BILLY_SCALE")) scale = static_cast<unsigned>(std::clamp(std::atoi(e), 1, 8));
+        if (scale_override) scale = static_cast<unsigned>(std::clamp(*scale_override, 1, 8));
+        rt::log("initialising the renderer on %s", display->device_name().c_str());
         renderer = std::make_unique<billy::Renderer>(display->gpu(), scale, settings.anisotropy, settings.msaa);
         static billy::Renderer* saving = nullptr;  // what was compiled since the last save, kept for next time
         saving = renderer.get();
         billy::g_before_exit = [] { saving->save_now(); };
         billy::gx::set_rendering(true);
+        scale = renderer->scale();  // (lower than asked where the GPU can't make an EFB that large)
         rt::log("drawing with %s, the EFB at %ux%s%s", display->device_name().c_str(), scale,
                 display->gpu().dynamic_blend ? "; blend state set per draw (no pipeline to build for a new one)" : "",
                 display->gpu().present_wait ? "; waits for each frame to reach the screen" : "");
         renderer_scale = scale;
-        if (!offscreen) {
-            menu = std::make_unique<billy::Menu>(*display, settings, data);
+        if (menu) {
             menu->set_running_scale(scale);
             if (!settings_problems.empty()) {
                 std::string text;
@@ -632,6 +731,7 @@ int main(int argc, char** argv) {
         qilin::host::AudioOut::Options ao;
         ao.device = settings.sound_device, ao.output = settings.sound_output, ao.latency_ms = settings.sound_latency_ms;
         ao.exclusive = settings.sound_exclusive;
+        rt::log("opening the sound device");
         audio = std::make_unique<qilin::host::AudioOut>(ao);
         rt::log("sound: %s, %s; %.0f ms queued ahead of a %.1f ms device period%s", audio->device_name().c_str(),
                 audio->surround() ? "5.1 decoded from Dolby Surround" : "stereo", audio->target_ms(), audio->device_period_ms(),
@@ -683,29 +783,33 @@ int main(int argc, char** argv) {
         if (text && !billy::parse_input_script(text, scripts[p], error)) rt::fatal(nullptr, "%s: %s", variable.c_str(), error.c_str());
     }
 
-    const char* dump = offscreen ? std::getenv("BILLY_DUMP") : nullptr;
+    const auto dump = offscreen ? rt::environment_path("BILLY_DUMP") : std::filesystem::path{};
     std::ofstream dump_index;
-    if (dump) {
-        std::filesystem::create_directories(dump);
-        dump_index.open(std::filesystem::path(dump) / "frames.csv", std::ios::trunc);
-        if (!dump_index) rt::fatal(nullptr, "cannot write capture frame index");
+    if (!dump.empty()) {
+        // (The error_code form: the throwing one ended the program with an uncaught exception, no
+        // message, for a folder that can't be made: a read-only drive, a file of that name.)
+        std::error_code dump_ec;
+        std::filesystem::create_directories(dump, dump_ec);
+        if (dump_ec)
+            rt::fatal(nullptr, "BILLY_DUMP: can't make the folder %s: %s", qilin::utf8_path(dump).c_str(), dump_ec.message().c_str());
+        dump_index.open(dump / "frames.csv", std::ios::trunc);
+        if (!dump_index) rt::fatal(nullptr, "BILLY_DUMP: can't write %s", qilin::utf8_path(dump / "frames.csv").c_str());
         dump_index << "file,vi_retrace\n";
     }
-    const char* every_text = std::getenv("BILLY_DUMP_EVERY");
-    const uint64_t every = every_text ? std::max<uint64_t>(1, std::strtoull(every_text, nullptr, 10)) : 60;
-    const char* from_text = std::getenv("BILLY_DUMP_FROM");  // seconds of game time before which nothing is saved
-    const uint32_t dump_from = from_text ? uint32_t(std::max(0.0, std::atof(from_text)) * 60.0) : 0;
+    const uint64_t every = std::max<uint64_t>(1, rt::env_integer<uint64_t>("BILLY_DUMP_EVERY").value_or(60));
+    // Convert game seconds to frame indices without overflowing uint32_t.
+    const double dump_seconds = rt::env_finite_real("BILLY_DUMP_FROM").value_or(0.0);
+    const uint32_t dump_from = static_cast<uint32_t>(std::clamp(dump_seconds * 60.0, 0.0, double(UINT32_MAX)));
     const uint32_t dump_w = 1280, dump_h = 960;  // the offscreen target's size (above)
     const uint32_t dump_burst = [] {  // BILLY_DUMP_BURST=n: see the dump, at the end of the loop
-        const char* t = std::getenv("BILLY_DUMP_BURST");
-        return t ? uint32_t(std::clamp(std::atoi(t), 1, 16)) : 1u;
+        return static_cast<uint32_t>(std::clamp(rt::env_integer<int>("BILLY_DUMP_BURST").value_or(1), 1, 16));
     }();
     // Pictures between frames (interp.hpp): when the newest frame came, what VI shows, and the
     // clock for presents that nothing else paces. BILLY_PRESENT_HZ stands in for a display's
     // refresh where there is none (--offscreen), for tests.
     const double present_hz_override = [] {
-        const char* t = std::getenv("BILLY_PRESENT_HZ");
-        return t ? std::clamp(std::atof(t), 1.0, 1000.0) : 0.0;
+        const auto hz = rt::env_finite_real("BILLY_PRESENT_HZ");
+        return hz ? std::clamp(*hz, 1.0, 1000.0) : 0.0;
     }();
     const auto clock_ns = [] {
         return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
@@ -716,6 +820,12 @@ int main(int argc, char** argv) {
     double shown_phase = 1.0;
     uint8_t trigger_clicks[billy::kPlayers] = {};
     bool wait_control_release = false;
+    // Every button let go but a stick or trigger still off centre after the menu: whether so, and since
+    // when. One that rests there (drift past the threshold, a trigger resting at mid-range) stops
+    // holding the gate after a moment. (A flag and a time, not a std::optional: GCC's
+    // -Wmaybe-uninitialized can't follow an optional's value across the loop's passes.)
+    bool analog_waiting = false;
+    std::chrono::steady_clock::time_point analog_wait_since{};
     uint64_t sequence = 0, shown = 0;
     // The wait for a frame to draw ends at VI's next retrace too, which is then shown at once: a
     // retrace while the main thread waited showed its picture only when a frame came or the wait
@@ -733,9 +843,31 @@ int main(int argc, char** argv) {
     uint32_t pending_xfb = 0, pending_w = 0, pending_h = 0;
     uint64_t confirm_by = 0;
     bool window_closed = false;                        // (seen by a look at the input between passes)
+    // Quitting (the window closed, the menu's Quit) while the game writes to a memory card: the
+    // write is committed when the card's time is up, in game time, which stands still while the game
+    // is parked or once the program has ended, so leaving at once dropped the save. The game runs on
+    // (the menu closed, frames shown) until the card has been quiet a moment, a few seconds at most.
+    std::optional<std::chrono::steady_clock::time_point> quit_by;
+    constexpr uint64_t kCardQuietNs = 500'000'000;
+    const auto leave = [&](const char* why) {
+        if (!quit_by && billy::card_saving(kCardQuietNs)) {
+            rt::log("%s while the game is saving: it finishes first", why);
+            quit_by = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            if (menu && menu->is_open()) menu->close_now();
+            return;
+        }
+        if (quit_by && billy::card_saving(kCardQuietNs) && std::chrono::steady_clock::now() < *quit_by) return;
+        if (quit_by) rt::log(billy::card_saving(kCardQuietNs) ? "the save didn't finish in time: leaving anyway" : "the save is done");
+        else rt::log("%s", why);
+        // The menu's changes saved, as its own Close saves them: the menu's Quit and the window
+        // closed with the menu open lost them.
+        if (menu && menu->is_open()) menu->close_now();
+        billy::before_exit();
+        std::fflush(nullptr);
+        std::_Exit(0);  // guest threads are parked on host threads: no static destructors
+    };
     const uint64_t input_lead_ns = [] {
-        const char* t = std::getenv("BILLY_INPUT_LEAD_US");
-        return t ? uint64_t(std::max(0, std::atoi(t))) * 1000 : uint64_t{2000} * 1000;
+        return uint64_t(std::max(0, rt::env_integer<int>("BILLY_INPUT_LEAD_US").value_or(2000))) * 1000;
     }();
     std::vector<uint8_t> rgba;
     if (display) start_watchdog();
@@ -744,12 +876,19 @@ int main(int argc, char** argv) {
 #endif
     for (;;) {
         g_main_passes.fetch_add(1, std::memory_order_relaxed);
+        main_doing("the window's events, input and settings");
         {  // What the game itself set in SRAM (os.hpp) goes into the settings file, as the console keeps it.
             const int stereo = billy::g_game_set_stereo.exchange(-1, std::memory_order_relaxed);
             const bool sound_changed = stereo >= 0 && settings.sound != unsigned(stereo);
             if (sound_changed) {
                 settings.sound = unsigned(stereo);
                 rt::log("the game changed the console's sound mode: %s (saved)", settings.sound ? "stereo" : "mono");
+                if (!billy::save_settings(data, settings)) rt::log("the settings can't be saved");
+            }
+            const int pal60 = billy::g_game_set_eurgb60.exchange(-1, std::memory_order_relaxed);  // (a PAL build's 50 or 60 Hz)
+            if (pal60 >= 0 && settings.eu_rgb60 != (pal60 != 0)) {
+                settings.eu_rgb60 = pal60 != 0;
+                rt::log("the game changed the console's video mode: %s (saved)", settings.eu_rgb60 ? "60 Hz (EuRGB60)" : "50 Hz");
                 if (!billy::save_settings(data, settings)) rt::log("the settings can't be saved");
             }
         }
@@ -764,11 +903,10 @@ int main(int argc, char** argv) {
         if (audio)  // a sound device unplugged: on to the default one
             if (const std::string note = audio->keep_playing(); !note.empty()) rt::log("%s", note.c_str());
         if (display && (window_closed || !display->poll())) {
-            rt::log("window closed");
-            billy::before_exit();
-            std::fflush(nullptr);
-            std::_Exit(0);  // guest threads are parked on host threads: no static destructors
+            window_closed = false;
+            if (!quit_by) leave("window closed");
         }
+        if (quit_by) leave("");  // (gone once the save is)
 #if defined(QILIN_IOS) || defined(QILIN_ANDROID)
         // The app in the background (the display saw it at its poll): the
         // game parks at its next retrace with its time stopped (os.hpp), its
@@ -801,21 +939,21 @@ int main(int argc, char** argv) {
 #if defined(QILIN_ANDROID)
             if (billy::android_touch::take_menu_request()) menu->request_toggle();  // (its Settings button)
 #endif
+            // No picture from the game yet: "Starting..." over the black (presented below).
+            menu->set_starting(g_pictures_shown.load(std::memory_order_relaxed) == 0);
             menu->tick();
 #if defined(QILIN_ANDROID)
             // The touch controller gives the game nothing while the menu is up, nor until it is let go after.
             billy::android_touch::update_ui(menu->is_active(), menu->is_active() || wait_control_release);
 #endif
-            if (menu->quit_requested()) {
-                rt::log("quit from the settings menu");
-                billy::before_exit();
-                std::fflush(nullptr);
-                std::_Exit(0);
-            }
+            // A save the host couldn't write (card.cpp): why, on screen, as the game says only that it failed.
+            if (const std::string problem = billy::take_card_problem(); !problem.empty()) menu->notify(problem);
+            if (menu->quit_requested() && !quit_by) leave("quit from the settings menu");
             if (menu->take_controls_changed()) look_up_controls();
             if (menu->take_reload_textures()) apply_texture_packs(true);  // (read now; drawn from once the menu closes)
             if (menu->is_open()) {  // the game is parked: the last picture, with the menu over it
                 wait_control_release = true;
+                analog_waiting = false;
                 billy::g_reset_button.store(false, std::memory_order_relaxed);
                 // Every controller at rest (and still plugged in: the game mustn't see them go).
                 for (unsigned p = 0; p < billy::kPlayers; ++p) {
@@ -830,6 +968,7 @@ int main(int argc, char** argv) {
             }
         }
         if (renderer) renderer->set_anisotropy(settings.anisotropy);  // the menu's, once it's closed (unchanged: nothing to do)
+        billy::enhance::set_draw_distance(settings.draw_distance);
         if (renderer) renderer->set_lod_bias(float(settings.lod_bias) / 4.0f);
         if (renderer) renderer->set_true_color(settings.true_color);
         apply_texture_packs();
@@ -862,12 +1001,31 @@ int main(int argc, char** argv) {
             const double now = billy::frame_count() / 60.0;  // game time: see the top
             billy::GcPad pads[billy::kPlayers];
             qilin::host::PadState states[billy::kPlayers];
-            bool any = false;
+            bool any = false, analog = false;
+            // Held, for the gate after the menu, means past the player's own press thresholds (analog.hpp's
+            // axis_pressed), as for a stick's direction or a trigger bound to a button: a stick drifting just
+            // past its dead zone or a trigger resting a little in never reads as pressed. In the console's
+            // units: a stick's travel past its dead zone (gc_stick), a trigger's from 0 (map_gc_pad).
+            const float stick_zone = float(std::min(settings.stick_deadzone, 95u)) / 100.0f;
+            const float stick_press = float(std::clamp(settings.stick_threshold, 5u, 95u)) / 100.0f;
+            const float stick_held = std::max(0.0f, (stick_press - stick_zone) / (1.0f - stick_zone));
+            const float trigger_held = float(std::clamp(settings.trigger_threshold, 5u, 95u)) / 100.0f;
+            const auto stick_moved = [&](int8_t x, int8_t y) {
+                const float r = std::hypot(float(x), float(y));
+                if (r <= 0.0f) return false;
+                const float travel = (r - float(billy::kGcStickDead)) / float(billy::kGcStickFull - billy::kGcStickDead);
+                return std::max(std::fabs(float(x)), std::fabs(float(y))) / r * travel > stick_held;  // (its longer axis)
+            };
+            const auto trigger_moved = [&](uint8_t v) {
+                return v && float(v - billy::kGcTriggerDead) / float(billy::kGcTriggerFull - billy::kGcTriggerDead) > trigger_held;
+            };
             for (unsigned p = 0; p < billy::kPlayers; ++p) {
                 const qilin::host::PadState pad = states[p] = display ? display->pad_state(int(p)) : qilin::host::PadState{};
                 pads[p] = billy::map_gc_pad(bound[p], pad, keys, settings.stick_deadzone, settings.trigger_threshold, trigger_clicks[p]);
                 pads[p].connected = p == 0 || pad.connected || bound[p].has_keys || scripted[p];
-                any = any || pads[p].buttons || pads[p].stick_x || pads[p].stick_y || pads[p].c_x || pads[p].c_y || pads[p].l || pads[p].r;
+                any = any || pads[p].buttons;
+                analog = analog || stick_moved(pads[p].stick_x, pads[p].stick_y) || stick_moved(pads[p].c_x, pads[p].c_y) ||
+                         trigger_moved(pads[p].l) || trigger_moved(pads[p].r);
             }
 #if defined(QILIN_ANDROID)
             any = any || billy::android_touch::manual_held();  // (added to the first port at PADRead)
@@ -885,7 +1043,23 @@ int main(int argc, char** argv) {
             }
             any = any || reset;
             // After the menu: nothing reaches the game until everything is let go (the press that closed it).
-            if (wait_control_release && !any) wait_control_release = false;
+            // A stick or trigger still off centre holds the gate too, but only for 1.5 s of wall time after
+            // the last button is let go: one that rests off centre (drift past the threshold, a trigger
+            // resting at mid-range) would otherwise keep every control from the game until the menu reopened.
+            if (wait_control_release) {
+                using clock = std::chrono::steady_clock;
+                constexpr auto kAnalogWait = std::chrono::milliseconds(1500);
+                bool open = !any;
+                if (!open || !analog) {
+                    analog_waiting = false;
+                } else {
+                    const clock::time_point at = clock::now();
+                    if (!analog_waiting) analog_waiting = true, analog_wait_since = at;
+                    open = at - analog_wait_since >= kAnalogWait;
+                    if (open) rt::log("controls: a stick or trigger still rests off centre after the menu: the game reads it again");
+                }
+                if (open) wait_control_release = false, analog_waiting = false;
+            }
             if (wait_control_release) reset = false;
             if (billy::g_reset_button.exchange(reset, std::memory_order_relaxed) != reset)
                 rt::log("the reset button %s", reset ? "pressed" : "let go");
@@ -923,8 +1097,7 @@ int main(int argc, char** argv) {
         // BILLY_SPECIALIZE_FROM=<seconds of game time>: the ubershader until
         // then (for comparing the two on the same scene).
         static const double specialize_from = [] {
-            const char* t = std::getenv("BILLY_SPECIALIZE_FROM");
-            return t ? std::atof(t) : -1.0;
+            return rt::env_finite_real("BILLY_SPECIALIZE_FROM").value_or(-1.0);
         }();
         if (specialize_from >= 0) renderer->set_specialization(billy::frame_count() / 60.0 >= specialize_from);
         // The frame rate (enhance.hpp): the game's own, or pictures between its frames at the
@@ -977,6 +1150,7 @@ int main(int argc, char** argv) {
                     return input_due > now && input_due - now < 4'000'000 ? (input_due - now) / 1000 : 4000;
                 }() : 0, vi_ahead)) {
                 if (!f->confirming) ++taken;  // (BILLY_LATENCY numbers the passes' frames)
+                main_doing("drawing a frame of the game (the GPU, or compiling a pipeline new to this run)");
                 billy::enhance::frame_taken(f->serial);  // (its shape: 4:3, or wide with a scene in it)
                 for (const auto& c : f->copies)
                     if (c.to_xfb) xfb_frame[c.dest & 0x1FFFFFFFu] = taken, newest_xfb = c.dest, newest_foretold = f->foretold;
@@ -1004,19 +1178,27 @@ int main(int argc, char** argv) {
                             renderer->set_shown(x);
                             display->present_image(x->image, x->view, x->width, x->height, billy::enhance::shown_aspect(), x->height / renderer_scale);
                             const std::vector<uint8_t> px = display->read_back();
-                            std::string name = std::getenv("BILLY_DFF");
+                            std::string name = qilin::utf8_path(rt::environment_path("BILLY_DFF"));
                             name = name.substr(0, name.rfind('@')) + ".ppm";
-                            if (FILE* fp = std::fopen(name.c_str(), "wb")) {
-                                std::fprintf(fp, "P6\n%u %u\n255\n", dump_w, dump_h);
-                                for (size_t k = 0; k + 3 < px.size(); k += 4) std::fwrite(&px[k], 1, 3, fp);
-                                std::fclose(fp);
+                            if (rt::write_ppm(qilin::native_path(name), px, dump_w, dump_h, dump_w, dump_h))
                                 rt::log("BILLY_DFF: our picture of the frame: %s", name.c_str());
-                            }
+                            else
+                                rt::log("BILLY_DFF: can't write %s", name.c_str());
                         }
                 }
                 renderer->keep_for_motion(std::move(f));  // (FSR 3 pairs the next frame's matrices with its; else recycled)
             }
             else break;
+        // Until the game's first picture, the window isn't left empty: the menu's "Starting..."
+        // with its seconds, over black, four times a second. (The game's start-up can take a
+        // minute or more before it draws anything, and a black window looked like a hang.)
+        if (menu && menu->ok() && g_pictures_shown.load(std::memory_order_relaxed) == 0) {
+            static uint64_t next_starting_ms = 0;
+            if (const uint64_t now_ms = SDL_GetTicks(); now_ms >= next_starting_ms) {
+                next_starting_ms = now_ms + 250;
+                display->present_again();
+            }
+        }
         // Every second: the retrace rate follows the display (it may have moved, or changed mode).
         if (display) {
             static auto next_match = std::chrono::steady_clock::time_point{};
@@ -1026,11 +1208,12 @@ int main(int argc, char** argv) {
                 // And the render resolution follows the settings and, on auto, the window (looked at
                 // once a second, so a window being dragged to a new size settles first).
                 renderer->request_widening(billy::enhance::widening());  // (the EFB's columns follow the picture's shape)
-                if (!std::getenv("BILLY_SCALE")) {
+                if (!scale_override) {
                     int ww = 0, wh = 0;
                     if (auto* w = static_cast<SDL_Window*>(display->sdl_window())) SDL_GetWindowSizeInPixels(w, &ww, &wh);
-                    const unsigned want = wh > 0 || settings.scale ? billy::render_scale(settings, wh) : renderer->scale();
-                    if (want != renderer->scale()) {
+                    const unsigned want = wh > 0 || settings.scale ? billy::render_scale(settings, wh) : renderer->requested_scale();
+                    // (Against the scale asked for: one the GPU can't make is lowered, and isn't asked for again every second.)
+                    if (want != renderer->requested_scale()) {
                         rt::log("render resolution: %ux (was %ux)", want, renderer->scale());
                         renderer->request_scale(want);
                         renderer_scale = want;
@@ -1069,6 +1252,7 @@ int main(int argc, char** argv) {
         if (newest) renderer->take_real_copy();  // (a wrong foretold copy's real one, once it has come)
         // A frame buffer the CPU wrote (the crash screen), copies having stopped: VI's, from memory.
         const bool cpu_xfb = vi_xfb && renderer->cpu_wrote_xfb(vi_xfb);
+        main_doing("showing the picture (presenting to the display)");
         if (newest && vi_xfb && !cpu_xfb) {
             const bool vsynced = display->sdl_window() && display->picture().vsync;
             uint64_t now = clock_ns(), seen = now;
@@ -1115,15 +1299,15 @@ int main(int argc, char** argv) {
             }
             if (!x) continue;  // (no picture of it yet)
             renderer->set_shown(x);  // (kept for the menu and a capture: renderer.hpp)
-            display->present_image(x->image, x->view, x->width, x->height, billy::enhance::shown_aspect(),
-                                   vi_h ? vi_h : x->height / renderer->scale());
+            if (!display->present_image(x->image, x->view, x->width, x->height, billy::enhance::shown_aspect(),
+                                        vi_h ? vi_h : x->height / renderer->scale())) continue;
             billy::latency::presented(taken);  // (blended or whole, the newest frame is in it)
             if ((billy::latency::checking() || billy::latency::hashing()) && !display->sdl_window()) {
                 const std::vector<uint8_t> px = display->read_back();
-                if (billy::latency::checking()) billy::latency::check_picture(px.data(), dump_w, dump_h);
+                if (billy::latency::checking()) billy::latency::check_picture(px, dump_w, dump_h);
                 if (billy::latency::hashing()) billy::latency::hash_picture(px, billy::frame_count() / 60.0, "shown");
             }
-            g_pictures_shown.fetch_add(1, std::memory_order_relaxed);
+            picture_presented();
             if (frame_came) steer_to_vblank();
             if (menu) menu->frame_shown();  // (F9: a capture takes it)
         } else {
@@ -1141,46 +1325,42 @@ int main(int argc, char** argv) {
                 // FSR 3's frame generation: the frame made between the last one and this, a refresh before it.
                 if (const qilin::host::Image* m = renderer->take_made(xfb)) {
                     renderer->set_shown(m);
-                    display->present_image(m->image, m->view, m->width, m->height, billy::enhance::shown_aspect(), h);
-                    g_pictures_shown.fetch_add(1, std::memory_order_relaxed);
+                    if (display->present_image(m->image, m->view, m->width, m->height, billy::enhance::shown_aspect(), h))
+                        picture_presented();
                 }
                 renderer->set_shown(x);
-                display->present_image(x->image, x->view, x->width, x->height, billy::enhance::shown_aspect(), h);
+                if (!display->present_image(x->image, x->view, x->width, x->height, billy::enhance::shown_aspect(), h)) continue;
                 if (const auto it = xfb_frame.find(xfb & 0x1FFFFFFFu); it != xfb_frame.end()) billy::latency::presented(it->second);
                 if ((billy::latency::checking() || billy::latency::hashing()) && !display->sdl_window()) {
                     const std::vector<uint8_t> px = display->read_back();
-                    if (billy::latency::checking()) billy::latency::check_picture(px.data(), dump_w, dump_h);
+                    if (billy::latency::checking()) billy::latency::check_picture(px, dump_w, dump_h);
                     if (billy::latency::hashing()) billy::latency::hash_picture(px, billy::frame_count() / 60.0, "shown");
                 }
-                g_pictures_shown.fetch_add(1, std::memory_order_relaxed);
+                picture_presented();
                 steer_to_vblank();
                 if (menu) menu->frame_shown();  // (F9: a capture takes it)
             } else {
                 uint64_t s2 = sequence - 1;
                 if (billy::take_frame(&s2, 0, rgba, w, h)) {
                     renderer->set_shown(nullptr);
-                    display->present(w, h, rgba.data(), billy::enhance::shown_aspect(), h);
-                    g_pictures_shown.fetch_add(1, std::memory_order_relaxed);
+                    if (!display->present(w, h, rgba.data(), billy::enhance::shown_aspect(), h)) continue;
+                    picture_presented();
                     if (menu) menu->frame_shown();
                 }
             }
         }
-        if (dump && ++shown % every == 0 && billy::frame_count() >= dump_from) {
+        if (!dump.empty() && ++shown % every == 0 && billy::frame_count() >= dump_from) {
             const auto write = [&](const char* name, const std::vector<uint8_t>& px, double phase) {
-                FILE* fp = std::fopen(name, "wb");
-                if (!fp) return;
-                std::fprintf(fp, "P6\n%u %u\n255\n", dump_w, dump_h);
-                std::vector<uint8_t> rgb(px.size() / 4 * 3);
-                for (size_t n = 0; n < px.size() / 4; ++n) std::memcpy(&rgb[n * 3], &px[n * 4], 3);
-                std::fwrite(rgb.data(), 1, rgb.size(), fp);
-                std::fclose(fp);
-                dump_index << std::filesystem::path(name).filename().string() << ',' << sequence << '\n';
+                const auto path = dump / name;
+                if (!rt::write_ppm(path, px, dump_w, dump_h, dump_w, dump_h))
+                    rt::fatal(nullptr, "cannot write capture frame %s", qilin::utf8_path(path).c_str());
+                dump_index << name << ',' << sequence << '\n';
                 dump_index.flush();
                 if (!dump_index) rt::fatal(nullptr, "capture frame index write failed");
                 rt::log("dumped %s at %.1f s of game time (phase %.3f)", name, billy::frame_count() / 60.0, phase);
             };
-            char name[512];
-            std::snprintf(name, sizeof name, "%s/frame%05llu.ppm", dump, static_cast<unsigned long long>(shown / every));
+            char name[80];
+            std::snprintf(name, sizeof name, "frame%05llu.ppm", static_cast<unsigned long long>(shown / every));
             write(name, display->read_back(), shown_phase);
             // BILLY_DUMP_BURST=n, with pictures between frames: the same two frames at phases 1/n to
             // n/n as well (whatever the clock says), for comparing a picture between with its
@@ -1200,7 +1380,7 @@ int main(int argc, char** argv) {
                     renderer->set_shown(x);
                     display->present_image(x->image, x->view, x->width, x->height, billy::enhance::shown_aspect(),
                                            vi_h ? vi_h : x->height / renderer->scale());
-                    std::snprintf(name, sizeof name, "%s/frame%05llu_%uof%u%s.ppm", dump, static_cast<unsigned long long>(shown / every), k,
+                    std::snprintf(name, sizeof name, "frame%05llu_%uof%u%s.ppm", static_cast<unsigned long long>(shown / every), k,
                                   dump_burst, blended || k == dump_burst ? "" : "_unblended");
                     write(name, display->read_back(), phase);
                 }
@@ -1212,8 +1392,7 @@ int main(int argc, char** argv) {
 #if defined(QILIN_IOS)
 namespace {
 
-// The disc: on iPadOS there's no command line, so it's the one disc image
-// (.iso, .gcm or .ciso, by its name) in the app's Documents, where the Mac
+// The iPadOS build finds the disc image or extracted folder in Documents, where the Mac
 // app's "Play on iPad" copies it and the Files app shows it (On My iPad,
 // Billy Hatcher). The game reads it as it plays, so it stays there. None, or
 // more than one: a message saying what to do, and "Check again". Empty in
@@ -1228,19 +1407,29 @@ std::string disc_in_documents() {
             const std::string name = it->path().filename().string();
             std::string ext = it->path().extension().string();
             std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char ch) { return char(std::tolower(ch)); });
-            // (Not "._" files: the Mac's resource forks, made by some copies.)
-            if (!name.empty() && name[0] != '.' && it->is_regular_file(ec) && (ext == ".iso" || ext == ".gcm" || ext == ".ciso"))
-                found.push_back(it->path());
+            // (Not "._" files: the Mac's resource forks, made by some copies.) An entry that can't be
+            // looked at (a broken link) has an error of its own: in the listing's, it ended the
+            // listing, and a disc image after it was never found.
+            std::error_code entry_ec;
+            if (name.empty() || name[0] == '.') continue;
+            const bool image = it->is_regular_file(entry_ec) &&
+                               (ext == ".iso" || ext == ".gcm" || ext == ".ciso" || ext == ".gcz" || ext == ".wia" || ext == ".rvz");
+            bool extracted = false;
+            if (it->is_directory(entry_ec)) {
+                if (const auto boot = qilin::disc::extracted_boot_path(it->path()))
+                    extracted = fs::is_regular_file(*boot, entry_ec);
+            }
+            if (image || extracted) found.push_back(it->path());
         }
         std::sort(found.begin(), found.end());
         if (found.size() == 1) return found[0].string();
         std::string text;
         if (found.empty()) {
-            text = "No disc image here yet. Billy Hatcher is built from your own disc: put its image in this app's folder, "
-                   "as an .iso, .gcm or .ciso file. The Mac app's \"Play on iPad\" copies it there; or use the Files app "
+            text = "No disc here yet. Put your Billy Hatcher disc image or extracted folder (sys and files) in this app's folder. "
+                   "The Mac app's \"Play on iPad\" copies it there; or use the Files app "
                    "(On My iPad, Billy Hatcher). Then press Check again.";
         } else {
-            text = "There's more than one disc image in this app's folder:";
+            text = "There's more than one disc in this app's folder:";
             for (const auto& f : found) text += " " + f.filename().string() + ",";
             text.back() = '.';
             text += " Leave only one there (the Files app: On My iPad, Billy Hatcher), then press Check again.";

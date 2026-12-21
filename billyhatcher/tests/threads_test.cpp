@@ -17,6 +17,7 @@
 #include <ctime>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "audio.hpp"
@@ -24,12 +25,15 @@
 #include "build.hpp"
 #include "os.hpp"
 #include "threads.hpp"
+#include "builds.hpp"
 
 namespace rt = qilin::rt;
 using rt::Cpu;
 
 namespace billy {
 void dsp_interrupt_enables(uint32_t) {}  // no DSP here
+uint64_t ai_counter_next_step() { return UINT64_MAX; }  // nor its sample counter
+bool card_busy() { return false; }      // nor memory cards
 }  // namespace billy
 
 namespace {
@@ -46,9 +50,10 @@ constexpr uint32_t kCreateThread = 0x801D8CD4u, kResumeThread = 0x801D915Cu, kSu
                    kSetInterruptHandler = 0x801D5888u, kMaskInterrupts = 0x801D5C04u, kUnmaskInterrupts = 0x801D5C8Cu,
                    kDisableInterrupts = 0x801D583Cu, kRestoreInterrupts = 0x801D5864u, kGetSoundMode = 0x801D810Cu,
                    kSetSoundMode = 0x801D818Cu, kLockSram = 0x801D7B9Cu, kUnlockSram = 0x801D7F90u,
-                   kReschedule = 0x801D8CA4u;
-constexpr uint32_t kOSInit = billy::build::kOSInit, kEXIInit = billy::build::kEXIInit, kSIInit = billy::build::kSIInit,
-                   kDVDInit = billy::build::kDVDInit, kInitAudioSystem = billy::build::kInitAudioSystem;
+                   kReschedule = 0x801D8CA4u, kReadRom = 0x801D7FE8u;
+// (GEZE8P's OSInit and the four it calls: builds.cpp's OSInit, EXIInit, SIInit, DVDInit and __OSInitAudioSystem)
+constexpr uint32_t kOSInit = 0x801D2154u, kEXIInit = 0x8023DB40u, kSIInit = 0x8023B390u, kDVDInit = 0x801DC6B8u,
+                   kInitAudioSystem = 0x801D36F8u;
 struct Named {
     uint32_t address;
     const char* name;
@@ -65,7 +70,7 @@ constexpr Named kNamed[] = {
     {kMaskInterrupts, "__OSMaskInterrupts"}, {kUnmaskInterrupts, "__OSUnmaskInterrupts"},
     {kDisableInterrupts, "OSDisableInterrupts"}, {kRestoreInterrupts, "OSRestoreInterrupts"},
     {kGetSoundMode, "OSGetSoundMode"}, {kSetSoundMode, "OSSetSoundMode"}, {kLockSram, "__OSLockSram"},
-    {kUnlockSram, "__OSUnlockSram"}, {kReschedule, "__OSReschedule"}, {kOSInit, "OSInit"},
+    {kUnlockSram, "__OSUnlockSram"}, {kReadRom, "__OSReadROM"}, {kReschedule, "__OSReschedule"}, {kOSInit, "OSInit"},
 };
 
 // Guest memory the tests use (MEM1, clear of the addresses the OS fixes).
@@ -132,6 +137,15 @@ constexpr uint32_t kFnHigh = 0x80004000u, kFnLowWaker = 0x80004010u, kFnCounter 
 void lifted_loop(Cpu& c, int ms) {
     const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
     while (std::chrono::steady_clock::now() < end)
+        if (rt::poll_due()) c.hooks->poll(c);
+}
+// The same loop until the log holds `awaited` (a thread an alarm readied has run at a safe point).
+// A fixed 100 ms window failed when this thread or the poll clock got no core for that long (a
+// computer busy with builds); 30 s only bounds a hang. The order of the notes is still checked.
+void lifted_loop_until(Cpu& c, const std::string& awaited) {
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    const auto seen = [&] { return std::find(g_log.begin(), g_log.end(), awaited) != g_log.end(); };
+    while (!seen() && std::chrono::steady_clock::now() < end)
         if (rt::poll_due()) c.hooks->poll(c);
 }
 
@@ -244,6 +258,7 @@ const rt::FunctionEntry kFunctions[] = {  // sorted at start-up
     {kEXIInit, fn_nothing},
     {kSIInit, fn_nothing},
     STUB(kOSInit),
+    STUB(kReadRom),
     STUB(kCreateThread),
     STUB(kResumeThread),
     STUB(kSuspendThread),
@@ -574,7 +589,7 @@ void test_safe_points(Cpu& c) {
     create(c, kThreadA, kFnHigh, 7, kStackA, 8);
     alarm_in(3 * ms, kFnResumeA);
     note("looping");
-    lifted_loop(c, 100);
+    lifted_loop_until(c, "high 7");
     note("loop-done");
     join(c, kThreadA);
     expect("a loop's back edge is a safe point: an alarm's thread runs inside it", {"looping", "high 7", "loop-done"});
@@ -592,7 +607,7 @@ void test_safe_points(Cpu& c) {
     create(c, kThreadA, kFnHigh, 9, kStackA, 8);
     alarm_in(3 * ms, kFnLoopingHandler);
     note("looping");
-    lifted_loop(c, 100);
+    lifted_loop_until(c, "high 9");
     note("loop-done");
     join(c, kThreadA);
     expect("a handler's loop switches nothing: the thread it readied runs after it",
@@ -681,6 +696,7 @@ void test_memory_map(Cpu& c) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    qilin::set_running_build(qilin::pinned_build());  // (the places of GEZE8P, the build these tests are written for: builds.cpp)
     billy::set_command_line(argc, argv);
     // The addresses here are the replacements' own, by name.
     for (const Named& n : kNamed) {
@@ -710,7 +726,7 @@ int main(int argc, char** argv) {
     billy::init_threads(main_cpu);
     // OSInit, with the little of low memory it reads: an empty BI2.
     rt::poke32(0x800000F4u, kBi2);
-    billy::set_console(0, true, false);
+    billy::set_console(0, true, false, false);
     Cpu& c = main_cpu;
     rt::call(c, kOSInit);
 
@@ -751,6 +767,15 @@ int main(int argc, char** argv) {
     test_sram(c);
     test_calendar(c);
     test_memory_map(c);
+
+    constexpr uint32_t font = 0x81000000u, yay0 = 0x59617930u;
+    for (const auto& [offset, size] : {std::pair{0x1AFF00u, 0x4D000u}, std::pair{0x1FCF00u, 0x3000u}}) {
+        rt::poke8(font + size - 1, 0xFF);
+        if (os(c, kReadRom, font, size, offset) != 1 || rt::peek32(font) != yay0 || *rt::guest_ptr(font + size - 1) != 0) {
+            std::printf("FAIL the font window at %06X did not return a padded Yay0 image\n", offset);
+            ++g_failures;
+        }
+    }
     std::printf("%s\n", g_failures ? "FAILED" : "all passed");
     std::fflush(nullptr);
     std::_Exit(g_failures ? 1 : 0);  // other guest threads are parked on host threads

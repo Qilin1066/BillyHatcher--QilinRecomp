@@ -34,6 +34,11 @@
       "path": "BillyHatcher--QilinRecomp/kit/game.txt",
       "in": "release",
       "format": "qilin-game.txt"
+    },
+    {
+      "path": "recomplauncher.json",
+      "in": "repo",
+      "format": "recomplauncher"
     }
   ],
   "help": [
