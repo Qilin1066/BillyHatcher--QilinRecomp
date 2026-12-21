@@ -16,6 +16,10 @@
 #include "threads.hpp"
 #include "qilin/rt/system.hpp"
 
+namespace qilin::gen {
+extern const char kDolSha256[];
+}
+
 namespace billy {
 namespace rt = qilin::rt;
 
@@ -91,11 +95,10 @@ void load_game(const std::filesystem::path& path) {
     if (!disc) rt::fatal(nullptr, "%s", disc.error().c_str());
     g_disc.emplace(std::move(*disc));
     const qilin::disc::Header& header = g_disc->header();
-    const qilin::Build* region = qilin::region_for(header.game_id, header.revision);
+    const auto region = qilin::candidate_for(header.game_id, header.revision);
     if (!region)
-        rt::fatal(nullptr, "%s is %s revision %u, not a release of Billy Hatcher and the Giant Egg this port knows (USA: GEZE8P, "
-                  "revision 0, the one it plays; Europe: GEZP8P and Japan: GEZJ8P, revision 0, found by shape): start it with "
-                  "the disc it was built from",
+        rt::fatal(nullptr, "%s is %s revision %u. Billy Hatcher and the Giant Egg uses disc IDs GEZE8P, GEZP8P and GEZJ8P. "
+                  "Start the port with the disc it was built from.",
                   qilin::utf8_path(path).c_str(), header.game_id.c_str(), header.revision);
     const auto file = g_disc->dol();
     if (!file) rt::fatal(nullptr, "%s", file.error().c_str());
@@ -104,7 +107,11 @@ void load_game(const std::filesystem::path& path) {
     // main.dol chooses the description: the pinned build by its SHA-256, else the disc's release
     // with its places found by shape (and checked against its own code), never the disc ID alone.
     const qilin::Build* chosen = qilin::build_for(*dol);
-    if (chosen && (chosen->disc_id != header.game_id || chosen->revision != header.revision)) chosen = nullptr;
+    if (chosen && chosen->disc_id != header.game_id)
+        rt::fatal(nullptr, "%s: the disc header says %s revision %u, but main.dol belongs to %s revision %u",
+                  qilin::utf8_path(path).c_str(), header.game_id.c_str(), header.revision,
+                  std::string(chosen->disc_id).c_str(), chosen->revision);
+    if (chosen && chosen->revision != header.revision) chosen = nullptr;
     if (!chosen && region->checked())
         rt::fatal(nullptr, "%s: main.dol isn't the supported build (%s, %s revision %u): SHA-256 %s. "
                   "The disc says it is that game, so the image was changed (a patch, mod or translation) or badly dumped: "
@@ -127,6 +134,9 @@ void load_game(const std::filesystem::path& path) {
                 std::string(region->source).c_str());
         chosen = &g_found.build;
     }
+    if (dol->sha256 != qilin::gen::kDolSha256)
+        rt::fatal(nullptr, "%s: main.dol (SHA-256 %s) differs from the one used to build this executable. Rebuild with this disc.",
+                  qilin::utf8_path(path).c_str(), dol->sha256.c_str());
     qilin::set_running_build(*chosen);
     // The image covers every section and the BSS; bytes outside the sections are zero.
     std::memcpy(rt::guest_ptr(dol->base()), dol->image().data(), dol->image().size());

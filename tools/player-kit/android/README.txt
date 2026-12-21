@@ -9,8 +9,8 @@ of the image plus the build's files (the app checks the room first).
 1. Download the APK on the phone and tap it to install (allow installs from
    your browser or file manager if Android asks).
 2. Open Billy Hatcher, tap Choose game image and pick your image: .iso, .gcm,
-   .ciso, .gcz, .rvz or .wia (a .wia compressed with bzip2 must first be
-   converted to .rvz in Dolphin on a PC). The app copies it and checks it.
+   .ciso, .gcz, .rvz or .wia, including bzip2-compressed RVZ and WIA.
+   The app copies the image and checks it.
 3. Tap Build game. The screen stays on while it builds; keep the app open.
 4. Tap Play.
 

@@ -66,6 +66,15 @@ int main(int argc, char** argv) {
           "the three releases by disc ID, and no other");
     check(pal && !pal->checked() && pal->places.empty() && pal->video == Video::Pal && !pal->japanese, "Europe: PAL, found by shape");
     check(jp && !jp->checked() && jp->places.empty() && jp->video == Video::Ntsc && jp->japanese, "Japan: NTSC, a Japanese console");
+    const auto usa_revision = candidate_for("GEZE8P", 1);
+    const auto pal_revision = candidate_for("GEZP8P", 2);
+    const auto jp_revision = candidate_for("GEZJ8P", 3);
+    check(usa_revision && usa_revision->revision == 1 && !usa_revision->checked() && usa_revision->movie_sha256.empty() &&
+              usa_revision->places.empty() && usa_revision->memory_routines.empty(),
+          "a new USA revision must rediscover addresses and lift its own movie module");
+    check(pal_revision && pal_revision->revision == 2 && pal_revision->video == Video::Pal, "a new European revision keeps PAL settings");
+    check(jp_revision && jp_revision->revision == 3 && jp_revision->japanese, "a new Japanese revision keeps Japanese settings");
+    check(!candidate_for("GEZP01", 1), "another publisher's disc ID is rejected");
     check(pinned.video == Video::Ntsc && !pinned.japanese, "USA: NTSC");
     check(pinned.offers_language(0) && !pinned.offers_language(1) && pinned.default_language == 0, "USA: English alone");
     check(pal && pal->offers_language(0) && pal->offers_language(1) && pal->offers_language(4) && !pal->offers_language(5),

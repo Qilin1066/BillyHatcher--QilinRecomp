@@ -19,7 +19,6 @@
 //        read_partition() reads their data with no key at all; the encrypted
 //        form is not reconstructed (read_disc() refuses those bytes).
 //
-// bzip2 is not read: such an image gets a message saying to convert it to RVZ.
 // No key, no decryption, no SHA-1 checks (the images' own hashes are not
 // verified: a damaged chunk shows up as a decompression error or wrong bytes).
 //

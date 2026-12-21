@@ -6,10 +6,12 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <utility>
 
 #include <LzmaDec.h>  // the LZMA SDK's decoder (libchdr's copy): LZMA, and LZMA2's chunks below
+#include <bzlib.h>    // WIA and RVZ bzip2 streams
 #include <miniz.h>    // zlib streams (GCZ)
 #include <zstd.h>     // RVZ's Zstandard
 
@@ -180,6 +182,18 @@ Result<size_t> unlzma2(std::span<const uint8_t> in, uint8_t dict_prop, std::span
     }
 }
 
+Result<size_t> unbzip2(std::span<const uint8_t> in, std::span<uint8_t> out) {
+    if (in.size() > std::numeric_limits<unsigned int>::max() || out.size() > std::numeric_limits<unsigned int>::max())
+        return fail("its bzip2 chunk exceeds libbzip2's size limit");
+    unsigned int size = static_cast<unsigned int>(out.size());
+    const int status = BZ2_bzBuffToBuffDecompress(reinterpret_cast<char*>(out.data()), &size,
+                                                 const_cast<char*>(reinterpret_cast<const char*>(in.data())),
+                                                 static_cast<unsigned int>(in.size()), 0, 0);
+    if (status == BZ_OUTBUFF_FULL) return fail("its bzip2 data exceeds the expected output size");
+    if (status != BZ_OK) return fail("its bzip2 data is damaged (libbzip2 status " + std::to_string(status) + ")");
+    return size;
+}
+
 Result<size_t> unzstd(std::span<const uint8_t> in, std::span<uint8_t> out) {
     const size_t n = ZSTD_decompress(out.data(), out.size(), in.data(), in.size());
     if (ZSTD_isError(n)) return fail(std::string("its Zstandard data is damaged (") + ZSTD_getErrorName(n) + ")");
@@ -344,6 +358,7 @@ struct Image::Impl {
             n = std::min<size_t>(in.size(), out.size());
             std::memcpy(out.data(), in.data(), *n);
             break;
+        case kBzip2: n = unbzip2(in, out); break;
         case kLzma: {
             uint8_t props[5];
             std::memcpy(props, method_data, 5);
@@ -589,9 +604,6 @@ Result<void> Image::Impl::open_wia() {
     std::memcpy(method_data, d + 0xD5, data_len);
 
     const std::string kind = rvz ? "RVZ" : "WIA";
-    if (method == kBzip2)
-        return fail("a " + kind + " image compressed with bzip2, which this can't read: convert it to RVZ in Dolphin (right-click the "
-                    "game, Convert File, format RVZ)");
     if (method > kZstd || (rvz ? method == kPurge : method == kZstd))
         return fail("a " + kind + " image compressed with method " + num(method) + ", which " + kind + " doesn't have");
     if (method == kLzma && data_len < 5) return fail("its LZMA properties are missing");

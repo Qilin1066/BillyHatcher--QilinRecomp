@@ -120,7 +120,7 @@ internal sealed class Builder : Form
         page.Controls.Add(new Label { Text = "Use this Windows PC to create the app for your phone.", AutoSize = true, Margin = new Padding(3, 4, 3, 12) });
         page.Controls.Add(new Label { Text = "PC: 64-bit Windows (Intel / AMD). Phone: Android 13+, ARM64, Vulkan 1.3.\nExperimental Android build. Your game files stay on this PC.", AutoSize = true, Margin = new Padding(3, 0, 3, 14) });
 
-        var game = Card("1  Choose your game (USA, revision 0)", 96); page.Controls.Add(game);
+        var game = Card("1  Choose your Billy Hatcher disc image", 96); page.Controls.Add(game);
         var gamePath = PathRow(disc, BrowseDisc); gamePath.SetBounds(14, 42, 760, 34); gamePath.Dock = DockStyle.None; gamePath.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
         game.Controls.Add(gamePath);
 

@@ -118,7 +118,9 @@ Identity answer(int code, std::string message) {
 std::string reason(std::string text, const fs::path& input) {
     const std::string path = shown(input);
     if (!path.empty() && text.starts_with(path + ": ")) text.erase(0, path.size() + 2);
-    for (size_t at; !path.empty() && (at = text.find(path)) != std::string::npos;) text.replace(at, path.size(), shown(input.filename()));
+    const std::string leaf = shown(input.filename());
+    if (!path.empty() && path != leaf)
+        for (size_t at = 0; (at = text.find(path, at)) != std::string::npos; at += leaf.size()) text.replace(at, path.size(), leaf);
     while (!text.empty() && (text.back() == '.' || text.back() == ' ')) text.pop_back();
     return text + ".";
 }
@@ -161,7 +163,7 @@ Identity identify(const fs::path& input, std::string_view want, std::span<const 
         wanted = &builds.front();
     }
     const std::string for_text = wanted ? " This download is for " + describe(*wanted) + "." : std::string();
-    const std::string choose = " Choose your disc's .iso, .gcm, .ciso, .gcz, .wia or .rvz file.";
+    const std::string choose = " Choose your disc image (.iso, .gcm, .ciso, .gcz, .wia or .rvz), or its extracted folder with sys/ and files/.";
 
     std::error_code ec;
     const bool there = fs::exists(input, ec);
@@ -172,10 +174,13 @@ Identity identify(const fs::path& input, std::string_view want, std::span<const 
         return answer(2, "Can't look at " + shown(input.filename()) + " (" + ec.message() +
                              "): it may be in a folder you aren't allowed to open, or on a drive that isn't answering.");
     if (!there) return answer(2, "Can't find " + shown(input.filename()) + ": it may have been moved or deleted.");
-    if (fs::is_directory(input, ec)) {
-        if (fs::is_regular_file(input / "sys" / "main.dol", ec) || fs::is_regular_file(input / "main.dol", ec))
-            return answer(2, "This is a disc extracted into a folder. This download is built from the disc image itself." + choose);
-        return answer(2, "This is a folder, not a disc image." + choose);
+    const bool extracted = fs::is_directory(input, ec);
+    fs::path boot_path = input;
+    if (extracted) {
+        auto boot = disc::extracted_boot_path(input);
+        if (!boot) return answer(2, "This extracted disc can't be read: " + reason(boot.error(), input));
+        if (!fs::is_regular_file(*boot, ec)) return answer(2, "This folder has no readable sys/boot.bin." + choose);
+        boot_path = std::move(*boot);
     }
     // A named pipe, socket or device (a script's FIFO in the disc's place): reading it waited for a
     // writer, forever. Not a disc image file, said so.
@@ -185,7 +190,7 @@ Identity identify(const fs::path& input, std::string_view want, std::span<const 
 
     // The container, from its first bytes (not its name): what the disc
     // reader refuses gets a sentence of its own.
-    const auto start = read_bytes(input, 0, disc::kBootSize);
+    const auto start = read_bytes(boot_path, 0, disc::kBootSize);
     if (!start) return answer(2, "Can't read " + shown(input.filename()) + ": it may be in use, or not yours to read.");
     // A copy or download that never finished: nothing in it yet, said so rather than "not a disc".
     const std::string unfinished = " It may be a copy or download that didn't finish: copy it again, or make the image from your disc again.";
@@ -194,8 +199,10 @@ Identity identify(const fs::path& input, std::string_view want, std::span<const 
     // The disc header: a GCZ, WIA or RVZ image's from the image (a GCZ's
     // decompressed), a CISO's after its block map, a plain image's at its start.
     std::optional<std::vector<uint8_t>> header;
-    std::string as;  // ", as an RVZ image" and the like
-    if (const auto format = compressed::detect(*start)) {
+    std::string as = extracted ? ", in an extracted folder" : "";  // ", as an RVZ image" and the like
+    if (extracted) {
+        header = start;
+    } else if (const auto format = compressed::detect(*start)) {
         const std::string kind(compressed::name(*format));
         as = std::string(", as ") + (kind == "RVZ" ? "an " : "a ") + kind + " image";
         std::error_code size_ec;
@@ -232,12 +239,13 @@ Identity identify(const fs::path& input, std::string_view want, std::span<const 
         i.version = std::to_string(says->revision);
         return i;
     }
-    if (!says || be32(*header, 0x1C) != disc::kMagic) return answer(2, "This isn't a GameCube disc image." + choose);
+    if (!says || be32(*header, 0x1C) != disc::kMagic)
+        return answer(2, (extracted ? "This folder's sys/boot.bin isn't a GameCube disc header." : "This isn't a GameCube disc image.") + choose);
 
     // A GameCube disc: opened as the game will open it.
     auto disc = disc::Disc::open(input);
     if (!disc)
-        return answer(2, "This disc image can't be read: " + reason(disc.error(), input) +
+        return answer(2, std::string(extracted ? "This extracted disc can't be read: " : "This disc image can't be read: ") + reason(disc.error(), input) +
                              " It may be cut short or damaged: make the image from your disc again.");
     const auto dol = disc->dol();
     if (!dol)
@@ -257,7 +265,7 @@ Identity identify(const fs::path& input, std::string_view want, std::span<const 
             if (build == wanted) break;
         }
     }
-    if (!build && known_dol) {
+    if (!build && known_dol && id != known_dol->disc_id) {
         Identity i = answer(3, std::format("The disc header says {} revision {}, but main.dol belongs to {}. Make the image from your disc again.",
                                            id, h.revision, describe(*known_dol)));
         i.title = title;
@@ -273,7 +281,7 @@ Identity identify(const fs::path& input, std::string_view want, std::span<const 
         const bool same_game = !wanted || (id.size() == 6 && std::string_view(id).substr(0, 3) == std::string_view(wanted->disc_id).substr(0, 3));
         // Another release the port describes without a map (builds.hpp): its places are found in its
         // main.dol by the shape of the pinned build's code, as the lift and the game will find them.
-        const Build* shaped = same_game ? region_for(id, h.revision) : nullptr;
+        const auto shaped = same_game ? candidate_for(id, h.revision) : std::nullopt;
         if (shaped && !shaped->checked()) {
             const auto parsed = Dol::parse(*dol);
             if (!parsed) {

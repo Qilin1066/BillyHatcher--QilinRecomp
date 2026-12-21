@@ -114,8 +114,8 @@ public final class LauncherActivity extends Activity {
         Button help = new Button(this); help.setText("Controls & setup help"); help.setAllCaps(false); view.addView(help);
         help.setOnClickListener(v -> message("Playing Billy Hatcher",
             (DeviceBuild.installed(this)
-              ? "Game image: choose your own USA GEZE8P revision 0 image (ISO, GCM, CISO, GCZ, RVZ or WIA; European GEZP8P and Japanese GEZJ8P revision 0 untested) and tap Build game. The app copies it, so it needs that much free space. Keep the app open during the build: the screen stays on meanwhile.\n\n"
-              : "Game image: choose your own USA GEZE8P revision 0 image (ISO, GCM, CISO, GCZ, RVZ or WIA; European GEZP8P and Japanese GEZJ8P revision 0 untested), the same one used to create this app.\n\n")
+              ? "Game image: choose your own GEZE8P, GEZP8P or GEZJ8P image (ISO, GCM, CISO, GCZ, RVZ or WIA) and tap Build game. USA revision 0 is verified. The app copies it, so it needs that much free space. Keep the app open during the build: the screen stays on meanwhile.\n\n"
+              : "Game image: choose the disc image used to create this app (ISO, GCM, CISO, GCZ, RVZ or WIA).\n\n")
             + "Touch controls: the stick at the bottom left moves Billy. A, B, X and Y sit as on a GameCube controller at the bottom right, with Z above them; L and R are at the sides and Start at the top. Drag anywhere else on the right half to turn the camera (the C-stick).\n\n"
             + "Tap Settings in-game for the touch-operated settings menu.\n\n"
             + "Switch off touch controls to use a controller. Settings stays available either way.\n\n"

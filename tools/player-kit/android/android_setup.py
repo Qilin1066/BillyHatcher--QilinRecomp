@@ -294,7 +294,7 @@ def validate_disc(disc, tools):
     if not isinstance(identified, dict):
         raise RuntimeError("The game image could not be read. Choose a complete ISO, GCM, CISO, GCZ, RVZ or WIA image.")
     if result.returncode or not identified.get("ok"):
-        raise RuntimeError(identified.get("message", "Choose your GEZE8P revision 0 (USA) game image; the European GEZP8P and Japanese GEZJ8P revision 0 are untested."))
+        raise RuntimeError(identified.get("message", "Choose your Billy Hatcher disc image (GEZE8P, GEZP8P or GEZJ8P). USA revision 0 is verified."))
 
 
 def install_apk(root, apk):

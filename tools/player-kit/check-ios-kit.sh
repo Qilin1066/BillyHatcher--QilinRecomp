@@ -170,7 +170,7 @@ PY
     fi
     xcrun simctl spawn "$udid" log show --last 5m --style compact --predicate "process == \"$EXE\"" 2>/dev/null | tail -60 || true
 fi
-grep -q '^QILIN_IOS_SELFTEST: no disc: No disc image here yet' "$scratch/run.txt" || fail "the self test didn't reach the no-disc message"
+grep -q '^QILIN_IOS_SELFTEST: no disc: No disc here yet' "$scratch/run.txt" || fail "the self test didn't reach the no-disc message"
 grep -q '^QILIN_IOS_SELFTEST: guest memory: 4 GB reserved' "$scratch/run.txt" || fail "the self test didn't make the guest's memory"
 grep -q '^QILIN_IOS_SELFTEST: drawing with ' "$scratch/run.txt" || fail "the self test didn't make a Vulkan device (MoltenVK)"
 grep -q '^QILIN_IOS_SELFTEST: passed' "$scratch/run.txt" || fail "the self test didn't finish"

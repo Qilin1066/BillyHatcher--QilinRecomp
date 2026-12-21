@@ -21,6 +21,7 @@ namespace billy::enhance {
 // and whenever the settings change; cameras set up from then on take it.
 inline bool aspect_supported() { return true; }
 void set_aspect(float aspect, Hud hud);
+void set_draw_distance(unsigned multiplier);
 // The main thread is about to draw recorded frame `serial` (gx::Frame::serial):
 // shown_aspect() is that frame's shape from then on.
 void frame_taken(uint64_t serial);

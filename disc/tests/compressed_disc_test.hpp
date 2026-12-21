@@ -15,6 +15,8 @@
 #pragma once
 
 #include <algorithm>
+#include <bzlib.h>
+#include <cstdlib>
 #include <array>
 #include <cstdint>
 #include <cstdio>
@@ -293,6 +295,16 @@ struct Source {
 
 inline Bytes compress(const Spec& spec, const Bytes& in) {
     switch (spec.method) {
+    case kBzip2: {
+        Bytes compressed(in.size() + in.size() / 100 + 600);
+        auto size = static_cast<unsigned int>(compressed.size());
+        if (BZ2_bzBuffToBuffCompress(reinterpret_cast<char*>(compressed.data()), &size,
+                                    const_cast<char*>(reinterpret_cast<const char*>(in.data())),
+                                    static_cast<unsigned int>(in.size()), 1, 0, 0) != BZ_OK)
+            std::abort();
+        compressed.resize(size);
+        return compressed;
+    }
     case kLzma: return lzma(in);
     case kLzma2: return lzma2(in);
     case kZstd: return zstd_raw(in);
@@ -668,7 +680,7 @@ inline int run_compressed_disc_tests() {
     const Source gc = gamecube_sample();
     const Spec gc_specs[] = {{false, kNone, 0x200000}, {false, kPurge, 0x200000}, {false, kLzma, 0x200000}, {false, kLzma2, 0x200000},
                              {true, kNone, 0x8000},    {true, kZstd, 0x8000},     {true, kLzma, 0x10000},   {true, kLzma2, 0x8000},
-                             {true, kZstd, 0x400000}};
+                             {true, kZstd, 0x400000}, {false, kBzip2, 0x200000}, {true, kBzip2, 0x8000}};
     for (const Spec& spec : gc_specs) {
         const std::string name = label("GameCube", spec);
         const Bytes file = write_wia(gc, spec);
@@ -709,11 +721,7 @@ inline int run_compressed_disc_tests() {
         }
     }
     {
-        // bzip2: refused, saying what to do.
-        Bytes file = write_wia(gc, {false, kNone, 0x200000});
-        put32(file, 0x48 + 4, kBzip2);
-        auto image = Image::open(reader(file), file.size());
-        c.check(!image && image.error().find("convert it to RVZ") != std::string::npos, "WIA bzip2 is refused with advice");
+        const Bytes file = write_wia(gc, {false, kBzip2, 0x200000});
         const Bytes junk = {'N', 'O', 'P', 'E', 0, 0, 0, 0};
         c.check(!Image::open(reader(junk), junk.size()), "not an image");
         c.check(detect(std::span(file).first(4)) == Format::wia && !detect(std::span(junk)), "detect");

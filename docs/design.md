@@ -64,7 +64,7 @@ At run time OSLink is lifted and wrapped (`billyhatcher/src/rel_module.cpp`): as
 
 ## The console's font
 
-The game draws its memory card messages with the console's boot ROM font, which OSFont (lifted) reads through `__OSReadROM`. The ROM is Nintendo's and is not used. Instead the build fetches Dolphin's replacement Western font (made from Droid Sans, Apache-2.0), pinned by commit and SHA-256, and compiles it in as bytes; `os.cpp`'s `__OSReadROM` serves the font's window from it, and any other read of the ROM (the Japanese font's window among them) stops the program; the USA disc hasn't made one.
+The game draws its memory card messages with the console's boot ROM font, which OSFont (lifted) reads through `__OSReadROM`. The build fetches Dolphin's Western and Japanese replacement fonts (Droid Sans, Apache-2.0), pins them by commit and SHA-256, and compiles their bytes into the game. `__OSReadROM` serves both font windows and rejects reads outside them.
 
 ## EFB depth peeks
 

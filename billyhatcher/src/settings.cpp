@@ -525,6 +525,11 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
                     if (!whole || (m & (m - 1))) return fail("msaa is off, 2, 4 or 8");
                 }
                 s.msaa = m;
+            } else if (name == "draw_distance") {
+                unsigned distance = 0;
+                if (!number(distance, 1, 16, "x")) return false;
+                if (distance & (distance - 1)) return fail("draw_distance is 1, 2, 4, 8 or 16");
+                s.draw_distance = distance;
             } else if (name == "texture_lod_bias") {
                 // A decimal in quarters, -2 to +2: "-0.5", "1", "0.25".
                 std::istringstream input(v);
@@ -571,7 +576,7 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
                 return fail("[display] has no '" + name +
                             "' (fullscreen monitor aspect hud hud_placement hud_inset_x hud_inset_y scaling smooth smaa fsr sharpness fsr3 "
                             "fsr3_frame_generation look scanlines mask "
-                            "render_resolution anisotropy msaa texture_lod_bias true_color vsync low_latency frame_rate interpolation_delay gpu performance_overlay "
+                            "render_resolution anisotropy msaa draw_distance texture_lod_bias true_color vsync low_latency frame_rate interpolation_delay gpu performance_overlay "
                             "match_refresh variable_refresh texture_dump texture_load)");
             }
             return true;
@@ -771,6 +776,8 @@ std::string settings_text(const Settings& s) {
         "# Texture LOD bias, added to each mipmapped texture's own: -2 to 2 in quarters (0, the game's; below 0,\n"
         "# sharper in the distance and maybe shimmering; above, blurrier).\n"
         "texture_lod_bias = " + lod_text(s.lod_bias) + "\n"
+        "# Draw distance multiplier: 1 (original), 2, 4, 8 or 16.\n"
+        "draw_distance = " + std::to_string(s.draw_distance) + "\n"
         "# Colour depth: true, 24-bit colour (smooth gradients); false, the console's 18 bits with its dither\n"
         "# pattern where the game draws that way.\n"
         "true_color = " + b(s.true_color) + "\n"

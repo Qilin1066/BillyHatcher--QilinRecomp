@@ -1000,7 +1000,7 @@ int main(int argc, char** argv) {
             "step.2=\"{tool:qilin helper}\" sub {input} --out \"{gen}/sub dir\" \"--note=two words\"\n"
             "compile_memory_mb=3000\nbuild_space_mb=1\ncache_mb=64\nrun_args=--data {input} --fullscreen\n"
             "old_files=Play Folder.bat; work/old build.ninja ;../outside.txt\nold_input_file=work/disc-folder.txt\n"
-            "input_inside=identity.txt; ../not/inside\n";
+            "input_inside=identity.txt; sys/main.dol; ../not/inside\n";
         put(top2 / "kit" / "game.txt", game_txt);
         const fs::path data = top2 / fs::path(u8"game data \u4fdd & %PATH% $HOME");
         fs::create_directories(data / "sys");
@@ -1046,10 +1046,27 @@ int main(int argc, char** argv) {
 
         // The identify contract on a folder, and what isn't one.
         CHECK(check_input(kit2, data).ok);
+        {
+            Kit gamecube = kit2;
+            gamecube.input = InputKind::Either;
+            gamecube.input_extensions = {"iso", "gcm"};
+            CHECK(std::ranges::find(gamecube.input_inside, "sys/main.dol") != gamecube.input_inside.end());
+            fs::create_directories(data / "SYS");
+            const fs::path executable = data / "SYS" / "MAIN.DOL";
+            put(executable, "dol");
+            const auto prepared = prepare_input(gamecube, executable);
+            CHECK(prepared.ok && prepared.input == data && !prepared.unpacked);
+            CHECK(check_input(gamecube, prepared.input).ok);
+            put(data / "main.dol", "loose dol");
+            CHECK(!input_folder_for(gamecube, data / "main.dol"));
+            fs::remove(data / "main.dol");
+            fs::remove(executable);
+            fs::remove(data / "SYS");
+        }
         CHECK(check_input(kit2, data / "identity.txt").message.starts_with("That's a file, not a folder. Choose the folder you extracted"));
         // input_inside (Punch-Out!!'s download refused the wii_disc's sys folder and its main.dol, which the
         // game takes): a choice inside the game folder stands for the folder, and is checked as it.
-        CHECK(kit2.input_inside == std::vector<std::string>{"identity.txt"});  // ("..": never outside the folder)
+        CHECK((kit2.input_inside == std::vector<std::string>{"identity.txt", "sys/main.dol"}));  // ("..": never outside the folder)
         CHECK(input_folder_for(kit2, data / "identity.txt") == data && prepare_input(kit2, data / "identity.txt").input == data &&
               check_input(kit2, prepare_input(kit2, data / "identity.txt").input).ok);
         CHECK(!input_folder_for(kit2, data) && prepare_input(kit2, data).input == data);  // the folder itself, as before

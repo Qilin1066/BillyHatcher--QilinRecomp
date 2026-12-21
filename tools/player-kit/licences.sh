@@ -30,15 +30,17 @@ cp "$chdr/LICENSE.txt" "$lic/libchdr/LICENSE.txt"
 cp "$chdr"/deps/lzma-*/LICENSE "$lic/libchdr/LZMA-LICENSE.txt"
 sed -n '/This is free and unencumbered/,/unlicense.org/p' "$chdr"/deps/miniz-*/miniz.c > "$lic/libchdr/miniz-LICENSE.txt"
 cp "$build/_deps/zstd-LICENSE.txt" "$lic/libchdr/zstd-LICENSE.txt"
-# Compiled in as bytes: Dolphin's replacement for the console's Western ROM font,
+mkdir -p "$lic/bzip2"
+cp "$build/_deps/bzip2-LICENSE.txt" "$lic/bzip2/LICENSE.txt"
+# Compiled in as bytes: Dolphin's replacements for the console's ROM fonts,
 # which the game draws its memory card messages with (billyhatcher.cmake).
 cp "$build/_deps/ipl_font/font-licenses.txt" "$lic/Western font/"
 cat > "$lic/Western font/ABOUT.txt" <<'EOF'
 The game draws its memory card messages with the console's ROM font. In place of
-Nintendo's, this download carries Dolphin's replacement Western font
-(Data/Sys/GC/font_western.bin, Dolphin commit 0f1ce0e1f42ae6f149405778457116abba87af72),
+Nintendo's, this download carries Dolphin's replacement Western and Japanese fonts
+(Data/Sys/GC/font_western.bin and Data/Sys/GC/font_japanese.bin, Dolphin commit 0f1ce0e1f42ae6f149405778457116abba87af72),
 made from Droid Sans and under the Apache License 2.0, compiled into the kit's
-library unchanged: font-licenses.txt is Dolphin's notice for it, with the
+library unchanged: font-licenses.txt is Dolphin's notice for both fonts, with the
 licence's text.
 EOF
 for f in "$lic"/*/*; do [ -s "$f" ] || { echo "licences.sh: $f is empty" >&2; exit 1; }; done

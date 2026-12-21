@@ -58,7 +58,7 @@ def remove_generated(folder, work):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("disc", type=Path, help="your GEZE8P revision 0 (USA) .iso/.gcm/.ciso/.gcz/.rvz/.wia; GEZP8P or GEZJ8P revision 0 untested")
+    p.add_argument("disc", type=Path, help="your GEZE8P, GEZP8P or GEZJ8P .iso/.gcm/.ciso/.gcz/.rvz/.wia; USA revision 0 is verified")
     p.add_argument("--tools", required=True, type=Path, help="kit/ from the matching desktop download")
     p.add_argument("--work", required=True, type=Path, help="a new, writable folder for the Android project")
     p.add_argument("--jobs", type=int, default=2, help="parallel compiles (about 1.5 GB RAM each; default 2)")

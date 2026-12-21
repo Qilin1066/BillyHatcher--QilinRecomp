@@ -18,6 +18,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -99,6 +100,8 @@ const Build* build_for(const Dol& dol);
 // The description of a release by its disc ID and revision (pinned or found by
 // shape: then without places); nullptr for a release this port doesn't know.
 const Build* region_for(std::string_view disc_id, unsigned revision);
+// An unlisted revision can reuse the region settings, but must rediscover all code addresses.
+std::optional<Build> candidate_for(std::string_view disc_id, unsigned revision);
 // The pinned build: the one the shapes come from (GEZE8P), and the tests'.
 const Build& pinned_build();
 

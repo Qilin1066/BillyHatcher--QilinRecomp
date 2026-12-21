@@ -1057,6 +1057,15 @@ void Menu::display_page() {
             ImGui::TextDisabled("(a frame made between each two; a display of 120 Hz or more)");
         }
     }
+    char distance_label[24];
+    std::snprintf(distance_label, sizeof distance_label, s_.draw_distance == 1 ? "Original (1x)" : "%ux", s_.draw_distance);
+    if (ImGui::BeginCombo("Draw distance", distance_label)) {
+        for (const unsigned distance : {1u, 2u, 4u, 8u, 16u}) {
+            std::snprintf(distance_label, sizeof distance_label, distance == 1 ? "Original (1x)" : "%ux", distance);
+            if (ImGui::Selectable(distance_label, s_.draw_distance == distance)) s_.draw_distance = distance;
+        }
+        ImGui::EndCombo();
+    }
     float lod = float(s_.lod_bias) / 4.0f;
     if (ImGui::SliderFloat("Texture LOD bias", &lod, -2.0f, 2.0f, s_.lod_bias == 0 ? "0 (the game's)" : "%+.2f", ImGuiSliderFlags_AlwaysClamp))
         s_.lod_bias = int(std::lround(lod * 4.0f));

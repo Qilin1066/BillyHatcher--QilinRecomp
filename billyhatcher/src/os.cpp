@@ -43,6 +43,8 @@ using rt::Cpu;
 // The ROM font's bytes (ipl_font.cpp, generated at configure time).
 extern const uint8_t kWesternFont[];
 extern const size_t kWesternFontSize;
+extern const uint8_t kJapaneseFont[];
+extern const size_t kJapaneseFontSize;
 
 namespace {
 
@@ -119,19 +121,21 @@ void unlock_sram(Cpu& c, bool commit, uint32_t part) {  // -> written (always: t
     deliver_interrupts(c);
     c.r[3] = 1;
 }
-// __OSReadROM(buffer, length, offset) -> BOOL (801D7FE8): the boot ROM over EXI. Only its
-// Western font is read (OSInitFont, lifted: 0x3000 bytes at 0x1FCF00, a Yay0 image), and the
-// font here is Dolphin's replacement (ipl_font.cpp); the rest of the window reads as zeros.
-// Anything else in the ROM isn't modelled.
+// OSFont reads Yay0 images from the boot ROM. Use Dolphin's replacement images and zero-fill
+// the space between each image and the end of its ROM window.
 void __OSReadROM(Cpu& c) {
-    constexpr uint32_t kFontAt = 0x1FCF00u, kFontWindow = 0x3000u;
+    constexpr uint32_t kJapaneseStart = 0x1AFF00u, kWesternStart = 0x1FCF00u, kWesternEnd = 0x1FFF00u;
     const uint32_t buffer = c.r[3], length = c.r[4], offset = c.r[5];
-    if (offset < kFontAt || length > kFontWindow || offset - kFontAt > kFontWindow - length)
-        rt::fatal(&c, "__OSReadROM(%u bytes at %06X): only the Western font's window (%06X, %u bytes) is modelled", length, offset,
-                  kFontAt, kFontWindow);
+    const bool japanese = offset < kWesternStart;
+    const uint32_t start = japanese ? kJapaneseStart : kWesternStart;
+    const uint32_t end = japanese ? kWesternStart : kWesternEnd;
+    if (offset < start || offset > end || length > end - offset)
+        rt::fatal(&c, "__OSReadROM(%u bytes at %06X): the range is outside a font window", length, offset);
+    const uint8_t* font = japanese ? kJapaneseFont : kWesternFont;
+    const size_t size = japanese ? kJapaneseFontSize : kWesternFontSize;
     for (uint32_t i = 0; i < length; ++i) {
-        const uint32_t at = offset - kFontAt + i;
-        rt::poke8(buffer + i, at < kWesternFontSize ? kWesternFont[at] : 0);
+        const uint32_t at = offset - start + i;
+        rt::poke8(buffer + i, at < size ? font[at] : 0);
     }
     c.r[3] = 1;
 }

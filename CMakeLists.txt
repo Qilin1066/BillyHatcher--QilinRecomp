@@ -130,7 +130,23 @@ set(WITH_SYSTEM_ZSTD OFF CACHE BOOL "" FORCE)
 set(WITH_LZMA_ASM OFF CACHE BOOL "" FORCE)  # plain C: no assembler needed on any target
 add_subdirectory(${libchdr_SOURCE_DIR} ${libchdr_BINARY_DIR} EXCLUDE_FROM_ALL SYSTEM)
 set(BUILD_SHARED_LIBS ${qilin_saved_shared})
-set(QILIN_DECOMPRESSORS chdr-lzma miniz zstd)
+# bzip2 is a separate dependency for WIA and RVZ. Build the library only.
+FetchContent_Declare(bzip2
+    URL https://sourceware.org/pub/bzip2/bzip2-1.0.8.tar.gz
+    URL_HASH SHA256=ab5a03176ee106d3f0fa90e381da478ddae405918153cca248e682cd0c4a2269
+    SOURCE_SUBDIR no-cmake)
+FetchContent_MakeAvailable(bzip2)
+add_library(qilin_bzip2 STATIC
+    ${bzip2_SOURCE_DIR}/blocksort.c ${bzip2_SOURCE_DIR}/huffman.c
+    ${bzip2_SOURCE_DIR}/crctable.c ${bzip2_SOURCE_DIR}/randtable.c
+    ${bzip2_SOURCE_DIR}/compress.c ${bzip2_SOURCE_DIR}/decompress.c
+    ${bzip2_SOURCE_DIR}/bzlib.c)
+target_include_directories(qilin_bzip2 SYSTEM PUBLIC ${bzip2_SOURCE_DIR})
+# bzlib.h uses DLL function pointers on Windows unless BZ_EXPORT is defined.
+target_compile_definitions(qilin_bzip2 PUBLIC
+    $<$<PLATFORM_ID:Windows>:BZ_EXPORT;NOMINMAX>)
+configure_file("${bzip2_SOURCE_DIR}/LICENSE" "${CMAKE_BINARY_DIR}/_deps/bzip2-LICENSE.txt" COPYONLY)
+set(QILIN_DECOMPRESSORS chdr-lzma miniz zstd qilin_bzip2)
 foreach(library IN LISTS QILIN_DECOMPRESSORS)
     set_target_properties(${library} PROPERTIES POSITION_INDEPENDENT_CODE ON)
     if(MSVC)
@@ -329,11 +345,11 @@ if(BUILD_TESTING)
     endif()
 
     add_executable(qilin_disc_tests disc/tests/tests.cpp)
-    target_link_libraries(qilin_disc_tests PRIVATE qilin_disc qilin_compressed qilin_warnings Threads::Threads)
+    target_link_libraries(qilin_disc_tests PRIVATE qilin_disc qilin_compressed qilin_bzip2 qilin_warnings Threads::Threads)
     add_test(NAME qilin_disc_tests COMMAND qilin_disc_tests)
 
     add_executable(qilin_identify_test recomp/tests/identify_test.cpp)
-    target_link_libraries(qilin_identify_test PRIVATE qilin_identify qilin_compressed qilin_warnings)
+    target_link_libraries(qilin_identify_test PRIVATE qilin_identify qilin_compressed qilin_bzip2 qilin_warnings)
     target_include_directories(qilin_identify_test PRIVATE disc/tests)  # compressed_disc_test.hpp's image writers
     add_test(NAME qilin_identify_test COMMAND qilin_identify_test)
 

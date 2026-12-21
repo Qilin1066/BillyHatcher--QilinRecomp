@@ -10,9 +10,8 @@ README for what works.
 
 No game data is included. You need your own copy of the game: @RELEASE@, as
 a disc image: .iso, .gcm, .ciso, .gcz, .rvz or .wia, read by this download
-itself (nothing needs installing). A .wia compressed with bzip2 has to be
-converted to .rvz in Dolphin first (right-click the game, Convert File),
-and an NKit image back to the original with NKit.
+itself (nothing needs installing). WIA and RVZ also support bzip2 compression.
+Convert NKit images back to full images with NKit.
 
 
 Playing
@@ -27,9 +26,9 @@ Playing
    licence doesn't let it come with this download). If your Mac doesn't
    have it yet, the app says so: click "Install Apple's command line tools",
    follow Apple's installer (a few minutes), then click "Check again".
-4. Click "Choose your disc" and pick your disc image, or drag the file onto
-   the window. It tells you straight away if the disc is the wrong game or
-   another revision.
+4. Choose the disc image or the extracted folder containing sys/ and
+   files/, or drag it onto the window. The launcher checks the game and
+   release before building.
 5. Wait for the first build: a few minutes. Your game files never leave
    your Mac.
 6. Click Play. The window hides while the game runs.

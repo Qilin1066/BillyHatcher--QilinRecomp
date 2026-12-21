@@ -55,14 +55,10 @@ Building and installing
    the Files app; default "@TITLE@"), MARKETING_VERSION and
    CURRENT_PROJECT_VERSION (default this kit's version).
 4. Install it: xcrun devicectl device install app --device <device> <the .app>
-5. Copy the player's disc image into the app's Documents folder (devicectl
-   device copy to, the app's data container, destination Documents/): one
-   image only, an .iso, .gcm, .ciso, .gcz, .rvz or .wia file (@RELEASE@;
-   a .wia compressed with bzip2 is not read). The game reads
-   its files from the image while it plays, so the image stays there.
-   With none, or more than one, the game says so and waits ("Check
-   again"). The player can also copy it with the Files app: On My iPad,
-   @TITLE@.
+5. Copy one disc image or one extracted disc folder containing sys/ and
+   files/ into the app?s Documents folder. Use the Mac app?s Play on iPad,
+   xcrun devicectl device copy to, or Files under On My iPad, @TITLE@.
+   Keep the disc there while playing.
 
 On the iPad
 -----------

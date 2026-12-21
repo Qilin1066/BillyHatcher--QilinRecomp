@@ -355,6 +355,20 @@ const Build* region_for(std::string_view disc_id, unsigned revision) {
     return nullptr;
 }
 
+std::optional<Build> candidate_for(std::string_view disc_id, unsigned revision) {
+    if (const Build* exact = region_for(disc_id, revision)) return *exact;
+    const Build* region = region_for(disc_id, 0);
+    if (!region) return std::nullopt;
+    Build candidate = *region;
+    candidate.revision = revision;
+    candidate.sha256 = {};
+    candidate.movie_sha256 = {};
+    candidate.places = {};
+    candidate.memory_routines = {};
+    candidate.source = "an untested revision found by shape";
+    return candidate;
+}
+
 const Build& pinned_build() { return kBuilds[0]; }
 
 uint32_t FoundBuild::anchor(uint32_t pinned_address) const {

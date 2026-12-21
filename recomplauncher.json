@@ -6,10 +6,13 @@
   "inputs": [
     {
       "id": "game",
-      "label": "Billy Hatcher and the Giant Egg (GEZE8P, revision 0) — USA; Europe GEZP8P and Japan GEZJ8P revision 0 untested",
-      "help": "Select your GameCube disc image. Keep it for play and updates.",
+      "label": "Billy Hatcher and the Giant Egg (GEZE8P, revision 0) — USA; other GEZE8P, GEZP8P and GEZJ8P revisions checked for matching code",
+      "help": "Select your GameCube disc image, its extracted folder containing sys and either files or root, or sys/main.dol inside that folder. Keep it for play and updates.",
       "role": "game",
       "formats": [
+        {
+          "type": "folder"
+        },
         {
           "type": "file",
           "extensions": [
@@ -18,17 +21,11 @@
             "ciso",
             "gcz",
             "rvz",
-            "wia"
+            "wia",
+            "dol"
           ]
         }
-      ],
-      "check": {
-        "ids": [
-          "GEZE8P",
-          "GEZP8P",
-          "GEZJ8P"
-        ]
-      }
+      ]
     }
   ],
   "start": {

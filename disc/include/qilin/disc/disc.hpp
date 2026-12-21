@@ -80,6 +80,9 @@ Result<std::vector<Entry>> parse_fst(std::span<const uint8_t> fst);
 enum class Format { iso, ciso, folder, gcz, wia, rvz };
 std::string_view name(Format format);  // "iso", "ciso", "folder", "gcz", "wia", "rvz"
 
+// Locate the boot header of a disc folder, including extracts with different ASCII filename casing.
+Result<std::filesystem::path> extracted_boot_path(const std::filesystem::path& folder);
+
 class Disc {
 public:
     // A file (the format is recognised from its contents, not its name) or

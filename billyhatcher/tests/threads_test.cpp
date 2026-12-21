@@ -17,6 +17,7 @@
 #include <ctime>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "audio.hpp"
@@ -49,7 +50,7 @@ constexpr uint32_t kCreateThread = 0x801D8CD4u, kResumeThread = 0x801D915Cu, kSu
                    kSetInterruptHandler = 0x801D5888u, kMaskInterrupts = 0x801D5C04u, kUnmaskInterrupts = 0x801D5C8Cu,
                    kDisableInterrupts = 0x801D583Cu, kRestoreInterrupts = 0x801D5864u, kGetSoundMode = 0x801D810Cu,
                    kSetSoundMode = 0x801D818Cu, kLockSram = 0x801D7B9Cu, kUnlockSram = 0x801D7F90u,
-                   kReschedule = 0x801D8CA4u;
+                   kReschedule = 0x801D8CA4u, kReadRom = 0x801D7FE8u;
 // (GEZE8P's OSInit and the four it calls: builds.cpp's OSInit, EXIInit, SIInit, DVDInit and __OSInitAudioSystem)
 constexpr uint32_t kOSInit = 0x801D2154u, kEXIInit = 0x8023DB40u, kSIInit = 0x8023B390u, kDVDInit = 0x801DC6B8u,
                    kInitAudioSystem = 0x801D36F8u;
@@ -69,7 +70,7 @@ constexpr Named kNamed[] = {
     {kMaskInterrupts, "__OSMaskInterrupts"}, {kUnmaskInterrupts, "__OSUnmaskInterrupts"},
     {kDisableInterrupts, "OSDisableInterrupts"}, {kRestoreInterrupts, "OSRestoreInterrupts"},
     {kGetSoundMode, "OSGetSoundMode"}, {kSetSoundMode, "OSSetSoundMode"}, {kLockSram, "__OSLockSram"},
-    {kUnlockSram, "__OSUnlockSram"}, {kReschedule, "__OSReschedule"}, {kOSInit, "OSInit"},
+    {kUnlockSram, "__OSUnlockSram"}, {kReadRom, "__OSReadROM"}, {kReschedule, "__OSReschedule"}, {kOSInit, "OSInit"},
 };
 
 // Guest memory the tests use (MEM1, clear of the addresses the OS fixes).
@@ -257,6 +258,7 @@ const rt::FunctionEntry kFunctions[] = {  // sorted at start-up
     {kEXIInit, fn_nothing},
     {kSIInit, fn_nothing},
     STUB(kOSInit),
+    STUB(kReadRom),
     STUB(kCreateThread),
     STUB(kResumeThread),
     STUB(kSuspendThread),
@@ -765,6 +767,15 @@ int main(int argc, char** argv) {
     test_sram(c);
     test_calendar(c);
     test_memory_map(c);
+
+    constexpr uint32_t font = 0x81000000u, yay0 = 0x59617930u;
+    for (const auto& [offset, size] : {std::pair{0x1AFF00u, 0x4D000u}, std::pair{0x1FCF00u, 0x3000u}}) {
+        rt::poke8(font + size - 1, 0xFF);
+        if (os(c, kReadRom, font, size, offset) != 1 || rt::peek32(font) != yay0 || *rt::guest_ptr(font + size - 1) != 0) {
+            std::printf("FAIL the font window at %06X did not return a padded Yay0 image\n", offset);
+            ++g_failures;
+        }
+    }
     std::printf("%s\n", g_failures ? "FAILED" : "all passed");
     std::fflush(nullptr);
     std::_Exit(g_failures ? 1 : 0);  // other guest threads are parked on host threads

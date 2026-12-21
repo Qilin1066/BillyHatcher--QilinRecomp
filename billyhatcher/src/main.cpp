@@ -38,6 +38,7 @@
 #include <vector>
 
 #include "boot.hpp"
+#include "qilin/disc/disc.hpp"
 #include "audio.hpp"
 #include "hw.hpp"
 #include "gx.hpp"
@@ -638,6 +639,7 @@ int main(int argc, char** argv) {
     const std::filesystem::path data = qilin::host::user_folder();
     std::vector<std::string> settings_problems = std::move(start_notes);  // (billy.ini's lines that didn't read: said on screen once the menu is there)
     billy::Settings settings = billy::load_settings(data, &settings_problems);
+    billy::enhance::set_draw_distance(settings.draw_distance);
     // SRAM's language and sound mode; progressive scan always on an NTSC build (its flag on, a component
     // cable in: vi.cpp takes the yes), the saved 50 or 60 Hz on a PAL one.
     billy::set_console(settings.language, settings.sound != 0, true, settings.eu_rgb60);
@@ -966,6 +968,7 @@ int main(int argc, char** argv) {
             }
         }
         if (renderer) renderer->set_anisotropy(settings.anisotropy);  // the menu's, once it's closed (unchanged: nothing to do)
+        billy::enhance::set_draw_distance(settings.draw_distance);
         if (renderer) renderer->set_lod_bias(float(settings.lod_bias) / 4.0f);
         if (renderer) renderer->set_true_color(settings.true_color);
         apply_texture_packs();
@@ -1389,8 +1392,7 @@ int main(int argc, char** argv) {
 #if defined(QILIN_IOS)
 namespace {
 
-// The disc: on iPadOS there's no command line, so it's the one disc image
-// (.iso, .gcm, .ciso, .gcz, .wia or .rvz, by its name) in the app's Documents, where the Mac
+// The iPadOS build finds the disc image or extracted folder in Documents, where the Mac
 // app's "Play on iPad" copies it and the Files app shows it (On My iPad,
 // Billy Hatcher). The game reads it as it plays, so it stays there. None, or
 // more than one: a message saying what to do, and "Check again". Empty in
@@ -1409,18 +1411,25 @@ std::string disc_in_documents() {
             // looked at (a broken link) has an error of its own: in the listing's, it ended the
             // listing, and a disc image after it was never found.
             std::error_code entry_ec;
-            if (!name.empty() && name[0] != '.' && it->is_regular_file(entry_ec) && (ext == ".iso" || ext == ".gcm" || ext == ".ciso" || ext == ".gcz" || ext == ".wia" || ext == ".rvz"))
-                found.push_back(it->path());
+            if (name.empty() || name[0] == '.') continue;
+            const bool image = it->is_regular_file(entry_ec) &&
+                               (ext == ".iso" || ext == ".gcm" || ext == ".ciso" || ext == ".gcz" || ext == ".wia" || ext == ".rvz");
+            bool extracted = false;
+            if (it->is_directory(entry_ec)) {
+                if (const auto boot = qilin::disc::extracted_boot_path(it->path()))
+                    extracted = fs::is_regular_file(*boot, entry_ec);
+            }
+            if (image || extracted) found.push_back(it->path());
         }
         std::sort(found.begin(), found.end());
         if (found.size() == 1) return found[0].string();
         std::string text;
         if (found.empty()) {
-            text = "No disc image here yet. Billy Hatcher is built from your own disc: put its image in this app's folder, "
-                   "as an .iso, .gcm, .ciso, .gcz, .wia or .rvz file. The Mac app's \"Play on iPad\" copies it there; or use the Files app "
+            text = "No disc here yet. Put your Billy Hatcher disc image or extracted folder (sys and files) in this app's folder. "
+                   "The Mac app's \"Play on iPad\" copies it there; or use the Files app "
                    "(On My iPad, Billy Hatcher). Then press Check again.";
         } else {
-            text = "There's more than one disc image in this app's folder:";
+            text = "There's more than one disc in this app's folder:";
             for (const auto& f : found) text += " " + f.filename().string() + ",";
             text.back() = '.';
             text += " Leave only one there (the Files app: On My iPad, Billy Hatcher), then press Check again.";

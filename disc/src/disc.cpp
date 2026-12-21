@@ -5,6 +5,7 @@
 #include <mutex>
 #include <system_error>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 #include "compressed_disc.hpp"
@@ -222,6 +223,50 @@ std::string lower(std::string_view text) {
     for (char& c : out)
         if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
     return out;
+}
+
+namespace {
+
+// Index each folder once. Prefer its exact names, then accept a unique case-insensitive match.
+class FolderNames {
+public:
+    Result<fs::path> child(const fs::path& parent, std::string_view name) {
+        std::error_code ec;
+        auto [position, inserted] = index_.try_emplace(parent);
+        auto& entries = position->second;
+        if (inserted) {
+            for (fs::directory_iterator it(native_path(parent), ec), end; !ec && it != end; it.increment(ec)) {
+                const auto filename = it->path().filename();
+                const auto text = show(filename);
+                entries.exact.emplace(text, filename);
+                auto [entry, unique] = entries.folded.try_emplace(lower(text), filename);
+                if (!unique) entry->second.clear();
+            }
+            if (ec && ec != std::errc::no_such_file_or_directory)
+                return fail(show(parent) + ": cannot list this folder: " + ec.message());
+        }
+        if (const auto match = entries.exact.find(std::string(name)); match != entries.exact.end()) return parent / match->second;
+        const auto match = entries.folded.find(lower(name));
+        if (match == entries.folded.end()) return parent / name;
+        if (match->second.empty()) return fail(show(parent / name) + ": more than one file or folder matches this name ignoring case");
+        return parent / match->second;
+    }
+
+private:
+    struct Directory {
+        std::unordered_map<std::string, fs::path> exact;
+        std::unordered_map<std::string, fs::path> folded;
+    };
+    std::unordered_map<fs::path, Directory> index_;
+};
+
+}  // namespace
+
+Result<fs::path> extracted_boot_path(const fs::path& folder) {
+    FolderNames names;
+    auto sys = names.child(folder, "sys");
+    if (!sys) return fail(std::move(sys.error()));
+    return names.child(*sys, "boot.bin");
 }
 
 bool host_safe_name(std::string_view text) {
@@ -459,16 +504,23 @@ Result<Disc> Opener::image(const fs::path& path) {
 Result<Disc> Opener::folder(const fs::path& path) {
     const auto bad = [&](const std::string& message) { return fail(show(path) + ": " + message); };
     std::error_code ec;
-    if (!fs::is_directory(native_path(path / "sys"), ec))
+    // Folder segments may first be opened long after this call.
+    const fs::path absolute = fs::absolute(path, ec);
+    if (ec) return bad("cannot resolve the folder's path: " + ec.message());
+    FolderNames names;
+    auto sys = names.child(absolute, "sys");
+    if (!sys) return fail(std::move(sys.error()));
+    if (!fs::is_directory(native_path(*sys), ec))
         return bad("not an extracted disc: it has no sys folder (expected sys/boot.bin, bi2.bin, apploader.img, "
                    "main.dol, fst.bin and files/)");
     // A whole small file; `size` if it must be exactly that long.
     const auto load = [&](const char* leaf, uint64_t size) -> Result<std::vector<uint8_t>> {
-        const fs::path file = path / "sys" / leaf;
-        auto opened = File::open(file);
+        const auto file = names.child(*sys, leaf);
+        if (!file) return fail(std::move(file.error()));
+        auto opened = File::open(*file);
         if (!opened) return fail(std::move(opened.error()));
         if (size ? opened->size() != size : opened->size() > kMemorySize)
-            return fail(show(file) + ": is " + std::to_string(opened->size()) + " bytes, not " +
+            return fail(show(*file) + ": is " + std::to_string(opened->size()) + " bytes, not " +
                         (size ? std::to_string(size) : "at most " + std::to_string(kMemorySize)));
         std::vector<uint8_t> bytes(static_cast<size_t>(opened->size()));
         if (auto r = opened->read_at(0, bytes); !r) return fail(std::move(r.error()));
@@ -511,10 +563,9 @@ Result<Disc> Opener::folder(const fs::path& path) {
         return fail(fst_name + ": is " + std::to_string(impl->fst.size()) + " bytes, not the " + std::to_string(h.fst_size) +
                     " boot.bin gives the file system table");
 
-    // Folder segments may first be opened long after this call.
-    const fs::path absolute = fs::absolute(path, ec);
-    if (ec) return bad("cannot resolve the folder's path: " + ec.message());
-    const fs::path dol_file = absolute / "sys" / "main.dol";
+    auto dol_path = names.child(*sys, "main.dol");
+    if (!dol_path) return fail(std::move(dol_path.error()));
+    const fs::path& dol_file = *dol_path;
     {
         auto dol = File::open(dol_file);
         if (!dol) return fail(std::move(dol.error()));
@@ -540,15 +591,27 @@ Result<Disc> Opener::folder(const fs::path& path) {
 
     auto parsed = parse_fst(impl->fst);
     if (!parsed) return fail(fst_name + ": " + parsed.error());
-    std::vector<fs::path> folders{absolute / "files"};  // by depth: the directory being walked
+    auto files = names.child(absolute, "files");
+    if (!files) return fail(std::move(files.error()));
+    if (!fs::exists(native_path(*files), ec)) {
+        auto root = names.child(absolute, "root");
+        if (!root) return fail(std::move(root.error()));
+        if (fs::is_directory(native_path(*root), ec)) files = std::move(root);
+    }
+    std::vector<fs::path> folders{*files};  // by depth: the directory being walked
     std::vector<uint32_t> ends{static_cast<uint32_t>(parsed->size())};
+    std::unordered_set<fs::path> used;
     for (uint32_t i = 1; i < parsed->size(); ++i) {
         const Entry& e = (*parsed)[i];
         while (ends.back() == i) ends.pop_back(), folders.pop_back();
         if (!host_safe_name(e.name))
             return fail(fst_name + ": entry " + std::to_string(i) + " is named \"" + e.name +
                         "\", which cannot be a file's name on every system: such a disc is read from its image only");
-        fs::path file = folders.back() / e.name;
+        auto resolved = names.child(folders.back(), e.name);
+        if (!resolved) return fail(std::move(resolved.error()));
+        fs::path file = std::move(*resolved);
+        if (!used.insert(file).second)
+            return fail(show(file) + ": two disc entries resolve to the same extracted path");
         if (e.directory) {
             folders.push_back(std::move(file));
             ends.push_back(e.end);

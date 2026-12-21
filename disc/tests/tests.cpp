@@ -532,6 +532,38 @@ void test_malformed(const fs::path& dir, const Bytes& good, const Node& root, co
     const auto at = [&](std::string_view path) { return 12 * index_of(reference, path); };
     fs::create_directories(dir / "no disc here");
     REFUSED(dir / "no disc here", "no sys folder");
+    {
+        const auto mixed = dir / "mixed case folder";
+        write_folder(mixed, good, root);
+        const auto rename_case = [&](const fs::path& from, const fs::path& to) {
+            const auto temporary = mixed / "case rename temporary";
+            fs::rename(mixed / from, temporary);
+            fs::rename(temporary, mixed / to);
+        };
+        rename_case("sys", "SYS");
+        rename_case("SYS/boot.bin", "SYS/BOOT.BIN");
+        rename_case("SYS/main.dol", "SYS/MAIN.DOL");
+        rename_case("files", "FILES");
+        rename_case("FILES/Course", "FILES/COURSE");
+        rename_case("FILES/COURSE/Luigi.arc", "FILES/COURSE/LUIGI.ARC");
+        const auto boot = extracted_boot_path(mixed);
+        CHECK(boot && boot->filename() == "BOOT.BIN");
+        {
+            const auto disc = Disc::open(mixed);
+            CHECK(disc);
+            if (disc) check_same(*disc, reference, good);
+        }
+        if (!fs::exists(mixed / "FILES/COURSE/luigi.arc")) {
+            fs::copy_file(mixed / "FILES/COURSE/LUIGI.ARC", mixed / "FILES/COURSE/luigi.arc");
+            REFUSED(mixed, "more than one file or folder matches this name ignoring case");
+            fs::copy_file(mixed / "FILES/COURSE/LUIGI.ARC", mixed / "FILES/COURSE/Luigi.arc");
+            CHECK(Disc::open(mixed));
+        }
+        rename_case("FILES", "ROOT");
+        const auto rooted = Disc::open(mixed);
+        CHECK(rooted);
+        if (rooted) check_same(*rooted, reference, good);
+    }
     folder_with([&] { fs::remove(bad / "sys" / "boot.bin"); });
     REFUSED(bad, "boot.bin");
     folder_with([&] { write(bad / "sys" / "boot.bin", Bytes(100)); });
@@ -728,8 +760,9 @@ int main() {
                                                             {"disc.wia", t::write_wia(source, {false, t::kLzma2, 0x200000})},
                                                             {"disc.rvz", t::write_wia(source, {true, t::kZstd, 0x8000})},
                                                             {"purged.wia", t::write_wia(source, {false, t::kPurge, 0x200000})},
-                                                            {"lzma.rvz", t::write_wia(source, {true, t::kLzma, 0x10000})}};
-            const Format formats[] = {Format::gcz, Format::wia, Format::rvz, Format::wia, Format::rvz};
+                                                            {"lzma.rvz", t::write_wia(source, {true, t::kLzma, 0x10000})},
+                                                            {"bzip2.wia", t::write_wia(source, {false, t::kBzip2, 0x200000})}};
+            const Format formats[] = {Format::gcz, Format::wia, Format::rvz, Format::wia, Format::rvz, Format::wia};
             for (size_t k = 0; k < std::size(packed); ++k) {
                 write(dir / packed[k].first, packed[k].second);
                 const auto disc = Disc::open(dir / packed[k].first);
@@ -757,15 +790,10 @@ int main() {
                 CHECK(disc && disc->format() == Format::gcz);
                 if (disc) check_same(*disc, *iso, image);
             }
-            // A Wii disc in one is refused, as a Wii ISO is; a bzip2 WIA with advice.
+            // A Wii disc in one is refused, as a Wii ISO is.
             write(dir / "wii.rvz", t::write_wia(t::wii_sample(), {true, t::kZstd, 0x8000}));
             const auto wii = Disc::open(dir / "wii.rvz");
             CHECK(!wii && wii.error().contains("Wii disc") && wii.error().contains("wii.rvz"));
-            Bytes bzip = t::write_wia(source, {false, t::kNone, 0x200000});
-            t::put32(bzip, 0x48 + 4, t::kBzip2);
-            write(dir / "bzip.wia", bzip);
-            const auto bzip_disc = Disc::open(dir / "bzip.wia");
-            CHECK(!bzip_disc && bzip_disc.error().contains("convert it to RVZ"));
         }
 
         // Extracted from each, the folder is the one written here; and a disc moved is still a disc.
