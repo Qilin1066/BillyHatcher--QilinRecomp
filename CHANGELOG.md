@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.5.4] - 2026-12-21
+
+- Expand GameCube disc support and graphics controls.
+- Improve the memory use of sanitizer builds.
+- Redact local profile paths in crash reports and GPU captures.
+
 ## [0.5.3] - 2026-12-20
 
 - Show the startup message before the game renderer and audio initialise. Keep showing it until Vulkan accepts a game picture, including when the first presentation is skipped.
