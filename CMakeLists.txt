@@ -408,6 +408,10 @@ if(BUILD_TESTING)
     target_include_directories(qilin_seqtest PRIVATE recomp/tests/difftest)
     target_link_libraries(qilin_seqtest PRIVATE qilin_core qilin_rt qilin_warnings)
     set_source_files_properties("${seq_cases}" PROPERTIES COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/w;/bigobj,-w>")
+    # Keep line numbers for generated cases without full GCC sanitizer debug data.
+    if(QILIN_SANITIZE AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        set_property(SOURCE "${seq_cases}" APPEND PROPERTY COMPILE_OPTIONS -g1)
+    endif()
     add_test(NAME qilin_seqtest COMMAND qilin_seqtest)
 
     # The runtime's floating-point helpers against exact rational arithmetic
