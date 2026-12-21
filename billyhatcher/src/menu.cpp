@@ -459,8 +459,8 @@ void Menu::finish_capture() {
     for (size_t i = 0; i < frames_.size(); ++i)
         tar.add(name + "/frame_" + std::to_string(i + 1) + ".png", frames_[i].data(), frames_[i].size());
     const std::string settings = settings_text(s_);
-    tar.add(name + "/billy.ini", settings.data(), settings.size());
-    tar.add_file(name + "/billy.log", folder_ / "billy.log");  // (a run with BILLY_SAVE_DIR elsewhere has none here: left out)
+    tar.add_text(name + "/billy.ini", settings);
+    tar.add_text_file(name + "/billy.log", folder_ / "billy.log");  // (a run with BILLY_SAVE_DIR elsewhere has none here: left out)
     std::string info = std::string("Billy Hatcher and the Giant Egg QilinRecomp ") + BILLY_VERSION + " (" + qilin::rt::platform() + ")\n";
     info += "graphics device: " + display_.device_name() + "\n";
     info += "render resolution: " + std::to_string(running_scale_) + "x\n";
@@ -478,7 +478,7 @@ void Menu::finish_capture() {
                               : "\n");
     if (frames_lost_) info += "pictures left out for lack of memory: " + std::to_string(frames_lost_) + "\n";
     info += "game frames so far: " + std::to_string(frame_count()) + "\n";
-    tar.add(name + "/info.txt", info.data(), info.size());
+    tar.add_text(name + "/info.txt", info);
     const bool ok = tar.close();
     frames_.clear();
     frames_lost_ = 0;
