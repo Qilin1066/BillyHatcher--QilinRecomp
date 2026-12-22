@@ -722,17 +722,22 @@ struct Lifter {
                 bool falls = true;
                 if (n == "halt") out = anywhere, falls = false;
                 else if (n == "j") {
-                    if (in.f['a'] < 0x8000) out |= in_at(in.f['a']);
-                    if (in.f['a'] <= static_cast<int>(a)) out |= anywhere;  // (it may wait here, and be interrupted)
+                    // (Backward, it may wait here and be interrupted; into the ROM, the host's code
+                    // comes back to any entry point.)
+                    out |= in.f['a'] < 0x8000 ? in_at(in.f['a']) : anywhere;
+                    if (in.f['a'] <= static_cast<int>(a)) out |= anywhere;
                     falls = conditional(in);
                 } else if (n == "call") {
-                    if (in.f['a'] < 0x8000) out |= in_at(in.f['a']);
+                    // (A call into the ROM returns past the call, a leader: what any entry point wants.)
+                    out |= in.f['a'] < 0x8000 ? in_at(in.f['a']) : anywhere;
                     falls = conditional(in);
                 } else if (n == "ret" || n == "rti" || n == "jr" || n == "callr") {
                     out = anywhere;
                     falls = conditional(in);
                 } else if (n == "if") {
-                    out = out_at(a + 1);  // the skipped instruction's own successors
+                    // Taken, the skipped instruction runs on to its own successors; not, the one
+                    // after it is next (which the skipped one need not fall into: a return, a jump).
+                    out = out_at(a + 1) | in_at(a + 1 + decode(words, static_cast<uint16_t>(a + 1)).size);
                 } else if (loop_unit(in)) {
                     const Insn body = decode(words, static_cast<uint16_t>(a + in.size));
                     uses |= flag_uses(body);

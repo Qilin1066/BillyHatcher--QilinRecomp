@@ -144,8 +144,8 @@ bool step_paired(State& s, const ppc::Insn& in) {
     }
     case Op::ps_res: set(fp::estimate_reciprocal(v0(B)), fp::estimate_reciprocal(v1(B))); return true;
     case Op::ps_rsqrte: set(fp::single(fp::estimate_rsqrt(v0(B))), fp::single(fp::estimate_rsqrt(v1(B)))); return true;
-    case Op::ps_cmpu0: case Op::ps_cmpo0: set_crf(s, bits(w, 6, 8), fp::compare(v0(A), v0(B))); return true;
-    case Op::ps_cmpu1: case Op::ps_cmpo1: set_crf(s, bits(w, 6, 8), fp::compare(v1(A), v1(B))); return true;
+    case Op::ps_cmpu0: case Op::ps_cmpo0: set_crf(s, bits(w, 6, 8), fp::compare(s.fpscr, v0(A), v0(B), in.op == Op::ps_cmpo0)); return true;
+    case Op::ps_cmpu1: case Op::ps_cmpo1: set_crf(s, bits(w, 6, 8), fp::compare(s.fpscr, v1(A), v1(B), in.op == Op::ps_cmpo1)); return true;
     default: return false;
     }
 }
@@ -190,7 +190,7 @@ bool step_float(State& s, const ppc::Insn& in) {
     case Op::fabs: s.ps0[D] = s.ps0[B] & 0x7FFFFFFFFFFFFFFFull; return true;
     case Op::fnabs: s.ps0[D] = s.ps0[B] | 0x8000000000000000ull; return true;
     case Op::fsel: s.ps0[D] = (a >= -0.0) ? s.ps0[C] : s.ps0[B]; return true;
-    case Op::fcmpu: case Op::fcmpo: set_crf(s, bits(w, 6, 8), fp::compare(a, b)); return true;
+    case Op::fcmpu: case Op::fcmpo: set_crf(s, bits(w, 6, 8), fp::compare(s.fpscr, a, b, in.op == Op::fcmpo)); return true;
     case Op::lfs: case Op::lfsx: case Op::lfsu: case Op::lfsux: {
         const bool x = in.op == Op::lfsx || in.op == Op::lfsux, u = in.op == Op::lfsu || in.op == Op::lfsux;
         const uint32_t ea = (u ? r[A] : base) + (x ? r[B] : simm);
@@ -223,6 +223,71 @@ bool step_float(State& s, const ppc::Insn& in) {
     case Op::stfiwx: store(s, base + r[B], static_cast<uint32_t>(s.ps0[D]), 4); return true;
     default: return step_paired(s, in);
     }
+}
+
+// A floating-point or paired-single record form (the FPSCR's own instructions are above): the
+// instruction as without its record bit, then the FPSCR for what it computed, from the
+// operands as they were (rt::fp's record helpers), and CR1 from the FPSCR's top four bits.
+bool step_record(State& s, const ppc::Insn& in) {
+    namespace fp = ::qilin::rt::fp;
+    using R = fp::Rec;
+    const uint32_t w = in.word;
+    const unsigned D = bits(w, 6, 10), A = bits(w, 11, 15), B = bits(w, 16, 20), C = bits(w, 21, 25);
+    const auto v0 = [&](unsigned n) { return fp::from_bits(s.ps0[n]); };
+    const auto v1 = [&](unsigned n) { return fp::from_bits(s.ps1[n]); };
+    const double a0 = v0(A), b0 = v0(B), c0 = v0(C), a1 = v1(A), b1 = v1(B), c1 = v1(C);
+    ppc::Insn plain = in;
+    plain.word &= ~1u;
+    if (!step_float(s, plain)) return false;
+    if (s.trapped) return true;
+    const double r0 = v0(D), r1 = v1(D);
+    auto one = [&](R op, bool sgl, double x, double y, double z, bool neg = false) { return fp::record(s.fpscr, op, sgl, x, y, z, r0, neg); };
+    auto two = [&](R op, double x0, double y0, double z0, double x1, double y1, double z1, bool neg = false) {
+        return fp::record_pair(s.fpscr, op, x0, y0, z0, r0, op, x1, y1, z1, r1, neg);
+    };
+    uint32_t cr1;
+    switch (in.op) {
+    case Op::fadd: cr1 = one(R::kAdd, false, a0, b0, 0.0); break;
+    case Op::fadds: cr1 = one(R::kAdd, true, a0, b0, 0.0); break;
+    case Op::fsub: cr1 = one(R::kSub, false, a0, b0, 0.0); break;
+    case Op::fsubs: cr1 = one(R::kSub, true, a0, b0, 0.0); break;
+    case Op::fmul: cr1 = one(R::kMul, false, a0, 0.0, c0); break;
+    case Op::fmuls: cr1 = one(R::kMul, true, a0, 0.0, c0); break;
+    case Op::fdiv: cr1 = one(R::kDiv, false, a0, b0, 0.0); break;
+    case Op::fdivs: cr1 = one(R::kDiv, true, a0, b0, 0.0); break;
+    case Op::fmadd: cr1 = one(R::kMadd, false, a0, b0, c0); break;
+    case Op::fmadds: cr1 = one(R::kMadd, true, a0, b0, c0); break;
+    case Op::fmsub: cr1 = one(R::kMsub, false, a0, b0, c0); break;
+    case Op::fmsubs: cr1 = one(R::kMsub, true, a0, b0, c0); break;
+    case Op::fnmadd: cr1 = one(R::kMadd, false, a0, b0, c0, true); break;
+    case Op::fnmadds: cr1 = one(R::kMadd, true, a0, b0, c0, true); break;
+    case Op::fnmsub: cr1 = one(R::kMsub, false, a0, b0, c0, true); break;
+    case Op::fnmsubs: cr1 = one(R::kMsub, true, a0, b0, c0, true); break;
+    case Op::frsp: cr1 = one(R::kRound, true, 0.0, b0, 0.0); break;
+    case Op::fres: cr1 = one(R::kRes, true, 0.0, b0, 0.0); break;
+    case Op::frsqrte: cr1 = one(R::kRsqrte, false, 0.0, b0, 0.0); break;
+    case Op::fctiw: cr1 = one(R::kToInt, false, 0.0, b0, 0.0); break;
+    case Op::fctiwz: cr1 = one(R::kToIntZ, false, 0.0, b0, 0.0); break;
+    case Op::ps_add: cr1 = two(R::kAdd, a0, b0, 0.0, a1, b1, 0.0); break;
+    case Op::ps_sub: cr1 = two(R::kSub, a0, b0, 0.0, a1, b1, 0.0); break;
+    case Op::ps_div: cr1 = two(R::kDiv, a0, b0, 0.0, a1, b1, 0.0); break;
+    case Op::ps_mul: cr1 = two(R::kMul, a0, 0.0, c0, a1, 0.0, c1); break;
+    case Op::ps_muls0: cr1 = two(R::kMul, a0, 0.0, c0, a1, 0.0, c0); break;
+    case Op::ps_muls1: cr1 = two(R::kMul, a0, 0.0, c1, a1, 0.0, c1); break;
+    case Op::ps_madd: cr1 = two(R::kMadd, a0, b0, c0, a1, b1, c1); break;
+    case Op::ps_msub: cr1 = two(R::kMsub, a0, b0, c0, a1, b1, c1); break;
+    case Op::ps_nmadd: cr1 = two(R::kMadd, a0, b0, c0, a1, b1, c1, true); break;
+    case Op::ps_nmsub: cr1 = two(R::kMsub, a0, b0, c0, a1, b1, c1, true); break;
+    case Op::ps_madds0: cr1 = two(R::kMadd, a0, b0, c0, a1, b1, c0); break;
+    case Op::ps_madds1: cr1 = two(R::kMadd, a0, b0, c1, a1, b1, c1); break;
+    case Op::ps_sum0: cr1 = fp::record_pair(s.fpscr, R::kAdd, a0, b1, 0.0, r0, R::kRound, 0.0, c1, 0.0, r1); break;
+    case Op::ps_sum1: cr1 = fp::record_pair(s.fpscr, R::kRound, 0.0, c0, 0.0, r0, R::kAdd, a0, b1, 0.0, r1); break;
+    case Op::ps_res: cr1 = two(R::kRes, 0.0, b0, 0.0, 0.0, b1, 0.0); break;
+    case Op::ps_rsqrte: cr1 = two(R::kRsqrte, 0.0, b0, 0.0, 0.0, b1, 0.0); break;
+    default: cr1 = s.fpscr >> 28; break;  // the moves, sign changes and selects change nothing
+    }
+    set_crf(s, 1, cr1);
+    return true;
 }
 
 bool branch_taken(State& s, uint32_t bo, uint32_t bi) {
@@ -568,6 +633,7 @@ bool step(State& s, const ppc::Insn& in, uint32_t pc) {
     }
     default: break;
     }
+    if ((ppc::spec(in.op).flags & (ppc::kFloat | ppc::kRc)) == (ppc::kFloat | ppc::kRc) && Rc) return step_record(s, in);
     return step_float(s, in);
 }
 

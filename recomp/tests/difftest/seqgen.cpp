@@ -111,7 +111,8 @@ uint32_t random_insn(bool callee) {
             default: w |= static_cast<uint32_t>(g_rng()) & ppc::field_mask(o); break;
             }
         }
-        if (s.flags & ppc::kRc) w |= g_rng() & 1;
+        // (A floating-point record form only now and then: it keeps its function out of single mode.)
+        if (s.flags & ppc::kRc) w |= (s.flags & ppc::kFloat) ? static_cast<uint32_t>(below(32) == 0) : g_rng() & 1;
         if ((s.flags & ppc::kOe) && below(4) == 0) w |= 0x400;  // now and then an overflow-enable form (SO is sticky)
         if (s.op == Op::mfspr || s.op == Op::mtspr || s.op == Op::mftb) {
             // (Not CTR: the loops count with it. Not LR in a callee. A GQR is written from r26.)

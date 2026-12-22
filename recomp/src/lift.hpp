@@ -3,7 +3,8 @@
 //
 // Slice 1 (v0.4.0): integer arithmetic, logic, rotates and shifts, compares
 // and the condition register, integer loads and stores (with update, indexed,
-// byte-reversed, multiple, string, lwarx/stwcx.), the overflow-enable forms, dcbz
+// byte-reversed, multiple, string, lwarx/stwcx.), the overflow-enable forms, the
+// floating-point and paired-single record forms (CR1 and the FPSCR's exceptions), dcbz
 // and the cache hints, LR, CTR, XER and the GQRs, traps, and all branches and
 // calls. Anything outside the slice (the system instructions, most privileged
 // ones) makes the function a stub that traps with the reason when it's called,

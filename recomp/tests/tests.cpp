@@ -2054,7 +2054,100 @@ void test_int_to_float() {
     CHECK(words({kStwLo, 0x7C0B1FECu, kStwHi, kLfd, kFsub, kBlr}) == kLowRead);              // dcbz r11,r3
 }
 
+// The floating-point record forms (fp::record, fp::record_pair) and the compares' exception bits:
+// what each sets in the FPSCR, and CR1 (FX, FEX, VX, OX); and how the lifter emits them.
+void test_fp_record() {
+    namespace fp = ::qilin::rt::fp;
+    using R = fp::Rec;
+    const double inf = std::numeric_limits<double>::infinity(), qnan = std::numeric_limits<double>::quiet_NaN();
+    const double snan = fp::from_bits(0x7FF0000000000001ull);
+    uint32_t f = 0;
+    // Inexact (rounded down): XX, FI, FX; FPRF +normal.
+    CHECK(fp::record(f, R::kAdd, false, 1.0, 0x1p-60, 0.0, fp::flush(fp::add(1.0, 0x1p-60))) == 0x8u && f == 0x82024000u);
+    // XX already set: nothing new, so no FX; FR and FI are the instruction's own.
+    f = 0x02000000u;
+    CHECK(fp::record(f, R::kAdd, false, 1.0, 0x1p-60, 0.0, 1.0) == 0x0u && f == 0x02024000u);
+    // inf - inf: VXISI (and VX), a quiet NaN's FPRF, FR and FI clear.
+    f = 0x00060000u;
+    CHECK(fp::record(f, R::kSub, false, inf, inf, 0.0, fp::sub(inf, inf)) == 0xAu && f == 0xA0811000u);
+    // 1 / 0: ZX (not in CR1), +infinity. (The zero through a volatile: MSVC refuses a constant division by zero.)
+    volatile double zero_v = 0.0;
+    const double zero = zero_v;
+    f = 0;
+    CHECK(fp::record(f, R::kDiv, false, 1.0, 0.0, 0.0, fp::div(1.0, zero)) == 0x8u && f == 0x84005000u);
+    // 0 / 0 and inf * 0.
+    f = 0;
+    CHECK(fp::record(f, R::kDiv, false, 0.0, 0.0, 0.0, fp::div(0.0, zero)) == 0xAu && (f & 0x00200000u));
+    f = 0;
+    CHECK(fp::record(f, R::kMul, false, inf, 0.0, 0.0, fp::mul(inf, 0.0)) == 0xAu && (f & 0x00100000u));
+    // Overflow: OX, XX, FI; +infinity.
+    f = 0;
+    const double big = std::numeric_limits<double>::max();
+    CHECK(fp::record(f, R::kMul, false, big, 0.0, 2.0, fp::flush(fp::mul(big, 2.0))) == 0x9u && f == 0x92025000u);
+    // A tiny double result flushed to zero (NI): UX, XX, FI; +zero.
+    f = 0;
+    CHECK(fp::record(f, R::kMul, false, 0x1p-1000, 0.0, 0x1p-30, fp::flush(fp::mul(0x1p-1000, 0x1p-30))) == 0x8u && f == 0x8A022000u);
+    // Single precision: rounded down (1 + 2^-30), then up (1 + 0.75 of a single's ulp): FR.
+    f = 0;
+    CHECK(fp::record(f, R::kAdd, true, 1.0, 0x1p-30, 0.0, fp::single(fp::add(1.0, 0x1p-30))) == 0x8u && f == 0x82024000u);
+    f = 0;
+    CHECK(fp::record(f, R::kAdd, true, 1.0, 3 * 0x1p-25, 0.0, fp::single(fp::add(1.0, 3 * 0x1p-25))) == 0x8u && f == 0x82064000u);
+    // An exact fmadd sets no exception, FPRF -normal for fnmadd's negated result.
+    f = 0;
+    CHECK(fp::record(f, R::kMadd, false, 2.0, 1.0, 3.0, fp::neg_unless_nan(fp::flush(fp::madd(2.0, 3.0, 1.0, false))), true) == 0 && f == 0x8000u);
+    // A signalling NaN operand: VXSNAN.
+    f = 0;
+    CHECK(fp::record(f, R::kAdd, false, snan, 1.0, 0.0, fp::add(snan, 1.0)) == 0xAu && f == 0xA1011000u);
+    // fctiw: 3.5 to 4 is inexact and rounded up (FPRF left alone); a NaN is VXCVI.
+    f = 0x4000u;
+    CHECK(fp::record(f, R::kToInt, false, 0.0, 3.5, 0.0, fp::to_int(3.5, false)) == 0x8u && f == 0x82064000u);
+    f = 0;
+    CHECK(fp::record(f, R::kToInt, false, 0.0, qnan, 0.0, fp::to_int(qnan, false)) == 0xAu && f == 0xA0000100u);
+    // frsqrte of a negative number: VXSQRT; of zero: ZX.
+    f = 0;
+    CHECK(fp::record(f, R::kRsqrte, false, 0.0, -1.0, 0.0, fp::estimate_rsqrt(-1.0)) == 0xAu && f == 0xA0011200u);
+    f = 0;
+    CHECK(fp::record(f, R::kRsqrte, false, 0.0, 0.0, 0.0, fp::estimate_rsqrt(0.0)) == 0x8u && (f & 0x04000000u));
+    // The moves change nothing: CR1 is the FPSCR as it stands.
+    f = 0xA0811000u;
+    CHECK(fp::record(f, R::kMove, false, 0.0, 1.0, 0.0, 1.0) == 0xAu && f == 0xA0811000u);
+    // A pair: exceptions from both halves, FPRF from ps0.
+    f = 0;
+    CHECK(fp::record_pair(f, R::kAdd, 1.0, 1.0, 0.0, 2.0, R::kAdd, inf, -inf, 0.0, fp::add(inf, -inf)) == 0xAu && f == 0xA0804000u);
+    // Compares: a quiet NaN sets nothing for fcmpu, VXVC for fcmpo; a signalling one VXSNAN.
+    f = 0;
+    CHECK(fp::compare(f, 1.0, qnan, false) == 1 && f == 0);
+    CHECK(fp::compare(f, 1.0, 2.0, true) == 8 && f == 0);
+    CHECK(fp::compare(f, qnan, 1.0, true) == 1 && f == 0xA0080000u);
+    f = 0;
+    CHECK(fp::compare(f, snan, 1.0, false) == 1 && f == 0xA1000000u);
+    f = 0;
+    CHECK(fp::compare_s(f, 1.0f, fp::ffrom(0x7F800001u), false) == 1 && f == 0xA1000000u);  // (a float's signalling NaN too)
+
+    // The lifter: no longer outside the slice; operands copied first, then CR1 from the helper.
+    const auto one = [](uint32_t w) {
+        LiftInput li;
+        li.start = 0x80003000;
+        li.insns = {{0x80003000, ppc::decode(w)}, {0x80003004, ppc::decode(0x4E800020u)}};
+        return lift(li);
+    };
+    CHECK(in_slice(ppc::decode(0xFC21102Bu)) && in_slice(ppc::decode(0x1021102Bu)));
+    const Lifted fadd = one(0xFC21102Bu);  // fadd. f1,f1,f2
+    CHECK(fadd.ok && fadd.code.contains("const double o0 = f1, o1 = f2, o2 = 0.0; f1 = fp::flush(fp::add(f1, f2)); cr1 = fp::record(c.fpscr, fp::Rec::kAdd, false, o0, o1, o2, f1, false);"));
+    CHECK(fadd.code.contains("c.cr = "));  // (CR1 goes back)
+    const Lifted ps = one(0x1021102Bu);  // ps_add. f1,f1,f2
+    CHECK(ps.ok && ps.code.contains("fp::record_pair(c.fpscr, fp::Rec::kAdd, o0, o1, o2, f1, fp::Rec::kAdd, o3, o4, o5, p1, false)"));
+    CHECK(!ps.code.contains("float f1"));  // (double mode)
+    const Lifted fmr = one(0xFC201091u);  // fmr. f1,f2
+    CHECK(fmr.ok && fmr.code.contains("f1 = f2; cr1 = c.fpscr >> 28;"));
+    const Lifted fnmadds = one(0xEC2218FFu);  // fnmadds. f1,f2,f3,f3
+    CHECK(fnmadds.ok && fnmadds.code.contains("fp::Rec::kMadd, true,") && fnmadds.code.contains(", true); }"));
+    const Lifted fcmpo = one(0xFC811040u);  // fcmpo cr1,f1,f2
+    CHECK(fcmpo.ok && (fcmpo.code.contains("cr1 = fp::compare(c.fpscr, f1, f2, true);") || fcmpo.code.contains("cr1 = fp::compare_s(c.fpscr, f1, f2, true);")));
+}
+
 int main() {
+    test_fp_record();
     test_int_to_float();
     test_psq_single_mode();
     test_sha256();
