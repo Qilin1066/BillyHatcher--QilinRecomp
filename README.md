@@ -163,6 +163,7 @@ The keyboard plays the first port (X is A, Z is B, Enter is Start, the arrow key
 | F1 or Esc; Back + Start on a controller | The settings menu (the game pauses) |
 | F3 | Frame times, top left |
 | F9 | Capture the next frames for a bug report |
+| F12 | Save a screenshot (`screenshots` in the data folder) |
 | F11 or Alt+Enter | Full screen |
 
 The menu, carried over from the Mario Kart recompilation, has three pages: **Controls** (which controller plays which port, every control's inputs, dead zones, rumble, the console's reset button), **Display** (full screen, scaling, render resolution, SMAA, FSR 1, FSR 3 and its frame generation, a CRT look, vsync, anisotropic filtering, the graphics device) and **Game** (volume, sound device, the console's own settings, previous saves). 24-bit colour is enabled by default.
