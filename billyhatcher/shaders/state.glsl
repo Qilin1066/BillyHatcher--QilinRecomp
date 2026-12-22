@@ -23,7 +23,8 @@ layout(push_constant) uniform Push {
                  // alpha then comes from a second pass, renderer.cpp), unless 0x200: the
                  // constant is written and ocol1 carries the TEV's alpha (dual-source blending);
                  // bits 4-5: a logic op's help (1 output 0, 2 output 1, 3 invert the output);
-                 // 0x100: true colour (eight bits a channel in an EFB with alpha, no dither)
+                 // 0x100: true colour (eight bits a channel in an EFB with alpha or of RGB565, no dither);
+                 // 0x400: a point (its texture coordinates may be offset across it)
     float scale; // EFB pixels to target pixels
     float point_size;  // points: in target pixels
     float scale_x;     // the same across: more than `scale` where the picture is shown wider than drawn for

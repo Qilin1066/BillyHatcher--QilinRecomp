@@ -2799,6 +2799,56 @@ void degenerate_after_change() {
     if (f) gx::recycle_frame(std::move(f));
 }
 
+// BP 0x41's subtract bit blends (dst - src) whether or not its enable bit is set, ahead of the
+// logic op; and a copy to the frame buffer scaled down the screen has the hardware's count of
+// lines: the first, then one each 256 / scale of the rest.
+void subtract_and_scaled_copy() {
+    Stream st;
+    stream_begin(st);
+    st.bp(0x41, (1u << 3) | (1u << 11) | (1u << 1) | (5u << 12));  // colour on, subtract, a logic op (no-op), no enable
+    stream_quad(st, 10, 10, 50, 50, -0.5f, 0xFFFFFFFFu);
+    st.bp(0x41, 1u << 3);
+    st.bp(0x4F, 0), st.bp(0x50, 0), st.bp(0x51, 0xFFFFFF);
+    st.bp(0x49, 0), st.bp(0x4A, 639u | (447u << 10));
+    st.bp(0x4B, kXfb >> 5), st.bp(0x4D, 640 / 16), st.bp(0x4E, 199);
+    st.bp(0x52, (1u << 14) | (1u << 11) | (1u << 10));  // to the frame buffer, clearing, scaled
+    st.send();
+    std::unique_ptr<gx::Frame> f = gx::next_frame(0);
+    const bool one = f && f->draws.size() == 1;
+    check(one && f->draws[0].pipeline.blend == 1 && f->draws[0].pipeline.op == 2 && f->draws[0].pipeline.logic == 0,
+          "decode: the subtract bit blends dst - src without the blend enable bit, and before the logic op");
+    uint32_t lines = 0;
+    if (f)
+        for (const gx::Copy& c : f->copies)
+            if (c.to_xfb) lines = c.dest_height;
+    check(lines == 576, "decode: 448 lines copied at a scale of 256 / 199 make 576 in the frame buffer (" + std::to_string(lines) + ")");
+    if (f) gx::recycle_frame(std::move(f));
+}
+
+// An EFB in RGB565_Z16 (BP 0x43 format 2): its draws' shape says so (gx.frag keeps five, six and
+// five bits) and so do its copies (copy.frag widens them again).
+void rgb565_efb() {
+    Stream st;
+    stream_begin(st);
+    st.bp(0x43, 2);
+    stream_quad(st, 10, 10, 50, 50, -0.5f, 0xFFFFFFFFu);
+    st.bp(0x49, 0), st.bp(0x4A, 639u | (447u << 10));
+    st.bp(0x4B, kXfb >> 5), st.bp(0x4D, 640 / 16), st.bp(0x4E, 256);
+    st.bp(0x52, (1u << 14) | (1u << 11));  // to the frame buffer, clearing
+    st.bp(0x43, 0);
+    st.send();
+    std::unique_ptr<gx::Frame> f = gx::next_frame(0);
+    const bool one = f && f->draws.size() == 1;
+    check(one && (gx::shape_words(f->draws[0].shape)[gx::kShapeWords - 1] & gx::kOutRgb565) != 0,
+          "decode: a draw into an RGB565 EFB has the shape that keeps five, six and five bits");
+    bool rgb565 = false, alpha = true;
+    if (f)
+        for (const gx::Copy& c : f->copies)
+            if (c.to_xfb) rgb565 = c.efb_rgb565, alpha = c.efb_alpha;
+    check(rgb565 && !alpha, "decode: a copy from an RGB565 EFB says so, and has no alpha");
+    if (f) gx::recycle_frame(std::move(f));
+}
+
 int decode_test() {
     using namespace decode;
     const bool force_full = [] { const char* e = std::getenv("BILLY_FULL_VERTICES"); return e && *e && *e != '0'; }();
@@ -3020,6 +3070,8 @@ int decode_test() {
         ++index;
     }
     degenerate_after_change();
+    subtract_and_scaled_copy();
+    rgb565_efb();
     check(force_full ? layouts_seen[gx::kLayoutFull] == layouts().size()
                      : layouts_seen[0] && layouts_seen[1] && layouts_seen[2] && layouts_seen[3] && layouts_seen[4],
           "decode: every vertex layout was met (full " + std::to_string(layouts_seen[0]) + ", small " + std::to_string(layouts_seen[1]) +

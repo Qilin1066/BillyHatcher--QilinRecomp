@@ -10,7 +10,8 @@ layout(push_constant) uniform Push {
     vec4 color;
     float depth;
     uint format;  // (FORMAT below is the copy's)
-    uint flags;   // (FLAGS below is the copy's) 1 half scale (box filter), 2 copy depth, 4 the EFB's format has alpha (six bits a channel), 8 true colour
+    uint flags;   // (FLAGS below is the copy's) 1 half scale (box filter), 2 copy depth, 4 the EFB's format has alpha (six bits a channel), 8 true colour,
+                  // 16 the EFB is RGB565 (five, six and five bits)
     float gamma;
     uvec3 weights;  // the copy filter's weights: the line above, the line, the line below (64: unchanged)
     float clamp_top, clamp_bottom, line;  // the lines the filter may read; one EFB line (in 0..1)
@@ -39,13 +40,16 @@ uvec4 efb_bytes(vec2 at) { return uvec4(roundEven(texture(efb, at) * 255.0)); }
 // box: the four pixels added and what is below a whole step dropped, not
 // rounded (as Dolphin's copies do); four sixes added are eight bits already,
 // so a six-bit EFB's box keeps its two extra bits (Dolphin's software
-// renderer). A depth box is over the depths, then split into bytes.
+// renderer). A depth box is over the depths, then split into bytes. An RGB565 EFB (flags bit 16)
+// holds n/31, n/63 and n/31, read back the same way: the top five (six for green) bits, with the
+// top ones repeated below, as the hardware widens them.
+uvec4 widen565(uvec4 v) { return uvec4((v.r & 0xF8u) | (v.r >> 5u), (v.g & 0xFCu) | (v.g >> 6u), (v.b & 0xF8u) | (v.b >> 5u), v.a); }
 uvec4 row(vec2 at) {
-    bool depth = (FLAGS & 2u) != 0u, six = (FLAGS & 14u) == 4u;
+    bool depth = (FLAGS & 2u) != 0u, six = (FLAGS & 14u) == 4u, rgb565 = (FLAGS & 26u) == 16u;
     if ((FLAGS & 1u) == 0u) {
         if (depth) return z_bytes(efb_z(at));
         uvec4 v = efb_bytes(at);
-        return six ? (v & 0xFCu) | (v >> 6u) : v;
+        return six ? (v & 0xFCu) | (v >> 6u) : rgb565 ? widen565(v) : v;
     }
     vec2 t = 0.5 / vec2(textureSize(efb, 0));
     vec2 a = at - t, b = at + vec2(t.x, -t.y), c = at + vec2(-t.x, t.y), d = at + t;
@@ -54,6 +58,7 @@ uvec4 row(vec2 at) {
         uvec4 sum = (efb_bytes(a) >> 2u) + (efb_bytes(b) >> 2u) + (efb_bytes(c) >> 2u) + (efb_bytes(d) >> 2u);
         return sum + (sum >> 6u);
     }
+    if (rgb565) return (widen565(efb_bytes(a)) + widen565(efb_bytes(b)) + widen565(efb_bytes(c)) + widen565(efb_bytes(d))) >> 2u;
     return (efb_bytes(a) + efb_bytes(b) + efb_bytes(c) + efb_bytes(d)) >> 2u;
 }
 

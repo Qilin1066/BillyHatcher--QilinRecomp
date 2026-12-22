@@ -31,22 +31,23 @@ ivec4 lighting(uint index, uint attnfunc, uint diffusefunc, vec3 pos, vec3 norma
     switch (attnfunc) {
     case 0u:  // none
     case 2u:  // directional
-        ldir = normalize(L.pos.xyz - pos);
+        ldir = L.pos.xyz - pos;
         attn = 1.0;
-        if (length(ldir) == 0.0) ldir = normal;
+        ldir = dot(ldir, ldir) == 0.0 ? normal : normalize(ldir);  // (a light at the vertex: along the normal)
         break;
     case 1u:  // specular
-        ldir = normalize(L.pos.xyz - pos);
+        ldir = L.pos.xyz - pos;
+        ldir = dot(ldir, ldir) == 0.0 ? normal : normalize(ldir);  // (as above: no NaN at the vertex)
         attn = (dot(normal, ldir) >= 0.0) ? max(0.0, dot(normal, L.dir.xyz)) : 0.0;
         cosAttn = L.cosatt.xyz;
-        distAttn = diffusefunc == 0u ? L.distatt.xyz : normalize(L.distatt.xyz);
+        distAttn = diffusefunc == 0u || dot(L.distatt.xyz, L.distatt.xyz) == 0.0 ? L.distatt.xyz : normalize(L.distatt.xyz);
         attn = max(0.0, dot(cosAttn, vec3(1.0, attn, attn * attn))) / dot(distAttn, vec3(1.0, attn, attn * attn));
         break;
     case 3u:  // spot
         ldir = L.pos.xyz - pos;
         dist2 = dot(ldir, ldir);
         dist = sqrt(dist2);
-        ldir = ldir / dist;
+        ldir = dist2 == 0.0 ? normal : ldir / dist;  // (a light at the vertex: along the normal, not 0/0)
         attn = max(0.0, dot(ldir, L.dir.xyz));
         attn = max(0.0, L.cosatt.x + L.cosatt.y * attn + L.cosatt.z * attn * attn) / dot(L.distatt.xyz, vec3(1.0, dist, dist2));
         break;
@@ -80,7 +81,8 @@ void vertex_main() {
     vec4 pos = vec4(dot(P0, rawpos), dot(P1, rawpos), dot(P2, rawpos), 1.0);
     vec4 o_pos = vec4(dot(st_projection(0), pos), dot(st_projection(1), pos), dot(st_projection(2), pos), dot(st_projection(3), pos));
 
-    vec3 _normal = normalize(vec3(dot(N0, a_normal), dot(N1, a_normal), dot(N2, a_normal)));
+    vec3 _normal = vec3(dot(N0, a_normal), dot(N1, a_normal), dot(N2, a_normal));
+    if (dot(_normal, _normal) != 0.0) _normal = normalize(_normal);  // (a zero normal lights as zero, not as NaN)
     vec3 _tangent = vec3(dot(N0, a_tangent), dot(N1, a_tangent), dot(N2, a_tangent));
     vec3 _binormal = vec3(dot(N0, a_binormal), dot(N1, a_binormal), dot(N2, a_binormal));
 
@@ -147,7 +149,8 @@ void vertex_main() {
         if (type == 1u) {  // emboss
             uint light = bits(info, 15u, 3u), src = bits(info, 12u, 3u);
             out_tex = src < texgen ? o_tex[src] : vec3(0.0);
-            vec3 ldir = normalize(st_light(light).pos.xyz - pos.xyz);
+            vec3 ldir = st_light(light).pos.xyz - pos.xyz;
+            if (dot(ldir, ldir) != 0.0) ldir = normalize(ldir);  // (a light at the vertex shifts nothing)
             out_tex += vec3(dot(ldir, _tangent), dot(ldir, _binormal), 0.0);
         } else if (type == 2u) {
             out_tex = vec3(o_colors_0.x, o_colors_0.y, 1.0);
@@ -160,7 +163,7 @@ void vertex_main() {
             else
                 out_tex = vec3(dot(coord, st_posmtx(m)), dot(coord, st_posmtx(m + 1u)), 1.0);
         }
-        if (st_xf(1).y != 0u) {  // dual texture transform
+        if (type == 0u && st_xf(1).y != 0u) {  // dual texture transform (of regular texture coordinates only)
             uint post = st_xf(4u + (texgen >> 2))[texgen & 3u];
             uint base = bits(post, 0u, 6u);
             vec4 Q0 = st_postmtx(base & 63u), Q1 = st_postmtx((base + 1u) & 63u), Q2 = st_postmtx((base + 2u) & 63u);

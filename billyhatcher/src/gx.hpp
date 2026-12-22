@@ -201,12 +201,14 @@ using ShapeWords = std::array<uint32_t, kShapeWords>;
 // The last word: what the pixel does after the TEV (gx.frag's KOUT): bits 0-3 the fog's
 // projection and function (BP 0xF1 bits 20-23) and bit 4 its range adjustment (0xE8 bit 10),
 // both only with fog; bit 5 an EFB of six bits a channel (0x43 format 1) and bit 6 its dither
-// (0x41 bit 2), only then; bit 7 the constant destination alpha (0x42 bit 8).
-constexpr uint32_t kOutRgba6 = 1u << 5, kOutDstAlpha = 1u << 7;
+// (0x41 bit 2), only then; bit 7 the constant destination alpha (0x42 bit 8); bit 8 an EFB of
+// five, six and five bits (0x43 format 2, RGB565_Z16).
+constexpr uint32_t kOutRgba6 = 1u << 5, kOutDstAlpha = 1u << 7, kOutRgb565 = 1u << 8;
 inline uint32_t out_shape(const uint32_t* bp) {
     uint32_t w = 0;
     if ((bp[0xF1] >> 21) & 7) w |= ((bp[0xF1] >> 20) & 0xFu) | (((bp[0xE8] >> 10) & 1u) << 4);
     if ((bp[0x43] & 7) == 1) w |= kOutRgba6 | (((bp[0x41] >> 2) & 1u) << 6);
+    if ((bp[0x43] & 7) == 2) w |= kOutRgb565;
     if ((bp[0x42] >> 8) & 1) w |= kOutDstAlpha;
     return w;
 }
@@ -328,6 +330,7 @@ struct Copy {
     bool to_xfb, half_scale, from_depth;
     bool to_memory;        // also written to guest memory at `dest`, once the GPU has drawn it (4x4 at most, RGBA8's layout)
     bool efb_alpha;        // the EFB's pixel format has alpha (RGBA6_Z24); else a copy's alpha is 255
+    bool efb_rgb565;       // the EFB holds five, six and five bits (RGB565_Z16): its colour is read back as such
     int32_t texture;       // the id the copy becomes (texture copies)
     bool clear, clear_color, clear_alpha, clear_depth;
     uint8_t clear_rgba[4];

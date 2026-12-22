@@ -141,6 +141,7 @@ bool fog_ranged() { return (KOUT & 0x10u) != 0u; }
 bool efb_rgba6() { return (KOUT & 0x20u) != 0u; }
 bool efb_dither() { return (KOUT & 0x40u) != 0u; }
 bool dst_alpha_on() { return (KOUT & 0x80u) != 0u; }
+bool efb_rgb565() { return (KOUT & 0x100u) != 0u; }
 uint draw_flags() { return KFLAGS; }
 #else
 uint fog_function() { return bits(bp_dyn(0xF1u), 21u, 3u); }
@@ -149,6 +150,7 @@ bool fog_ranged() { return bits(bp_dyn(0xE8u), 10u, 1u) != 0u; }
 bool efb_rgba6() { return bits(bp_dyn(0x43u), 0u, 3u) == 1u; }
 bool efb_dither() { return bits(bp_dyn(0x41u), 2u, 1u) != 0u; }
 bool dst_alpha_on() { return (bp_dyn(0x42u) & 0x100u) != 0u; }
+bool efb_rgb565() { return bits(bp_dyn(0x43u), 0u, 3u) == 2u; }
 uint draw_flags() { return pc.flags; }
 #endif
 uint bp_constant(uint i) {
@@ -272,8 +274,19 @@ ivec4 sample_tex(uint map, ivec2 uv) {
     return iround(255.0 * texture(samp[map], coords));
 }
 
+// A point's texture coordinate offset (renderer.cpp sets pc.flags bit 10 for points): with the
+// coordinate's SU_SSIZE bit 19 set (BP 0x30 + 2i), it grows across the point from none at its upper
+// left to the amount BP 0x22 bits 19-21 give at its lower right (gl_PointCoord's corners), as the
+// hardware's point sprites do; added before the projective divide.
+vec2 point_offset(uint i) {
+    if ((pc.flags & 0x400u) == 0u || bits(bp_dyn(0x30u + 2u * i), 19u, 1u) == 0u) return vec2(0.0);
+    const float kOffsets[8] = float[8](0.0, 1.0 / 16.0, 1.0 / 8.0, 1.0 / 4.0, 1.0 / 2.0, 1.0, 1.0, 1.0);
+    return gl_PointCoord * kOffsets[bits(bp_dyn(0x22u), 19u, 3u)];
+}
+
 ivec2 tex_coord(uint i) {
     vec3 t = tex[i];
+    t.xy += point_offset(i);
     vec2 c = t.z == 0.0 ? t.xy : t.xy / t.z;
     return ivec2(c * vec2(c_texdims(i).zw * 128));
 }
@@ -436,17 +449,19 @@ void tev_stage(uint stage, uint genmode, inout ivec3 tevcoord) {
                 indcoord.z += (bias & 4u) != 0u ? -128 : 0;
                 AlphaBump = AlphaBump & 0xf8;
                 break;
+            // The smaller formats: the offsets are each component's low 5, 4 or 3 bits, the bump
+            // alpha the bits above them (as the hardware splits a component).
             case 1u:
-                indcoord = (indcoord >> 3) + ivec3((bias & 1u) != 0u ? 1 : 0, (bias & 2u) != 0u ? 1 : 0, (bias & 4u) != 0u ? 1 : 0);
-                AlphaBump = AlphaBump << 5;
+                indcoord = (indcoord & 0x1f) + ivec3((bias & 1u) != 0u ? 1 : 0, (bias & 2u) != 0u ? 1 : 0, (bias & 4u) != 0u ? 1 : 0);
+                AlphaBump = AlphaBump & 0xe0;
                 break;
             case 2u:
-                indcoord = (indcoord >> 4) + ivec3((bias & 1u) != 0u ? 1 : 0, (bias & 2u) != 0u ? 1 : 0, (bias & 4u) != 0u ? 1 : 0);
-                AlphaBump = AlphaBump << 4;
+                indcoord = (indcoord & 0x0f) + ivec3((bias & 1u) != 0u ? 1 : 0, (bias & 2u) != 0u ? 1 : 0, (bias & 4u) != 0u ? 1 : 0);
+                AlphaBump = AlphaBump & 0xf0;
                 break;
             default:
-                indcoord = (indcoord >> 5) + ivec3((bias & 1u) != 0u ? 1 : 0, (bias & 2u) != 0u ? 1 : 0, (bias & 4u) != 0u ? 1 : 0);
-                AlphaBump = AlphaBump << 3;
+                indcoord = (indcoord & 0x07) + ivec3((bias & 1u) != 0u ? 1 : 0, (bias & 2u) != 0u ? 1 : 0, (bias & 4u) != 0u ? 1 : 0);
+                AlphaBump = AlphaBump & 0xf8;
                 break;
             }
             if (matrix_index != 0u) {
@@ -597,7 +612,7 @@ void main() {
     int zCoord = clamp(int(gl_FragCoord.z * 16777216.0), 0, 0xFFFFFF);
 
     // Z textures (BP 0xF5: type bits 0-1, operation bits 2-3): the last texture
-    // sampled, unswizzled, weighted by its format, plus the bias in BP 0xF4,
+    // sampled, after the stage's swap table (as Dolphin's both shader generators read it), weighted by its format, plus the bias in BP 0xF4,
     // added to or replacing the depth (Dolphin's PixelShaderGen). Fog uses the
     // result either way; it reaches the depth buffer only with the Z test
     // after texturing, in the variant that writes depth.
@@ -606,7 +621,7 @@ void main() {
     if (zop != 0u) {
         uint ztype = bits(ztex, 0u, 2u);
         ivec4 weight = ztype == 0u ? ivec4(0, 0, 0, 1) : ztype == 1u ? ivec4(1, 0, 0, 256) : ivec4(65536, 256, 1, 0);
-        int zt = weight.x * RawTexColor.r + weight.y * RawTexColor.g + weight.z * RawTexColor.b + weight.w * RawTexColor.a +
+        int zt = weight.x * TexColor.r + weight.y * TexColor.g + weight.z * TexColor.b + weight.w * TexColor.a +
                  int(bits(bp(0xF4u), 0u, 24u));
         zCoord = (zop == 1u ? zCoord + zt : zt) & 0xFFFFFF;
     }
@@ -670,7 +685,10 @@ void main() {
         TevResult.rgb = (TevResult.rgb * (256 - ifog) + c_misc(1).rgb * ifog) >> 8;
     }
 
+    // An RGB565 EFB keeps five, six and five bits (copy.frag widens them again), unless in true colour.
+    bool rgb565 = efb_rgb565() && (draw_flags() & 0x100u) == 0u;
     if (rgba6) ocol0.rgb = vec3(TevResult.rgb >> 2) / 63.0;
+    else if (rgb565) ocol0.rgb = vec3(TevResult.rgb >> ivec3(3, 2, 3)) / vec3(31.0, 63.0, 31.0);
     else ocol0.rgb = vec3(TevResult.rgb) / 255.0;
     float tev_alpha = rgba6 ? float(TevResult.a >> 2) / 63.0 : float(TevResult.a) / 255.0;
     if (dst_alpha_on() && ((draw_flags() & 1u) == 0u || (draw_flags() & 0x200u) != 0u)) {

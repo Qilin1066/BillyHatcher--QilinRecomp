@@ -1236,28 +1236,29 @@ PipelineKey pipeline_key(const uint32_t* bp, bool& alpha_target) {
     const bool alpha_update = ((blend >> 4) & 1) && alpha_target;
     const bool constant_alpha = ((dst_alpha >> 8) & 1) && alpha_update;
     uint8_t src = 1, dst = 0, src_a = 1, dst_a = 0;
-    if (blend & 1) {
+    // The subtract bit comes first (it blends whether or not the enable bit is set), then
+    // blending, then the logic op.
+    if ((blend >> 11) & 1) {  // subtract: dst - src, factors one
         k.blend = 1;
-        if ((blend >> 11) & 1) {  // subtract: dst - src, factors one
-            k.op = k.op_alpha = 2;  // VK_BLEND_OP_REVERSE_SUBTRACT
-            src = dst = src_a = dst_a = 1;
-            if (constant_alpha) k.op_alpha = 0, src_a = 1, dst_a = 0;
-        } else {
-            unsigned s = (blend >> 8) & 7, d = (blend >> 5) & 7;
-            if (!alpha_target) {  // no destination alpha: it reads as 1
-                if (s == 6) s = 1;
-                else if (s == 7) s = 0;
-                if (d == 6) d = 1;
-                else if (d == 7) d = 0;
-            }
-            src = kSrcFactor[s];
-            dst = kDstFactor[d];
-            const unsigned sa = s == 2 ? 6 : s == 3 ? 7 : s;  // colour factors become alpha factors
-            const unsigned da = d == 2 ? 4 : d == 3 ? 5 : d;
-            src_a = kSrcFactor[sa];
-            dst_a = kDstFactor[da];
-            if (constant_alpha) src_a = 1, dst_a = 0;
+        k.op = k.op_alpha = 2;  // VK_BLEND_OP_REVERSE_SUBTRACT
+        src = dst = src_a = dst_a = 1;
+        if (constant_alpha) k.op_alpha = 0, src_a = 1, dst_a = 0;
+    } else if (blend & 1) {
+        k.blend = 1;
+        unsigned s = (blend >> 8) & 7, d = (blend >> 5) & 7;
+        if (!alpha_target) {  // no destination alpha: it reads as 1
+            if (s == 6) s = 1;
+            else if (s == 7) s = 0;
+            if (d == 6) d = 1;
+            else if (d == 7) d = 0;
         }
+        src = kSrcFactor[s];
+        dst = kDstFactor[d];
+        const unsigned sa = s == 2 ? 6 : s == 3 ? 7 : s;  // colour factors become alpha factors
+        const unsigned da = d == 2 ? 4 : d == 3 ? 5 : d;
+        src_a = kSrcFactor[sa];
+        dst_a = kDstFactor[da];
+        if (constant_alpha) src_a = 1, dst_a = 0;
     } else if ((blend >> 1) & 1) {
         const unsigned op = (blend >> 12) & 15;
         if (op != 3) k.logic = uint8_t(op + 1);  // anything but copy (the renderer says if it has to approximate)
@@ -1470,7 +1471,9 @@ static void make_look(const Registers& r) {
     d.depth_test = z & 1;
     d.depth_func = uint8_t((z >> 1) & 7);  // GX's and Vulkan's compare ops number alike
     d.depth_write = (z >> 4) & 1;
-    if ((r.bp[0x43] & 7) >= 3) d.depth_test = 0, d.depth_write = 0;  // no Z in this pixel format
+    // No Z in the YUV formats (4-7). Z24 (3), the format a depth copy is made in, keeps its Z for
+    // drawing as RGB8_Z24 does (as Dolphin has it): a draw between setting it and copying is tested.
+    if ((r.bp[0x43] & 7) >= 4) d.depth_test = 0, d.depth_write = 0;
     // Z textures change the depth written only when Z is compared after texturing
     // (BP 0x43 bit 6 clear); then the shader writes depth.
     if (((r.bp[0xF5] >> 2) & 3) != 0 && d.depth_test && !((r.bp[0x43] >> 6) & 1)) d.pipeline.depth_out = 1;
@@ -2083,7 +2086,8 @@ std::string copy_difference(const Copy& real, const Copy& told) {
     for (int i = 0; i < 4; ++i) add("src", real.src[i], told.src[i]);
     add("width", real.dest_width, told.dest_width), add("height", real.dest_height, told.dest_height);
     add("half scale", real.half_scale, told.half_scale), add("from depth", real.from_depth, told.from_depth);
-    add("EFB alpha", real.efb_alpha, told.efb_alpha), add("clear", real.clear, told.clear);
+    add("EFB alpha", real.efb_alpha, told.efb_alpha), add("EFB RGB565", real.efb_rgb565, told.efb_rgb565);
+    add("clear", real.clear, told.clear);
     add("clear colour", real.clear_color, told.clear_color), add("clear alpha", real.clear_alpha, told.clear_alpha);
     add("clear depth", real.clear_depth, told.clear_depth), add("clear z", real.clear_z, told.clear_z);
     for (int i = 0; i < 4; ++i) add("clear rgba", real.clear_rgba[i], told.clear_rgba[i]);
@@ -2096,6 +2100,7 @@ std::string copy_difference(const Copy& real, const Copy& told) {
 bool same_copy(const Copy& a, const Copy& b) {
     return std::memcmp(a.src, b.src, sizeof a.src) == 0 && a.dest == b.dest && a.dest_width == b.dest_width &&
            a.dest_height == b.dest_height && a.half_scale == b.half_scale && a.from_depth == b.from_depth && a.efb_alpha == b.efb_alpha &&
+           a.efb_rgb565 == b.efb_rgb565 &&
            a.clear == b.clear && a.clear_color == b.clear_color && a.clear_alpha == b.clear_alpha && a.clear_depth == b.clear_depth &&
            std::memcmp(a.clear_rgba, b.clear_rgba, 4) == 0 && a.clear_z == b.clear_z && a.gamma == b.gamma &&
            std::memcmp(a.filter, b.filter, 3) == 0 && a.clamp_top == b.clamp_top && a.clamp_bottom == b.clamp_bottom;
@@ -2225,6 +2230,7 @@ static Copy copy_state(const uint32_t* bp, uint32_t command) {
     c.clear = (command >> 11) & 1;
     c.from_depth = (bp[0x43] & 7) == 3;  // Z24: the EFB copy reads depth
     c.efb_alpha = (bp[0x43] & 7) == 1;   // RGBA6_Z24: the only format that keeps alpha
+    c.efb_rgb565 = (bp[0x43] & 7) == 2;  // RGB565_Z16: colour of five, six and five bits
     static constexpr float kGamma[4] = {1.0f, 1.7f, 2.2f, 2.2f};
     c.gamma = kGamma[(command >> 7) & 3];
     // The copy filter, which every EFB copy (to a texture or the frame buffer)
@@ -2256,10 +2262,10 @@ static Copy copy_state(const uint32_t* bp, uint32_t command) {
     c.clear_z = bp[0x51] & 0xFFFFFF;
     if (c.to_xfb) {
         // The frame buffer's height after vertical scaling (BP 0x4E: 256 / scale).
+        // The hardware's count of lines: the first, then one each 256 / scale of the rest, whole.
         const uint32_t yscale = bp[0x4E] & 0x1FF;
-        const float scale = ((command >> 10) & 1) && yscale ? 256.0f / float(yscale) : 1.0f;
         c.dest_width = uint32_t(c.src[2]);
-        c.dest_height = uint32_t(std::lround(float(c.src[3]) * scale));
+        c.dest_height = ((command >> 10) & 1) && yscale ? (uint32_t(c.src[3]) - 1) * 256u / yscale + 1 : uint32_t(c.src[3]);
         c.texture = -1;
     } else {
         c.format = ((command >> 3) & 15) / 2 + (((command >> 3) & 1) * 8) + (((command >> 15) & 1) ? 0x100 : 0);  // + intensity flag

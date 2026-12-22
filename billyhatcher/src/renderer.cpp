@@ -928,11 +928,11 @@ struct Renderer::Impl {
     };
     // The bits of a draw's pc.flags (DrawBlend::flags) that its shape's output reads, made the
     // specialised shader's constant KFLAGS (gx.frag): the logic op's help; true colour only with
-    // an EFB of six bits a channel; and with GX's constant alpha, whether it is written (bit 0
+    // an EFB of six bits a channel or of RGB565; and with GX's constant alpha, whether it is written (bit 0
     // clear) or the TEV's (bit 0 set), so draws that differ only where nothing reads them share.
     static uint32_t out_flags(uint32_t flags, uint32_t out) {
         uint32_t f = flags & 0x30u;
-        if (out & gx::kOutRgba6) f |= flags & 0x100u;
+        if (out & (gx::kOutRgba6 | gx::kOutRgb565)) f |= flags & 0x100u;
         if ((out & gx::kOutDstAlpha) && (flags & 1u) && !(flags & 0x200u)) f |= 1u;
         return f;
     }
@@ -2044,6 +2044,11 @@ struct Renderer::Impl {
             sci.magFilter = sci.minFilter = VK_FILTER_LINEAR;
             if (s.mip) sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
         }
+        // Vulkan picks the magnifying or minifying filter by the LOD after its clamp, so with a range
+        // of level 0 alone every pixel is magnified and GX's minifying filter (TEXMODE0 bit 7) was
+        // never used: a little room above 0 lets a minified texture take it, still from level 0
+        // (nearest of the levels below 0.5).
+        if (sci.maxLod == 0.0f) sci.maxLod = 0.25f, sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
         check(vkCreateSampler(gpu.device, &sci, nullptr, &v), "vkCreateSampler");
         return v;
     }
@@ -2588,7 +2593,8 @@ struct Renderer::Impl {
         p.src[2] = float(c.src[2]) / kEfbWidth;
         p.src[3] = float(c.src[3]) / kEfbHeight;
         p.format = c.to_xfb ? 0xFFFFu : c.format;
-        p.flags = (c.half_scale ? 1u : 0u) | (c.from_depth && !c.to_xfb ? 2u : 0u) | (c.efb_alpha ? 4u : 0u) | (true_color ? 8u : 0u);
+        p.flags = (c.half_scale ? 1u : 0u) | (c.from_depth && !c.to_xfb ? 2u : 0u) | (c.efb_alpha ? 4u : 0u) | (true_color ? 8u : 0u) |
+                  (c.efb_rgb565 && !c.from_depth ? 16u : 0u);
         p.gamma = c.gamma;
         for (int i = 0; i < 3; ++i) p.filter[i] = c.filter[i];
         // The copy to the frame buffer's vertical (deflicker) filter weighs the console's lines, so at a
@@ -2625,6 +2631,16 @@ struct Renderer::Impl {
         begin_efb(cmd);
         if (clear && !from) clear_after(cmd, c);
     }
+    // A copy's clear colour channel i as the EFB holds it: the console keeps only the top six bits a
+    // channel of an RGBA6 EFB, and five, six and five of an RGB565 one, which gx.frag writes as n/63
+    // and n/31 and copy.frag reads back so (in true colour, all eight bits, as drawing keeps them).
+    float clear_channel(const gx::Copy& c, int i) const {
+        const unsigned v = c.clear_rgba[i];
+        if (true_color) return float(v) / 255.0f;
+        if (c.efb_alpha) return float(v >> 2) / 63.0f;
+        if (c.efb_rgb565 && i < 3) return i == 1 ? float(v >> 2) / 63.0f : float(v >> 3) / 31.0f;
+        return float(v) / 255.0f;
+    }
     // What a copy clears of the EFB once it is made (inside the EFB's rendering).
     void clear_after(VkCommandBuffer cmd, const gx::Copy& c) {
         if (c.clear && (c.clear_color || c.clear_alpha || c.clear_depth)) {
@@ -2639,7 +2655,7 @@ struct Renderer::Impl {
                     uint32_t n = 0;
                     if (mask == 15u) {
                         a[n] = {VK_IMAGE_ASPECT_COLOR_BIT, 0, {}};
-                        for (int i = 0; i < 4; ++i) a[n].clearValue.color.float32[i] = float(c.clear_rgba[i]) / 255.0f;
+                        for (int i = 0; i < 4; ++i) a[n].clearValue.color.float32[i] = clear_channel(c, i);
                         ++n;
                     }
                     if (c.clear_depth) {
@@ -2669,7 +2685,7 @@ struct Renderer::Impl {
             vkCmdSetViewport(cmd, 0, 1, &cv);
             vkCmdSetScissor(cmd, 0, 1, &cs);
             FullscreenPush q{};
-            for (int i = 0; i < 4; ++i) q.color[i] = float(c.clear_rgba[i]) / 255.0f;
+            for (int i = 0; i < 4; ++i) q.color[i] = clear_channel(c, i);
             q.depth = float(c.clear_z) / 16777216.0f;
             vkCmdPushConstants(cmd, clear_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof q, &q);
             vkCmdDraw(cmd, 3, 1, 0, 0);
@@ -3341,10 +3357,12 @@ struct Renderer::Impl {
             if (!same_valid || d.depth_write != last_depth_write) vkCmdSetDepthWriteEnable(rec, d.depth_write), last_depth_write = d.depth_write;
             if (!same_valid || d.depth_func != last_depth_func)
                 vkCmdSetDepthCompareOp(rec, VkCompareOp(d.depth_func)), last_depth_func = d.depth_func;
-            // Lines and points: GX's widths are in sixths of an EFB pixel.
+            // Lines and points: GX's widths are in sixths of an EFB pixel (in FSR 3's scene, of its
+            // smaller pixels, as the viewport's).
+            const float px = scene.drawing ? sc * scene.ky : sc;
             float point = 1.0f;
             if (d.pipeline.topology == 1) {
-                const float width = float(d.line_width) / 6.0f * sc;
+                const float width = float(d.line_width) / 6.0f * px;
                 if (gpu.wide_lines) {
                     // Always: only line pipelines have it dynamic, so another
                     // pipeline in between forgets it (lines are rare).
@@ -3354,7 +3372,7 @@ struct Renderer::Impl {
                     approximated(said, "lines are one pixel wide: this GPU has no wide lines");
                 }
             } else if (d.pipeline.topology == 2) {
-                point = std::clamp(float(d.point_size) / 6.0f * sc, 1.0f, gpu.max_point_size);
+                point = std::clamp(float(d.point_size) / 6.0f * px, 1.0f, gpu.max_point_size);
                 if (!gpu.large_points && d.point_size != 6) {
                     static bool said = false;
                     approximated(said, "points are one pixel: this GPU has no large points");
@@ -3365,7 +3383,8 @@ struct Renderer::Impl {
                 approximated(said, "draws with clipping off are cut at the near and far planes: this GPU has no depth clamp");
             }
             // (In FSR 3's scene the EFB's pixels are smaller: the dither's grid and the fog's range go by them.)
-            Push push{{}, d.state, d.has, db.flags, scene.drawing ? sc * scene.ky : sc, point, float(xscale) * (scene.drawing ? scene.kx : 1.0f), table};
+            // (Bit 10 of the flags: a point, whose texture coordinates may be offset across it: gx.frag.)
+            Push push{{}, d.state, d.has, db.flags | (d.pipeline.topology == 2 ? 0x400u : 0u), px, point, float(xscale) * (scene.drawing ? scene.kx : 1.0f), table};
             f.states.place(d.state, push.blocks);
             push_draw(rec, push, push_all);
             if (db.second_pass) begin_mark(rec);
@@ -3529,7 +3548,7 @@ struct Renderer::Impl {
     static void take_copy(gx::Copy& to, const gx::Copy& real) {
         std::memcpy(to.src, real.src, sizeof to.src);
         to.dest = real.dest, to.dest_width = real.dest_width, to.dest_height = real.dest_height;
-        to.half_scale = real.half_scale, to.efb_alpha = real.efb_alpha, to.gamma = real.gamma;
+        to.half_scale = real.half_scale, to.efb_alpha = real.efb_alpha, to.efb_rgb565 = real.efb_rgb565, to.gamma = real.gamma;
         std::memcpy(to.filter, real.filter, sizeof to.filter);
         to.clamp_top = real.clamp_top, to.clamp_bottom = real.clamp_bottom;
         // (Not what it clears: the EFB was cleared as foretold, and the next frame starts from that.)
@@ -3619,7 +3638,7 @@ struct Renderer::Impl {
         efb_resolve = xfb_left ? kResolveColor : 0;
         {
             VkClearValue clear[2] = {};
-            for (int i = 0; i < 4; ++i) clear[0].color.float32[i] = float(between_clear.clear_rgba[i]) / 255.0f;
+            for (int i = 0; i < 4; ++i) clear[0].color.float32[i] = clear_channel(between_clear, i);
             clear[1].depthStencil = {float(between_clear.clear_z) / 16777216.0f, 0};
             begin_efb(cmd, clear);
         }

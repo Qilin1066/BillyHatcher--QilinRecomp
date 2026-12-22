@@ -1432,9 +1432,18 @@ static int32_t texture_lookup(const uint32_t*, unsigned map, Frame& frame, uint3
         const uint32_t max_lod = (mode1 >> 8) & 0xFF;
         levels = std::min<uint32_t>((max_lod + 15) / 16 + 1, std::bit_width(std::max(w, h)));  // (3.5: blends levels 3 and 4)
     }
+    // The levels that lie in memory: a sampler that reaches further than the levels stored (its
+    // maximum LOD left high) over a texture at the end of MEM1 reads its last level for them,
+    // rather than stopping the game (the first level must be there).
     uint32_t bytes = 0;
-    for (uint32_t l = 0, lw = w, lh = h; l < levels; ++l, lw = std::max(1u, lw / 2), lh = std::max(1u, lh / 2))
-        bytes += texture_bytes(format, lw, lh);
+    for (uint32_t l = 0, lw = w, lh = h; l < levels; ++l, lw = std::max(1u, lw / 2), lh = std::max(1u, lh / 2)) {
+        const uint32_t more = texture_bytes(format, lw, lh);
+        if (l > 0 && !in_memory(address & 0x03FFFFFFu, bytes + more)) {
+            levels = l;
+            break;
+        }
+        bytes += more;
+    }
     const uint8_t* src = guest(address, bytes, map);
     if (g_dff_use) [[unlikely]] dff_use_memory(address, bytes);
     const uint8_t* palette = nullptr;
