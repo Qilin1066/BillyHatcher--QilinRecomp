@@ -271,7 +271,12 @@ void complete(Cpu& c, uint64_t serial) {  // as an interrupt
     g_completion_posted = false;
     const Command cmd = g_executing;
     const uint32_t b = cmd.block, offset = rt::peek32(b + kOffset), length = rt::peek32(b + kLength), addr = rt::peek32(b + kAddr);
-    if (addr < 0x80000000u || uint64_t{addr} + length > 0x81800000u) rt::fatal(&c, "DVD read of %u bytes to %08X, outside memory", length, addr);
+    // The drive's DMA takes a physical address: a buffer named by its uncached mirror (0xC0000000) or
+    // physically is the same memory as its cached view, where the bytes are put.
+    const uint32_t physical = addr & 0x0FFFFFFFu, view = addr >> 28;
+    if ((view != 0x0 && view != 0x8 && view != 0xC) || uint64_t{physical} + length > 0x01800000u)
+        rt::fatal(&c, "DVD read of %u bytes to %08X, outside memory", length, addr);
+    const uint32_t to = 0x80000000u | physical;
     // The bytes, which the reader thread has had the drive's time to fetch: waited for only if
     // the host's disc is slower than the drive (or BILLY_DVD_SPEED makes the drive instant).
     const std::shared_ptr<Fetch> f = std::move(g_fetch);
@@ -285,7 +290,7 @@ void complete(Cpu& c, uint64_t serial) {  // as an interrupt
     if (!f->error.empty())
         rt::fatal(&c, "DVD read of %u bytes at %08X: %s (the disc image or folder was removed, or the drive it is on stopped "
                       "answering)", length, offset, f->error.c_str());
-    std::memcpy(rt::guest_ptr(addr), f->data.data(), length);
+    if (length) std::memcpy(rt::guest_ptr(to), f->data.data(), length);  // (a read of nothing has no bytes: no null source)
     g_head = uint64_t{offset} + length;
     rt::poke32(b + kTransferred, length);
     g_busy = false;
@@ -315,11 +320,12 @@ void queue_read(uint32_t block, uint32_t addr, uint32_t length, uint32_t offset,
 }
 
 // The bounds DVDReadPrio and DVDReadAsyncPrio check (they panic outside them):
-// the offset inside the file, the end within the file rounded up to the
-// drive's 32 bytes.
+// the offset inside the file or at its end (0 <= offset <= length: a read of an
+// empty file, or of nothing at the end, is allowed), the end within the file
+// rounded up to the drive's 32 bytes.
 void check_bounds(Cpu& c, const char* who, uint32_t fi, uint32_t length, uint32_t offset) {
     const uint32_t size = rt::peek32(fi + kFileLength);
-    if (offset >= size) rt::fatal(&c, "%s: offset %u is outside the file (%u bytes)", who, offset, size);
+    if (offset > size) rt::fatal(&c, "%s: offset %u is outside the file (%u bytes)", who, offset, size);
     if (uint64_t{offset} + length >= uint64_t{size} + 32) rt::fatal(&c, "%s: %u bytes at %u run past the file's end (%u bytes)", who, length, offset, size);
 }
 

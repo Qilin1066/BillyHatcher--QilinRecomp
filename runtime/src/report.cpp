@@ -58,8 +58,11 @@ LONG WINAPI on_exception(EXCEPTION_POINTERS* e) {
                        : r.ExceptionCode == EXCEPTION_IN_PAGE_ERROR         ? "a page that couldn't be read in"
                                                                             : "an exception";
     char what[160];
+    // (The first parameter: 0 a read, 1 a write, 8 code run from memory that may not run it, DEP's.)
+    const ULONG_PTR access = r.NumberParameters >= 1 ? r.ExceptionInformation[0] : 0;
     if (r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION && r.NumberParameters >= 2)
-        std::snprintf(what, sizeof what, "%s (%s address %p) at %p", kind, r.ExceptionInformation[0] == 1 ? "writing" : "reading",
+        std::snprintf(what, sizeof what, "%s (%s address %p) at %p", kind,
+                      access == 1 ? "writing" : access == 8 ? "running code at" : "reading",
                       reinterpret_cast<void*>(r.ExceptionInformation[1]), r.ExceptionAddress);
     else
         std::snprintf(what, sizeof what, "%s (code %08lX) at %p", kind, static_cast<unsigned long>(r.ExceptionCode), r.ExceptionAddress);

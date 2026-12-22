@@ -71,6 +71,10 @@ int main() {
     check(!rumble[0], "stop hard stops it");
     call("PADControlMotor", 1, 1);
     check(!rumble[1], "an empty port has no motor to start");
+    call("PADControlMotor", 0, 0x101);
+    check(rumble[0], "only a command's two low bits reach the controller, as the SDK sends them: 0x101 rumbles");
+    call("PADControlMotor", 0, 0x100);
+    check(!rumble[0], "and 0x100 stops");
 
     // A second controller is plugged in: found by the reset the game issues on "no controller".
     pads[1] = {true, 0x0100, 5, -5, 0, 0, 0, 0};

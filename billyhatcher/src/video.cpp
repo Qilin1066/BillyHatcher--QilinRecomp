@@ -73,20 +73,26 @@ bool take_frame(uint64_t* sequence, unsigned timeout_ms, std::vector<uint8_t>& r
         return true;
     }
     const uint32_t va = (xfb & 0x3FFFFFFFu) | 0x80000000u;  // physical or uncached: the cached view
+    // VI reads a line every 16 pixels' words (VIConfigure's words per line, (width + 15) / 16), as the
+    // copy to the frame buffer writes it: a width that isn't a multiple of 16 has a line longer
+    // than its pixels, and reading the lines packed slanted the picture.
+    const uint64_t stride = (uint64_t{width} + 15) / 16 * 32;
     // (The size is the game's render mode's, up to 65535 each way: read only inside MEM1.)
-    if (uint64_t{va} + uint64_t{width} * height * 2 > 0x81800000u)
+    if (uint64_t{va} + stride * (height - 1) + uint64_t{width} * 2 > 0x81800000u)
         rt::fatal(nullptr, "VI shows a %ux%u frame buffer at %08X: it runs past the end of MEM1", width, height, xfb);
     rgba.resize(size_t{width} * height * 4);
-    const uint8_t* src = rt::guest_ptr(va);
     uint8_t* out = rgba.data();
-    for (size_t i = 0; i < size_t{width} * height; i += 2, src += 4, out += 8) {
-        const int u = src[1] - 128, v = src[3] - 128;
-        for (int k = 0; k < 2; ++k) {
-            const int y = 298 * (src[2 * k] - 16);  // 1.164 in 8.8
-            out[4 * k] = clamp((y + 409 * v + 128) >> 8);
-            out[4 * k + 1] = clamp((y - 100 * u - 208 * v + 128) >> 8);
-            out[4 * k + 2] = clamp((y + 516 * u + 128) >> 8);
-            out[4 * k + 3] = 255;
+    for (uint32_t row = 0; row < height; ++row) {
+        const uint8_t* src = rt::guest_ptr(va) + stride * row;
+        for (uint32_t x = 0; x < width; x += 2, src += 4, out += 8) {
+            const int u = src[1] - 128, v = src[3] - 128;
+            for (int k = 0; k < 2; ++k) {
+                const int y = 298 * (src[2 * k] - 16);  // 1.164 in 8.8
+                out[4 * k] = clamp((y + 409 * v + 128) >> 8);
+                out[4 * k + 1] = clamp((y - 100 * u - 208 * v + 128) >> 8);
+                out[4 * k + 2] = clamp((y + 516 * u + 128) >> 8);
+                out[4 * k + 3] = 255;
+            }
         }
     }
     return true;

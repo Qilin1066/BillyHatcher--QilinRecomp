@@ -182,6 +182,10 @@ int main() {
           "a synchronous read returns the bytes read, after the drive's time, with no callback");
     check(dvd("DVDReadPrio", file3, buffer, 128, 0, 2) == 128 && holds(buffer, kA, kASize) && *rt::guest_ptr(buffer + kASize) == 0,
           "a read may run past a file's end to the drive's 32 bytes: the disc's own bytes there (none)");
+    check(dvd("DVDReadPrio", file3, buffer, 0, kASize, 2) == 0, "a read of nothing at the file's very end is allowed, as the SDK's bounds have it");
+    std::memset(rt::guest_ptr(buffer), 0, 64);
+    check(dvd("DVDReadPrio", file3, 0xC0000000u | (buffer & 0x01FFFFFFu), 32, 0, 2) == 32 && holds(buffer, kA, 32),
+          "a read to the uncached mirror lands in the same memory");
 
     // ---- cancelling
     billy::g_with_interrupts_off = 0;

@@ -75,6 +75,7 @@ struct ThreadCancelled {};
 
 struct ThreadExit {
     uint32_t value;
+    bool keep_value = false;  // OSCancelThread of itself: the exit value stays as it was (-1 unless it exited)
 };
 
 struct Thread {
@@ -256,7 +257,7 @@ void host_main(Thread* t) {
     } catch (const ThreadCancelled&) {
         return;  // cancellation already released locks and handed on the guest CPU
     } catch (const ThreadExit& e) {
-        value = e.value;
+        value = e.keep_value ? rt::peek32(t->guest + kVal) : e.value;
     }
     finish_thread(*t->cpu, value);
 }
@@ -460,7 +461,12 @@ void OSCancelThread(Cpu& c) {
     // One that has ended: nothing, as the OS's switch on the state does. (A detached one left the
     // active list as it ended; unlinking it again would cut the list where its neighbours changed.)
     if (t->state == kMoribund) return;
-    if (t == g_current) throw ThreadExit{0};
+    if (t == g_current) {
+        // (As OSExitThread: the main thread has no host thread of its own to end, and the exception
+        // would reach nothing that catches it, ending the program with no word of why.)
+        if (t->guest == default_thread()) rt::fatal(&c, "the main thread called OSCancelThread on itself");
+        throw ThreadExit{0, true};  // (the SDK's cancel leaves the exit value: a joiner reads -1)
+    }
     if (t->state == kReady) unready(t);
     leave_queue(t);
     t->state = kMoribund;

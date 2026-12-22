@@ -93,7 +93,9 @@ void sram_checksum() {  // over the four 16-bit words from +0xC, as UnlockSram d
 void init_sram() {  // __OSInitSram
     std::memset(rt::guest_ptr(kSram), 0, 0x50);
     rt::poke8(kSram + 0x12, static_cast<uint8_t>(g_language));
-    rt::poke8(kSramFlags, static_cast<uint8_t>((g_stereo ? 0x04 : 0) | (g_eurgb60 ? 0x40 : 0) | (g_progressive ? 0x80 : 0)));
+    // Bits 0-1 the console's video mode as its boot ROM keeps it: 0 NTSC, 1 PAL (a PAL console's read as NTSC's).
+    const uint8_t video = build::current().video == qilin::Video::Pal ? 1 : 0;
+    rt::poke8(kSramFlags, static_cast<uint8_t>(video | (g_stereo ? 0x04 : 0) | (g_eurgb60 ? 0x40 : 0) | (g_progressive ? 0x80 : 0)));
     sram_checksum();
     rt::poke32(kSram + 0x40, 64);  // offset: nothing waits to be written
     rt::poke32(kSramSync, 1);
@@ -668,6 +670,13 @@ bool g_parked = false;  // under g_pause_lock
 uint64_t time_base() {
     return g_epoch + static_cast<uint64_t>(g_clock.read(host_ns)) * 81u / 2000u;  // 40.5 MHz
 }
+}  // namespace billy
+
+namespace billy {
+namespace {
+// Lifted code's time base is this one (system.cpp's time_base), from before the first guest instruction.
+[[maybe_unused]] const bool g_time_base_shared = (rt::set_time_base_source(time_base), true);
+}  // namespace
 
 void set_clock_speed(double speed) {
     g_speed = std::clamp(speed, 1.0, 16.0);  // (never slower: the clock must not go back)

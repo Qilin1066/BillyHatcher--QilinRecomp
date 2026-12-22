@@ -233,6 +233,11 @@ void poll_retrace() {
 
 void VIInit(Cpu&) {
     if (g_next_retrace) return;
+    // Until the game configures VI, it runs in the mode the boot ROM left (800000CC): a PAL
+    // console's at 50 fields a second, its lines PAL's (VIGetCurrentLine), not NTSC's 59.94.
+    const uint32_t tv = build::current().video == qilin::Video::Pal ? 1u : 0u;
+    g_set.tv = g_flushed.tv = g_shown.tv = tv;
+    set_pal50(tv == 1);
     g_next_retrace = time_base() + g_period.load(std::memory_order_relaxed);
     add_timer_source(poll_retrace, [] { return g_next_retrace; }, true);  // it paces the frames
 }

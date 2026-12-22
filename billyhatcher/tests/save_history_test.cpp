@@ -167,9 +167,13 @@ int main() {
 
         fs::create_directory(failed);
         std::ofstream(request, std::ios::binary) << "invalid request";
-        check(!billy::apply_save_restore(folder, error) && fs::is_directory(failed) && read(request) == "invalid request",
-              "a blocked quarantine preserves both paths");
-        fs::remove(request);
+        bool set_aside = false;
+        check(!billy::apply_save_restore(folder, error) && fs::is_directory(failed) && !fs::exists(request),
+              "a quarantine name already taken (here by a folder) stays as it is");
+        for (const auto& e : fs::directory_iterator(folder))
+            set_aside |= e.path().filename().string().starts_with("restore-save.failed.") && e.is_regular_file() &&
+                         read(e.path()) == "invalid request";
+        check(set_aside, "and the request is set aside under a name of its own, not over an earlier failure's record");
         fs::remove(failed);
 
         check(billy::apply_save_restore(folder, error) && error.empty(),
@@ -217,6 +221,43 @@ int main() {
         for (size_t i = 0; same && i < later.size(); ++i) same = later[i].file == after[i].file;
         check(same, "a failed restore leaves the history as it was");
 #endif
+    }
+    {
+        // A restore chosen, then a save made before the restart (the reset lets a write finish): the
+        // chosen copy, the oldest, isn't pruned by that save's backup, and the restore finds it.
+        const fs::path test_folder = folder / "pending";
+        const fs::path file = test_folder / "card-a" / "GEZE8P-save.gci";
+        fs::create_directories(file.parent_path());
+        for (int i = 0; i < 5; ++i) {
+            std::ofstream(file, std::ios::binary) << "pending " << i;
+            billy::backup_save(test_folder, file, error);
+        }
+        const fs::path chosen = billy::save_backups(test_folder).back().file;
+        const std::string chosen_data = read(chosen);
+        check(billy::request_save_restore(test_folder, chosen, error), "the oldest copy is chosen");
+        std::ofstream(file, std::ios::binary) << "saved before the restart";
+        check(billy::backup_save(test_folder, file, error) && fs::exists(chosen), "a save meanwhile keeps the chosen copy");
+        check(billy::apply_save_restore(test_folder, error) && read(file) == chosen_data, "and the restore puts it back");
+        check(billy::save_backups(test_folder).size() == 5, "the history is five copies again once it's done");
+    }
+    {
+        // A restore's staging folder that a crash left beside the save goes at a later start, once old.
+        const fs::path test_folder = folder / "stages";
+        const fs::path file = test_folder / "card-a" / "GEZE8P-save.gci";
+        fs::create_directories(file.parent_path());
+        std::ofstream(file, std::ios::binary) << "the save";
+        fs::path stale = file, recent = file, other = test_folder / "card-a" / "keep.stagehand";
+        stale += ".stage3";
+        recent += ".stage4";
+        for (const fs::path& stage : {stale, recent, other}) {
+            fs::create_directories(stage);
+            std::ofstream(stage / "save", std::ios::binary) << "staged";
+        }
+        fs::last_write_time(stale, fs::file_time_type::clock::now() - std::chrono::hours(1));
+        fs::last_write_time(other, fs::file_time_type::clock::now() - std::chrono::hours(1));
+        check(billy::apply_save_restore(test_folder, error), "a start with no request");
+        check(!fs::exists(stale) && fs::exists(recent / "save") && fs::exists(other / "save") && read(file) == "the save",
+              "an old staging folder is removed; a recent one, another folder and the save stay");
     }
     fs::remove_all(folder);
     return failures ? 1 : 0;

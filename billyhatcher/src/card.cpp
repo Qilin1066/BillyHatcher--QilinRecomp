@@ -105,6 +105,7 @@ struct Card {
     bool mounted = false, busy = false;
     int32_t result = kReady;  // what CARDGetResultCode answers: BUSY while a call is under way
     uint64_t probe_busy_until = 0;  // a probe says BUSY until the mount has read the card's ID; then it answers
+    bool mount_done = false;  // the last mount has ended READY: only then is a card pulled out told to the detach callback
     uint32_t detach = 0;
     std::array<std::optional<Entry>, kMaxFiles> dir;
 };
@@ -169,11 +170,25 @@ bool read_whole(const fs::path& p, std::vector<uint8_t>& out) {
     const bool ok = !std::ferror(f);
     return std::fclose(f) == 0 && ok;
 }
+// A card file is this program's to replace or delete whatever its own permissions: a save copied in
+// read-only (from a disc, an archive, another computer's share) couldn't be saved over on Windows,
+// whose rename and delete refuse a read-only file, and the game said only that the save failed.
+void make_writable(const fs::path& file) {
+    std::error_code ec;
+    const fs::file_status status = fs::status(file, ec);
+    if (!ec && fs::is_regular_file(status) && (status.permissions() & fs::perms::owner_write) == fs::perms::none)
+        fs::permissions(file, fs::perms::owner_write, fs::perm_options::add, ec);
+}
+bool remove_file(const fs::path& file, std::error_code& ec) {
+    make_writable(file);
+    return fs::remove(file, ec) && !ec;
+}
 // `image` becomes the file at `target`: complete, or not at all.
 bool replace_file(const fs::path& target, const std::vector<uint8_t>& image) {
     fs::path temporary = target;
     temporary += kTempSuffix;
     std::error_code ec;
+    make_writable(target);
     FILE* f = open_file(temporary, "wb");
     if (!f) return false;
     bool ok = std::fwrite(image.data(), 1, image.size(), f) == image.size();
@@ -197,10 +212,24 @@ bool own(const Entry& f) {
     const auto* disc = reinterpret_cast<const char*>(rt::guest_ptr(kDiscId));
     return build::current().shares_card_file(f.e.data(), std::string_view(disc + 4, 2));
 }
+// As the SDK compares a name (__CARDCompareFileName): byte for byte up to the name's end, 32 bytes at
+// most. What an entry holds after its name's NUL isn't compared: a .gci from another card manager can
+// have anything there, and its save was never found by name. A name of more than 32 bytes matches none.
 bool name_is(const Entry& f, const std::string& name) {
-    char padded[kNameLength] = {};
-    std::memcpy(padded, name.data(), std::min<size_t>(name.size(), kNameLength));
-    return std::memcmp(f.e.data() + kName, padded, kNameLength) == 0;
+    for (size_t i = 0; i < kNameLength; ++i) {
+        const auto asked = static_cast<uint8_t>(i < name.size() ? name[i] : '\0');
+        if (f.e[kName + i] != asked) return false;
+        if (asked == 0) return true;
+    }
+    return name.size() == kNameLength;
+}
+// Two entries naming the same file, by the same rule.
+bool same_name(const Entry& a, const Entry& b) {
+    for (size_t i = 0; i < kNameLength; ++i) {
+        if (a.e[kName + i] != b.e[kName + i]) return false;
+        if (a.e[kName + i] == 0) return true;
+    }
+    return true;
 }
 std::string host_name(const Entry& f) {
     std::string raw(reinterpret_cast<const char*>(f.e.data()), 6);
@@ -222,6 +251,35 @@ std::string host_name(const Entry& f) {
     return out;
 }
 
+// A card file's entry, read from its host file, or why it isn't one: one that can't be read, or
+// whose size isn't what its entry says (cut short by a download, or another format with a header
+// of its own), for a player who dropped a save in.
+std::optional<Entry> read_entry(const fs::path& p, std::string& why) {
+    Entry f;
+    f.host = p;
+    FILE* in = open_file(p, "rb");
+    const bool in_opened = in != nullptr;
+    const bool read = in && std::fread(f.e.data(), 1, kEntrySize, in) == kEntrySize;
+    if (in) std::fclose(in);
+    std::error_code ec;
+    const uintmax_t size = fs::file_size(p, ec);
+    const uint32_t blocks = blocks_of(f);
+    if (read && !ec && f.e[kGame] != 0xFF && f.e[kGame] != 0 && blocks != 0 && size == kEntrySize + uintmax_t{blocks} * kCardSectorSize)
+        return f;
+    if (!in_opened) why = "it can't be opened";
+    else if (!read && !ec && size < kEntrySize) why = "it is " + std::to_string(size) + " bytes, shorter than the entry";
+    else if (!read || ec) why = "it can't be read";
+    else if (f.e[kGame] == 0xFF || f.e[kGame] == 0 || blocks == 0) why = "its entry names no game, or no blocks";
+    else
+        why = "its entry says " + std::to_string(blocks) + " blocks, " + std::to_string(kEntrySize + uintmax_t{blocks} * kCardSectorSize) +
+              " bytes with the entry, but it is " + std::to_string(size) + " bytes";
+    return std::nullopt;
+}
+void say_not_a_card_file(const fs::path& p, const std::string& why) {
+    rt::log("saves: %s isn't a card file (.gci: a 64-byte entry and its 8 KiB blocks; %s): left alone", qilin::utf8_path(p).c_str(),
+            why.c_str());
+}
+
 // What is in the folder now, as the card's directory. A file known from
 // before keeps its number; a new one takes the lowest free.
 void scan(uint32_t slot) {
@@ -236,6 +294,9 @@ void scan(uint32_t slot) {
         // can be SAVE.GCI, which was passed over without a word.
         const std::string extension = lower_ascii(qilin::utf8_path(it->path().extension()));
         if (it->path().extension() == kTempSuffix) {
+            // Only this program's own copies (<file>.gci.tmp, replace_file): another .tmp a player or
+            // another program keeps in the folder isn't ours to delete.
+            if (lower_ascii(qilin::utf8_path(it->path().stem().extension())) != kSuffix) continue;
             rt::log("saves: a write to %s was cut short last time: the file before it is kept",
                     qilin::utf8_path(it->path().stem()).c_str());
             std::error_code gone;
@@ -258,40 +319,38 @@ void scan(uint32_t slot) {
         return;
     }
     std::sort(found.begin(), found.end());
-    for (auto& f : k.dir)
-        if (f && std::find(found.begin(), found.end(), f->host) == found.end()) f.reset();
+    for (auto& f : k.dir) {
+        if (!f) continue;
+        if (std::find(found.begin(), found.end(), f->host) == found.end()) {
+            f.reset();
+            continue;
+        }
+        // A file known from before is read again: one replaced while the card was out (another copy
+        // of the save dropped in under the same name, a restore) was used with its old entry, whose
+        // size no longer matched, and every read and write of it failed.
+        std::string why;
+        std::optional<Entry> now = read_entry(f->host, why);
+        if (!now) {
+            say_not_a_card_file(f->host, why);
+            f.reset();
+        } else if (now->e != f->e) {
+            f->e = now->e;
+            f->kept = false;
+        }
+    }
     uint32_t used = 0;
     for (const auto& f : k.dir)
         if (f) used += blocks_of(*f);
     std::vector<Entry> fresh;
     for (const fs::path& p : found) {
         if (std::any_of(k.dir.begin(), k.dir.end(), [&](const auto& f) { return f && f->host == p; })) continue;
-        Entry f;
-        f.host = p;
-        FILE* in = open_file(p, "rb");
-        const bool in_opened = in != nullptr;
-        const bool read = in && std::fread(f.e.data(), 1, kEntrySize, in) == kEntrySize;
-        if (in) std::fclose(in);
-        ec.clear();  // (an error from the folder's listing above isn't this file's)
-        const uintmax_t size = fs::file_size(p, ec);
-        const uint32_t blocks = blocks_of(f);
-        if (!read || ec || f.e[kGame] == 0xFF || f.e[kGame] == 0 || blocks == 0 ||
-            size != kEntrySize + uintmax_t{blocks} * kCardSectorSize) {
-            // Why, for a player who dropped a save in: one that can't be read, or whose size isn't what
-            // its entry says (cut short by a download, or another format with a header of its own).
-            std::string why;
-            if (!in_opened) why = "it can't be opened";
-            else if (!read && !ec && size < kEntrySize) why = "it is " + std::to_string(size) + " bytes, shorter than the entry";
-            else if (!read || ec) why = "it can't be read";
-            else if (f.e[kGame] == 0xFF || f.e[kGame] == 0 || blocks == 0) why = "its entry names no game, or no blocks";
-            else
-                why = "its entry says " + std::to_string(blocks) + " blocks, " + std::to_string(kEntrySize + uintmax_t{blocks} * kCardSectorSize) +
-                      " bytes with the entry, but it is " + std::to_string(size) + " bytes";
-            rt::log("saves: %s isn't a card file (.gci: a 64-byte entry and its 8 KiB blocks; %s): left alone", qilin::utf8_path(p).c_str(),
-                    why.c_str());
+        std::string why;
+        std::optional<Entry> f = read_entry(p, why);
+        if (!f) {
+            say_not_a_card_file(p, why);
             continue;
         }
-        fresh.push_back(std::move(f));
+        fresh.push_back(std::move(*f));
     }
     // A file under the name this program gives it first: of two copies of one save (a download
     // beside the game's own), the game's is the one kept.
@@ -301,11 +360,10 @@ void scan(uint32_t slot) {
         const uint32_t blocks = blocks_of(f);
         // A card holds one file of a name for each game and maker; a second would be opened,
         // written and deleted in place of the first by turns.
-        const auto same_name = [&](const auto& other) {
-            return other && std::memcmp(other->e.data() + kGame, f.e.data() + kGame, 6) == 0 &&
-                   std::memcmp(other->e.data() + kName, f.e.data() + kName, kNameLength) == 0;
+        const auto same_file = [&](const auto& other) {
+            return other && std::memcmp(other->e.data() + kGame, f.e.data() + kGame, 6) == 0 && same_name(*other, f);
         };
-        if (const auto first = std::find_if(k.dir.begin(), k.dir.end(), same_name); first != k.dir.end()) {
+        if (const auto first = std::find_if(k.dir.begin(), k.dir.end(), same_file); first != k.dir.end()) {
             rt::log("saves: %s is the same save as %s (one game's file of one name per card): left out", qilin::utf8_path(p).c_str(),
                     qilin::utf8_path((*first)->host).c_str());
             continue;
@@ -339,7 +397,7 @@ uint32_t free_blocks(const Card& k) {
     uint32_t used = 0;
     for (const auto& f : k.dir)
         if (f) used += blocks_of(*f);
-    const uint32_t card = kCardBlocks - used;
+    const uint32_t card = used < kCardBlocks ? kCardBlocks - used : 0;  // (a file grown while the card was out can overfill it)
     const std::optional<uint64_t> disk = g_disk_space(card_folder(static_cast<uint32_t>(&k - g_cards.data())));
     if (!disk) return card;
     const uint64_t host = *disk > kCardSectorSize ? (*disk - kCardSectorSize) / (2 * uint64_t{kCardSectorSize}) : 0;
@@ -396,6 +454,7 @@ struct Outcome {
     bool transfer = false;
     std::function<int32_t()> commit;
     bool held = true;  // false: refused before the SDK takes the card's control block
+    bool mount = false;  // a mount: its end, READY, makes the card's pulling out the detach callback's to hear
 };
 Outcome refuse(int32_t result) { return {result, 0, false, {}}; }
 // A refusal before __CARDGetControlBlock (801EA28C) has taken the card, or by it (NOCARD, BUSY):
@@ -450,11 +509,16 @@ void pull_card(uint32_t slot) {
     });
 }
 
+// The card is pulled out, as the SDK's EXI handler takes it (__CARDExtHandler): the result code says
+// NOCARD unless a call is under way (whose own end says it), and the detach callback is told only
+// once the mount was done; a mount under way hears NOCARD from its own callback alone.
 void detach(uint32_t slot) {
     Card& k = g_cards[slot];
     k.mounted = false;
     for (auto& f : k.dir) f.reset();
-    if (const uint32_t cb = std::exchange(k.detach, 0))
+    if (!k.busy) k.result = kNoCard;
+    const uint32_t cb = std::exchange(k.detach, 0);
+    if (cb && std::exchange(k.mount_done, false))
         post_interrupt([cb, slot](Cpu& c) { guest_callback(c, cb, slot, static_cast<uint32_t>(kNoCard)); });
 }
 // The mounted card in a slot for a call, or why not.
@@ -523,7 +587,10 @@ Outcome do_mount(uint32_t slot, uint32_t detach_cb) {
     // fraction of a millisecond); Billy Hatcher probes in a tight loop of 1,000 tries after a
     // mount and takes a BUSY that outlasts it for a missing card (801A1620).
     k.probe_busy_until = time_base() + ms(1);
-    return after(mount_ticks());
+    k.mount_done = false;
+    Outcome o = after(mount_ticks());
+    o.mount = true;
+    return o;
 }
 Outcome do_unmount(uint32_t slot) {
     Card* k = nullptr;
@@ -557,7 +624,7 @@ Outcome do_format(uint32_t slot) {
             if (!f) continue;
             std::error_code ec;
             f->kept = false;  // what it holds now is what is lost
-            if (!keep(*f) || !fs::remove(f->host, ec) || ec) {
+            if (!keep(*f) || !remove_file(f->host, ec)) {
                 rt::log("saves: %s couldn't be removed to format the card: it stays", qilin::utf8_path(f->host).c_str());
                 result = kIoError;
                 continue;
@@ -568,6 +635,7 @@ Outcome do_format(uint32_t slot) {
     });
 }
 Outcome do_open(uint32_t slot, const std::string& name, uint32_t info) {
+    rt::poke32(info + kInfoChan, 0xFFFFFFFFu);  // as the SDK's CARDOpen first does: a file not opened names no card
     Card* k = nullptr;
     if (const int32_t r = card_for(slot, k); r < 0) return refuse_early(r);
     const int32_t no = find(*k, name);
@@ -651,13 +719,15 @@ Outcome do_read(uint32_t info, uint32_t buffer, uint32_t length, uint32_t offset
     rt::poke32(info + kInfoOffset, offset + length);
     return after(read_ticks(length));
 }
+// The SDK's CARDWriteAsync looks for the file and its bounds first (__CARDSeek, LIMIT), and only then
+// at whole sectors, with the card taken: that FATAL_ERROR is CARDGetResultCode's too.
 Outcome do_write(Cpu& c, uint32_t info, uint32_t buffer, uint32_t length, uint32_t offset) {
-    if (offset % kCardSectorSize || length % kCardSectorSize) return refuse_early(kFatal);
     Card* k = nullptr;
     Entry* f = nullptr;
     if (auto no = file_for(info, k, f)) return std::move(*no);
     const uint32_t size = blocks_of(*f) * kCardSectorSize;
     if (size <= offset || size < uint64_t{offset} + length) return refuse(kLimit);
+    if (offset % kCardSectorSize || length % kCardSectorSize) return refuse(kFatal);
     if (const int32_t r = writable(*f); r < 0) return refuse(r);
     const uint64_t ticks = write_ticks(length / kCardSectorSize + 1);  // its sectors, then the directory (the time)
     const uint32_t slot = rt::peek32(info + kInfoChan), no = rt::peek32(info + kInfoFile), time = now_seconds(c);
@@ -681,7 +751,7 @@ Outcome do_delete(Card& k, uint32_t no) {
         if (!f) return kNoCard;
         f->kept = false;
         std::error_code ec;
-        if (!keep(*f) || !fs::remove(f->host, ec) || ec) {
+        if (!keep(*f) || !remove_file(f->host, ec)) {
             rt::log("saves: %s couldn't be deleted", qilin::utf8_path(f->host).c_str());
             tell_player(qilin::utf8_path(f->host) + " couldn't be deleted (held by another program?): it is still on the card.");
             return kIoError;
@@ -700,9 +770,11 @@ Outcome do_delete_name(uint32_t slot, const std::string& name) {
 // Where a file's banner, icons and their palettes lie in its data, from the
 // formats: an 8-bit banner is 96x32 bytes and a 256-colour palette, a 16-bit
 // one 96x32 words; an icon 32x32 bytes or words; the 8-bit icons share one
-// palette after the last icon.
-void write_offsets(uint32_t stat) {
-    uint32_t at = rt::peek32(stat + kStatIconAddr);
+// palette after the last icon. As the SDK's UpdateIconOffsets: from the
+// entry's formats, even where it has no pictures (no icon address), when the
+// status shows no formats but the offsets still follow the entry's.
+void write_offsets(uint32_t stat, const Entry& f) {
+    uint32_t at = get32(f, kIconAddr);
     if (at == 0xFFFFFFFFu) {
         rt::poke8(stat + kStatBannerFormat, 0);
         rt::poke16(stat + kStatIconFormat, 0);
@@ -710,7 +782,7 @@ void write_offsets(uint32_t stat) {
         at = 0;
     }
     const uint32_t none = 0xFFFFFFFFu;
-    switch (*rt::guest_ptr(stat + kStatBannerFormat) & 3) {
+    switch (f.e[kBannerFormat] & 3) {
     case 1:
         rt::poke32(stat + kStatOffsetBanner, at);
         rt::poke32(stat + kStatOffsetBannerTlut, at + 3072);
@@ -727,7 +799,7 @@ void write_offsets(uint32_t stat) {
         break;
     }
     bool palette = false;
-    const uint32_t formats = rt::peek16(stat + kStatIconFormat);
+    const uint32_t formats = get16(f, kIconFormat);
     for (uint32_t i = 0; i < 8; ++i) {
         const uint32_t format = formats >> (2 * i) & 3;
         rt::poke32(stat + kStatOffsetIcon + 4 * i, format == 1 || format == 2 ? at : none);
@@ -754,7 +826,7 @@ Outcome do_get_status(uint32_t slot, uint32_t no, uint32_t stat) {
     rt::poke16(stat + kStatIconFormat, get16(f, kIconFormat));
     rt::poke16(stat + kStatIconSpeed, get16(f, kIconSpeed));
     rt::poke32(stat + kStatCommentAddr, get32(f, kCommentAddr));
-    write_offsets(stat);
+    write_offsets(stat, f);
     return refuse(kReady);
 }
 Outcome do_set_status(Cpu& c, uint32_t slot, uint32_t no, uint32_t stat) {
@@ -774,7 +846,7 @@ Outcome do_set_status(Cpu& c, uint32_t slot, uint32_t no, uint32_t stat) {
     put16(next, kIconFormat, rt::peek16(stat + kStatIconFormat));
     put16(next, kIconSpeed, rt::peek16(stat + kStatIconSpeed));
     put32(next, kCommentAddr, comment);
-    write_offsets(stat);
+    write_offsets(stat, next);
     if (icon == 0xFFFFFFFFu) put16(next, kIconSpeed, static_cast<uint16_t>((get16(next, kIconSpeed) & ~3u) | 1));
     put32(next, kTime, now_seconds(c));
     return after(write_ticks(1), [slot, no, e = next.e] {
@@ -793,7 +865,9 @@ int32_t settle(uint32_t slot, const Outcome& o) {
     const bool present = card_present(slot);
     if (k.mounted && !present) detach(slot);
     if (!present || (o.commit && !k.mounted)) return kNoCard;
-    return o.commit ? o.commit() : o.result;
+    const int32_t result = o.commit ? o.commit() : o.result;
+    if (o.mount && result == kReady && k.mounted) k.mount_done = true;
+    return result;
 }
 void finish(Cpu& c, uint32_t slot, const Outcome& o, const char* who) {
     int32_t result = o.result;
@@ -862,7 +936,12 @@ void CARDInit(Cpu&) {
 }
 void CARDProbeEx(Cpu& c) { finish(c, c.r[3], do_probe(c.r[3], c.r[4], c.r[5]), "CARDProbeEx"); }  // (slot, memSize*, sectorSize*)
 void CARDMountAsync(Cpu& c) { finish_async(c, c.r[3], do_mount(c.r[3], c.r[5]), c.r[6]); }       // (..., attach)
-void CARDUnmount(Cpu& c) { finish(c, c.r[3], do_unmount(c.r[3]), "CARDUnmount"); }
+// (The SDK's DoUnmount leaves NOCARD as the result code, while CARDUnmount itself returns READY.)
+void CARDUnmount(Cpu& c) {
+    const uint32_t slot = c.r[3];
+    finish(c, slot, do_unmount(slot), "CARDUnmount");
+    if (slot < kSlots && c.r[3] == static_cast<uint32_t>(kReady)) g_cards[slot].result = kNoCard;
+}
 void CARDCheckExAsync(Cpu& c) { finish_async(c, c.r[3], do_check(c.r[3], c.r[4]), c.r[5]); }     // (slot, transferred*, cb)
 void CARDFreeBlocks(Cpu& c) { finish(c, c.r[3], do_free_blocks(c.r[3], c.r[4], c.r[5]), "CARDFreeBlocks"); }
 // Billy Hatcher's SDK: CARDCheckAsync(slot, cb) and CARDFormatAsync(slot, cb) wrap the two above

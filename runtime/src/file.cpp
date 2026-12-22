@@ -137,6 +137,17 @@ bool write_file_atomically(const std::filesystem::path& path, std::string_view b
         ec = std::error_code(errno ? errno : EIO, std::generic_category());
     errno = 0;
     if (std::fclose(out) != 0 && !ec) ec = std::error_code(errno ? errno : EIO, std::generic_category());
+#if !defined(_WIN32)
+    // The file keeps the permissions it had: the copy swapped in is made with the defaults (the
+    // umask's), so a settings file a player had made private (0600) was readable by all again
+    // after the next save. (On Windows the copy has the folder's, which a file there has anyway.)
+    if (!ec) {
+        std::error_code status_error;
+        const auto status = std::filesystem::status(path, status_error);
+        if (!status_error && std::filesystem::is_regular_file(status))
+            std::filesystem::permissions(tmp, status.permissions(), std::filesystem::perm_options::replace, status_error);
+    }
+#endif
     if (!ec) rename_file(tmp, path, ec);
     if (ec) {
         std::error_code ignored;

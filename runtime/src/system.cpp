@@ -268,7 +268,16 @@ void set_mmio(MmioRead read, MmioWrite write) {
     g->mmio_write = write;
 }
 
+// The clock the game's own code keeps (os.cpp's time_base: from the local date, paused while the
+// settings menu has the game parked, BILLY_SPEED's rate), where the program sets one: lifted code
+// reading the time base (mftb, the decrementer) then reads the same clock as OSGetTime and the
+// alarms. Without it the two ran apart: an offset of the start-up's length, the menu's pauses, and
+// a different rate under BILLY_SPEED, so code timing itself by both saw time jump or run backwards.
+std::atomic<uint64_t (*)()> g_time_base_source{nullptr};
+void set_time_base_source(uint64_t (*source)()) { g_time_base_source.store(source, std::memory_order_release); }
+
 uint64_t time_base() {
+    if (const auto source = g_time_base_source.load(std::memory_order_acquire)) return source();
     using namespace std::chrono;
     const auto ns = static_cast<uint64_t>(g->clock.read([] {
         return duration_cast<nanoseconds>(steady_clock::now() - g->clock_start).count();

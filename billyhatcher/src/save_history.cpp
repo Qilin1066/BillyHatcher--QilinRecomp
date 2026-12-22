@@ -109,16 +109,55 @@ bool same_save(const fs::path& a, const fs::path& b) {
     }
 }
 
+// The backup a pending restore request (restore-save.txt) names, as apply_request reads it; false
+// (and why) when there is none, or it can't be read.
+bool read_request(const fs::path& folder, fs::path& backup, std::string& error) {
+    const fs::path request = folder / "restore-save.txt";
+    std::string name;
+    {
+        // Closed before the request is removed at the end: Windows won't
+        // delete a file that is still open. A request is one line of at most
+        // 1024 bytes; one saved by a Windows editor may start with a UTF-8
+        // byte-order mark and end with CR LF.
+        std::ifstream in(request, std::ios::binary);
+        if (!in) return fail(error, "cannot open the restore request");
+        name.resize(kRestoreRequestBytes + 1);
+        in.read(name.data(), std::streamsize(name.size()));
+        if (in.bad()) return fail(error, "cannot read the restore request");
+        name.resize(static_cast<size_t>(in.gcount()));
+        if (name.size() > kRestoreRequestBytes) return fail(error, "the restore request is longer than 1024 bytes");
+    }
+    if (name.starts_with("\xEF\xBB\xBF")) name.erase(0, 3);
+    if (name.ends_with('\n')) name.pop_back();
+    if (name.ends_with('\r')) name.pop_back();
+    if (name.empty() || name.find_first_of(std::string_view("\r\n\0", 3)) != std::string::npos) return fail(error, "invalid restore request");
+    try {
+        backup = folder / "save-backups" / qilin::native_path(name);
+    } catch (const std::system_error& e) {
+        return fail(error, "invalid UTF-8 in restore request", e.code());
+    } catch (const std::runtime_error&) {
+        return fail(error, "invalid UTF-8 in restore request");
+    }
+    return true;
+}
+
 // The copies past the newest five go, as far as they can: the new copy is kept already, and an
 // old one that can't be removed (held open by another program, say) mustn't refuse the save it
-// was made for (and every later one); it is tried again at the next.
-void prune(const fs::path& dir) {
+// was made for (and every later one); it is tried again at the next. The copy a restore request
+// waits to put back is kept whatever its age: a save written between the choice and the restart
+// (the reset lets one finish) pushed the oldest copy out, and the restore then found its backup gone.
+void prune(const fs::path& folder, const fs::path& dir) {
     std::error_code ec;
     std::vector<fs::path> backups;
     for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec))
         if (is_backup_entry(*it)) backups.push_back(it->path());
+    if (backups.size() <= kKeep) return;
     std::sort(backups.begin(), backups.end());
-    for (size_t i = 0; i + kKeep < backups.size(); ++i) fs::remove(backups[i], ec);
+    fs::path selected;
+    std::string ignored;
+    if (fs::is_regular_file(fs::symlink_status(folder / "restore-save.txt", ec)) && !read_request(folder, selected, ignored)) selected.clear();
+    for (size_t i = 0; i + kKeep < backups.size(); ++i)
+        if (selected.empty() || !fs::equivalent(backups[i], selected, ec)) fs::remove(backups[i], ec);
 }
 
 // A copy of `file` into its history (`dir`), unpruned; `created` is the new copy, or empty when the
@@ -183,7 +222,7 @@ bool make_snapshot(const fs::path& folder, const fs::path& file, fs::path& dir, 
 bool backup_save(const fs::path& folder, const fs::path& file, std::string& error) {
     fs::path dir, created;
     if (!make_snapshot(folder, file, dir, created, error)) return false;
-    prune(dir);
+    prune(folder, dir);
     return true;
 }
 
@@ -292,33 +331,9 @@ bool apply_request(const fs::path& folder, std::string& error) {
     if (status.type() == fs::file_type::not_found) return true;
     if (ec) return fail(error, "cannot inspect restore request", ec);
     if (!fs::is_regular_file(status)) return fail(error, "restore request is not a regular file");
-    std::string name;
-    {
-        // Closed before the request is removed at the end: Windows won't
-        // delete a file that is still open. A request is one line of at most
-        // 1024 bytes; one saved by a Windows editor may start with a UTF-8
-        // byte-order mark and end with CR LF.
-        std::ifstream in(request, std::ios::binary);
-        if (!in) return fail(error, "cannot open the restore request");
-        name.resize(kRestoreRequestBytes + 1);
-        in.read(name.data(), std::streamsize(name.size()));
-        if (in.bad()) return fail(error, "cannot read the restore request");
-        name.resize(static_cast<size_t>(in.gcount()));
-        if (name.size() > kRestoreRequestBytes) return fail(error, "the restore request is longer than 1024 bytes");
-    }
-    if (name.starts_with("\xEF\xBB\xBF")) name.erase(0, 3);
-    if (name.ends_with('\n')) name.pop_back();
-    if (name.ends_with('\r')) name.pop_back();
-    if (name.empty() || name.find_first_of(std::string_view("\r\n\0", 3)) != std::string::npos) return fail(error, "invalid restore request");
     fs::path relative, target;
     fs::path backup;
-    try {
-        backup = folder / "save-backups" / qilin::native_path(name);
-    } catch (const std::system_error& e) {
-        return fail(error, "invalid UTF-8 in restore request", e.code());
-    } catch (const std::runtime_error&) {
-        return fail(error, "invalid UTF-8 in restore request");
-    }
+    if (!read_request(folder, backup, error)) return false;
     if (!backup_paths(folder, backup, relative, target, error)) return false;
     // Stage the selected backup before snapshotting the present save: retention
     // may remove the selected old backup when the present copy is added.
@@ -338,15 +353,19 @@ bool apply_request(const fs::path& folder, std::string& error) {
     // A restarted child can reach this before the old process has finished closing its handles:
     // rename_file waits up to a second for a save held open. (A loop here retried it 25 times
     // more, which with that wait could hold the start for 26 s over a save another program keeps.)
+    // A read-only save is replaced too: Windows refuses to rename over one, and the restore failed.
+    if (target_exists && (fs::status(target, ec).permissions() & fs::perms::owner_write) == fs::perms::none)
+        fs::permissions(target, fs::perms::owner_write, fs::perm_options::add, ec);
     qilin::rt::rename_file(temporary, target, ec);
     if (ec) {
         const auto reason = ec;
         if (!snapshot.empty()) fs::remove(snapshot, ec);
         return fail(error, "cannot restore save", reason);
     }
-    if (!history.empty()) prune(history);
     fs::remove(request, ec);
-    if (ec) return fail(error, "save restored but restore request cannot be removed", ec);
+    const std::error_code removed = ec;
+    if (!history.empty()) prune(folder, history);  // (after the request is gone: it no longer holds a copy back)
+    if (removed) return fail(error, "save restored but restore request cannot be removed", removed);
     error.clear(); return true;
 }
 // A backup cut short (a crash, a power cut) leaves its <name>.bak.tmp. backup_save removes one only
@@ -357,9 +376,32 @@ bool apply_request(const fs::path& folder, std::string& error) {
 // goes at a later start).
 void remove_cut_short_backups(const fs::path& folder) {
     std::error_code ec;
+    const auto now = fs::file_time_type::clock::now();
+    // A restore cut short leaves its staging folder beside the save (<save>.stage<n>, with the copy
+    // it was putting back): the card's listing passes over folders, so they stayed for good, and
+    // after 64 of them every restore failed for want of a free name. Old ones go, as below.
+    for (const char* card : {"card-a", "card-b"}) {
+        std::vector<fs::path> stages;
+        for (fs::directory_iterator it(folder / card, ec), end; !ec && it != end; it.increment(ec)) {
+            std::error_code entry_ec;
+            if (!fs::is_directory(it->symlink_status(entry_ec)) || entry_ec) continue;
+            const std::string extension = qilin::utf8_path(it->path().extension());
+            if (extension.size() <= 6 || !extension.starts_with(".stage") ||
+                extension.find_first_not_of("0123456789", 6) != std::string::npos)
+                continue;
+            const auto written = fs::last_write_time(it->path(), entry_ec);
+            if (!entry_ec && now - written > std::chrono::minutes(10)) stages.push_back(it->path());
+        }
+        ec.clear();
+        for (const fs::path& stage : stages) {
+            std::error_code gone;
+            fs::remove(stage / "save", gone);
+            fs::remove(stage, gone);
+        }
+    }
+    ec.clear();
     const fs::path root = folder / "save-backups";
     if (!fs::is_directory(root, ec)) return;
-    const auto now = fs::file_time_type::clock::now();
     std::vector<fs::path> leftovers;
     for (fs::recursive_directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
         const fs::path& path = it->path();
@@ -380,11 +422,16 @@ bool apply_save_restore(const fs::path& folder, std::string& error) {
     }
     // A request that can't be carried out is set aside, so the next start plays the current save
     // rather than stopping at the same request every time.
+    // Under a name of its own: an earlier failure's record (the one a player may be about to report)
+    // was replaced by the next.
     std::error_code ec;
-    const fs::path request = folder / "restore-save.txt", failed = folder / "restore-save.failed.txt";
+    const fs::path request = folder / "restore-save.txt";
     if (fs::is_regular_file(fs::symlink_status(request, ec))) {
-        qilin::rt::rename_file(request, failed, ec);
-        if (!ec) error += " (the request was set aside as restore-save.failed.txt; the next start plays the current save)";
+        std::string name = "restore-save.failed.txt";
+        for (unsigned n = 2; n < 1000 && fs::exists(fs::symlink_status(folder / name, ec)); ++n)
+            name = "restore-save.failed." + std::to_string(n) + ".txt";
+        qilin::rt::rename_file(request, folder / name, ec);
+        if (!ec) error += " (the request was set aside as " + name + "; the next start plays the current save)";
     }
     return false;
 }

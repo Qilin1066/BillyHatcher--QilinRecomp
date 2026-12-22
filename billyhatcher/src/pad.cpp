@@ -155,15 +155,16 @@ void PADRead(Cpu& c) {  // (PADStatus[4]) -> the ports whose controllers can rum
     }
     c.r[3] = motor;
 }
+// The SDK sends the command's two low bits to the controller as they are (SISetCommand's
+// 0x40 << 16 | mode | command & 3), whatever else a caller passes: the motor runs on 1 alone.
 void PADControlMotor(Cpu& c) {  // (port, command): 0 stop, 1 rumble, 2 stop hard
-    const uint32_t port = port_of(c, "PADControlMotor");
-    if (c.r[4] > 2) rt::fatal(&c, "PADControlMotor(%u, %u): not a motor command (0 stop, 1 rumble, 2 stop hard)", port, c.r[4]);
+    const uint32_t port = port_of(c, "PADControlMotor"), command = c.r[4] & 3;
     if (devices_log()) {
         static uint32_t last[kPorts] = {~0u, ~0u, ~0u, ~0u};
-        if (last[port] != c.r[4]) rt::log("pad: port %u motor %u%s", port, c.r[4], g_enabled & bit(port) ? "" : " (no controller)");
-        last[port] = c.r[4];
+        if (last[port] != command) rt::log("pad: port %u motor %u%s", port, command, g_enabled & bit(port) ? "" : " (no controller)");
+        last[port] = command;
     }
-    if (g_enabled & bit(port)) gc_rumble(static_cast<int>(port), c.r[4] == 1);
+    if (g_enabled & bit(port)) gc_rumble(static_cast<int>(port), command == 1);
 }
 void PADControlAllMotors(Cpu& c) {  // (const u32 commands[4]), as four PADControlMotor calls
     const uint32_t commands = c.r[3];

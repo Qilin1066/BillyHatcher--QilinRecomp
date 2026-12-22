@@ -409,6 +409,64 @@ int main() {
     }
 #endif
 
+    // ---- the SDK's own rules for names, the result code and writes; files changed while the card was
+    // out; saves the host has made read-only; a card pulled out while it mounts
+    {
+        call("CARDUnmount", 0);
+        check(call("CARDGetResultCode", 0) == -3, "an unmount leaves NOCARD as the result code, as the SDK's DoUnmount does");
+        const fs::path junk = folder / "card-a" / "GEZE8P-Junk.gci", notes = folder / "card-a" / "notes.tmp";
+        std::string file(64 + 8192, '\x77');
+        std::memset(file.data(), 0, 64);
+        std::memcpy(file.data(), "GEZE8P", 6);
+        static const char kJunkName[] = "Junk\0left after the name";  // (a card manager's bytes after the NUL)
+        std::memcpy(file.data() + 8, kJunkName, sizeof kJunkName);
+        file[0x34] = 4, file[0x39] = 1;
+        std::ofstream(junk, std::ios::binary) << file;
+        std::ofstream(notes, std::ios::binary) << "a player's own file";
+        set(name2, "Junk");
+        check(mount(0) == 0 && fs::exists(notes) && call("CARDOpen", 0, name2, info) == 0 && rt::peek32(info + 12) == 8192,
+              "a name is compared up to its NUL, not what an entry holds after it; another .tmp in the folder is left alone");
+        set(name2, "Junk but a name of over 32 letters");
+        rt::poke32(info2, 0);
+        check(call("CARDOpen", 0, name2, info2) == -4 && rt::peek32(info2) == 0xFFFFFFFFu, "a file not opened names no card in its info");
+        check(call("CARDWriteAsync", info, buffer, 0x2000, 0x1000, done) == -11, "a write past the file is LIMIT before it is half a sector");
+        check(call("CARDWriteAsync", info, buffer, 0x1000, 0, done) == -128 && call("CARDGetResultCode", 0) == -128,
+              "a write of half a sector inside it: FATAL_ERROR, the result code's too");
+        fs::permissions(junk, fs::perms::owner_write | fs::perms::group_write | fs::perms::others_write, fs::perm_options::remove);
+        std::memset(rt::guest_ptr(buffer), 0x78, 0x2000);
+        check(write(info, buffer, 0x2000, 0) == 0 && static_cast<uint8_t>(bytes(junk)[64]) == 0x78, "a read-only save is written over");
+        call("CARDUnmount", 0);
+        file.resize(64 + 2 * 8192, '\x79');
+        file[0x39] = 2;
+        fs::permissions(junk, fs::perms::owner_write, fs::perm_options::add);
+        std::ofstream(junk, std::ios::binary | std::ios::trunc) << file;
+        set(name2, "Junk");
+        check(mount(0) == 0 && call("CARDOpen", 0, name2, info) == 0 && rt::peek32(info + 12) == 2 * 8192 &&
+                  read(info, buffer2, 0x200, 0x2000) == 0 && *rt::guest_ptr(buffer2) == 0x79,
+              "a file replaced while the card was out is used as it now is");
+        std::string bannered(64 + 8192, '\0');
+        std::memcpy(bannered.data(), "GEZE8P", 6);
+        std::memcpy(bannered.data() + 8, "Bannered", 8);
+        bannered[0x07] = 1;  // an 8-bit banner in the entry, but no pictures (icon address none)
+        std::memset(bannered.data() + 0x2C, 0xFF, 4);
+        bannered[0x34] = 4, bannered[0x39] = 1;
+        std::memset(bannered.data() + 0x3C, 0xFF, 4);
+        std::ofstream(folder / "card-a" / "GEZE8P-Bannered.gci", std::ios::binary) << bannered;
+        call("CARDUnmount", 0);
+        set(name2, "Bannered");
+        check(mount(0) == 0 && call("CARDOpen", 0, name2, info2) == 0 && call("CARDGetStatus", 0, rt::peek32(info2 + 4), stat) == 0 &&
+                  *rt::guest_ptr(stat + 0x2E) == 0 && rt::peek32(stat + 0x3C) == 0 && rt::peek32(stat + 0x40) == 3072 &&
+                  rt::peek32(stat + 0x68) == 3584,
+              "with no icon address the status shows no formats, but the offsets follow the entry's, as the SDK's");
+        fs::create_directories(folder / "card-b");
+        callbacks.clear();
+        check(call("CARDMountAsync", 1, buffer, detach_cb, done) == 0, "a card in slot B begins to mount");
+        fs::remove_all(folder / "card-b");
+        advance(cpu, ms(400));
+        check(callbacks.size() == 1 && callbacks[0].fn == done && callbacks[0].a1 == 0xFFFFFFFDu,
+              "pulled out while it mounts: the mount says NOCARD, and the detach callback isn't told");
+    }
+
     fs::remove_all(folder);
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;

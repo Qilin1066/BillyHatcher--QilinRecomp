@@ -76,6 +76,9 @@ void set_poll(IdleHook hook);
 Cpu new_cpu();
 // The GameCube time base runs at one quarter of the bus clock (40.5 MHz).
 uint64_t time_base();
+// Where the program keeps the game's own clock, lifted code's time base (mftb, the decrementer)
+// reads that instead (set before any guest code runs).
+void set_time_base_source(uint64_t (*source)());
 uint8_t* guest_base();
 
 // The lifted original of a function the plan wraps (plan.tsv's `wrap`), for its
