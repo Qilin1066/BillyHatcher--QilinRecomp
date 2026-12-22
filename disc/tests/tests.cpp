@@ -586,6 +586,12 @@ void test_malformed(const fs::path& dir, const Bytes& good, const Node& root, co
     REFUSED(bad, "is 5 bytes, not the 33");
     folder_with([&] { fs::remove_all(bad / "files" / "Course" / "Deep"); });
     REFUSED(bad, "zero.dat");
+    folder_with([&] { fs::remove_all(bad / "files"); });
+    REFUSED(bad, "no files folder");
+    folder_with([&] { fs::remove_all(bad / "files"), write(bad / "files", Bytes(4)); });
+    REFUSED(bad, "is a file, not the folder");
+    folder_with([&] { fs::remove_all(bad / "files" / "Course" / "Deep"), write(bad / "files" / "Course" / "Deep", Bytes(4)); });
+    REFUSED(bad, "lists it as a folder");
     folder_with([&] { fst_with([&](Bytes& fst) { put32(fst, at("b.bin") + 4, 0x4000); }); });
     REFUSED(bad, "overlap on the disc");
     folder_with([&] { fst_with([&](Bytes& fst) { put32(fst, at("a.bin") + 4, 0x100); }); });  // inside boot.bin
@@ -661,6 +667,14 @@ void test_malformed(const fs::path& dir, const Bytes& good, const Node& root, co
         const fs::path fresh = dir / "partial extraction";
         const auto extracted = disc ? extract(*disc, fresh) : Result<void>{};
         CHECK(!extracted && extracted.error().contains("main.dol") && !fs::exists(fresh));
+        // A main.dol already there is kept when the new copy fails.
+        const fs::path kept = dir / "kept main.dol";
+        write(kept, Bytes(5, 7));
+        const auto over = disc ? write_dol(*disc, kept) : Result<void>{};
+        CHECK(!over && fs::file_size(kept) == 5);
+        // Nor is the folder's own main.dol written over (it was cut to nothing as the copy began).
+        const auto own = disc ? write_dol(*disc, bad / "sys" / "main.dol") : Result<void>{};
+        CHECK(!own && own.error().contains("somewhere else") && fs::file_size(bad / "sys" / "main.dol") == 0x20);
         const fs::path given = dir / "given empty folder";
         fs::create_directory(given);
         const auto into = disc ? extract(*disc, given) : Result<void>{};
@@ -673,6 +687,14 @@ void test_malformed(const fs::path& dir, const Bytes& good, const Node& root, co
         const auto disc = Disc::open(iso);
         if (!disc) std::println(stderr, "held open: {}", disc.error());
         CHECK(writer && disc && reads(*disc, good, 0x4000, 100));
+    }
+    // main.dol written over the image it comes from is refused, and the image is left whole.
+    {
+        with([](Bytes&) {});
+        const auto disc = Disc::open(iso);
+        const auto size = fs::file_size(iso);
+        const auto r = disc ? write_dol(*disc, iso) : Result<void>{};
+        CHECK(disc && !r && r.error().contains("own image") && fs::file_size(iso) == size && reads(*disc, good, 0x4000, 100));
     }
     // A compressed image of a disc too short for its header says the disc's size, not the file's.
     {

@@ -76,9 +76,45 @@ jobs:
           echo "LLVM_MINGW_WINDOWS=$PWD/windows/llvm-mingw-$LLVM_MINGW-ucrt-x86_64" >> "$GITHUB_ENV"
       - name: Package
         run: |
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then version="${GITHUB_REF_NAME#v}"; else version="$(git describe --tags --always --match 'v*')"; version="${version#v}"; fi
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            # A tag that isn't CMakeLists.txt's version would ship a kit whose VERSION differs from
+            # what the programs say, and the launcher's update check compares them.
+            version="${GITHUB_REF_NAME#v}"
+            cmake_version="$(sed -nE 's/^project\(BillyHatcherQilinRecomp VERSION ([0-9]+\.[0-9]+\.[0-9]+) .*/\1/p' CMakeLists.txt)"
+            [[ "$version" == "$cmake_version" ]] || { echo "Tag $GITHUB_REF_NAME and CMakeLists.txt's version ($cmake_version) disagree" >&2; exit 1; }
+          else version="$(git describe --tags --always --match 'v*')"; version="${version#v}"; fi
           echo "VERSION=$version" >> "$GITHUB_ENV"
           tools/player-kit/package.sh "$version" "$PWD/$PACKAGE-$version-windows-x64.zip"
+      # The download as a player unzips it: one folder, the launcher, the kit, the licences,
+      # and files.txt naming exactly what is there (the launcher removes anything else).
+      - name: Check the zip
+        run: |
+          set -euo pipefail
+          title="$(sed -n 's/^TITLE="\(.*\)"$/\1/p' tools/player-kit/game.sh)"
+          zip="$PACKAGE-$VERSION-windows-x64.zip"
+          check=$(mktemp -d "$RUNNER_TEMP/windows-kit.XXXXXXXX")
+          trap 'rm -rf "$check"' EXIT
+          unzip -q "$zip" -d "$check/unpacked"
+          shopt -s dotglob nullglob
+          entries=("$check"/unpacked/*)
+          top="$check/unpacked/$PACKAGE"
+          [[ ${#entries[@]} -eq 1 && "${entries[0]}" == "$top" && -d "$top" && ! -L "$top" ]] ||
+            { echo "The ZIP must contain only the $PACKAGE folder" >&2; exit 1; }
+          for f in "Play $title.exe" README.txt recomplauncher.json kit/qilin.exe kit/qilin-disc.exe kit/qilin-dsp.exe kit/plan.tsv \
+                   kit/plans/GEZE8P/plan.tsv kit/lib/libbilly_kit.a kit/lib/game.o kit/include/qilin/rt/system.hpp kit/include/dsp_core.hpp \
+                   kit/build-flags.txt kit/game.txt kit/files.txt kit/VERSION kit/toolchain/bin/x86_64-w64-mingw32-clang++.exe \
+                   "LICENSES/$PACKAGE/LICENSE.txt" LICENSES/llvm-mingw/LLVM-LICENSE.TXT LICENSES/SDL3/LICENSE.txt LICENSES/SMAA/LICENSE.txt \
+                   LICENSES/FidelityFX-FSR/license.txt LICENSES/libchdr/LICENSE.txt LICENSES/libchdr/zstd-LICENSE.txt LICENSES/bzip2/LICENSE.txt; do
+            [ -f "$top/$f" ] && [ -s "$top/$f" ] || { echo "Missing or empty: $f" >&2; exit 1; }
+          done
+          [[ "$(tr -d '\r' < "$top/kit/VERSION")" == "$VERSION" ]] ||
+            { echo "The kit's VERSION does not match the ZIP version $VERSION" >&2; exit 1; }
+          tr -d '\r' < "$top/kit/game.txt" | grep -qx "release_asset_prefix=$PACKAGE-"
+          tr -d '\r' < "$top/kit/game.txt" | grep -qx 'release_tag_prefix=v'
+          tr -d '\r' < "$top/kit/game.txt" | grep -qx 'input_extensions=iso;gcm;ciso;gcz;rvz;wia'
+          (cd "$top" && find . -type f | sed 's|^\./||' | LC_ALL=C sort) > "$check/present.txt"
+          tr -d '\r' < "$top/kit/files.txt" | LC_ALL=C sort > "$check/listed.txt"
+          diff "$check/listed.txt" "$check/present.txt"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ env.PACKAGE }}-${{ env.VERSION }}-windows-x64
@@ -130,7 +166,13 @@ jobs:
         env:
           ARCH: ${{ matrix.target.arch }}
         run: |
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then version="${GITHUB_REF_NAME#v}"; else version="$(git describe --tags --always --match 'v*')"; version="${version#v}"; fi
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            # A tag that isn't CMakeLists.txt's version would ship a kit whose VERSION differs from
+            # what the programs say, and the launcher's update check compares them.
+            version="${GITHUB_REF_NAME#v}"
+            cmake_version="$(sed -nE 's/^project\(BillyHatcherQilinRecomp VERSION ([0-9]+\.[0-9]+\.[0-9]+) .*/\1/p' CMakeLists.txt)"
+            [[ "$version" == "$cmake_version" ]] || { echo "Tag $GITHUB_REF_NAME and CMakeLists.txt's version ($cmake_version) disagree" >&2; exit 1; }
+          else version="$(git describe --tags --always --match 'v*')"; version="${version#v}"; fi
           echo "VERSION=$version" >> "$GITHUB_ENV"
           tarball="$PACKAGE-$version-linux-$ARCH.tar.gz"
           echo "TARBALL=$tarball" >> "$GITHUB_ENV"
@@ -173,7 +215,13 @@ jobs:
           echo "MOLTENVK_SIMULATOR_LIB=$PWD/moltenvk-all/MoltenVK/MoltenVK/static/MoltenVK.xcframework/ios-arm64_x86_64-simulator/libMoltenVK.a" >> "$GITHUB_ENV"
       - name: Build the iOS kit (device and Simulator)
         run: |
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then version="${GITHUB_REF_NAME#v}"; else version="$(git describe --tags --always --match 'v*')"; version="${version#v}"; fi
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            # A tag that isn't CMakeLists.txt's version would ship a kit whose VERSION differs from
+            # what the programs say, and the launcher's update check compares them.
+            version="${GITHUB_REF_NAME#v}"
+            cmake_version="$(sed -nE 's/^project\(BillyHatcherQilinRecomp VERSION ([0-9]+\.[0-9]+\.[0-9]+) .*/\1/p' CMakeLists.txt)"
+            [[ "$version" == "$cmake_version" ]] || { echo "Tag $GITHUB_REF_NAME and CMakeLists.txt's version ($cmake_version) disagree" >&2; exit 1; }
+          else version="$(git describe --tags --always --match 'v*')"; version="${version#v}"; fi
           echo "VERSION=$version" >> "$GITHUB_ENV"
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-path
@@ -205,7 +253,7 @@ jobs:
           clang++ --version
           tools/player-kit/package-macos.sh "$VERSION" "$PWD/$PACKAGE-$VERSION-macos.dmg"
       - name: Check (Apple silicon)
-        run: tools/player-kit/check-macos.sh "$PWD/$PACKAGE-$VERSION-macos.dmg"
+        run: tools/player-kit/check-macos.sh "$PWD/$PACKAGE-$VERSION-macos.dmg" "$PWD/$PACKAGE-$VERSION-macos-universal.zip"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ env.PACKAGE }}-${{ env.VERSION }}-macos
@@ -230,7 +278,7 @@ jobs:
           set -- "$PACKAGE"-*-macos.dmg
           [ $# = 1 ] && [ -f "$1" ] || { echo "expected one dmg, found: $*" >&2; exit 1; }
           clang++ --version
-          tools/player-kit/check-macos.sh "$PWD/$1"
+          tools/player-kit/check-macos.sh "$PWD/$1" "$PWD/${1%.dmg}-universal.zip"
 
   # On a version tag: every download attached to its release, once all are built and checked.
   release:
@@ -257,7 +305,7 @@ jobs:
 
           - Windows: $PACKAGE-$version-windows-x64.zip. Unzip it, open the folder and double-click Play Billy Hatcher.exe.
           - Linux: $PACKAGE-$version-linux-x86_64.tar.gz, or -linux-arm64.tar.gz for ARM computers such as a Raspberry Pi 4 or 5 (64-bit Raspberry Pi OS only). Unpack it and double-click Play Billy Hatcher.
-          - Android 13 or newer, ARM64 (experimental: a Vulkan 1.3 GPU driver is required; not yet tested on a physical device by the maintainer): $PACKAGE-$version-android.apk. Install it on the phone, open Billy Hatcher, choose your disc image (.iso, .gcm or .ciso; convert RVZ or WIA to ISO with Dolphin first) and tap Build game: the phone builds the game from it with the compiler the app carries, which takes a while. Then tap Play.
+          - Android 13 or newer, ARM64 (experimental: a Vulkan 1.3 GPU driver is required; not yet tested on a physical device by the maintainer): $PACKAGE-$version-android.apk. Install it on the phone, open Billy Hatcher, choose your disc image (.iso, .gcm, .ciso, .gcz, .rvz or .wia: no Dolphin needed) and tap Build game: the phone builds the game from it with the compiler the app carries, which takes a while. Then tap Play.
           - macOS 14.5 or newer, Apple silicon or Intel: $PACKAGE-$version-macos.dmg. Open it and drag Billy Hatcher.app onto Applications, then open it. The app isn't signed by an Apple developer account, so the first time macOS stops it: open System Settings, Privacy & Security, click Open Anyway beside \"Billy Hatcher was blocked\" and confirm. The game is compiled with Apple's own compiler: if the Mac doesn't have Apple's command line tools yet, the app offers Apple's installer.
           - iPad (or iPhone), iOS 16 or newer: through the Mac download. Its app's Play on iPad builds the game for the iPad from your disc with Xcode (free, from the App Store), signs it with your own Apple ID and installs it over a cable, with a copy of your disc image. With a free Apple ID it must be reinstalled every 7 days (Reinstall on iPad). Play with a controller.
 

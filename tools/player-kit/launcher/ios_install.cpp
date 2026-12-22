@@ -95,7 +95,10 @@ Ran run_tool(const fs::path& exe, std::vector<std::string> args, const fs::path&
     r.started = code.has_value();
     if (code) r.code = *code;
     else r.why = code.error();
-    r.text = read_file(out).value_or("");
+    // At most 8 MiB of it, else its end (where a tool says what stopped it): an archive's xcodebuild
+    // output can run to hundreds of megabytes, all of which was read into memory.
+    r.text = read_file(out, std::size_t{8} << 20).value_or("");
+    if (r.text.empty()) r.text = tail(out, 4000);
     log.tool(c, out, r.describe());
     return r;
 }

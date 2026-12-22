@@ -200,6 +200,30 @@ final class DeviceBuild {
         return output;
     }
 
+    // A tiny GameCube disc image made from nothing of any game, as make-test-disc.py writes one: a
+    // header, an apploader without code, `dol` at 0x4000 and a file system table of one file.
+    static byte[] standInDisc(byte[] dol) {
+        final int dolAt = 0x4000, fstAt = 0x8000, fileAt = 0x9000;
+        byte[] disc = new byte[0x10000];
+        ByteBuffer b = ByteBuffer.wrap(disc);
+        System.arraycopy("GQLE01".getBytes(StandardCharsets.US_ASCII), 0, disc, 0, 6);
+        b.putInt(0x1C, 0xC2339F3D);
+        byte[] name = "QILIN STAND-IN".getBytes(StandardCharsets.US_ASCII);
+        System.arraycopy(name, 0, disc, 0x20, name.length);
+        byte[] date = "2026/01/01".getBytes(StandardCharsets.US_ASCII);
+        System.arraycopy(date, 0, disc, 0x2440, date.length);
+        System.arraycopy(dol, 0, disc, dolAt, dol.length);
+        // The root and one file, "a.bin", then its name.
+        b.putInt(fstAt, 0x01000000).putInt(fstAt + 4, 0).putInt(fstAt + 8, 2);
+        b.putInt(fstAt + 12, 0).putInt(fstAt + 16, fileAt).putInt(fstAt + 20, 4);
+        byte[] names = "a.bin\0".getBytes(StandardCharsets.US_ASCII);
+        System.arraycopy(names, 0, disc, fstAt + 24, names.length);
+        int fstSize = (24 + names.length + 3) & ~3;
+        System.arraycopy("QLN\n".getBytes(StandardCharsets.US_ASCII), 0, disc, fileAt, 4);
+        b.putInt(0x420, dolAt).putInt(0x424, fstAt).putInt(0x428, fstSize).putInt(0x42C, fstSize);
+        return disc;
+    }
+
     // The toolchain on this device, end to end, on a program that isn't the game: the recompilers,
     // the compiler and the linker, as a build runs them. CI runs it in an emulator (a debug APK,
     // LauncherActivity's qilin.selftest extra); no game data is needed.
@@ -221,8 +245,16 @@ final class DeviceBuild {
                 ByteBuffer header = ByteBuffer.wrap(dol);
                 header.putInt(0x00, 0x100).putInt(0x48, 0x80003100).putInt(0x90, 8).putInt(0xE0, 0x80003100);
                 header.putInt(0x100, 0x38600000).putInt(0x104, 0x4E800020);
+                // On a stand-in disc (tools/player-kit/make-test-disc.py's layout) and read out of it by the
+                // bundled disc reader, as a build's first step reads the player's disc: the reader is
+                // checked on the device too, not only the compilers.
+                Path disc = stage.resolve("stand-in.iso");
+                Files.write(disc, standInDisc(dol));
                 Path program = stage.resolve("main.dol");
-                Files.write(program, dol);
+                run(context, stage, "Self-test disc reader", List.of(tool(context, "qilin_disc").getPath(),
+                    "dol", disc.toString(), program.toString()));
+                if (!java.util.Arrays.equals(Files.readAllBytes(program), dol))
+                    throw new IOException("The disc reader read a different main.dol from the stand-in disc.");
                 // The DSP's: one instruction, ret.
                 Path words = stage.resolve("dsp.txt");
                 writeText(words, "0x02DF\n");

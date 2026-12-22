@@ -63,7 +63,11 @@ jobs:
           echo "QILIN_ANDROID_BUILD=/mnt/build-android" >> "$GITHUB_ENV"
       - name: Version
         run: |
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then version="${GITHUB_REF_NAME#v}"
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            # An APK whose version isn't CMakeLists.txt's would say one version and be another.
+            version="${GITHUB_REF_NAME#v}"
+            cmake_version="$(sed -nE 's/^project\(BillyHatcherQilinRecomp VERSION ([0-9]+\.[0-9]+\.[0-9]+) .*/\1/p' CMakeLists.txt)"
+            [[ -n "$cmake_version" && "$version" == "$cmake_version" ]] || { echo "Tag $GITHUB_REF_NAME and CMakeLists.txt's version ($cmake_version) disagree" >&2; exit 1; }
           else version="$(git describe --tags --always --match 'v*')"; version="${version#v}"; fi
           echo "VERSION=$version" >> "$GITHUB_ENV"
       - name: Release key
@@ -122,7 +126,7 @@ jobs:
   release:
     needs: [apk, emulator]
     if: startsWith(github.ref, 'refs/tags/v')
-    timeout-minutes: 60
+    timeout-minutes: 200
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v4
@@ -133,6 +137,16 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # The Windows download's workflow makes the release: wait for it.
-          for i in $(seq 1 60); do gh release view "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1 && break; sleep 30; done
-          gh release upload "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --clobber apk/*-android.apk
+          apk="apk/BillyHatcher--QilinRecomp-${GITHUB_REF_NAME#v}-android.apk"
+          [[ -s "$apk" ]] || { echo "Missing or empty release APK: $apk" >&2; ls -l apk >&2; exit 1; }
+          # The Downloads workflow makes the release once every desktop download is built and
+          # checked (the Mac's alone can take 90 minutes, then the Intel check): wait for it,
+          # rather than giving up after half an hour with the APK never attached.
+          for attempt in $(seq 1 180); do
+            if gh release view "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+              exec gh release upload "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --clobber "$apk"
+            fi
+            sleep 60
+          done
+          echo "GitHub release $GITHUB_REF_NAME did not appear in three hours: attach $apk by hand" >&2
+          exit 1

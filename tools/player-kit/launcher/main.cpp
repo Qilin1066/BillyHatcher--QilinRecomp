@@ -31,6 +31,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <csignal>
 #include <cstdio>
 #include <deque>
 #include <filesystem>
@@ -179,6 +180,75 @@ std::string one_protocol_line(std::string text) {
     return text;
 }
 
+// A path as a player types or pastes it into the path box (a desktop with no file chooser): a
+// file manager's file:// address, copied from it with its %20s, as the path it names, and (not on
+// Windows) ~ as the home folder, as a shell has it. Both were taken as they were, a file that
+// doesn't exist.
+std::string typed_path(std::string typed) {
+    if (typed.starts_with("file://")) {
+        std::string_view rest = std::string_view(typed).substr(7);
+        if (rest.starts_with("localhost/")) rest.remove_prefix(9);  // file://localhost/home/...
+        if (rest.starts_with('/')) {
+            const auto digit = [](char c) {
+                return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+            };
+            std::string out;
+            for (std::size_t i = 0; i < rest.size(); ++i) {
+                if (rest[i] == '%' && i + 2 < rest.size() && digit(rest[i + 1]) >= 0 && digit(rest[i + 2]) >= 0) {
+                    out += static_cast<char>(digit(rest[i + 1]) * 16 + digit(rest[i + 2]));
+                    i += 2;
+                } else {
+                    out += rest[i];
+                }
+            }
+#if defined(_WIN32)
+            if (out.size() > 2 && out[0] == '/' && out[2] == ':') out.erase(0, 1);  // file:///C:/Games/...
+#endif
+            typed = std::move(out);
+        }
+    }
+#if !defined(_WIN32)
+    if (typed == "~" || typed.starts_with("~/")) {
+        if (const std::string home = environment("HOME"); !home.empty()) typed = home + typed.substr(1);
+    }
+#endif
+    return typed;
+}
+
+// RecompLauncher's setup stopped (the frontend ends the prepare mode with SIGTERM, a terminal with
+// SIGINT or SIGHUP): set by the handler, acted on by StopOnSignal's thread.
+volatile std::sig_atomic_t g_stop_signal = 0;
+void note_stop_signal(int) { g_stop_signal = 1; }
+
+// While it lives, a stop signal stops the setup: what is running (the build's compilers, the disc's
+// unpacking) is ended and `cancel` set. Before, the signal ended only the launcher: on macOS, which
+// has no parent-death signal, the compilers it had started went on for minutes, orphaned.
+struct StopOnSignal {
+    std::atomic<bool>& cancel;
+    std::atomic<bool> done{false};
+    std::thread watcher;
+    explicit StopOnSignal(std::atomic<bool>& flag) : cancel(flag) {
+        for (const int sig : {SIGINT, SIGTERM
+#if !defined(_WIN32)
+                              , SIGHUP
+#endif
+             })
+            std::signal(sig, note_stop_signal);
+        watcher = std::thread([this] {
+            while (!done) {
+                if (g_stop_signal && !cancel.exchange(true)) stop_build_tools();
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+        });
+    }
+    StopOnSignal(const StopOnSignal&) = delete;
+    StopOnSignal& operator=(const StopOnSignal&) = delete;
+    ~StopOnSignal() {
+        done = true;
+        watcher.join();
+    }
+};
+
 // RecompLauncher invokes these modes with a managed data folder and no GUI.
 int recomplauncher_main(bool prepare, int argc, char** argv) {
     const auto fail = [](const std::string& message) {
@@ -291,14 +361,15 @@ int recomplauncher_main(bool prepare, int argc, char** argv) {
         const auto identity = build_identity(kit);
         if (!identity) return fail(identity.error());
         if (!prepare) {
-            if (!fs::exists(input, ec))
+            if (!fs::exists(long_path(input), ec))
                 return fail("Your game input has moved. Choose it again in RecompLauncher setup.");
             if (!up_to_date(kit, *identity, input))
                 return fail("Run RecompLauncher setup to build this version of the game from this input.");
             auto command = game_command(kit, input);
             if (!command) return fail(command.error());
 #if defined(__APPLE__)
-            command->environment = apple_game_environment(kit);
+            // Added to the game's own (game_command's QILIN_SAVE_DIR), not in place of it.
+            for (auto& variable : apple_game_environment(kit)) command->environment.push_back(std::move(variable));
 #endif
             std::erase_if(command->environment, [&](const auto& item) { return item.first == save_env; });
             command->environment.emplace_back(save_env, show(kit.user));
@@ -307,7 +378,7 @@ int recomplauncher_main(bool prepare, int argc, char** argv) {
             return static_cast<int>(*result);
         }
 
-        std::printf("progress 0 Checking %s\n", kit.title.c_str());
+        std::printf("progress 0 Checking %s\n", one_protocol_line(kit.title).c_str());
         std::fflush(stdout);
         // A disc image of another game, region or revision: said at once, before Dolphin unpacks it.
         if (const auto refused = refused_image({kit}, input)) {
@@ -315,20 +386,25 @@ int recomplauncher_main(bool prepare, int argc, char** argv) {
             return 1;
         }
         if (is_disc_image(kit, input) && !kit.extract_disc_images) {
-            const std::string name = show(input.filename());
+            const std::string name = one_protocol_line(show(input.filename()));  // (a Linux name may hold a line break)
             if (!is_native_image(kit, input))
                 std::printf("progress 0.005 %s: %s, a minute or two\n", std::string(kDolphinNote).c_str(), name.c_str());
             else
                 std::printf("progress 0.005 Reading %s: a minute or two\n", name.c_str());
             std::fflush(stdout);
         }
-        const Prepared prepared = prepare_input(kit, input, dolphin, true);
+        std::atomic<bool> cancel{false};
+        const StopOnSignal stop_on_signal(cancel);
+        const Prepared prepared = prepare_input(kit, input, dolphin, true, &cancel);
+        // (Stopped: said as that, not as a wrong input, which the frontend would ask to choose again.)
+        if (cancel) return fail("Setup was stopped.");
         if (!prepared.ok || prepared.input.empty()) {
             std::printf("wrong-input %s %s\n", std::string(input_id).c_str(), one_protocol_line(prepared.message).c_str());
             return 1;
         }
         input = prepared.input;
         const auto check = check_input(kit, input);
+        if (cancel) return fail("Setup was stopped.");
         if (!check.ok) {
             std::printf("wrong-input %s %s\n", std::string(input_id).c_str(), one_protocol_line(check.message).c_str());
             return 1;
@@ -348,7 +424,6 @@ int recomplauncher_main(bool prepare, int argc, char** argv) {
 #endif
             options.game_environment.emplace_back(save_env, show(kit.user));
             BuildProgress progress;
-            const std::atomic<bool> cancel{false};
             auto build = std::async(std::launch::async, [&] { return build_game(kit, input, progress, cancel, options); });
             std::pair<std::string, float> last;
             while (build.wait_for(std::chrono::milliseconds(250)) != std::future_status::ready) {
@@ -890,6 +965,14 @@ private:
         g.exit_code.reset();
         g.crash_report.clear();
         g.crash_message.clear();
+        // The built game gone since its check (an antivirus took it, or it was deleted by hand):
+        // built again, rather than "The game didn't start" at every Play.
+        if (std::error_code ec; !fs::exists(long_path(g.kit.game_exe()), ec) && !ec) {
+            g.notice = "The built game is missing (an antivirus may have removed it): building it again.";
+            g.notice_good = false;
+            request_build(index, true);
+            return;
+        }
         auto command = game_command(g.kit, *g.disc);
         if (!command) {
             g.screen = Screen::GameFailed;
@@ -899,7 +982,8 @@ private:
         }
         Command c = std::move(*command);
 #if defined(__APPLE__)
-        c.environment = apple_game_environment(g.kit);
+        // Added to the game's own (game_command's QILIN_SAVE_DIR), not in place of it.
+        for (auto& variable : apple_game_environment(g.kit)) c.environment.push_back(std::move(variable));
 #endif
         auto started = Process::start(c);
         if (!started) {
@@ -1034,21 +1118,25 @@ private:
         download_.total = 0;
         download_.verifying = false;
         download_.unpacking = false;
+        download_.stopped = false;
         cancel_ = false;
         run_task([this, kit = games_.front().kit, release = *release_] {
             auto installed = install_update(kit, release, download_, cancel_);
-            post([this, installed] {
+            post([this, installed, stopped = download_.stopped.load()] {
                 if (!installed) {
-                    update_ = UpdateState::Failed;
-                    update_message_ = installed.error();
+                    // Stopped by the player: the offer again, not a failure in warning colours.
+                    update_ = stopped ? UpdateState::Offered : UpdateState::Failed;
+                    update_message_ = stopped ? "The download was stopped. Nothing was changed." : installed.error();
                     return;
                 }
-                // The new launcher sees the new version and builds the games set up again.
-                if (start_detached(*installed)) {
+                // The new launcher sees the new version and builds the games set up again (a game's
+                // own shortcut, --game, still goes straight into that game).
+                if (const auto restarted = start_detached(*installed, wanted_game_); restarted) {
                     quit_ = true;
                 } else {
                     update_ = UpdateState::Known;
-                    update_message_ = "Updated. Start " + show(installed->filename()) + " again to build the new version.";
+                    update_message_ = "Updated, but the new version didn't start (" + restarted.error() + "). Start " +
+                                      show(installed->filename()) + " again to build it.";
                 }
             });
         });
@@ -1144,7 +1232,7 @@ void App::draw_path_box(const Kit& kit) {
         std::string typed = std::string(trim(typed_path_));
         if (typed.size() > 1 && (typed.front() == '\'' || typed.front() == '"') && typed.back() == typed.front())
             typed = typed.substr(1, typed.size() - 2);  // pasted with quotes
-        offer_disc(from_utf8(typed), dialog_game_);
+        offer_disc(from_utf8(typed_path(std::move(typed))), dialog_game_);
     }
 }
 
@@ -1162,7 +1250,7 @@ void App::draw_disc_prompt(bool focus) {
 }
 
 void App::draw_update() {
-    if (const char* managed = SDL_getenv("RECOMPLAUNCHER"); managed && std::string_view(managed) == "1") {
+    if (updates_managed()) {
         ImGui::TextColored(kQuiet, "RecompLauncher keeps this game up to date.");
         return;
     }

@@ -177,9 +177,16 @@ std::expected<UpdateCheck, std::string> check_for_update(const Kit& kit) {
     return UpdateCheck{next, "Newer code is on GitHub. The launcher builds the game again after taking it."};
 }
 
+// A source checkout is updated with Git, whoever started the launcher.
+bool updates_managed() { return false; }
+
 std::expected<fs::path, std::string> install_update(const Kit& kit, const Release& release, UpdateProgress& progress,
                                                    const std::atomic<bool>& cancel) {
-    if (cancel) return std::unexpected("The update was stopped.");
+    progress.stopped = false;
+    if (cancel) {
+        progress.stopped = true;
+        return std::unexpected("The update was stopped.");
+    }
     progress.unpacking = true;
     if (const auto merged = git(kit, {"merge", "--ff-only", release.tag}); !merged) return std::unexpected(merged.error());
     if (const auto marked = write_file(kit.work / "source-revision.txt", "rebuild"); !marked) return std::unexpected(marked.error());
@@ -190,11 +197,14 @@ void clean_after_update(const Kit&) {}
 
 // The relaunch after an update: build-billy.ps1 waits for this launcher to
 // close, builds the launcher again from the new code and opens it.
-bool start_detached(const fs::path& launcher) {
+// (`game` needs nothing: the source launcher has one game.)
+std::expected<void, std::string> start_detached(const fs::path& launcher, std::string_view) {
     auto command = build_script({"-Launcher", "-WaitFor", std::to_string(GetCurrentProcessId())},
                                 launcher.parent_path() / "launcher-update.log");
     command.build_tool = false;
-    return Process::start(command).has_value();
+    auto started = Process::start(command);
+    if (!started) return std::unexpected(started.error());
+    return {};
 }
 
 }  // namespace qilin::launcher

@@ -28,6 +28,7 @@
 #include <fstream>
 #include <span>
 #include <thread>
+#include <utility>
 
 #include "kit.hpp"
 #include "kit_text.hpp"
@@ -191,6 +192,28 @@ bool claim_folder(const Kit& kit) {
     return false;
 }
 
+std::optional<FileLock> FileLock::try_hold(const fs::path& path) {
+    const int fd = open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (fd < 0) return std::nullopt;
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        close(fd);
+        return std::nullopt;
+    }
+    return FileLock(fd);
+}
+
+FileLock& FileLock::operator=(FileLock&& other) noexcept {
+    if (this != &other) {
+        if (handle_ >= 0) close(static_cast<int>(handle_));
+        handle_ = std::exchange(other.handle_, -1);
+    }
+    return *this;
+}
+
+FileLock::~FileLock() {
+    if (handle_ >= 0) close(static_cast<int>(handle_));  // (the lock goes with it)
+}
+
 std::string cpu_identity() {
     // The model and the instruction set extensions: -march=native follows them.
     struct utsname u{};
@@ -227,9 +250,13 @@ fs::path find_program(std::string_view name) {
         const size_t end = std::min(rest.find(':'), rest.size());
         const std::string_view dir = rest.substr(0, end);
         rest.remove_prefix(std::min(end + 1, rest.size()));
-        if (dir.empty()) continue;
+        // Only absolute folders: an empty or relative entry ("." among them) means the current
+        // folder, whatever it is, where a "curl" or "tar" isn't the system's. And only a file: a
+        // folder named "tar" passes access(X_OK) too, and then can't be started.
+        if (dir.empty() || dir.front() != '/') continue;
         const fs::path p = fs::path(std::string(dir)) / std::string(name);
-        if (access(p.c_str(), X_OK) == 0) return p;
+        struct stat st{};
+        if (::stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode) && access(p.c_str(), X_OK) == 0) return p;
     }
     return {};
 }

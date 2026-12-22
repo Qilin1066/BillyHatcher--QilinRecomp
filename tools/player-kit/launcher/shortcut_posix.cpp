@@ -32,6 +32,9 @@ std::string entry_text(const Kit& kit) {
     // A game of several is started by name (the launcher's --game).
     text += "Exec=" + desktop_exec_argument(show(kit.launcher)) +
             (kit.one_of_several() ? " --game " + desktop_exec_argument(kit.game) : std::string()) + "\n";
+    // The menu hides the entry once the launcher isn't there (the download moved or deleted),
+    // rather than keeping one that starts nothing.
+    text += "TryExec=" + desktop_entry_value(show(kit.launcher)) + "\n";
     text += "Path=" + desktop_entry_value(show(kit.top)) + "\n";
     text += "Icon=" + desktop_entry_value(show(kit.kit / "icon.png")) + "\n";
     text += "Terminal=false\n";

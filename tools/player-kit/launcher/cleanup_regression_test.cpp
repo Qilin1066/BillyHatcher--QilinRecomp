@@ -207,6 +207,14 @@ int main(int argc, char** argv) {
         write(kept / "KEPT.txt", "the only copy");
         const fs::path other = root / "other download.qilin-update-3-0";
         fs::create_directories(other);
+        // Another launcher's download under way (its in-use lock held: here, by this test) stays.
+        const fs::path busy = staging(".qilin-update-4-0");
+        auto busy_lock = FileLock::try_hold(busy / "in-use.lock");
+        check(busy_lock.has_value(), "an in-use lock couldn't be taken");
+        // A player's own folder (and on Windows a file that isn't a program) named like an update's leftovers stay.
+        const fs::path own = staging(".qilin-update-my copy");
+        const fs::path notes = kit.top / (executable_suffix().empty() ? "Play notes.old.txt" : "Play notes.old");
+        write(notes, "mine");
         fs::create_directories(kit.top / "kit.old" / "lib");
         fs::create_directories(kit.top / "LICENSES.old");
         const fs::path staged_launcher = kit.top / from_utf8(show(kit.launcher.filename()) + ".qilin-new");
@@ -220,8 +228,15 @@ int main(int argc, char** argv) {
         check(gone(), "an update's leftovers were not removed at start-up");
         check(fs::exists(kept / "previous-kit" / "game.txt") && fs::exists(other) && fs::exists(kit.launcher) && fs::exists(kit.kit),
               "start-up cleanup removed a kept download, another download's folder or the live files");
+        check(fs::exists(own / "previous-kit" / "game.txt") && fs::exists(notes),
+              "start-up cleanup removed a player's own folder or file named like an update's");
+        check(fs::exists(busy / "previous-kit" / "game.txt"), "start-up cleanup removed another launcher's download in progress");
+        busy_lock.reset();
+        fs::remove_all(busy, ec);
         fs::remove_all(kept, ec);
         fs::remove_all(other, ec);
+        fs::remove_all(own, ec);
+        fs::remove(notes, ec);
     }
 #if defined(_WIN32)
     // A launcher started by a \\?\ path works with plain paths (RidgeRacer7 #13).

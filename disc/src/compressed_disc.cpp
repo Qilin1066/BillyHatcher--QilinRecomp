@@ -220,15 +220,28 @@ public:
             position_ -= kK * 4;
         }
     }
+    // A word at a time where it can: padding runs fill most of a packed chunk,
+    // and a division and a shift per byte made regenerating them the slow part.
     void fill(uint8_t* out, size_t n) {
         static constexpr unsigned kShift[4] = {24, 18, 8, 0};
-        for (size_t i = 0; i < n; ++i) {
+        while (n) {
             if (position_ == kK * 4) {
                 advance();
                 position_ = 0;
             }
-            out[i] = static_cast<uint8_t>(words_[position_ / 4] >> kShift[position_ % 4]);
-            ++position_;
+            size_t at = static_cast<size_t>(position_);
+            const size_t end = at + std::min<size_t>(n, kK * 4 - at);
+            n -= end - at;
+            for (; at < end && at % 4; ++at) *out++ = static_cast<uint8_t>(words_[at / 4] >> kShift[at % 4]);
+            for (; end - at >= 4; at += 4, out += 4) {
+                const uint32_t word = words_[at / 4];
+                out[0] = static_cast<uint8_t>(word >> 24);
+                out[1] = static_cast<uint8_t>(word >> 18);
+                out[2] = static_cast<uint8_t>(word >> 8);
+                out[3] = static_cast<uint8_t>(word);
+            }
+            for (; at < end; ++at) *out++ = static_cast<uint8_t>(words_[at / 4] >> kShift[at % 4]);
+            position_ = at;
         }
     }
 
@@ -306,6 +319,7 @@ struct Image::Impl {
     uint32_t block_size = 0;
     uint64_t data_start = 0, compressed_size = 0;
     std::vector<uint64_t> blocks;
+    std::vector<uint32_t> hashes;  // each block's Adler-32, of its bytes as stored
 
     // WIA and RVZ
     uint32_t method = kNone, chunk_size = 0;
@@ -325,6 +339,7 @@ struct Image::Impl {
         uint64_t start = 0, end = 0;  // on the disc (raw), or in the partition's data
         uint32_t first = 0, count = 0;
         uint64_t chunk = 0;           // the data per group
+        uint64_t from = 0;            // raw: where its entry's data begins (start is that rounded down to a block)
     };
     std::vector<Area> raw;  // sorted by start
     std::vector<std::vector<Area>> partition_areas;  // by partition
@@ -337,6 +352,7 @@ struct Image::Impl {
     };
     mutable std::mutex mutex;
     mutable std::vector<Cached> cache;
+    mutable uint64_t cache_bytes = 0;  // the sizes of the cached chunks, summed
     mutable uint64_t tick = 0;
 
     Result<std::vector<uint8_t>> file(uint64_t offset, uint64_t size) const {
@@ -470,16 +486,23 @@ struct Image::Impl {
     Result<Chunk> load_block(uint32_t index) const {
         const uint64_t pointer = blocks[index], start = pointer & ~(1ull << 63);
         const uint64_t size = std::min<uint64_t>(block_size, disc_size - uint64_t{index} * block_size);
-        if (pointer >> 63) {
-            auto bytes = file(data_start + start, size);
-            if (!bytes) return fail(std::move(bytes.error()));
-            return std::make_shared<const std::vector<uint8_t>>(std::move(*bytes));
-        }
         uint64_t end = compressed_size;
         if (index + 1 < blocks.size()) end = blocks[index + 1] & ~(1ull << 63);
         if (end < start || end - start > kMaxChunk) return fail("block " + num(index) + "'s place in the image is invalid");
         auto bytes = file(data_start + start, end - start);
         if (!bytes) return fail(std::move(bytes.error()));
+        // The block's Adler-32, of its bytes as stored: the only check a block stored as it is
+        // gets (a zlib stream has its own too), so a damaged one isn't read as the disc's bytes.
+        const auto hash = static_cast<uint32_t>(mz_adler32(MZ_ADLER32_INIT, bytes->data(), bytes->size()));
+        if (hash != hashes[index])
+            return fail("block " + num(index) + " is damaged (its checksum is " + hex(hash) + ", the image's table gives " +
+                        hex(hashes[index]) + ")");
+        if (pointer >> 63) {
+            // Stored as it is: the disc's bytes (the last block perhaps padded to a whole one).
+            if (bytes->size() < size) return fail("block " + num(index) + " is stored cut short");
+            bytes->resize(static_cast<size_t>(size));
+            return std::make_shared<const std::vector<uint8_t>>(std::move(*bytes));
+        }
         // The last block of a disc that isn't a whole number of blocks may be stored cut to the
         // disc's end or padded to a whole block (as a writer compressing whole blocks leaves it):
         // both are taken, the padding dropped.
@@ -494,31 +517,76 @@ struct Image::Impl {
 
     // A group (or GCZ block), from the cache or decompressed now. Two threads
     // wanting the same one may both decompress it: the work is not shared.
+    Chunk cached(uint32_t index) const {  // under the mutex
+        for (Cached& c : cache)
+            if (c.key == index) {
+                c.used = ++tick;
+                return c.data;
+            }
+        return {};
+    }
+
     Result<Chunk> chunk(uint32_t index) const {
         {
             const std::lock_guard lock(mutex);
-            for (Cached& c : cache)
-                if (c.key == index) {
-                    c.used = ++tick;
-                    return c.data;
-                }
+            if (Chunk hit = cached(index)) return hit;
         }
         auto loaded = format == Format::gcz ? load_block(index) : load_group(index);
         if (!loaded) return loaded;
         const std::lock_guard lock(mutex);
-        uint64_t bytes = (*loaded)->size();
-        for (const Cached& c : cache) bytes += c.data->size();
-        while (!cache.empty() && (cache.size() >= kCacheEntries || bytes > kCacheBytes)) {
+        // Another thread may have decompressed the same one meanwhile: one copy is kept, not two
+        // (which took two of the cache's places and pushed out a chunk still wanted).
+        if (Chunk hit = cached(index)) return hit;
+        const uint64_t size = (*loaded)->size();
+        while (!cache.empty() && (cache.size() >= kCacheEntries || cache_bytes + size > kCacheBytes)) {
             const auto oldest = std::ranges::min_element(cache, {}, &Cached::used);
-            bytes -= oldest->data->size();
+            cache_bytes -= oldest->data->size();
             cache.erase(oldest);
         }
         cache.push_back(Cached{index, *loaded, ++tick});
+        cache_bytes += size;
         return loaded;
     }
 
+    // GCZ: a run of blocks stored as they are, lying one after another in the file and each
+    // wanted whole, read straight into the caller's bytes with one file read (a stored block
+    // went through the cache before: a copy per block, and a whole disc's worth of them pushed
+    // every decompressed block out). Each block's checksum is still checked. 0: not such a
+    // run (fewer than two blocks), the caller goes block by block.
+    Result<size_t> read_stored_run(uint32_t index, std::span<uint8_t> out) const {
+        constexpr uint64_t kStored = 1ull << 63;
+        if (!(blocks[index] & kStored)) return size_t{0};
+        const uint64_t first = blocks[index] & ~kStored;
+        uint64_t bytes = 0;
+        uint32_t end_block = index;
+        for (uint32_t b = index; b < blocks.size() && (blocks[b] & kStored); ++b) {
+            const uint64_t start = blocks[b] & ~kStored;
+            const uint64_t size = std::min<uint64_t>(block_size, disc_size - uint64_t{b} * block_size);
+            const uint64_t end = b + 1 < blocks.size() ? blocks[b + 1] & ~kStored : compressed_size;
+            // (A block stored padded, or out of order, takes the ordinary way.)
+            if (start != first + bytes || end < start || end - start != size || size > out.size() - bytes) break;
+            bytes += size;
+            end_block = b + 1;
+        }
+        if (end_block - index < 2) return size_t{0};
+        const auto run = out.first(static_cast<size_t>(bytes));
+        if (data_start + first > file_size || bytes > file_size - data_start - first)
+            return fail("the image is cut short: " + num(bytes) + " bytes at " + hex(data_start + first) + " lie beyond its end");
+        if (!read(data_start + first, run)) return fail("can't read " + num(bytes) + " bytes at " + hex(data_start + first) + " of the image");
+        size_t at = 0;
+        for (uint32_t b = index; b < end_block; ++b) {
+            const size_t size = static_cast<size_t>(std::min<uint64_t>(block_size, disc_size - uint64_t{b} * block_size));
+            const auto hash = static_cast<uint32_t>(mz_adler32(MZ_ADLER32_INIT, run.data() + at, size));
+            if (hash != hashes[b])
+                return fail("block " + num(b) + " is damaged (its checksum is " + hex(hash) + ", the image's table gives " +
+                            hex(hashes[b]) + ")");
+            at += size;
+        }
+        return run.size();
+    }
+
     // From areas of groups: what lies outside them reads as zero.
-    Result<void> read_areas(const std::vector<Area>& areas, uint64_t offset, std::span<uint8_t> out) const {
+    Result<void> read_areas(std::span<const Area> areas, uint64_t offset, std::span<uint8_t> out) const {
         while (!out.empty()) {
             const auto area = std::ranges::upper_bound(areas, offset, {}, [](const Area& a) { return a.end; });
             if (area == areas.end() || area->start > offset) {
@@ -529,11 +597,30 @@ struct Image::Impl {
                 continue;
             }
             const uint64_t k = (offset - area->start) / area->chunk, within = (offset - area->start) % area->chunk;
-            auto data = chunk(area->first + static_cast<uint32_t>(k));
-            if (!data) return fail(std::move(data.error()));
-            const uint64_t n = std::min<uint64_t>(out.size(), (*data)->size() - std::min<uint64_t>(within, (*data)->size()));
-            if (n == 0) return fail("a chunk is shorter than its place on the disc");
-            std::memcpy(out.data(), (*data)->data() + within, static_cast<size_t>(n));
+            const uint32_t index = area->first + static_cast<uint32_t>(k);
+            uint64_t n = 0;
+            if (format == Format::gcz && within == 0 && out.size() > block_size) {
+                auto direct = read_stored_run(index, out);
+                if (!direct) return fail(std::move(direct.error()));
+                if (*direct) {
+                    offset += *direct;
+                    out = out.subspan(*direct);
+                    continue;
+                }
+            }
+            if (format != Format::gcz && groups[index].stored == 0) {
+                // A chunk of zeros: filled here, rather than made, cached and copied, pushing a
+                // chunk with data out of the cache (a disc's empty stretches are long).
+                n = std::min<uint64_t>(out.size(), groups[index].size - std::min<uint64_t>(within, groups[index].size));
+                if (n == 0) return fail("a chunk is shorter than its place on the disc");
+                std::fill_n(out.begin(), static_cast<size_t>(n), uint8_t{0});
+            } else {
+                auto data = chunk(index);
+                if (!data) return fail(std::move(data.error()));
+                n = std::min<uint64_t>(out.size(), (*data)->size() - std::min<uint64_t>(within, (*data)->size()));
+                if (n == 0) return fail("a chunk is shorter than its place on the disc");
+                std::memcpy(out.data(), (*data)->data() + within, static_cast<size_t>(n));
+            }
             offset += n;
             out = out.subspan(static_cast<size_t>(n));
         }
@@ -561,16 +648,20 @@ Result<void> Image::Impl::open_gcz() {
     if (data_start > file_size || compressed_size > file_size - data_start)
         return fail("a GCZ image cut short: its tables and data need " + num(data_start + compressed_size) + " bytes, the file has " +
                     num(file_size));
-    auto table = file(32, uint64_t{count} * 8);
+    auto table = file(32, uint64_t{count} * 12);
     if (!table) return fail(std::move(table.error()));
     blocks.resize(count);
+    hashes.resize(count);
     for (uint32_t i = 0; i < count; ++i) {
         blocks[i] = le64(table->data() + 8 * i);
+        hashes[i] = le32(table->data() + 8 * size_t{count} + 4 * i);
         if ((blocks[i] & ~(1ull << 63)) > compressed_size) return fail("a GCZ image whose block " + num(i) + " lies outside its data");
     }
     header.resize(kHeaderSize);
     if (disc_size < kHeaderSize) return fail("a GCZ image too small to hold a disc");
-    return read_areas({Area{0, disc_size, 0, count, block_size}}, 0, header);
+    // The whole disc is one area of blocks: kept, so that a read doesn't build it again.
+    raw.push_back(Area{0, disc_size, 0, count, block_size, 0});
+    return read_areas(raw, 0, header);
 }
 
 Result<void> Image::Impl::open_wia() {
@@ -578,10 +669,15 @@ Result<void> Image::Impl::open_wia() {
     auto head = file(0, 0x48);
     if (!head) return fail(std::move(head.error()));
     const uint8_t* h = head->data();
-    const uint32_t compatible = be32(h + 8), disc_struct = be32(h + 12);
+    const uint32_t version = be32(h + 4), compatible = be32(h + 8), disc_struct = be32(h + 12);
     if (compatible > 0x01000000u)
         return fail(std::string("an ") + (rvz ? "RVZ" : "WIA") + " image of a newer version (" + hex(compatible) +
                     ") than this reads");
+    // The oldest versions whose layout is the one read here (RVZ before 0.3, Dolphin's betas,
+    // packed its chunks otherwise): such an image would read as wrong bytes, not fail.
+    if (version < (rvz ? 0x00030000u : 0x00080000u))
+        return fail(std::string("an ") + (rvz ? "RVZ" : "WIA") + " image of an early version (" + hex(version) +
+                    ") whose layout differs: convert it again with a current Dolphin");
     disc_size = be64(h + 0x24);
     if (disc_struct < 0xD5) return fail("its disc header is too short");
     // wia_disc_t, at 0x48: as long as it says, zeros for what it doesn't hold.
@@ -645,7 +741,7 @@ Result<void> Image::Impl::open_wia() {
             g.size = static_cast<uint32_t>(std::min<uint64_t>(chunk, end - g.offset));
             g.partition = partition;
         }
-        into.push_back(Area{start, end, first, count, chunk});
+        into.push_back(Area{start, end, first, count, chunk, start});
         return {};
     };
 
@@ -657,11 +753,17 @@ Result<void> Image::Impl::open_wia() {
         const uint64_t offset = be64(r), size = be64(r + 8);
         if (offset > disc_size || size > disc_size - offset) return fail("raw data entry " + num(i) + " lies outside the disc");
         const uint64_t start = offset / kWiiBlock * kWiiBlock;  // (the first starts at 0x80 but holds the header too)
+        const size_t before = raw.size();
         if (auto t = take(be32(r + 16), be32(r + 20), start, offset + size, chunk_size, false, raw); !t) return t;
+        if (raw.size() > before) raw.back().from = offset;
     }
-    std::ranges::sort(raw, {}, &Area::start);
+    // An entry starting inside a block has its first chunk start at the block (holding the disc's
+    // bytes before it too), which may lie inside the entry before it: that is not an overlap (such
+    // an image was refused). The entries themselves must not overlap; the bytes they share are
+    // read from the earlier one.
+    std::ranges::sort(raw, {}, &Area::from);
     for (size_t i = 1; i < raw.size(); ++i)
-        if (raw[i].start < raw[i - 1].end) return fail("its raw data entries overlap");
+        if (raw[i].from < raw[i - 1].end) return fail("its raw data entries overlap");
 
     // The partitions: their data decrypted, hashes left out.
     if (n_parts) {
@@ -752,7 +854,6 @@ Result<Image> Image::open(ReadFn read, uint64_t file_size) {
     // A GCZ image of a Wii disc: its partition table is there, encrypted data and all.
     if (image.impl_->format == Format::gcz && image.disc_type() == DiscType::wii) {
         Impl& i = *image.impl_;
-        i.raw.push_back(Impl::Area{0, i.disc_size, 0, static_cast<uint32_t>(i.blocks.size()), i.block_size});
         if (!i.read_partition_table()) i.partitions.clear();  // (only informational here: the data is encrypted)
     }
     return image;
@@ -782,10 +883,7 @@ Result<void> Image::read_disc(uint64_t offset, std::span<uint8_t> out) const {
     if (offset > i.disc_size || out.size() > i.disc_size - offset)
         return fail("a read of " + num(out.size()) + " bytes at " + hex(offset) + " runs past the end of the disc (" + hex(i.disc_size) + ")");
     if (out.empty()) return {};
-    if (i.format == Format::gcz) {
-        const std::vector<Impl::Area> all{Impl::Area{0, i.disc_size, 0, static_cast<uint32_t>(i.blocks.size()), i.block_size}};
-        return i.read_areas(all, offset, out);
-    }
+    if (i.format == Format::gcz) return i.read_areas(i.raw, offset, out);
     // WIA and RVZ: the header from the image's own copy, the encrypted
     // partition data not at all.
     for (const Partition& p : i.partitions)

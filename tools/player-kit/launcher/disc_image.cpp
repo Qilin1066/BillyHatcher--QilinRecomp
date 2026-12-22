@@ -31,13 +31,15 @@ std::string lower(std::string s) {
     return s;
 }
 
+// In the long form on Windows: a disc image or Dolphin deeper than 260 characters was taken
+// for missing, though the kit's tools read it.
 bool is_file(const fs::path& p) {
     std::error_code ec;
-    return fs::is_regular_file(p, ec);
+    return fs::is_regular_file(long_path(p), ec);
 }
 bool is_folder(const fs::path& p) {
     std::error_code ec;
-    return fs::is_directory(p, ec);
+    return fs::is_directory(long_path(p), ec);
 }
 
 // The tool's own names on this system.
@@ -268,6 +270,36 @@ std::uint64_t space_needed(std::uint64_t size, bool compressed) {
     return size * copies + reserve;
 }
 
+// The size of the disc a compressed image holds, from its header (GCZ: little-endian at 16; WIA
+// and RVZ: big-endian at 0x24), if it gives a plausible one: what an unpacked folder holds at most.
+std::optional<std::uint64_t> disc_size_of(const fs::path& image) {
+    std::ifstream in(long_path(image), std::ios::binary);
+    std::array<unsigned char, 0x2C> h{};
+    if (!in.read(reinterpret_cast<char*>(h.data()), static_cast<std::streamsize>(h.size()))) return std::nullopt;
+    std::uint64_t size = 0;
+    if (h[0] == 0x01 && h[1] == 0xC0 && h[2] == 0x0B && h[3] == 0xB1) {  // GCZ: 0xB10BC001, little-endian
+        for (int i = 7; i >= 0; --i) size = size << 8 | h[16 + static_cast<std::size_t>(i)];
+    } else if ((h[0] == 'W' && h[1] == 'I' && h[2] == 'A' && h[3] == 1) || (h[0] == 'R' && h[1] == 'V' && h[2] == 'Z' && h[3] == 1)) {
+        size = std::uint64_t{big_endian(h.data() + 0x24)} << 32 | big_endian(h.data() + 0x28);
+    } else {
+        return std::nullopt;
+    }
+    constexpr std::uint64_t kLargestDisc = 8'600'000'000;  // a dual-layer Wii disc, and some
+    if (size == 0 || size > kLargestDisc) return std::nullopt;
+    return size;
+}
+
+// What unpacking the image `info` names needs free: for a compressed one, its disc's size when
+// its header gives it. Twice the image's size, which was all that was asked before, is too little
+// for an RVZ or GCZ of a disc that is mostly padding (a fifth of the disc's size, or less): the
+// drive was taken as having room, and filled up halfway through the unpacking, where the other
+// place (beside the image) had room.
+std::uint64_t space_for(const ImageInfo& info, bool compressed) {
+    if (compressed)
+        if (const auto disc = disc_size_of(info.path)) return space_needed(std::max(*disc, info.size), false);
+    return space_needed(info.size, compressed);
+}
+
 // "1.4 GB"
 std::string gigabytes(std::uint64_t bytes) {
     constexpr std::uint64_t kTenth = 1024 * kMB / 10;
@@ -489,7 +521,7 @@ std::expected<fs::path, std::string> extract_natively(const Kit& kit, const fs::
     const std::vector<fs::path> places = disc_places(kit, image);
     const auto is_whole = [](const fs::path& folder) { return disc_id(folder).has_value() && check_unpacked(folder).has_value(); };
     if (const auto cached = cached_disc(places, from, is_whole); cached && unchanged(*info)) return *cached;
-    const auto discs = place_with_room(places, space_needed(info->size, true), "Unpacking " + name);
+    const auto discs = place_with_room(places, space_for(*info, true), "Unpacking " + name);
     if (!discs) return std::unexpected(discs.error());
     const auto stage = extraction_stage(*discs);
     if (!stage) return std::unexpected(stage.error());
@@ -567,7 +599,11 @@ std::optional<DolphinTool> find_dolphin_tool(const Kit& kit) {
     const std::string path = environment("PATH");
     for (std::string_view rest = path; !rest.empty();) {
         const std::size_t end = rest.find(kSeparator);
-        const std::string_view dir = trim(rest.substr(0, end));
+        std::string_view dir = trim(rest.substr(0, end));
+#if defined(_WIN32)
+        // Windows takes a PATH entry in quotes ("C:\Program Files\Dolphin"), as installers write it.
+        if (dir.size() >= 2 && dir.front() == '"' && dir.back() == '"') dir = dir.substr(1, dir.size() - 2);
+#endif
         rest = end == std::string_view::npos ? std::string_view() : rest.substr(end + 1);
         if (!dir.empty())
             if (auto t = tool_in(from_utf8(dir))) return t;
@@ -674,7 +710,7 @@ std::expected<fs::path, std::string> unpack_disc_image(const Kit& kit, const std
     // Where there is room: DolphinTool says nothing when a write fails (a
     // full drive leaves files empty and it still "finishes successfully").
     const std::string ext = lower(show(image.extension()));
-    const std::uint64_t need = space_needed(info->size, ext == ".rvz" || ext == ".wia" || ext == ".gcz");
+    const std::uint64_t need = space_for(*info, ext == ".rvz" || ext == ".wia" || ext == ".gcz");
     const auto room = place_with_room(places, need, "Unpacking " + name);
     if (!room) return std::unexpected(room.error());
     const fs::path discs = *room;

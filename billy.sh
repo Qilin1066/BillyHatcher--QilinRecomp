@@ -119,9 +119,16 @@ jobs=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)
 if [ -r /proc/meminfo ]; then
     mem_kb=$(awk '/^MemAvailable:/ {available=$2} /^MemTotal:/ {total=$2} END {print available ? available : total}' /proc/meminfo)
     # Containers can see the host's RAM but only use their cgroup allowance.
-    if [ -r /sys/fs/cgroup/memory.max ]; then
-        limit=$(cat /sys/fs/cgroup/memory.max)
-        used=$(cat /sys/fs/cgroup/memory.current 2>/dev/null || echo 0)
+    # (cgroup v2's memory.max; v1's memory.limit_in_bytes, as older Docker and LXC hosts have,
+    # whose "no limit" is a number near 2^63.)
+    limit_file=/sys/fs/cgroup/memory.max; used_file=/sys/fs/cgroup/memory.current
+    if [ ! -r "$limit_file" ]; then
+        limit_file=/sys/fs/cgroup/memory/memory.limit_in_bytes; used_file=/sys/fs/cgroup/memory/memory.usage_in_bytes
+    fi
+    if [ -r "$limit_file" ]; then
+        limit=$(cat "$limit_file")
+        used=$(cat "$used_file" 2>/dev/null || echo 0)
+        case "$used" in ''|*[!0-9]*) used=0 ;; esac
         case "$limit" in
             max|*[!0-9]*|"") ;;
             *) left=$(((limit - used) / 1024)); [ "$left" -ge 0 ] || left=0

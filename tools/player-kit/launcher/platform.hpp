@@ -105,6 +105,24 @@ std::expected<void, std::string> pack_staged(const std::filesystem::path& archiv
 // with 2 GB has room for one).
 std::uint64_t available_memory();
 
+// A lock on the file `path` (made if it isn't there) held by this object for its life, and by one
+// process at a time: another's try_hold fails while it is held (flock on Linux and macOS; on
+// Windows the file is opened unshared, which also keeps it, and so its folder, from being removed).
+// Empty if it is held elsewhere or can't be made.
+class FileLock {
+public:
+    static std::optional<FileLock> try_hold(const std::filesystem::path& path);
+    FileLock(FileLock&& other) noexcept : handle_(other.handle_) { other.handle_ = -1; }
+    FileLock& operator=(FileLock&& other) noexcept;
+    FileLock(const FileLock&) = delete;
+    FileLock& operator=(const FileLock&) = delete;
+    ~FileLock();
+
+private:
+    explicit FileLock(std::intptr_t handle) : handle_(handle) {}
+    std::intptr_t handle_ = -1;  // a file descriptor, or a Windows HANDLE
+};
+
 // Opens a file or folder with what the system opens it with; or why it
 // can't (no such file, nothing to open it with), for the window to say.
 std::expected<void, std::string> open_with_system(const std::filesystem::path& path);

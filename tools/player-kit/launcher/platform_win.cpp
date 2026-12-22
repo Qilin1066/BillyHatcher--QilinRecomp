@@ -18,6 +18,7 @@
 #include <fstream>
 #include <functional>
 #include <span>
+#include <utility>
 
 #include "kit.hpp"
 #include "process.hpp"
@@ -159,6 +160,26 @@ bool claim_folder(const Kit& kit) {
     if (GetLastError() != ERROR_ALREADY_EXISTS) return true;
     CloseHandle(mutex);
     return false;
+}
+
+std::optional<FileLock> FileLock::try_hold(const fs::path& path) {
+    // Unshared: a second opening fails (ERROR_SHARING_VIOLATION) while this one is open, and so
+    // does deleting the file, which keeps its folder too.
+    const HANDLE file = CreateFileW(long_path(path).c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return std::nullopt;
+    return FileLock(reinterpret_cast<std::intptr_t>(file));
+}
+
+FileLock& FileLock::operator=(FileLock&& other) noexcept {
+    if (this != &other) {
+        if (handle_ != -1) CloseHandle(reinterpret_cast<HANDLE>(handle_));
+        handle_ = std::exchange(other.handle_, -1);
+    }
+    return *this;
+}
+
+FileLock::~FileLock() {
+    if (handle_ != -1) CloseHandle(reinterpret_cast<HANDLE>(handle_));
 }
 
 std::string cpu_identity() { return environment("PROCESSOR_IDENTIFIER"); }

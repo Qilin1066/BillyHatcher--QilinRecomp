@@ -246,7 +246,7 @@ public final class LauncherActivity extends Activity {
                         throw new java.io.IOException("This phone has " + (free >> 20) + " MB free, and the game image needs "
                             + (size >> 20) + " MB. Free some space, then choose it again.");
                     try (InputStream in = app.getContentResolver().openInputStream(uri);
-                         OutputStream out = new FileOutputStream(temporary)) {
+                         FileOutputStream out = new FileOutputStream(temporary)) {
                         if (in == null) throw new java.io.IOException("Cannot open the selected file.");
                         byte[] buffer = new byte[1024 * 1024]; int n; long copied = 0, shown = -1;
                         while ((n = in.read(buffer)) != -1) {
@@ -258,6 +258,15 @@ public final class LauncherActivity extends Activity {
                                                   : "Preparing your game… " + mb + " MB copied");
                             }
                         }
+                        // A provider that ends the stream early (a cloud drive losing its connection
+                        // reads as a short file, not an error) gave a cut-short image, which was kept
+                        // and failed later as a damaged disc.
+                        if (size > 0 && copied != size)
+                            throw new java.io.IOException("The copy stopped after " + (copied >> 20) + " of " + (size >> 20)
+                                + " MB. If the image is on a cloud drive, download it to the phone first, then choose it again.");
+                        // On the storage before it replaces the old image: a phone switched off just after
+                        // the move kept neither whole.
+                        out.getFD().sync();
                     }
                     if (DeviceBuild.installed(app)) {
                         progress("Checking your game image…");

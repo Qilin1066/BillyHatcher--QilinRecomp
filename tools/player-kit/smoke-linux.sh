@@ -38,9 +38,21 @@ for f in "Play $title" README.txt kit/qilin kit/qilin-disc kit/qilin-dsp kit/lib
 done
 for f in "Play $title" kit/qilin kit/qilin-disc kit/qilin-dsp kit/toolchain/zig/zig; do [ -x "$top/$f" ] || fail "$f isn't executable"; done
 for f in zig/LICENSE zig/lib/libcxx/LICENSE.TXT SDL3/LICENSE.txt "Dear ImGui/LICENSE.txt" volk/LICENSE.md SMAA/LICENSE.txt \
-         FidelityFX-FSR/license.txt FidelityFX-SDK/LICENSE.txt "Western font/font-licenses.txt" BillyHatcher--QilinRecomp/LICENSE.txt; do
+         FidelityFX-FSR/license.txt FidelityFX-SDK/LICENSE.txt "Western font/font-licenses.txt" BillyHatcher--QilinRecomp/LICENSE.txt \
+         libchdr/LICENSE.txt libchdr/LZMA-LICENSE.txt libchdr/miniz-LICENSE.txt libchdr/zstd-LICENSE.txt bzip2/LICENSE.txt; do
     [ -s "$top/LICENSES/$f" ] || fail "no LICENSES/$f"
 done
+[ -s "$top/recomplauncher.json" ] || fail "no recomplauncher.json"
+# The kit's VERSION is the download's: the launcher's update check compares the two.
+case $(basename "$tarball") in
+*-linux-*.tar.gz)
+    named=$(basename "$tarball" .tar.gz)
+    named=${named%-linux-*}
+    package=$(smoke_flag_value package "$kit/game.txt" || true)
+    named=${named#"$package"-}
+    [ "$(cat "$kit/VERSION")" = "$named" ] || fail "kit/VERSION is $(cat "$kit/VERSION"), the download's name says $named"
+    ;;
+esac
 head -c 8 "$kit/icon.png" | od -An -tx1 | tr -d ' \n' | grep -q '^89504e470d0a1a0a$' || fail "kit/icon.png isn't a PNG"
 # files.txt names every file, and only those.
 (cd "$top" && find . -type f | sed 's|^\./||' | LC_ALL=C sort) > "$scratch/present.txt"
@@ -109,6 +121,11 @@ set +e
 "$kit/qilin-dsp" > /dev/null 2>&1; dsp_code=$?
 set -e
 [ "$disc_code" = 2 ] || [ "$disc_code" = 1 ] || fail "qilin-disc without arguments said $disc_code"
+# The launcher's first step on a stand-in disc: main.dol out of an image, byte for byte.
+python3 "$here/make-test-disc.py" standin-disc.iso expected.dol
+"$kit/qilin-disc" dol standin-disc.iso main.dol || fail "qilin-disc can't take main.dol out of a disc image"
+cmp -s main.dol expected.dol || fail "qilin-disc's main.dol differs from the disc's"
+"$kit/qilin-disc" info standin-disc.iso --json | grep -q '"id": "GQLE01"' || fail "qilin-disc info doesn't name the disc"
 [ "$dsp_code" = 2 ] || [ "$dsp_code" = 1 ] || fail "qilin-dsp without arguments said $dsp_code"
 echo "tools: ok"
 

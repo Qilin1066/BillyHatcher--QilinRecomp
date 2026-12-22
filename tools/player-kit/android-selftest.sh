@@ -11,10 +11,19 @@ echo "Self-test of $pkg ($activity)"
 adb logcat -c || true
 adb shell am start -n "$activity" --ez qilin.selftest true
 log=
+gone=0
 for _ in $(seq 1 360); do
     sleep 10
     log=$(adb shell run-as "$pkg" cat files/device-build.log 2>/dev/null | tr -d '\r' || true)
     grep -q 'SELFTEST ' <<< "$log" && break
+    # The app gone for half a minute without a verdict (it crashed, or the system stopped it):
+    # no verdict is coming, so the diagnostics now rather than after the hour's wait.
+    if [ -z "$(adb shell pidof "$pkg" 2>/dev/null | tr -d '\r')" ]; then
+        gone=$((gone + 1))
+        if [ "$gone" -ge 3 ]; then echo "The app stopped without finishing the self-test."; break; fi
+    else
+        gone=0
+    fi
 done
 echo "$log"
 grep -q 'SELFTEST OK' <<< "$log" && exit 0
