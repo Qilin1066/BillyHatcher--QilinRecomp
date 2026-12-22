@@ -108,9 +108,12 @@ int64_t days_from_civil(int64_t y, unsigned m, unsigned d);
 void civil_from_days(int64_t days, int64_t& y, unsigned& m, unsigned& d);
 
 // Start the program again with its original command line (the game's reset).
-// main sets it up; it doesn't return.
+// main sets it up; it doesn't return. `reset_code` is what OSGetResetCode answers in the
+// program started (0: as after a cold boot), carried to it in the environment variable below;
+// an Android or iPad app, opened again by the player, starts cold.
 void set_command_line(int argc, char** argv);
-[[noreturn]] void restart_program();
+[[noreturn]] void restart_program(uint32_t reset_code = 0);
+inline constexpr const char* kResetCodeVariable = "BILLY_RESET_CODE";  // (hexadecimal)
 inline constexpr uint64_t kTimerHz = 40500000;
 // A safe point: run what's queued if interrupts are on, then switch threads
 // if that woke one of higher priority (threads.cpp).

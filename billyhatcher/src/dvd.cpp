@@ -66,16 +66,19 @@ int32_t path_to_entry(std::string_view path) {
     while (!path.empty()) {
         const size_t slash = path.find('/');
         const std::string_view part = path.substr(0, slash);
-        path = slash == std::string_view::npos ? std::string_view{} : path.substr(slash + 1);
+        const bool folder = slash != std::string_view::npos;  // a name followed by '/' names a folder
+        path = folder ? path.substr(slash + 1) : std::string_view{};
         if (part.empty() || part == ".") continue;
         if (part == "..") {
             dir = entries[dir].parent;
             continue;
         }
+        // As the SDK looks: a file of the name is passed over where a folder is asked for, and the
+        // folder after it found. (Names compare without case, so a file "Sound" and a folder "sound"
+        // can share a folder: the folder's files read as missing.)
         bool found = false;
         for (uint32_t i = dir + 1; i < entries[dir].end;) {
-            if (same_name(entries[i].name, part)) {
-                if (!entries[i].directory && !path.empty()) return -1;  // a file used as a directory
+            if ((entries[i].directory || !folder) && same_name(entries[i].name, part)) {
                 dir = i;
                 found = true;
                 break;

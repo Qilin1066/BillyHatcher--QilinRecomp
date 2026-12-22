@@ -295,6 +295,16 @@ Cpu new_cpu() {
 
 uint8_t* guest_base() { return g->memory.base(); }
 
+// For a crash report (report.cpp): the guest address a host one is, where it lies in the guest's
+// reservation (4 GB and the guard page above it).
+bool guest_address_of(const void* host, uint32_t& guest) {
+    if (!g || !g->memory.base()) return false;
+    const auto at = reinterpret_cast<uintptr_t>(host), base = reinterpret_cast<uintptr_t>(g->memory.base());
+    if (at < base || at - base >= (uintptr_t{1} << 32)) return false;
+    guest = static_cast<uint32_t>(at - base);
+    return true;
+}
+
 // Indirect calls (virtual functions, callbacks) go through a direct-mapped
 // cache of recent targets in front of the binary search over every function:
 // one compare for a target called before. An entry is one 64-bit word (the

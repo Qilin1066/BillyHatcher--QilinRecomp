@@ -27,6 +27,7 @@
 #include <condition_variable>
 #include <deque>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "boot.hpp"
@@ -34,6 +35,7 @@
 #include "card.hpp"
 #include "guest_clock.hpp"
 #include "priority.hpp"
+#include "qilin/rt/options.hpp"
 #include "qilin/rt/report.hpp"
 
 namespace billy {
@@ -236,22 +238,255 @@ void OSGetConsoleType(Cpu& c) {  // 801D1FC8
 // (OSReport, printf) goes. A retail console has none and the output is lost;
 // here it's the game's own log, kept as lines with a prefix.
 std::string g_console;
+// The length of the UTF-8 sequence that starts `s` (one well formed: no overlong forms, surrogates
+// or code points past U+10FFFF), or 0.
+size_t utf8_sequence(std::string_view s) {
+    const auto at = [&](size_t i) { return static_cast<unsigned char>(s[i]); };
+    const unsigned char b = at(0);
+    if (b < 0x80) return 1;
+    const size_t n = b >= 0xC2 && b <= 0xDF ? 2 : b >= 0xE0 && b <= 0xEF ? 3 : b >= 0xF0 && b <= 0xF4 ? 4 : 0;
+    if (n == 0 || s.size() < n) return 0;
+    for (size_t i = 1; i < n; ++i)
+        if ((at(i) & 0xC0) != 0x80) return 0;
+    if ((b == 0xE0 && at(1) < 0xA0) || (b == 0xED && at(1) >= 0xA0) || (b == 0xF0 && at(1) < 0x90) || (b == 0xF4 && at(1) >= 0x90)) return 0;
+    return n;
+}
+// A line of the game's console output as UTF-8 for the log. The Japanese release writes Shift JIS
+// (its messages, its file names): decoded with the system's code page 932 on Windows, and its
+// half-width katakana everywhere; whatever is still not UTF-8 is written as \xNN. Raw, such bytes
+// made billy.log invalid text, which editors showed garbled and Android's logcat cut short.
+std::string console_line(std::string_view raw) {
+    std::string in;
+    for (const char ch : raw)
+        if (ch != '\0') in += ch;  // (a NUL ended the line in the log)
+    const bool japanese = build::current().japanese;
+#if defined(_WIN32)
+    if (japanese && !in.empty()) {
+        const int wide = MultiByteToWideChar(932, MB_ERR_INVALID_CHARS, in.data(), static_cast<int>(in.size()), nullptr, 0);
+        if (wide > 0) {
+            std::wstring w(static_cast<size_t>(wide), L'\0');
+            MultiByteToWideChar(932, MB_ERR_INVALID_CHARS, in.data(), static_cast<int>(in.size()), w.data(), wide);
+            const int bytes = WideCharToMultiByte(CP_UTF8, 0, w.data(), wide, nullptr, 0, nullptr, nullptr);
+            if (bytes > 0) {
+                std::string out(static_cast<size_t>(bytes), '\0');
+                WideCharToMultiByte(CP_UTF8, 0, w.data(), wide, out.data(), bytes, nullptr, nullptr);
+                return out;
+            }
+        }
+    }
+#endif
+    std::string out;
+    for (size_t i = 0; i < in.size();) {
+        const auto b = static_cast<unsigned char>(in[i]);
+        if (japanese) {
+            if (b >= 0xA1 && b <= 0xDF) {  // half-width katakana: U+FF61 to U+FF9F
+                const unsigned u = 0xFF61u + (b - 0xA1u);
+                out += static_cast<char>(0xE0 | u >> 12);
+                out += static_cast<char>(0x80 | (u >> 6 & 0x3F));
+                out += static_cast<char>(0x80 | (u & 0x3F));
+                ++i;
+                continue;
+            }
+            if (b >= 0x80) {  // a double-byte character (or a stray byte): escaped
+                const size_t n = ((b >= 0x81 && b <= 0x9F) || (b >= 0xE0 && b <= 0xFC)) && i + 1 < in.size() ? 2 : 1;
+                for (size_t k = 0; k < n; ++k) {
+                    char hex[8];
+                    std::snprintf(hex, sizeof hex, "\\x%02X", static_cast<unsigned char>(in[i + k]));
+                    out += hex;
+                }
+                i += n;
+                continue;
+            }
+        }
+        if (const size_t n = utf8_sequence(std::string_view(in).substr(i))) {
+            out.append(in, i, n);
+            i += n;
+        } else {
+            char hex[8];
+            std::snprintf(hex, sizeof hex, "\\x%02X", b);
+            out += hex;
+            ++i;
+        }
+    }
+    return out;
+}
 void InitializeUART(Cpu& c) { c.r[3] = 0; }  // (baud) -> 0: ready
 void WriteUARTN(Cpu& c) {                    // (buffer, count) -> 0
     g_console.append(reinterpret_cast<const char*>(rt::guest_ptr(c.r[3])), c.r[4]);
     for (size_t nl; (nl = g_console.find('\n')) != std::string::npos; g_console.erase(0, nl + 1)) {
         std::string line = g_console.substr(0, nl);
         if (!line.empty() && line.back() == '\r') line.pop_back();
-        rt::log("game: %s", line.c_str());
+        rt::log("game: %s", console_line(line).c_str());
+    }
+    // Output that never ends its line (a progress bar of dots, a loop printing without a newline)
+    // is logged in pieces, not kept in memory until the game ends.
+    if (g_console.size() > 4096) {
+        rt::log("game: %s", console_line(g_console).c_str());
+        g_console.clear();
     }
     c.r[3] = 0;
 }
 
 void OSRegisterVersion(Cpu& c) { rt::log("%s", reinterpret_cast<const char*>(rt::guest_ptr(c.r[3]))); }
 
-void OSPanic(Cpu& c) {  // OSPanic(file, line, format, ...): the format isn't expanded
-    rt::fatal(&c, "OSPanic in %s:%u: %s", reinterpret_cast<const char*>(rt::guest_ptr(c.r[3])), c.r[4],
-              reinterpret_cast<const char*>(rt::guest_ptr(c.r[5])));
+// A guest string for a message: up to `most` bytes, inside MEM1; a null or wild pointer says so.
+std::string guest_text(uint32_t a, size_t most = 1024) {
+    if (a == 0) return "(null)";
+    if (a < 0x80000000u || a >= 0x81800000u) {
+        char text[32];
+        std::snprintf(text, sizeof text, "(pointer %08X)", a);
+        return text;
+    }
+    std::string out;
+    for (; out.size() < most && a < 0x81800000u && *rt::guest_ptr(a); ++a) out += static_cast<char>(*rt::guest_ptr(a));
+    return out;
+}
+// A variadic call's arguments as the EABI passes them: words in r3-r10, a 64-bit integer in an
+// odd-even pair of them, doubles in f1-f8, and what doesn't fit in the caller's parameter area, 8
+// bytes above the stack pointer at the call (doubles and 64-bit integers 8-byte aligned there).
+struct GuestArgs {
+    const Cpu& c;
+    unsigned gpr, fpr = 1;
+    uint32_t stack;
+    GuestArgs(const Cpu& cpu, unsigned first) : c(cpu), gpr(first), stack(cpu.r[1] + 8) {}
+    uint32_t word() {
+        if (gpr <= 10) return c.r[gpr++];
+        const uint32_t v = rt::peek32(stack);
+        stack += 4;
+        return v;
+    }
+    uint64_t dword() {
+        if (gpr % 2 == 0) ++gpr;  // (r3, r5, r7 or r9 first)
+        if (gpr <= 9) {
+            const uint64_t v = uint64_t{c.r[gpr]} << 32 | c.r[gpr + 1];
+            gpr += 2;
+            return v;
+        }
+        gpr = 11;
+        stack = (stack + 7) & ~7u;
+        const uint64_t v = uint64_t{rt::peek32(stack)} << 32 | rt::peek32(stack + 4);
+        stack += 8;
+        return v;
+    }
+    double real() {
+        if (fpr <= 8) return c.ps0[fpr++];
+        stack = (stack + 7) & ~7u;
+        const uint64_t v = uint64_t{rt::peek32(stack)} << 32 | rt::peek32(stack + 4);
+        stack += 8;
+        return std::bit_cast<double>(v);
+    }
+};
+template <class T>
+void append_formatted(std::string& out, const std::string& spec, T value) {
+    char small[256];
+    const int n = std::snprintf(small, sizeof small, spec.c_str(), value);
+    if (n < 0) return;
+    if (static_cast<size_t>(n) < sizeof small) {
+        out.append(small, static_cast<size_t>(n));
+        return;
+    }
+    std::string big(static_cast<size_t>(n) + 1, '\0');
+    std::snprintf(big.data(), big.size(), spec.c_str(), value);
+    out.append(big.data(), static_cast<size_t>(n));
+}
+// printf's conversions over a guest's variadic arguments, for the OS's messages that carry them.
+std::string format_guest(const std::string& format, GuestArgs& args) {
+    std::string out;
+    for (size_t i = 0; i < format.size(); ++i) {
+        if (format[i] != '%') {
+            out += format[i];
+            continue;
+        }
+        const size_t start = i++;
+        if (i < format.size() && format[i] == '%') {
+            out += '%';
+            continue;
+        }
+        std::string spec = "%";
+        while (i < format.size() && std::strchr("-+ #0", format[i])) spec += format[i++];
+        for (int part = 0; part < 2; ++part) {  // the width, then the precision
+            if (part == 1) {
+                if (i >= format.size() || format[i] != '.') break;
+                spec += format[i++];
+            }
+            if (i < format.size() && format[i] == '*') {
+                spec += std::to_string(static_cast<int32_t>(args.word()));
+                ++i;
+            } else {
+                while (i < format.size() && format[i] >= '0' && format[i] <= '9') spec += format[i++];
+            }
+        }
+        int longs = 0, shorts = 0;
+        for (; i < format.size() && std::strchr("hlLzjt", format[i]); ++i) {
+            if (format[i] == 'h') ++shorts;
+            else if (format[i] == 'l' || format[i] == 'L') ++longs;
+        }
+        if (i >= format.size()) {
+            out.append(format, start, std::string::npos);
+            break;
+        }
+        const char conversion = format[i];
+        switch (conversion) {
+        case 'd':
+        case 'i':
+            if (longs >= 2) {
+                append_formatted(out, spec + "lld", static_cast<long long>(args.dword()));
+            } else {
+                int32_t v = static_cast<int32_t>(args.word());
+                if (shorts == 1) v = static_cast<int16_t>(v);
+                if (shorts >= 2) v = static_cast<int8_t>(v);
+                append_formatted(out, spec + "d", static_cast<int>(v));
+            }
+            break;
+        case 'u':
+        case 'o':
+        case 'x':
+        case 'X':
+            if (longs >= 2) {
+                append_formatted(out, spec + "ll" + conversion, static_cast<unsigned long long>(args.dword()));
+            } else {
+                uint32_t v = args.word();
+                if (shorts == 1) v &= 0xFFFFu;
+                if (shorts >= 2) v &= 0xFFu;
+                append_formatted(out, spec + conversion, static_cast<unsigned>(v));
+            }
+            break;
+        case 'p':
+            append_formatted(out, spec + "x", static_cast<unsigned>(args.word()));
+            break;
+        case 'c':
+            append_formatted(out, spec + "c", static_cast<int>(static_cast<unsigned char>(args.word())));
+            break;
+        case 's':
+            append_formatted(out, spec + "s", guest_text(args.word()).c_str());
+            break;
+        case 'f':
+        case 'F':
+        case 'e':
+        case 'E':
+        case 'g':
+        case 'G':
+        case 'a':
+        case 'A':
+            append_formatted(out, spec + conversion, args.real());
+            break;
+        case 'n':
+            (void)args.word();  // (nothing is written back)
+            break;
+        default:
+            out.append(format, start, i - start + 1);
+            break;
+        }
+    }
+    return out;
+}
+
+// OSPanic(file, line, format, ...): the SDK's assertion, its message with its arguments (a channel,
+// a size, the call that went wrong), which the report gave only as its bare format.
+void OSPanic(Cpu& c) {
+    GuestArgs args(c, 6);
+    const std::string message = format_guest(guest_text(c.r[5], 4096), args);
+    rt::fatal(&c, "OSPanic in %s:%u: %s", guest_text(c.r[3]).c_str(), c.r[4], console_line(message).c_str());
 }
 
 
@@ -455,7 +690,7 @@ bool call_reset_functions(Cpu& c, bool final) {
 }
 void OSResetSystem(Cpu& c) {  // (reset: 0 restart, 1 hot reset, 2 shutdown; resetCode; forceMenu)
     const uint32_t reset = c.r[3], code = c.r[4], menu = c.r[5];
-    if (reset > 1) rt::fatal(&c, "OSResetSystem(%u, %08X, %u): only a restart (0) and a hot reset (1) are modelled", reset, code, menu);
+    if (reset > 2) rt::fatal(&c, "OSResetSystem(%u, %08X, %u): there is no such reset (0 restart, 1 hot reset, 2 shutdown)", reset, code, menu);
     const Cpu saved = c;
     // As the OS's first call: no other thread runs while the reset functions
     // do, though interrupts come (what they wait for), at a lifted loop too.
@@ -477,12 +712,23 @@ void OSResetSystem(Cpu& c) {  // (reset: 0 restart, 1 hot reset, 2 shutdown; res
     set_interrupts_enabled(false);
     call_reset_functions(c, true);
     c = saved;
+    // A shutdown switches the console off: the program closes, its saves done (it stopped with an
+    // error before, as a reset this didn't model).
+    if (reset == 2) leave("to switch the console off");
     if (reset == 1 && menu) leave("the console's menu");
     rt::log("the game chose to reset (code %08X): starting again", code);
     std::fflush(nullptr);
-    restart_program();
+    // What the program started next reads from OSGetResetCode: a hot reset's code as the processor
+    // interface's reset register keeps it (29 bits), a restart's with the top bit, as the OS's reboot
+    // parameters give it. It read 0, a cold boot, whatever the reset.
+    restart_program(reset == 1 ? code & 0x1FFFFFFFu : 0x80000000u | code);
 }
-void OSGetResetCode(Cpu& c) { c.r[3] = 0; }  // a cold boot
+// What the reset that started this run passed on (restart.cpp), else 0: a cold boot.
+const uint32_t g_reset_code = [] {
+    const char* text = std::getenv(kResetCodeVariable);
+    return text ? rt::parse_integer<uint32_t>(text, 16).value_or(0) : 0;
+}();
+void OSGetResetCode(Cpu& c) { c.r[3] = g_reset_code; }
 // The reset switch: the host says when it's held (os.hpp's g_reset_button).
 void OSGetResetButtonState(Cpu& c) { c.r[3] = g_reset_button.load(std::memory_order_relaxed) ? 1 : 0; }
 

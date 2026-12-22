@@ -467,6 +467,42 @@ int main() {
               "pulled out while it mounts: the mount says NOCARD, and the detach callback isn't told");
     }
 
+    // ---- a write's time is the end of its sectors, as the SDK stamps it; files replaced while the
+    // card was out are checked as new ones are
+    {
+        callbacks.clear();
+        set(name2, "Long");
+        check(create(0, name2, 8 * 8192, info) == 0 && call("CARDGetStatus", 0, rt::peek32(info + 4), stat) == 0 &&
+                  rt::peek32(stat + 0x24) == kSeconds,
+              "a new file is stamped once its block map is written");
+        check(write(info, buffer, 8 * 8192, 0) == 0 && call("CARDGetStatus", 0, rt::peek32(info + 4), stat) == 0 &&
+                  rt::peek32(stat + 0x24) == kSeconds + 1,
+              "eight sectors take 1.2 s: the write is stamped when they are done, not when it was asked");
+        const fs::path junk = folder / "card-a" / "GEZE8P-Junk.gci", bannered = folder / "card-a" / "GEZE8P-Bannered.gci";
+        call("CARDUnmount", 0);
+        std::string copy = bytes(bannered);
+        copy[64] = '\x5A';
+        std::ofstream(junk, std::ios::binary | std::ios::trunc) << copy;  // Junk's file now holds a copy of the Bannered save
+        set(name2, "Bannered");
+        check(mount(0) == 0 && call("CARDOpen", 0, name2, info2) == 0 && read(info2, buffer2, 0x200, 0) == 0 && *rt::guest_ptr(buffer2) == 0 &&
+                  fs::exists(junk),
+              "a file replaced by a copy of another save is left out: the save is the one that was there");
+        set(name2, "Junk");
+        check(call("CARDOpen", 0, name2, info2) == -4, "and the save it replaced is gone with it");
+        call("CARDUnmount", 0);
+        fs::remove(junk);
+        std::string big = bytes(bannered);
+        big.resize(64 + 251 * 8192, '\0');
+        big[0x38] = 0, big[0x39] = static_cast<char>(251);
+        std::ofstream(bannered, std::ios::binary | std::ios::trunc) << big;
+        set(name2, "Bannered");
+        const int32_t mounted = mount(0);
+        const int32_t free_now = free_bytes();
+        check(mounted == 0 && call("CARDOpen", 0, name2, info2) == -4 && free_now > 0 && free_now <= 251 * 8192,
+              "a file grown past the card's room while it was out is left out; the card's free space stays a card's");
+        fs::remove(bannered);
+    }
+
     fs::remove_all(folder);
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;

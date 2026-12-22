@@ -92,6 +92,7 @@ struct Thread {
     uint32_t entry = 0;
     bool started = false, go = false;
     bool cancelled = false;  // under g_lock: wake a parked host so it can unwind
+    bool cancel_pending = false;  // cancelled by an interrupt's handler while it ran: it ends when the interrupt is over
     std::condition_variable cv;
     uint64_t ran_ns = 0;            // the time it has had the guest CPU, less idle waits (log_threads)
 };
@@ -214,6 +215,12 @@ void switch_to(Thread* next, bool leaving = false) {
     set_interrupts_enabled(me->enabled);
 }
 
+// A thread an interrupt's handler cancelled while it ran (OSCancelThread) ends as it gets the CPU
+// back with the interrupt over, its exit value left as it was, as the OS's cancel leaves it.
+void end_if_cancelled(Thread* t) {
+    if (t->cancel_pending && !in_interrupt()) throw ThreadExit{0, true};
+}
+
 // The running thread can't go on (it waits, is suspended, or has exited): run
 // another, or, with none ready, act as the OS's idle loop until an interrupt
 // readies one. Returns when this thread runs again (never if `leaving`).
@@ -225,9 +232,11 @@ void block(Cpu& c, bool leaving = false) {
                 unready(me);
                 me->state = kRunning;
                 store(me);
+                end_if_cancelled(me);
                 return;
             }
             switch_to(next, leaving);
+            if (!leaving) end_if_cancelled(me);
             return;
         }
         if (deliver_interrupts_idle(c)) continue;
@@ -465,6 +474,19 @@ void OSCancelThread(Cpu& c) {
         // (As OSExitThread: the main thread has no host thread of its own to end, and the exception
         // would reach nothing that catches it, ending the program with no word of why.)
         if (t->guest == default_thread()) rt::fatal(&c, "the main thread called OSCancelThread on itself");
+        if (in_interrupt()) {
+            // An interrupt's handler (an alarm's) cancels the thread it interrupted. That thread's stack
+            // is under the handler's: unwound from here, it took the interrupt's own end with it, and
+            // none was delivered again (the game stood still). It ends when the interrupt is over, as
+            // the OS's reschedule at the interrupt's end leaves it; asleep in the idle loop, it wakes
+            // to end.
+            t->cancel_pending = true;
+            if (t->state == kWaiting) {
+                leave_queue(t);
+                make_ready(t);
+            }
+            return;
+        }
         throw ThreadExit{0, true};  // (the SDK's cancel leaves the exit value: a joiner reads -1)
     }
     if (t->state == kReady) unready(t);
@@ -675,7 +697,9 @@ void run_on_host_thread(void (*fn)(void*), void* arg) {
 }
 
 void preempt(Cpu& c) {
-    if (!g_current || g_scheduler_off > 0) return;
+    if (!g_current) return;
+    end_if_cancelled(g_current);  // (the interrupts' work is over here)
+    if (g_scheduler_off > 0) return;
     if (g_current->state != kRunning) {  // it slept or suspended itself while the scheduler was off
         block(c);
         return;

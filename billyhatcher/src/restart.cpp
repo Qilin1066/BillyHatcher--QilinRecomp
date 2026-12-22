@@ -18,6 +18,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #else
+#include <fcntl.h>
 #include <unistd.h>
 #endif
 
@@ -34,7 +35,21 @@
 namespace billy {
 namespace {
 std::vector<std::string> g_args;  // argv, with argv[0] made absolute if it was a path
+
+// The reset code for the program started next (os.hpp's kResetCodeVariable), or none: set or
+// taken away each time, so a cold restart (the menu's save restore) never passes on an old one.
+void pass_reset_code(uint32_t code) {
+    char text[16];
+    std::snprintf(text, sizeof text, "%08X", code);
+#if defined(_WIN32)
+    // The process's own environment block, which CreateProcessW hands the new process.
+    SetEnvironmentVariableA(kResetCodeVariable, code ? text : nullptr);
+#else
+    if (code) setenv(kResetCodeVariable, text, 1);
+    else unsetenv(kResetCodeVariable);
+#endif
 }
+}  // namespace
 
 void set_command_line(int argc, char** argv) {
     g_args.assign(argv, argv + argc);
@@ -49,8 +64,13 @@ void set_command_line(int argc, char** argv) {
     }
 }
 
-void restart_program() {
+void restart_program(uint32_t reset_code) {
     before_exit();  // the pipeline cache, for the program started next
+    // What is still buffered goes out first: the log's last lines (the save restore asked for from
+    // the menu, which comes here without the reset's own flush) were lost with the process, and on
+    // Linux and macOS an exec drops what the C library still holds.
+    std::fflush(nullptr);
+    pass_reset_code(reset_code);  // (an Android or iPad app opened again by the player starts cold)
 #if defined(QILIN_ANDROID)
     // Nor can an Android app start its process again: the game's process (the manifest's :game)
     // ends, and the launcher, in its own process, sees this file when it comes back in front and
@@ -91,6 +111,16 @@ void restart_program() {
     std::_Exit(0);
 #else
     if (g_args.empty()) qilin::rt::fatal(nullptr, "reset: the command line wasn't recorded");
+    // Nothing of this process's own is handed on: every descriptor it opened without close-on-exec
+    // (the old log, the GPU's device, the sound device, the disc image) stayed open in the program
+    // started, one more set at every reset, and a sound device opened exclusively stayed busy.
+    // (Descriptors 0-2 stay: the terminal it was started from.)
+    {
+        long most = sysconf(_SC_OPEN_MAX);
+        if (most < 0 || most > 65536) most = 65536;
+        for (int fd = 3; fd < most; ++fd)
+            if (const int flags = fcntl(fd, F_GETFD); flags >= 0 && !(flags & FD_CLOEXEC)) fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
+    }
     std::vector<char*> argv;
     for (std::string& a : g_args) argv.push_back(a.data());
     argv.push_back(nullptr);

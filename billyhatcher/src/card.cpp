@@ -319,7 +319,9 @@ void scan(uint32_t slot) {
         return;
     }
     std::sort(found.begin(), found.end());
-    for (auto& f : k.dir) {
+    std::array<bool, kMaxFiles> changed{};
+    for (uint32_t i = 0; i < kMaxFiles; ++i) {
+        auto& f = k.dir[i];
         if (!f) continue;
         if (std::find(found.begin(), found.end(), f->host) == found.end()) {
             f.reset();
@@ -336,7 +338,39 @@ void scan(uint32_t slot) {
         } else if (now->e != f->e) {
             f->e = now->e;
             f->kept = false;
+            changed[i] = true;
         }
+    }
+    // A file replaced so is checked as a new one is (below), against the files that stayed as they
+    // were: one that now names another's save (a copy of it dropped over a different file) was
+    // opened, written and deleted in place of it by turns, and one grown past the card's room left
+    // a card holding more than its 251 blocks.
+    uint32_t kept_blocks = 0;
+    for (uint32_t i = 0; i < kMaxFiles; ++i)
+        if (k.dir[i] && !changed[i]) kept_blocks += blocks_of(*k.dir[i]);
+    for (uint32_t i = 0; i < kMaxFiles; ++i) {
+        if (!changed[i]) continue;
+        const Entry& f = *k.dir[i];
+        const auto same_file = [&](const auto& other) {
+            return other && &*other != &f && std::memcmp(other->e.data() + kGame, f.e.data() + kGame, 6) == 0 && same_name(*other, f);
+        };
+        bool left_out = false;
+        for (uint32_t j = 0; j < kMaxFiles && !left_out; ++j)
+            if (j != i && !changed[j] && same_file(k.dir[j])) {
+                rt::log("saves: %s is now the same save as %s (one game's file of one name per card): left out",
+                        qilin::utf8_path(f.host).c_str(), qilin::utf8_path(k.dir[j]->host).c_str());
+                left_out = true;
+            }
+        if (!left_out && kept_blocks + blocks_of(f) > kCardBlocks) {
+            rt::log("saves: %s no longer fits on the card in slot %c (251 blocks): left out", qilin::utf8_path(f.host).c_str(), 'A' + slot);
+            left_out = true;
+        }
+        if (left_out) {
+            k.dir[i].reset();
+            continue;
+        }
+        kept_blocks += blocks_of(f);
+        changed[i] = false;  // (one of those that stay, for the next one's check)
     }
     uint32_t used = 0;
     for (const auto& f : k.dir)
@@ -404,13 +438,24 @@ uint32_t free_blocks(const Card& k) {
     return static_cast<uint32_t>(std::min<uint64_t>(card, host));
 }
 
-// The OS's clock in seconds, as the card stamps its files (from 2000).
-uint32_t now_seconds(Cpu& c) {
+// The OS's clock in seconds, as the card stamps its files (from 2000): now, or `later` ticks from
+// now, where the SDK stamps a file once part of the call is done (a write's sectors, a new file's
+// block map: WriteCallback, CreateCallbackFat).
+uint32_t now_seconds(Cpu& c, uint64_t later = 0) {
     rt::call(c, build::at("OSGetTime"));
-    return static_cast<uint32_t>((uint64_t{c.r[3]} << 32 | c.r[4]) / kTimerHz);
+    return static_cast<uint32_t>(((uint64_t{c.r[3]} << 32 | c.r[4]) + later) / kTimerHz);
 }
 
 std::string guest_string(uint32_t a) { return reinterpret_cast<const char*>(rt::guest_ptr(a)); }
+
+// A host name for a new file in `folder` that no file has yet: <base>.gci, else <base>~2.gci and on.
+// (One that can't be looked at is passed over, as taken.)
+fs::path free_host_name(const fs::path& folder, const std::string& base) {
+    fs::path p = folder / (base + kSuffix);
+    std::error_code ec;
+    for (unsigned n = 2; (fs::exists(p, ec) || ec) && n < 100000; ++n) p = folder / (base + "~" + std::to_string(n) + kSuffix);
+    return p;
+}
 
 // The old file into the save history, once per opening.
 bool keep(Entry& f) {
@@ -665,7 +710,7 @@ Outcome do_create(Cpu& c, uint32_t slot, const std::string& name, uint32_t size,
     std::memcpy(f.e.data(), rt::guest_ptr(kDiscId), 6);
     f.e[0x06] = 0xFF;
     std::memcpy(f.e.data() + kName, name.data(), name.size());
-    put32(f, kTime, now_seconds(c));
+    put32(f, kTime, now_seconds(c, write_ticks(1)));  // once the block map is written, before the directory
     put32(f, kIconAddr, 0xFFFFFFFFu);
     put16(f, kIconSpeed, 1);
     f.e[kPermission] = kPublic;
@@ -673,16 +718,15 @@ Outcome do_create(Cpu& c, uint32_t slot, const std::string& name, uint32_t size,
     put16(f, kBlocks, static_cast<uint16_t>(size / kCardSectorSize));
     put16(f, 0x3A, 0xFFFF);
     put32(f, kCommentAddr, 0xFFFFFFFFu);
-    const fs::path folder = card_folder(slot);
-    const std::string base = host_name(f);
-    std::error_code ec;
-    f.host = folder / (base + kSuffix);
-    for (unsigned n = 2; fs::exists(f.host, ec); ++n) f.host = folder / (base + "~" + std::to_string(n) + kSuffix);
+    f.host = free_host_name(card_folder(slot), host_name(f));
     f.kept = true;  // nothing before it to keep
     const auto no = static_cast<uint32_t>(free - k->dir.begin());
     fill_info(info, slot, no, f);
-    return after(write_ticks(2), [slot, no, size, f = std::move(f)] {  // the block map, then the directory
+    return after(write_ticks(2), [slot, no, size, f = std::move(f)]() mutable {  // the block map, then the directory
         if (!g_cards[slot].mounted) return kNoCard;
+        // The name is looked at again: a file dropped into the folder under it while the card worked
+        // (a save copied in by hand) was written over by the new, empty one.
+        if (std::error_code ec; fs::exists(f.host, ec) || ec) f.host = free_host_name(card_folder(slot), host_name(f));
         std::vector<uint8_t> image(kEntrySize + size, 0xFF);  // its blocks as a formatted card's: erased
         std::memcpy(image.data(), f.e.data(), kEntrySize);
         if (!replace_file(f.host, image)) {
@@ -730,7 +774,10 @@ Outcome do_write(Cpu& c, uint32_t info, uint32_t buffer, uint32_t length, uint32
     if (offset % kCardSectorSize || length % kCardSectorSize) return refuse(kFatal);
     if (const int32_t r = writable(*f); r < 0) return refuse(r);
     const uint64_t ticks = write_ticks(length / kCardSectorSize + 1);  // its sectors, then the directory (the time)
-    const uint32_t slot = rt::peek32(info + kInfoChan), no = rt::peek32(info + kInfoFile), time = now_seconds(c);
+    // Stamped as the last sector is done, before the directory goes back (WriteCallback): a long write
+    // ended a second or more after the time it was stamped with.
+    const uint32_t slot = rt::peek32(info + kInfoChan), no = rt::peek32(info + kInfoFile),
+                   time = now_seconds(c, write_ticks(length / kCardSectorSize));
     std::vector<uint8_t> data(rt::guest_ptr(buffer), rt::guest_ptr(buffer) + length);
     rt::poke32(info + kInfoOffset, offset + length);
     if (g_pull_at && ++g_writes == g_pull_at) run_after(ticks / 2, [slot](Cpu&) { pull_card(slot); });

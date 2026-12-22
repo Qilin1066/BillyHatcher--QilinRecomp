@@ -50,7 +50,7 @@ constexpr uint32_t kCreateThread = 0x801D8CD4u, kResumeThread = 0x801D915Cu, kSu
                    kSetInterruptHandler = 0x801D5888u, kMaskInterrupts = 0x801D5C04u, kUnmaskInterrupts = 0x801D5C8Cu,
                    kDisableInterrupts = 0x801D583Cu, kRestoreInterrupts = 0x801D5864u, kGetSoundMode = 0x801D810Cu,
                    kSetSoundMode = 0x801D818Cu, kLockSram = 0x801D7B9Cu, kUnlockSram = 0x801D7F90u,
-                   kReschedule = 0x801D8CA4u, kReadRom = 0x801D7FE8u;
+                   kReschedule = 0x801D8CA4u, kReadRom = 0x801D7FE8u, kGetResetCode = 0x801D752Cu;
 // (GEZE8P's OSInit and the four it calls: builds.cpp's OSInit, EXIInit, SIInit, DVDInit and __OSInitAudioSystem)
 constexpr uint32_t kOSInit = 0x801D2154u, kEXIInit = 0x8023DB40u, kSIInit = 0x8023B390u, kDVDInit = 0x801DC6B8u,
                    kInitAudioSystem = 0x801D36F8u;
@@ -71,6 +71,7 @@ constexpr Named kNamed[] = {
     {kDisableInterrupts, "OSDisableInterrupts"}, {kRestoreInterrupts, "OSRestoreInterrupts"},
     {kGetSoundMode, "OSGetSoundMode"}, {kSetSoundMode, "OSSetSoundMode"}, {kLockSram, "__OSLockSram"},
     {kUnlockSram, "__OSUnlockSram"}, {kReadRom, "__OSReadROM"}, {kReschedule, "__OSReschedule"}, {kOSInit, "OSInit"},
+    {kGetResetCode, "OSGetResetCode"},
 };
 
 // Guest memory the tests use (MEM1, clear of the addresses the OS fixes).
@@ -130,7 +131,8 @@ constexpr uint32_t kFnHigh = 0x80004000u, kFnLowWaker = 0x80004010u, kFnCounter 
                    kFnSelf = 0x80004060u, kFnCancelled = 0x800040A0u, kFnWake = 0x800040B0u, kFnInterrupt = 0x800040C0u,
                    kFnNothing = 0x800040F0u, kFnResumeA = 0x80004100u, kFnLoopingHandler = 0x80004110u,
                    kFnReset = 0x80004120u, kFnRanInReset = 0x80004130u, kFnCancelledAlarm = 0x80004140u,
-                   kFnRaiser = 0x80004150u, kFnRescheduler = 0x80004160u, kFnWhichAlarm = 0x80004170u;
+                   kFnRaiser = 0x80004150u, kFnRescheduler = 0x80004160u, kFnWhichAlarm = 0x80004170u,
+                   kFnCancelInterrupted = 0x80004180u, kFnCancelledByAlarm = 0x80004190u;
 
 // A lifted loop as qilin lift emits it: each time round its back edge tests
 // the poll flag and, when it's set, calls the poll hook (a safe point).
@@ -204,6 +206,19 @@ void fn_which_alarm(Cpu& c) {  // an alarm handler that says which alarm fired
     note(c.r[3] == kAlarm ? "alarm A" : "alarm B");
 }
 void fn_nothing(Cpu&) {}
+void fn_cancel_interrupted(Cpu& c) {  // an alarm handler that cancels the thread it interrupted (its context)
+    note("alarm-cancels");
+    os(c, kCancelThread, c.r[4]);
+    note("handler-done");
+}
+void fn_cancelled_by_alarm(Cpu& c) {  // loops until an alarm's handler cancels it
+    note("looping");
+    os(c, kCreateAlarm, kAlarm2);
+    c.r[3] = kAlarm2, c.r[4] = 0, c.r[5] = 0, c.r[6] = static_cast<uint32_t>(billy::kTimerHz / 500), c.r[7] = kFnCancelInterrupted;
+    rt::call(c, kSetAlarm);
+    lifted_loop(c, 5000);
+    note("FAIL a thread cancelled by an interrupt ran on");
+}
 void fn_resume_a(Cpu& c) {  // an alarm handler that readies thread A
     os(c, kResumeThread, kThreadA);
 }
@@ -253,6 +268,8 @@ const rt::FunctionEntry kFunctions[] = {  // sorted at start-up
     {kFnRaiser, fn_raiser},
     {kFnRescheduler, fn_rescheduler},
     {kFnWhichAlarm, fn_which_alarm},
+    {kFnCancelInterrupted, fn_cancel_interrupted},
+    {kFnCancelledByAlarm, fn_cancelled_by_alarm},
     {kDVDInit, fn_nothing},  // OSInit calls these four: other libraries', or lifted
     {kInitAudioSystem, fn_nothing},
     {kEXIInit, fn_nothing},
@@ -290,6 +307,7 @@ const rt::FunctionEntry kFunctions[] = {  // sorted at start-up
     STUB(kLockSram),
     STUB(kUnlockSram),
     STUB(kReschedule),
+    STUB(kGetResetCode),
 };
 #undef STUB
 
@@ -510,6 +528,21 @@ void test_cancellation(Cpu& c) {
     std::vector<std::string> expected;
     for (int i = 0; i < 64; ++i) { expected.push_back("cancel-me"); expected.push_back("high 5"); }
     expect("cancelled threads' addresses can be reused immediately", expected);
+}
+
+// An alarm's handler cancels the thread it interrupted: the thread ends once the interrupt is over
+// (its joiner reads -1), and interrupts go on being delivered after it.
+void test_cancel_from_interrupt(Cpu& c) {
+    create(c, kThreadA, kFnCancelledByAlarm, 0, kStackA, 8);
+    os(c, kResumeThread, kThreadA);  // above main: it runs at once, until the alarm's handler cancels it
+    const uint32_t value = join(c, kThreadA);
+    note(value == 0xFFFFFFFFu ? "joined -1" : "joined " + std::to_string(value));
+    os(c, kCreateAlarm, kAlarm);
+    c.r[3] = kAlarm, c.r[4] = 0, c.r[5] = 0, c.r[6] = static_cast<uint32_t>(billy::kTimerHz / 1000), c.r[7] = kFnWhichAlarm;
+    rt::call(c, kSetAlarm);
+    lifted_loop_until(c, "alarm A");
+    expect("a thread cancelled by an interrupt's handler ends when the interrupt is over; interrupts go on",
+           {"looping", "alarm-cancels", "handler-done", "joined -1", "alarm A"});
 }
 
 // Alarms due together (no safe point came between their times) fire in the order of their times,
@@ -748,7 +781,17 @@ int main(int argc, char** argv) {
 #endif
             os(c, kResetSystem, 0, 0, 0);
         }
-        if (std::strcmp(mode, "restarted") == 0) std::printf("ok   OSResetSystem started the program again\n");
+        if (std::strcmp(mode, "restarted") == 0) {
+            std::printf("ok   OSResetSystem started the program again\n");
+            // A restart's code, as the OS's reboot parameters give it: the top bit, then the code (0).
+            if (os(c, kGetResetCode) != 0x80000000u) {
+                std::printf("FAIL OSGetResetCode after a restart: %08X, not 80000000\n", c.r[3]);
+                ++g_failures;
+            }
+        }
+    } else if (os(c, kGetResetCode) != 0) {
+        std::printf("FAIL OSGetResetCode at a cold start: %08X, not 0\n", c.r[3]);
+        ++g_failures;
     }
     test_preemption(c);
     test_thread_queue(c);
@@ -760,6 +803,7 @@ int main(int argc, char** argv) {
     test_scheduler_off_self(c);
     test_reschedule(c);
     test_cancellation(c);
+    test_cancel_from_interrupt(c);
     test_alarm_and_sleep(c);
     test_alarm_order(c);
     test_interrupts(c);
