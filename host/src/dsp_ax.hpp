@@ -10,9 +10,10 @@
 // across a wait for the CPU (the command list's length, the mails of a task switch), and the
 // order of the reads from memory.
 //
-// Not here because the microcode can't do them either on this host (the lifted program stops
-// with the same complaint): the polyphase sample-rate converter and command 8, which read the
-// coefficient ROM inside the DSP.
+// The microcode's polyphase sample-rate converter and its command 8 read the coefficient ROM
+// inside the DSP, which isn't here (the lifted program stops at the read). The converter is
+// written here with filters of its own (a voice set to it plays, close to but not bit for bit
+// as the console would; BILLY_AX=check can't compare it); command 8 still stops.
 #pragma once
 
 #include "dsp_core.hpp"

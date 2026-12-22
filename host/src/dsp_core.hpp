@@ -290,6 +290,9 @@ struct Core {
 
     uint64_t back_jumps = 0;  // (statistics) backward jumps taken
     uint64_t dma_bytes = 0, aram_reads = 0, aram_writes = 0;
+    // (statistics) milliseconds of a voice the native AX microcode resampled with its own
+    // polyphase filters, which the lifted microcode can't run here (dsp_ax.hpp)
+    uint64_t polyphase_ms = 0;
 
     // The host's side. All are called rarely (a DMA, a mail, an error), never per sample.
     uint8_t* aram = nullptr;                                        // kAramSize bytes

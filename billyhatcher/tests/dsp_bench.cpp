@@ -295,7 +295,13 @@ int main(int argc, char** argv) {
     std::vector<std::string> paths;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
-        if (a == "--frames" && i + 1 < argc) frames = static_cast<unsigned>(std::strtoul(argv[++i], nullptr, 10));
+        if (a == "--frames" && i + 1 < argc) {
+            // (0 or a word divided the times by zero; a number past 32 bits wrapped round.)
+            char* end = nullptr;
+            const unsigned long n = std::strtoul(argv[++i], &end, 10);
+            if (end == argv[i] || *end || n == 0 || n > 100'000'000ul) fail(std::string("--frames ") + argv[i] + ": not a number of frames from 1");
+            frames = static_cast<unsigned>(n);
+        }
         else if (a == "--profile") profile = true;
         else if (a == "--voices") g_voices = true;
         else if (a == "--native") native = true;
@@ -319,17 +325,28 @@ int main(int argc, char** argv) {
         Dsp a(c, lifted), b(c, &qilin::dsp::kAxNative);
         a.log_writes = b.log_writes = true;
         bool same = true;
-        for (unsigned n = 0; n < frames && same; ++n) {
-            a.frame(c.mails);
-            g_voices = false;
+        bool comparable = true;
+        for (unsigned n = 0; n < frames && same && comparable; ++n) {
+            // The native frame first: one with a voice on the polyphase converter is one the lifted
+            // microcode can't mix here (it stopped the bench at the coefficient ROM): said, and the
+            // capture's comparison ends there.
+            const uint64_t polyphase = b.core->polyphase_ms;
             b.frame(c.mails);
+            g_voices = false;
+            if (b.core->polyphase_ms != polyphase) {
+                std::printf("%s: frame %u has a voice on the polyphase converter, which the lifted microcode can't run here: compared up to it\n",
+                            path.c_str(), n);
+                comparable = false;
+                break;
+            }
+            a.frame(c.mails);
             if (const std::string d = differ(a, b); !d.empty()) {
                 std::printf("%s: frame %u differs (lifted / native): %s\n", path.c_str(), n, d.c_str());
                 same = false;
                 status = 1;
             }
         }
-        if (!same) continue;
+        if (!same || !comparable) continue;
         if (a.main != b.main) fail(path + ": main memory differs outside the DMAs logged");
         std::printf("%s: %u frames the same (hash %016llX)\n", path.c_str(), frames, static_cast<unsigned long long>(a.hash(false)));
         Dsp ta(c, lifted), tb(c, &qilin::dsp::kAxNative);

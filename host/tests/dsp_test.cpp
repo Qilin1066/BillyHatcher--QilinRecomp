@@ -189,6 +189,14 @@ void arithmetic() {
     c.hw_write(0xFFD8, 0x8000), c.hw_write(0xFFD9, 0x0040);
     c.hw_write(0xFFD3, 0xBEEF);
     CHECK(aram[0x80] == 0xBE && aram[0x81] == 0xEF);
+    // Reaching its end address the raw port goes back to the start, reading and writing (it stopped the game).
+    c.acc_start = 0x08, c.acc_end = 0x0A, c.acc_current = 0x09;
+    CHECK_EQ(c.hw_read(0xFFD3), (aram[0x12] << 8) | aram[0x13]);
+    CHECK_EQ(c.acc_current, 0x08);
+    c.acc_current = 0x09;
+    c.hw_write(0xFFD3, 0xCAFE);
+    CHECK(aram[0x12] == 0xCA && aram[0x13] == 0xFE && c.acc_current == 0x08);
+    c.acc_end = 0xFFFFFFFFu;
     c.hw_write(0xFFD1, 0);
     c.hw_write(0xFFDA, 0x12);
     c.hw_write(0xFFDB, 100);
@@ -216,6 +224,28 @@ void arithmetic() {
     CHECK_EQ(c.hw_read(0xFFDD), 0);
     c.hw_write(0xFFDC, 0);
     CHECK(!c.acc_samples_stopped && c.sample_exception_due(kIE));
+
+    // A DMA out of instruction memory: its words to main memory, big-endian (it stopped the game).
+    {
+        static uint8_t main_memory[16];
+        c.memory = [](void*, uint32_t address, uint32_t bytes) -> uint8_t* { return address + bytes <= sizeof main_memory ? main_memory + address : nullptr; };
+        c.iram[0x0200] = 0x1234, c.iram[0x0201] = 0xABCD;
+        c.ifx[0xC9] = 3, c.ifx[0xCD] = 0x0200, c.ifx[0xCE] = 0, c.ifx[0xCF] = 4, c.ifx[0xCB] = 4;
+        c.dma();
+        CHECK(main_memory[4] == 0x12 && main_memory[5] == 0x34 && main_memory[6] == 0xAB && main_memory[7] == 0xCD);
+        c.memory = nullptr;
+    }
+
+    // DIRQ reads back as written (a read of it stopped the game).
+    {
+        static int raised = 0;
+        c.irq = [](void*) { ++raised; };
+        c.hw_write(0xFFFB, 1);
+        CHECK(raised == 1 && c.hw_read(0xFFFB) == 1);
+        c.hw_write(0xFFFB, 0);
+        CHECK(raised == 1 && c.hw_read(0xFFFB) == 0);
+        c.irq = nullptr;
+    }
 
     c.dram[0x0100] = 1, c.dram[0x0120] = 2, c.dram[0x0500] = 3;
     CHECK_EQ(c.rd_second(0x0100, 0x0120), 1);
@@ -634,6 +664,78 @@ void ax_loop_and_end(bool loop) {
     if (loop) CHECK_EQ(get16(pb + 2 * 0x3E), at);  // where the next frame goes on
 }
 
+// A voice on the polyphase converter (type 0), which the microcode can't run here (its filters are
+// in the DSP's ROM) and the native one does with its own: at a ratio of one the "16 kHz" filter
+// passes each sample as it is, two places late (the history before it kept in the parameter
+// block); the "8 kHz" one passes a steady level as it is (each place's taps sum to one); the last
+// four samples and the position go back to the parameter block.
+void ax_polyphase(unsigned coef) {
+    std::fill(g_ax_mem.begin(), g_ax_mem.end(), uint8_t{0});
+    Core c;
+    c.aram = g_aram.data();
+    c.memory = [](void*, uint32_t address, uint32_t bytes) -> uint8_t* {
+        const uint32_t a = address & 0x0FFFFFFFu;
+        if (a + bytes > g_ax_mem.size()) std::printf("FAILED: a DMA outside the test's memory (%08X)\n", address), std::exit(1);
+        return g_ax_mem.data() + a;
+    };
+    g_irqs = 0;
+    c.irq = [](void*) { ++g_irqs; };
+    c.iram[0x0D0F + 0] = 0x06A3;  // type 0: the polyphase converter
+    c.iram[0x0D12 + coef] = static_cast<uint16_t>(0x1000 + 0x200 * coef);
+    c.iram[0x0C9F + 3] = 0x087C;
+    c.iram[0x0CAF] = c.iram[0x0CCF] = 0x0863;
+    c.boot(&qilin::dsp::kAxNative, 0x0010);
+    c.halted = false;
+    c.run();
+    c.dsp_mail &= 0x7FFFFFFFu;
+    c.run();
+
+    constexpr uint32_t list = 0x1000, pb = 0x2000, setup = 0x3000, updates = 0x3100, out_s = 0x4000, out_lr = 0x5000;
+    constexpr uint32_t sample_at = 0x800;
+    const auto sample = [&](unsigned i) {
+        return coef == 2 ? static_cast<int16_t>(((int(i) * 389) % 8000 - 4000) * 4) : int16_t{12000};
+    };
+    for (unsigned i = 0; i < 170; ++i) {
+        const auto v = static_cast<uint16_t>(sample(i));
+        g_aram[2 * (sample_at + i)] = static_cast<uint8_t>(v >> 8), g_aram[2 * (sample_at + i) + 1] = static_cast<uint8_t>(v);
+    }
+    const uint16_t words[] = {0, setup >> 16, setup & 0xFFFF, 2, pb >> 16, pb & 0xFFFF, 3, 14, out_s >> 16, out_s & 0xFFFF, out_lr >> 16, out_lr & 0xFFFF, 15};
+    for (unsigned i = 0; i < std::size(words); ++i) put16(list + 2 * i, words[i]);
+    const auto pb_word = [&](unsigned w, uint16_t v) { put16(pb + 2 * w, v); };
+    pb_word(2, pb >> 16), pb_word(3, pb & 0xFFFF);
+    pb_word(4, 0);  // the polyphase converter
+    pb_word(5, static_cast<uint16_t>(coef));
+    pb_word(6, 3);
+    pb_word(7, 1);
+    pb_word(9, 0x8000);
+    pb_word(11, 0x4000);
+    pb_word(0x27, updates >> 16), pb_word(0x28, updates & 0xFFFF);
+    pb_word(0x32, 0x4000);
+    pb_word(0x38, 0x000A);
+    pb_word(0x39, 0), pb_word(0x3A, sample_at);
+    pb_word(0x3B, 0), pb_word(0x3C, sample_at + 1000);
+    pb_word(0x3D, 0), pb_word(0x3E, sample_at);
+    pb_word(0x4F, 0x0800);
+    pb_word(0x53, 1), pb_word(0x54, 0);  // a ratio of one
+
+    c.cpu_mail = 0x80000000u | 0xBABE0000u | 0x40;
+    c.run();
+    c.cpu_mail = 0x80000000u | list;
+    c.run();
+    CHECK(c.waiting);
+    CHECK_EQ(c.dsp_mail, 0xDCD10002u);
+    for (unsigned i = coef == 2 ? 0 : 3; i < 160; ++i) {
+        const int y = (i < 2 ? 0 : sample(i - 2)) / 2;
+        CHECK_EQ(static_cast<int16_t>(get16(out_lr + 4 * i + 2)), y);
+        CHECK_EQ(static_cast<int16_t>(get16(out_lr + 4 * i)), y / 2);
+    }
+    CHECK_EQ(get16(pb + 2 * 0x3E), sample_at + 160);
+    CHECK_EQ(static_cast<int16_t>(get16(pb + 2 * 0x59)), sample(159));
+    CHECK_EQ(static_cast<int16_t>(get16(pb + 2 * 0x56)), sample(156));
+    CHECK_EQ(get16(pb + 2 * 0x55), 0);  // the fraction
+    CHECK_EQ(c.polyphase_ms, 5);  // (BILLY_AX=check gives the game such a run of the native microcode)
+}
+
 }  // namespace
 
 int main() {
@@ -646,6 +748,8 @@ int main() {
     ax_native();
     ax_loop_and_end(true);
     ax_loop_and_end(false);
+    ax_polyphase(2);
+    ax_polyphase(0);
     if (g_failed) {
         std::printf("%d checks failed\n", g_failed);
         return 1;

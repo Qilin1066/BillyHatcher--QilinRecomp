@@ -170,8 +170,9 @@ enum class SoundOutput : uint8_t { stereo, surround, device };
 // them: what is the same in both is the centre's, what is opposite is the
 // rear's. This is the passive decoder a receiver of the time had: left and
 // right as they are, the centre their sum, the rear their difference (band
-// limited to 7 kHz and 10 ms late, as the specification asks, so that front
-// sounds leaking into it are heard from the front), both 3 dB down; nothing
+// limited to 100 Hz - 7 kHz, each edge a second-order Butterworth filter, and
+// 10 ms late, as the specification asks, so that front sounds leaking into it
+// are heard from the front), both 3 dB down; nothing
 // in the LFE channel (bass is the speakers' own to manage). Frames in:
 // left, right. Frames out: front left, front right, centre, LFE, rear left,
 // rear right (SDL's order for six channels).
@@ -180,19 +181,23 @@ public:
     void set_rate(unsigned rate) {
         rate_ = rate ? rate : 32000;
         delay_.assign(std::max<size_t>(1, size_t(rate_) / 100), 0.0f);  // 10 ms (a sample at least: none below 100 Hz read past an empty line)
-        at_ = 0, low_ = 0.0f;
-        // One pole at 7 kHz.
-        const double x = 2.0 * 3.14159265358979323846 * 7000.0 / double(rate_);
-        k_ = float(x / (x + 1.0));
+        at_ = 0;
+        // The band's edges at 12 dB an octave, 3 dB down at 100 Hz and 7 kHz exactly: one pole each
+        // let through a quarter of the sound an octave outside the band (the bass of a wide stereo
+        // mix, which isn't the rear's, and the hiss and sibilance the specification keeps out of
+        // it). An edge at or past Nyquist has nothing to take away and is left out.
+        high_pass_ = Biquad::butterworth(100.0, rate_, true);
+        low_pass_ = Biquad::butterworth(7000.0, rate_, false);
     }
     void decode(const int16_t* lr, size_t frames, int16_t* out) {
         if (delay_.empty()) set_rate(rate_);
         constexpr float half_power = 0.70710678f;
         for (size_t i = 0; i < frames; ++i) {
             const float l = lr[2 * i], r = lr[2 * i + 1];
-            low_ += k_ * ((l - r) * half_power - low_);
+            const float difference = (l - r) * half_power;
+            const float band = low_pass_.run(high_pass_.run(difference));
             const float rear = delay_[at_];
-            delay_[at_] = low_;
+            delay_[at_] = band;
             at_ = (at_ + 1) % delay_.size();
             int16_t* o = out + 6 * i;
             o[0] = lr[2 * i], o[1] = lr[2 * i + 1];
@@ -204,11 +209,38 @@ public:
     }
 
 private:
+    // A second-order section (transposed direct form II), its state flushed to zero once it has
+    // decayed out of hearing: in the silence after a sound it would otherwise sink into the
+    // denormal floats, a hundred times slower each on x86, on the device's thread.
+    struct Biquad {
+        float b0 = 1.0f, b1 = 0.0f, b2 = 0.0f, a1 = 0.0f, a2 = 0.0f, z1 = 0.0f, z2 = 0.0f;
+        // A Butterworth low or high pass at `hz` (Q of 1/sqrt 2, the bilinear transform's); one
+        // that passes everything where the edge isn't below Nyquist.
+        static Biquad butterworth(double hz, unsigned rate, bool high) {
+            constexpr double pi = 3.14159265358979323846;
+            const double w = 2.0 * pi * hz / double(rate);
+            Biquad f;
+            if (!(w < pi)) return f;
+            const double c = std::cos(w), alpha = std::sin(w) * 0.70710678118654752, a0 = 1.0 + alpha;
+            const double edge = high ? (1.0 + c) / 2.0 : (1.0 - c) / 2.0;
+            f.b0 = float(edge / a0), f.b1 = float((high ? -2.0 : 2.0) * edge / a0), f.b2 = f.b0;
+            f.a1 = float(-2.0 * c / a0), f.a2 = float((1.0 - alpha) / a0);
+            return f;
+        }
+        float run(float x) {
+            const float y = b0 * x + z1;
+            z1 = b1 * x - a1 * y + z2;
+            z2 = b2 * x - a2 * y;
+            if (std::fabs(z1) < 1e-15f) z1 = 0.0f;
+            if (std::fabs(z2) < 1e-15f) z2 = 0.0f;
+            return y;
+        }
+    };
     static int16_t clip(float v) { return static_cast<int16_t>(std::clamp(v, -32768.0f, 32767.0f)); }
     unsigned rate_ = 32000;
     std::vector<float> delay_;
     size_t at_ = 0;
-    float low_ = 0.0f, k_ = 0.0f;
+    Biquad high_pass_, low_pass_;
 };
 
 class AudioOut {
@@ -245,7 +277,9 @@ public:
     // For the main thread, every pass (cheap: it looks twice a second): a
     // device that stopped asking for sound for a second (unplugged, lost) is
     // left for the system's default; with no device at all, again every 3 s
-    // until one is there. Returns what changed, for the log (empty: nothing).
+    // until one is there; the settings' device, plugged in again while the
+    // default stood in for it, is gone back to. Returns what changed, for the
+    // log (empty: nothing).
     std::string keep_playing();
     // Tests: the device stops asking for sound, as an unplugged one does.
     void stop_device_for_test();
@@ -286,6 +320,7 @@ private:
     bool open(bool fallback);
     void set_target();
     std::string follow_device_period();
+    std::string return_to_chosen(uint64_t now);
     void set_device_period(double period_ms);
     void close();
 
@@ -306,6 +341,10 @@ private:
     // event (audio.cpp's removal_watch).
     std::atomic<uint32_t> stream_device_{0};
     uint64_t feeds_seen_ = 0, checked_ns_ = 0, retry_ns_ = 0;  // keep_playing's own
+    // The system's default plays while the settings name a device (not connected at open, or
+    // unplugged since): keep_playing looks for it every few seconds and goes back to it.
+    bool on_fallback_ = false;
+    uint64_t chosen_look_ns_ = 0, chosen_wait_ns_ = 3'000'000'000;
     unsigned silent_ = 0;
     bool paused_ = false;  // set_paused's (the main thread's, as keep_playing)
     unsigned rate_ = 0, channels_ = 2;

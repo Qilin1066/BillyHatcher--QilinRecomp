@@ -10,7 +10,9 @@
 #include <cstdio>
 #include <cstring>
 #include <future>
+#include <string>
 #include <thread>
+#include <utility>
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -36,6 +38,8 @@ constexpr GUID kIidEnumerator = {0xA95664D2, 0x9614, 0x4F35, {0xA7, 0x46, 0xDE, 
 constexpr GUID kIidClient = {0x1CB9AD4C, 0xDBFA, 0x4C32, {0xB1, 0x78, 0xC2, 0xF5, 0x68, 0xA7, 0x03, 0xB2}};
 constexpr GUID kIidRender = {0xF294ACFC, 0x3146, 0x4483, {0xA7, 0xBF, 0xAD, 0xDC, 0xA7, 0xC2, 0x60, 0xE2}};
 constexpr GUID kIidVolume = {0x5CDF2C82, 0x841E, 0x4546, {0x97, 0x22, 0x0C, 0xF7, 0x40, 0x78, 0x22, 0x9A}};
+constexpr GUID kIidUnknown = {0x00000000, 0x0000, 0x0000, {0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
+constexpr GUID kIidNotification = {0x7991EEC9, 0x7E89, 0x4D85, {0x83, 0x90, 0x6C, 0x70, 0x3C, 0xEC, 0x60, 0xC0}};  // IMMNotificationClient
 constexpr GUID kSubPcm = {0x00000001, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71}};
 constexpr GUID kSubFloat = {0x00000003, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71}};
 const PROPERTYKEY kFriendlyName = {{0xA45C254E, 0xDF1C, 0x4EFD, {0x80, 0x20, 0x67, 0xD1, 0x46, 0xA8, 0x50, 0xE0}}, 14};  // PKEY_Device_FriendlyName (SDL's names)
@@ -73,11 +77,34 @@ WAVEFORMATEXTENSIBLE wave_format(const SampleFormat& f, WORD channels, DWORD mas
     return wf;
 }
 
+// The usual speakers for a count of channels (Windows' KSAUDIO_SPEAKER_* layouts), 0 for an unusual count.
+DWORD default_channel_mask(WORD channels) {
+    constexpr DWORD fl = SPEAKER_FRONT_LEFT, fr = SPEAKER_FRONT_RIGHT, fc = SPEAKER_FRONT_CENTER, lfe = SPEAKER_LOW_FREQUENCY;
+    constexpr DWORD bl = SPEAKER_BACK_LEFT, br = SPEAKER_BACK_RIGHT, sl = SPEAKER_SIDE_LEFT, sr = SPEAKER_SIDE_RIGHT;
+    switch (channels) {
+        case 1: return fc;
+        case 2: return fl | fr;
+        case 4: return fl | fr | bl | br;
+        case 6: return fl | fr | fc | lfe | bl | br;
+        case 8: return fl | fr | fc | lfe | bl | br | sl | sr;
+        default: return 0;
+    }
+}
+
 std::string utf8(const wchar_t* w) {
     const int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, nullptr, 0, nullptr, nullptr);
     std::string s(n > 0 ? size_t(n) : 0, '\0');
     if (n > 0) WideCharToMultiByte(CP_UTF8, 0, w, -1, s.data(), n, nullptr, nullptr), s.pop_back();
     return s;
+}
+
+// The endpoint's own id (stable for the device), empty if it can't be had.
+std::wstring endpoint_id(IMMDevice* device) {
+    std::wstring id;
+    LPWSTR text = nullptr;
+    if (device && SUCCEEDED(device->GetId(&text)) && text) id = text;
+    if (text) CoTaskMemFree(text);
+    return id;
 }
 
 std::string friendly_name(IMMDevice* device) {
@@ -90,6 +117,62 @@ std::string friendly_name(IMMDevice* device) {
     PropVariantClear(&v);
     return name;
 }
+
+// Windows' word of its devices (IMMNotificationClient), on threads of Windows': the device held
+// was unplugged, disabled or removed, or, held on the system's default, the default changed. It
+// only notes why and wakes the device's thread, which lets the device go so that AudioOut opens
+// another at once. (The default was looked at once a second, and a device unplugged was noticed
+// only by AudioOut after a second of silence: its events stop, and the thread just waited on.)
+class Watch final : public IMMNotificationClient {
+public:
+    Watch(std::wstring id, bool on_default, HANDLE wake) : id_(std::move(id)), on_default_(on_default), wake_(wake) {}
+    Watch(const Watch&) = delete;
+    Watch& operator=(const Watch&) = delete;
+    const char* why() const { return why_.load(std::memory_order_acquire); }
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** out) override {
+        if (!out) return E_POINTER;
+        if (std::memcmp(&riid, &kIidUnknown, sizeof(GUID)) == 0 || std::memcmp(&riid, &kIidNotification, sizeof(GUID)) == 0) {
+            *out = static_cast<IMMNotificationClient*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *out = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return refs_.fetch_add(1, std::memory_order_relaxed) + 1; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG left = refs_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (left == 0) delete this;
+        return left;
+    }
+    HRESULT STDMETHODCALLTYPE OnDefaultDeviceChanged(EDataFlow flow, ERole role, LPCWSTR id) override {
+        if (on_default_ && flow == eRender && role == eConsole && (!id || id_ != id)) say("Windows' default device changed");
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(LPCWSTR id, DWORD state) override {
+        if (id && id_ == id && state != DEVICE_STATE_ACTIVE) say("the device was unplugged or disabled");
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE OnDeviceRemoved(LPCWSTR id) override {
+        if (id && id_ == id) say("the device was removed");
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE OnDeviceAdded(LPCWSTR) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnPropertyValueChanged(LPCWSTR, const PROPERTYKEY) override { return S_OK; }
+
+private:
+    ~Watch() = default;  // (Release's)
+    void say(const char* why) {
+        const char* none = nullptr;
+        if (why_.compare_exchange_strong(none, why, std::memory_order_acq_rel)) SetEvent(wake_);
+    }
+    const std::wstring id_;
+    const bool on_default_;
+    const HANDLE wake_;
+    std::atomic<ULONG> refs_{1};
+    std::atomic<const char*> why_{nullptr};
+};
 
 // MMCSS's "Pro Audio" class for the device's thread, from avrt.dll when it's there (not linked:
 // a thread at its normal priority still plays, only with less margin).
@@ -119,6 +202,7 @@ struct Exclusive::State {
     std::thread thread;
     HANDLE stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     std::atomic<bool> paused{false};
+    std::atomic<const char*> gone{nullptr};  // why the device's thread stopped by itself (Exclusive::gone)
     SDL_AudioStream* stream = nullptr;
     ~State() {
         if (stop) CloseHandle(stop);
@@ -158,16 +242,22 @@ void serve(Exclusive::State* st, const std::string& wanted, const SDL_AudioSpec&
                 if (SUCCEEDED(all->Item(i, d.out())) && friendly_name(d.p) == wanted) std::swap(device.p, d.p);
             }
     }
+    const bool on_default = !device.p;
     if (!device.p && FAILED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, device.out()))) return refuse("no output device");
     const std::string name = friendly_name(device.p);
+    const std::wstring id = endpoint_id(device.p);
     if (FAILED(device->Activate(kIidClient, CLSCTX_ALL, nullptr, client.out<void>()))) return refuse("the device can't be opened");
     // The device's own channels and layout, from its shared format.
     WAVEFORMATEX* mix = nullptr;
     if (FAILED(client->GetMixFormat(&mix)) || !mix) return refuse("the device has no format");
     const WORD channels = mix->nChannels;
     const unsigned mix_rate = mix->nSamplesPerSec;
-    DWORD mask = channels == 2 ? (SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT) : 0;
+    DWORD mask = 0;
     if (mix->wFormatTag == WAVE_FORMAT_EXTENSIBLE) mask = reinterpret_cast<WAVEFORMATEXTENSIBLE*>(mix)->dwChannelMask;
+    // A shared format that names no layout (a plain WAVEFORMATEX, or an extensible one with a mask
+    // of 0: some drivers' own) is the usual one for its channels; a mask of 0 offered for more than
+    // two was refused by every format, and exclusive mode with it.
+    if (mask == 0) mask = default_channel_mask(channels);
     CoTaskMemFree(mix);
     const std::optional<SampleFormat> chosen = choose_format(mix_rate, [&](const SampleFormat& f) {
         const WAVEFORMATEXTENSIBLE wf = wave_format(f, channels, mask);
@@ -238,20 +328,55 @@ void serve(Exclusive::State* st, const std::string& wanted, const SDL_AudioSpec&
 
     const UINT32 block = wf.Format.nBlockAlign;
     const int bytes = int(frames * block);
-    const HANDLE waits[] = {st->stop, event};
+    // Held on the system's default, Windows' default changed (a headset chosen, speakers plugged
+    // in): this one is let go so that AudioOut opens the new one, as SDL moves a shared stream; and
+    // the device held unplugged: let go at once. Told by Windows (Watch); where it won't tell, the
+    // default is looked at once a second as before.
+    const HANDLE wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    Watch* watch = wake && !id.empty() ? new Watch(id, on_default, wake) : nullptr;
+    if (watch && FAILED(enumerator->RegisterEndpointNotificationCallback(watch))) watch->Release(), watch = nullptr;
+    const HANDLE waits[] = {st->stop, event, wake};
+    const DWORD wait_count = watch ? 3 : 2;
     float system_gain = 1.0f;  // the stream's gain: Windows' volume only (the game's is on the samples: AudioOut's feed)
-    for (unsigned n = 0;; ++n) {
-        const DWORD woke = WaitForMultipleObjects(2, waits, FALSE, 200);
+    ULONGLONG looked = GetTickCount64();
+    ULONGLONG volume_looked = 0;  // (0: at the first period)
+    for (;;) {
+        const DWORD woke = WaitForMultipleObjects(wait_count, waits, FALSE, 200);
         if (woke == WAIT_OBJECT_0) break;          // told to stop
-        if (woke == WAIT_FAILED) break;            // (would return at once again: a busy spin of a core, no sound)
+        if (woke == WAIT_FAILED) {                 // (would return at once again: a busy spin of a core, no sound)
+            st->gone = "the device's wait failed";
+            break;
+        }
+        if (woke == WAIT_OBJECT_0 + 2) {           // Windows said the device went, or the default moved
+            st->gone = watch->why();
+            break;
+        }
+        if (!watch && on_default && !id.empty() && GetTickCount64() - looked >= 1000) {
+            looked = GetTickCount64();
+            Com<IMMDevice> now;
+            if (SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, now.out())) && endpoint_id(now.p) != id) {
+                st->gone = "Windows' default device changed";
+                break;
+            }
+        }
         if (woke != WAIT_OBJECT_0 + 1) continue;   // a stall: wait on
-        if (FAILED(render->GetBuffer(frames, &data))) break;  // the device went away (AudioOut sees its callbacks stop)
+        if (const HRESULT got_buffer = render->GetBuffer(frames, &data); FAILED(got_buffer)) {
+            // An event before the device has played the buffer out (some drivers signal early once
+            // in a while): this period's fill waits for the next event. Anything else: the device
+            // went away (AudioOut sees its callbacks stop), as before; this one dropped it too.
+            if (got_buffer == AUDCLNT_E_BUFFER_TOO_LARGE) continue;
+            st->gone = "the device went away";
+            break;
+        }
         int got = 0;
         // SDL takes the stream's lock and asks AudioOut for what it needs (its feed): the same path as shared.
         if (!st->paused.load(std::memory_order_relaxed)) got = std::max(SDL_GetAudioStreamData(stream, data, bytes), 0);
         if (got < bytes) std::memset(data + got, 0, size_t(bytes - got));
         render->ReleaseBuffer(frames, 0);
-        if (volume.p && n % 128 == 0) {  // Windows' volume, every few tenths of a second
+        // Windows' volume, ten times a second (it was every 128 periods: with a device's 10 ms
+        // periods, a change of the volume or the mute was heard 1.3 s late).
+        if (const ULONGLONG at = GetTickCount64(); volume.p && (volume_looked == 0 || at - volume_looked >= 100)) {
+            volume_looked = at;
             BOOL mute = FALSE;
             float db = 0.0f;
             if (FAILED(volume->GetMute(&mute))) mute = FALSE;
@@ -261,6 +386,11 @@ void serve(Exclusive::State* st, const std::string& wanted, const SDL_AudioSpec&
         }
     }
     client->Stop();
+    if (watch) {
+        enumerator->UnregisterEndpointNotificationCallback(watch);
+        watch->Release();
+    }
+    if (wake) CloseHandle(wake);
     CloseHandle(event);
 }
 
@@ -307,6 +437,7 @@ Exclusive::~Exclusive() {
 }
 
 void Exclusive::set_paused(bool paused) { state_->paused.store(paused, std::memory_order_relaxed); }
+const char* Exclusive::gone() const { return state_->gone.load(std::memory_order_acquire); }
 
 }  // namespace qilin::host::wasapi
 #endif

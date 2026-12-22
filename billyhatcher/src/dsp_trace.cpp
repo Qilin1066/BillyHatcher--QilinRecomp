@@ -8,6 +8,7 @@
 // Neither costs anything when unset. The dump is game data: keep it out of the repository.
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -16,6 +17,7 @@
 #include <map>
 #include <mutex>
 #include <string>
+#include <vector>
 
 #include "audio.hpp"
 #include "os.hpp"
@@ -34,6 +36,11 @@ FILE* g_wav = nullptr;
 uint64_t g_wav_frames = 0, g_wav_committed_frames = 0;
 unsigned g_wav_rate = 0, g_wav_source_rate = 0, g_trace_rate = 0;
 unsigned g_events_left = 120;  // of the first register traffic, logged one by one
+// Sound at another rate than the dump's (the DMA's rate changed): converted to the dump's, by
+// straight lines between the samples, the place carried over from one buffer to the next.
+std::vector<int16_t> g_converted;
+double g_convert_at = 0;     // where the next output frame falls, in input frames from this buffer's first (-1: the last's)
+int16_t g_convert_last[2] = {};
 
 struct Window {
     uint64_t frames = 0, clipped = 0, zero_frames = 0;
@@ -89,7 +96,26 @@ void dump_samples(const int16_t* lr, size_t frames, unsigned rate) {
             return;
         }
     } else if (rate != g_wav_rate && rate != g_wav_source_rate) {
-        rt::log("audio trace: the rate changed from %u to %u Hz: the dump keeps the first", g_wav_rate, rate);
+        rt::log("audio trace: the rate changed from %u to %u Hz: the dump keeps the first, the sound converted to it", g_wav_rate, rate);
+    }
+    if (rate != g_wav_rate && frames) {
+        // (Before, the samples went in as they were: played at the file's rate, too high or too low and out of time.)
+        if (rate != g_wav_source_rate) g_convert_at = 0;
+        const double step = double(rate) / double(g_wav_rate);
+        g_converted.clear();
+        double at = g_convert_at;
+        for (; at < double(frames - 1); at += step) {  // (a place past the last pair is the next buffer's, from its i = -1)
+            const double whole = std::floor(at), part = at - whole;
+            const auto i = static_cast<std::ptrdiff_t>(whole);
+            for (unsigned c = 0; c < 2; ++c) {
+                const double a = i < 0 ? g_convert_last[c] : lr[2 * size_t(i) + c], b = lr[2 * size_t(i + 1) + c];
+                g_converted.push_back(static_cast<int16_t>(std::lround(a + (b - a) * part)));
+            }
+        }
+        g_convert_at = at - double(frames);
+        g_convert_last[0] = lr[2 * (frames - 1)], g_convert_last[1] = lr[2 * (frames - 1) + 1];
+        lr = g_converted.data();
+        frames = g_converted.size() / 2;
     }
     g_wav_source_rate = rate;
 
@@ -208,7 +234,8 @@ void samples(const int16_t* lr, size_t frames, unsigned rate) {
 void dma(unsigned control, unsigned at, unsigned words, const uint8_t* p) {
     const std::lock_guard<std::recursive_mutex> lock(g_mutex);
     if (!g_on) return;
-    ++g_w.dsp_dma[((control & 1u) << 28) | (words << 16) | at];
+    // (Direction in the top bit: a whole data memory's 0x1000 words reached the direction's bit 28 and read as the other way.)
+    ++g_w.dsp_dma[((control & 1u) << 31) | ((words & 0x7FFFu) << 16) | at];
     if (at == 0x0B80 && words == 0x62 && !(control & 1)) ++g_w.pb[(unsigned(p[14] << 8 | p[15]) << 16) | unsigned(p[16] << 8 | p[17])];
 }
 

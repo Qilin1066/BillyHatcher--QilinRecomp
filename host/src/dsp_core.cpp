@@ -3,14 +3,14 @@
 //
 // 0xFFxx, as the microcode uses them (GameCube DSP User's Manual; the raw
 // port's behaviour is Dolphin's Accelerator.cpp as fact):
-//   C9 DSCR  bit 0 to the CPU, bit 1 instruction memory, bit 2 busy (never: a DMA is done at once)
+//   C9 DSCR  bit 0 to the CPU, bit 1 instruction memory (out of it only), bit 2 busy (never: a DMA is done at once)
 //   CB DSBL  length in bytes; writing it does the DMA    CD DSPA  word address in the DSP
 //   CE/CF    main memory address
 //   D1 FORMAT (bits 0-1 the raw port's unit: 0 nibble, 1 byte, 2 word)
 //   D3 ACDRAW a unit of ARAM at the current address, which then steps; written, it stores a word
 //   D4/D5 start, D6/D7 end, D8/D9 current address (in units; bit 31 is set for writing)
 //   DA predictor and scale, DB/DC sample history, DD decoded sample, DE gain, DF PCM input
-//   FB DIRQ  bit 0: interrupt the CPU
+//   FB DIRQ  bit 0: interrupt the CPU (reads back as written)
 //   FC/FD    mail to the CPU (FD sets "unread")    FE/FF  mail from the CPU (reading FF takes it)
 #include "dsp_core.hpp"
 
@@ -131,6 +131,9 @@ uint16_t Core::hw_read(uint16_t a) {
         case 0xD8: return static_cast<uint16_t>(acc_current >> 16);
         case 0xD9: return static_cast<uint16_t>(acc_current);
         case 0xDD: return accelerator_sample();
+        // DIRQ reads back as last written (the interrupt was raised by the write itself: nothing is
+        // left pending). A microcode reading it stopped the game.
+        case 0xFB:
         case 0xCB: case 0xCD: case 0xCE: case 0xCF: case 0xD1: case 0xD2: case 0xDA: case 0xDB: case 0xDC: case 0xDE:
         case 0xDF: case 0xEF:
             return ifx[a & 0xFF];
@@ -145,6 +148,7 @@ void Core::hw_write(uint16_t a, uint16_t v) {
     const unsigned n = a & 0xFF;
     switch (n) {
         case 0xFB:
+            ifx[n] = v;
             if ((v & 1) && irq) irq(user);
             return;
         case 0xFC: dsp_mail = (dsp_mail.load() & 0xFFFF) | (uint32_t(v & 0x7FFF) << 16); return;
@@ -252,12 +256,21 @@ bool Core::run_rom_mixer(uint16_t address) {
 void Core::dma() {
     const uint32_t address = (uint32_t(ifx[0xCE]) << 16) | ifx[0xCF];
     const unsigned control = ifx[0xC9] & 3, words = ifx[0xCB] / 2, at = ifx[0xCD];
-    if (control & 2) die("the microcode starts a DMA on its instruction memory (DSCR %04X) at %04X: not handled", ifx[0xC9], pc);
-    if (at + words > 0x1000) die("a DSP DMA of %u words at %04X leaves the data RAM", words, at);
+    // Into instruction memory would change the program under the lifted code: not done. Out of it
+    // (a microcode saving its code or tables to main memory) is a copy like any other, which
+    // stopped the game before.
+    if (control == 2) die("the microcode starts a DMA into its instruction memory (DSCR %04X) at %04X: not handled", ifx[0xC9], pc);
+    if (at + words > 0x1000) die("a DSP DMA of %u words at %04X leaves the DSP's RAM", words, at);
     if (!words) return;
     if (!memory) die("a DSP DMA with no main memory to reach");
     uint8_t* p = memory(user, address, words * 2);
+    // (A host that can't give that much main memory there says so: before, a null was copied through.)
+    if (!p) die("a DSP DMA of %u bytes reaches main memory at %08X, where there is none", words * 2, address);
     dma_bytes += words * 2;
+    if (control == 3) {
+        for (unsigned i = 0; i < words; ++i) p[2 * i] = static_cast<uint8_t>(iram[at + i] >> 8), p[2 * i + 1] = static_cast<uint8_t>(iram[at + i]);
+        return;
+    }
     if (dma_hook) dma_hook(user, control, at, words, p);
     // Main memory is big-endian, so every word is turned round: AX moves every voice's parameter
     // block both ways every frame. Eight words at a time where the host has 16-byte vectors
@@ -391,10 +404,13 @@ unsigned Core::accelerator_samples(uint16_t* out, unsigned n) {
     return k;
 }
 
+// The raw port steps its address a unit at a time; reaching the end address it goes back to the
+// start, as the hardware does, and raises nothing (a microcode that streams through a ring of
+// ARAM with it, or clears a block and runs one past it, carries on; this stopped the game).
 uint16_t Core::accelerator_read() {
     const auto value = accelerator_unit(acc_current, ifx[0xD1] & 3u);
-    if (++acc_current >= acc_end)
-        die("the accelerator's raw port reached its end address %08X (at %04X): not handled", acc_end, pc);
+    if (++acc_current >= acc_end) acc_current = acc_start;
+    acc_current &= 0xBFFFFFFFu;
     return value;
 }
 
@@ -404,8 +420,8 @@ void Core::accelerator_write(uint16_t v) {
     const uint32_t a = acc_current, mask = static_cast<uint32_t>(kAramSize - 1);
     aram[(a * 2) & mask] = static_cast<uint8_t>(v >> 8);
     aram[(a * 2 + 1) & mask] = static_cast<uint8_t>(v);
-    if (++acc_current >= acc_end)
-        die("the accelerator's raw port reached its end address %08X (at %04X): not handled", acc_end, pc);
+    if (++acc_current >= acc_end) acc_current = acc_start;
+    acc_current &= 0xBFFFFFFFu;
 }
 
 }  // namespace qilin::dsp

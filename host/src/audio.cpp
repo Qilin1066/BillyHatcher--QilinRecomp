@@ -105,6 +105,7 @@ bool AudioOut::open(bool fallback) {
         if (id == SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK)
             std::fprintf(stderr, "billy: the settings' sound device \"%s\" isn't connected: using the system's default\n", options_.device.c_str());
     }
+    on_fallback_ = !options_.device.empty() && id == SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
     // Surround where it's asked for, or where it's left to a device that has six channels or more.
     channels_ = options_.output == SoundOutput::surround ? 6 : 2;
     if (options_.output == SoundOutput::device) {
@@ -130,6 +131,7 @@ bool AudioOut::open(bool fallback) {
         std::string why = "SDL's sound driver isn't WASAPI";
         if (driver && std::string_view(driver) == "wasapi")
             exclusive_ = wasapi::Exclusive::open(id == SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK ? std::string() : device_name_, spec, why);
+        const std::string shared_name = device_name_;  // (the exclusive description replaces it below)
         if (exclusive_) {
             stream_ = exclusive_->stream();
             device_name_ = exclusive_->description();
@@ -143,6 +145,9 @@ bool AudioOut::open(bool fallback) {
             // other refusal of exclusive mode (this ended the game before).
             why = std::string("its stream can't be fed: ") + SDL_GetError();
             close();
+            // The device by its own name again: the log, the menu and the look for the settings' device
+            // (keep_playing, the constructor's fallback) went on with the exclusive description.
+            device_name_ = shared_name;
         }
         if (why != exclusive_refused_)  // (said once, not at every retry for a lost device)
             std::fprintf(stderr, "billy: sound: no exclusive mode on %s (%s): sharing it through SDL\n", device_name_.c_str(), why.c_str());
@@ -221,8 +226,14 @@ void AudioOut::set_target() {
 std::string AudioOut::keep_playing() {
     const uint64_t now = SDL_GetTicksNS();
     if (now - checked_ns_ < 500'000'000) return {};
-    // A stream SDL failed on (lose): opened again now, paused or not.
-    const bool lost = lost_.load(std::memory_order_acquire);
+    // A stream SDL failed on (lose), or an exclusive device let go (wasapi.hpp's gone): opened again
+    // now, paused or not.
+#if defined(_WIN32)
+    const char* exclusive_gone = exclusive_ ? exclusive_->gone() : nullptr;
+#else
+    const char* exclusive_gone = nullptr;
+#endif
+    const bool lost = lost_.load(std::memory_order_acquire) || exclusive_gone;
     if (lost) {
         checked_ns_ = now, feeds_seen_ = feeds_.load(std::memory_order_relaxed);
     } else {
@@ -238,7 +249,9 @@ std::string AudioOut::keep_playing() {
         // A long time since the last look: this thread didn't run either (the PC asleep): not the device's fault.
         if (moved || since > 2'000'000'000) {
             silent_ = 0;
-            return moved ? follow_device_period() : std::string();
+            if (!moved) return {};
+            if (std::string back = return_to_chosen(now); !back.empty()) return back;
+            return follow_device_period();
         }
         if (stream_ && ++silent_ < 2) return {};
         if (!stream_ && now - retry_ns_ < 3'000'000'000) return {};
@@ -253,13 +266,50 @@ std::string AudioOut::keep_playing() {
         audio_up_ = SDL_InitSubSystem(SDL_INIT_AUDIO);
         if (!audio_up_) return {};
     }
-    if (!open(true)) {
+    // A stream SDL failed on, or no device before: the settings' device if it's there (open's
+    // own choice); one that stopped asking for sound: the system's default, as it may be listed
+    // still and stopped (a driver that hangs) rather than gone.
+    const bool chosen_first = (lost || was == "none") && !options_.device.empty();
+    if (!(chosen_first && open(false)) && !open(true)) {
         device_name_ = "none";
         return was == "none" ? std::string() : "sound: " + was + " stopped, and there is no other sound device: silent until one is connected";
     }
     // (As Mario Kart: Double Dash!! QilinRecomp's: no device before isn't one that stopped.)
     if (was == "none") return "sound: a device is connected: now on " + device_name_ + (surround() ? ", 5.1" : ", stereo");
-    return "sound: " + was + (lost ? " failed" : " stopped (unplugged?)") + ": now on " + device_name_ + (surround() ? ", 5.1" : ", stereo");
+    const std::string how = exclusive_gone ? std::string(" stopped (") + exclusive_gone + ")" : lost ? " failed" : " stopped (unplugged?)";
+    return "sound: " + was + how + ": now on " + device_name_ + (surround() ? ", 5.1" : ", stereo");
+}
+
+// The settings' device while the default stands in for it: plugged in again (SDL lists it), the
+// stream goes back to it. Looked for every 3 s; if it's listed but won't open (another program
+// has it exclusively, say), the default is opened again and the next look is 30 s on.
+std::string AudioOut::return_to_chosen(uint64_t now) {
+    if (!on_fallback_ || options_.device.empty() || now - chosen_look_ns_ < chosen_wait_ns_) return {};
+    chosen_look_ns_ = now;
+    bool listed = false;
+    int n = 0;
+    if (SDL_AudioDeviceID* ids = SDL_GetAudioPlaybackDevices(&n)) {
+        for (int i = 0; i < n && !listed; ++i)
+            if (const char* name = SDL_GetAudioDeviceName(ids[i])) listed = options_.device == name;
+        SDL_free(ids);
+    }
+    if (!listed) return {};
+    const std::string was = device_name_;
+    const std::lock_guard l(device_lock_);
+    close();
+    silent_ = 0;
+    if (open(false)) {
+        if (on_fallback_) return {};  // (gone again between the look and the open: on the default as before)
+        chosen_wait_ns_ = 3'000'000'000;
+        return "sound: " + options_.device + " is connected again: now on " + device_name_ + (surround() ? ", 5.1" : ", stereo");
+    }
+    const std::string why = SDL_GetError();
+    chosen_wait_ns_ = 30'000'000'000;
+    if (!open(true)) {
+        device_name_ = "none";
+        return "sound: " + options_.device + " is connected but won't open (" + why + "), nor will " + was + ": silent until a device does";
+    }
+    return "sound: " + options_.device + " is connected but won't open (" + why + "): staying on " + device_name_ + ", looking again in 30 s";
 }
 
 // SDL moves a stream on the system's default device to the new default when the system's
@@ -294,7 +344,11 @@ void AudioOut::set_device_period(double period_ms) {
     }
     const StreamLock stream_lock(stream_);
     target_ms_ = limits.target_ms, cap_ms_ = limits.cap_ms;
+    const size_t before = queue_.size();
     queue_.set_limits(frames_of(target_ms_, rate_), frames_of(cap_ms_, rate_));
+    // A shorter cap trims the queue's oldest sound: a jump in the samples, bridged as any trim
+    // (feed's AudioTransitions); it was played straight through, a click.
+    if (queue_.size() < before) discontinuity_ = true;
 }
 void AudioOut::set_device_period_for_test(double period_ms) { set_device_period(period_ms); }
 

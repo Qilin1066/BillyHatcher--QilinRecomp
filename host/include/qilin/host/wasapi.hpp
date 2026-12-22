@@ -59,6 +59,10 @@ inline const char* refusal(uint32_t hr) {
     case 0x88890004u: return "the device went away";                                // AUDCLNT_E_DEVICE_INVALIDATED
     case 0x8889000Fu: return "the driver can't start an audio client";              // AUDCLNT_E_ENDPOINT_CREATE_FAILED
     case 0x8889000Bu: return "the device is busy";                                  // AUDCLNT_E_BUFFER_OPERATION_PENDING
+    case 0x88890010u: return "Windows' audio service isn't running";                // AUDCLNT_E_SERVICE_NOT_RUNNING
+    case 0x88890017u: return "the driver ran out of processor time";                // AUDCLNT_E_CPUUSAGE_EXCEEDED
+    case 0x88890026u: return "the device was reset (a driver update or a format change)";  // AUDCLNT_E_RESOURCES_INVALIDATED
+    case 0x88890019u: return "the device refused every period it was offered";      // AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED (after the retry)
     case 0x80070005u: return "access denied";                                       // E_ACCESSDENIED
     case 0x80070057u: return "the driver refused the request";                      // E_INVALIDARG
     default: return "the device refused exclusive mode";
@@ -92,6 +96,10 @@ public:
     const std::string& description() const { return description_; }  // the device's name, rate, channels and samples, for the log
     // Silence, the stream left alone (the app in the background), or playing again.
     void set_paused(bool paused);
+    // Why the device's thread stopped by itself (the device went away; held on the system's
+    // default, Windows' default changed), or null while it plays: AudioOut opens a device again
+    // at its next look instead of waiting out a second of silence.
+    const char* gone() const;
 
     struct State;  // the device's thread's (wasapi.cpp)
 
