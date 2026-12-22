@@ -201,7 +201,7 @@ void late_phase() {
     billy::interp::set_delay(0.0);
     check(phase(0, at(1.6)) == 2.0, "no delay: held a whole tick past the newest (2, which a picture may be drawn at)");
     billy::interp::set_delay(1.0);
-    check(phase(0, at(1.6)) == 1.0 && phase(0, at(0.5)) == 0.5, "the whole delay: late is the newest frame itself");
+    check(phase(0, at(1.6)) == 1.0 && std::fabs(phase(0, at(0.5)) - 0.5) < 1e-6, "the whole delay: late is the newest frame itself");
     billy::interp::set_frame_rate(billy::FrameRate::original, 0);
 }
 

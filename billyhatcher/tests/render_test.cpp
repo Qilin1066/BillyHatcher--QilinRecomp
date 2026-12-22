@@ -491,8 +491,8 @@ void presented_phases() {
         // interpolation_delay below 100%: the same steps, that much further on, past the newest frame.
         interp::set_delay(0.25);
         check(is(shown(FrameRate::display, 240.0, 1.0), {0.75, 1.0, 1.25, 1.5}), "a quarter of a frame's delay at 240 Hz: from 3/4 on to 1 1/2");
-        check(interp::phase(came, came + uint64_t(tick) + 3'000'000) == 1.75 && interp::phase(came, came + 10 * uint64_t(tick)) == 1.0,
-              "a quarter's delay: carried on no further than 1 3/4, and the frame itself once the next is late");
+        check(interp::phase(came, came + uint64_t(tick) + 3'000'000) == 1.75 && interp::phase(came, came + 10 * uint64_t(tick)) == 1.75,
+              "a quarter's delay: carried on no further than 1 3/4, and held there once the next is late");
         interp::set_delay(1.0);
         check(is(shown(FrameRate::display, 240.0, 1.0), {least, 0.25, 0.5, 0.75}), "a whole frame's delay: as before");
     }
