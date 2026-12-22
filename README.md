@@ -8,6 +8,8 @@ A static recompilation of **Billy Hatcher and the Giant Egg** (SEGA, GameCube, 2
 
 ## Your disc
 
+**Expanded disc support.** The launcher accepts extracted GameCube folders with `sys/` plus `files/` or `root/`, as well as bzip2-compressed RVZ and WIA images. Europe, Japan, and alternate revisions can build when all required functions match by shape. Those builds are untested.
+
 The launcher can build and play from an extracted GameCube disc folder containing `sys` and `files` (or `root` in place of `files`). Folder and file names can use different capitalization when the match is unambiguous. Keep the folder for play and updates.
 
 | Game | Release | Disc ID | Revision | Standing | `main.dol` SHA-256 |
