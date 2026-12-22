@@ -86,8 +86,9 @@ int main(int argc, char** argv) {
             uint32_t w = s.match;
             for (ppc::Opnd o : s.operands) w |= rng() & ppc::field_mask(o);
             if (s.flags & ppc::kRc) w |= rng() & 1;
+            if (s.flags & ppc::kOe) w |= rng() & 0x400;  // the overflow-enable forms too
             if (s.op == Op::mfspr || s.op == Op::mtspr || s.op == Op::mftb) {
-                static const unsigned sprs[] = {1, 8, 9, 22, 268, 269, 912, 913, 914, 915, 916, 917, 918, 919, 920, 952, 953, 954, 956, 957, 958, 1008, 1017};
+                static const unsigned sprs[] = {1, 8, 9, 22, 268, 269, 287, 922, 912, 913, 914, 915, 916, 917, 918, 919, 920, 952, 953, 954, 956, 957, 958, 1008, 1017};
                 const unsigned n = s.op == Op::mftb ? 268u + (tries % 2) : sprs[tries % std::size(sprs)];
                 w = (w & ~0x001FF800u) | ((n & 31) << 16) | ((n >> 5) << 11);
             }
@@ -102,6 +103,8 @@ int main(int argc, char** argv) {
                         w = (w & 0xFFFF0000u) | (static_cast<uint32_t>(static_cast<int32_t>(rng() % 1024) - 512) & 0xFFFF);
                         if (ppc::decode(w).op != s.op) continue;
                     }
+                } else if (s.op == Op::lswi || s.op == Op::stswi) {
+                    if (in.ra() == 0) continue;  // the address would be 0 (rB's field is the count)
                 } else if (in.ra() == in.rb()) {
                     continue;  // base and index the same register: no one value serves as both
                 }

@@ -1050,8 +1050,40 @@ void test_lift() {
     pa.insns = {{0x80003000, ppc::decode(0x1021102Au)}, {0x80003004, ppc::decode(0x4E800020u)}};  // ps_add f1,f1,f2; blr
     const Lifted pl = lift(pa);
     CHECK(pl.ok && pl.code.contains("const double t0 = fp::single(fp::add(f1, f2)); const double t1 = fp::single(fp::add(p1, p2)); f1 = t0; p1 = t1;"));
-    std::string why;
-    CHECK(!in_slice(ppc::decode(0x7C632614u), &why) && why.contains("overflow-enable"));  // addo r3,r3,r4
+    // The overflow-enable forms: the operands kept before rD changes, then OV and the sticky SO,
+    // then the record form's CR0 (with the new SO).
+    const auto one = [](uint32_t w) {
+        LiftInput li;
+        li.start = 0x80003000;
+        li.insns = {{0x80003000, ppc::decode(w)}, {0x80003004, ppc::decode(0x4E800020u)}};
+        return lift(li);
+    };
+    CHECK(in_slice(ppc::decode(0x7C632614u)));  // addo r3,r3,r4
+    const Lifted addo = one(0x7C632615u);        // addo. r3,r3,r4
+    CHECK(addo.ok && addo.code.contains("{ const uint32_t x = r3, y = r4; r3 = x + y; ov = add_overflow(x, y, r3); so |= ov; cr0 = record(r3, so); }"));
+    const Lifted subfo = one(0x7C632450u);  // subfo r3,r3,r4
+    CHECK(subfo.ok && subfo.code.contains("x = ~r3, y = r4; r3 = x + y + 1u; ov = add_overflow(x, y, r3);"));
+    const Lifted divwo = one(0x7C6327D6u);  // divwo r3,r3,r4
+    CHECK(divwo.ok && divwo.code.contains("r3 = divw(x, y); ov = divw_overflow(x, y);"));
+    // The string forms: lswi r5,r3,6 is a word to r5 and two bytes to r6; lswx goes by XER[BC].
+    const Lifted lswi = one(0x7CA334AAu);
+    CHECK(lswi.ok && lswi.code.contains("r5 = read32(m, ea); r6 = string_word(m, ea + 4u, 2u);"));
+    const Lifted stswi = one(0x7CA335AAu);  // stswi r5,r3,6
+    CHECK(stswi.ok && stswi.code.contains("write32(m, ea, r5); string_put(m, ea + 4u, r6, 2u);"));
+    const Lifted lswx = one(0x7CA3242Au);  // lswx r5,r3,r4
+    CHECK(lswx.ok && lswx.code.contains("c.xer_bc & 0x7Fu") && lswx.code.contains("if (n > 4u) r6 = string_word(m, ea + 4u, n - 4u);") &&
+          lswx.code.contains("if (n > 124u) r4 = string_word("));  // (round past r31: rD + 31)
+    // mcrfs cr2,cr0, behind the FP-available check like mffs.
+    const Lifted mcrfs = one(0xFD000080u);
+    CHECK(mcrfs.ok && mcrfs.code.contains("cr2 = fp::move_fpscr_field(c, 0u);") && mcrfs.code.contains("kFloatingPointAvailable"));
+    // The processor version (supervisor only), and the locked cache's DMA started by DMA_L.
+    const Lifted pvr = one(0x7C7F42A6u);  // mfspr r3,PVR
+    CHECK(pvr.ok && pvr.code.contains("r3 = 0x00083214u;"));
+    const Lifted dmal = one(0x7C7BE3A6u);  // mtspr DMA_L,r3
+    CHECK(dmal.ok && dmal.code.contains("lock_dma(c, 0x80003000u, r3);") && dmal.code.contains("Cpu::kProblemState"));
+    // An update-form store goes through the function's Mem, not the Cpu's pointer again.
+    const Lifted stwu = one(0x94640008u);  // stwu r3,8(r4)
+    CHECK(stwu.ok && stwu.code.contains("write32(m, ea, r3); r4 = ea;") && !stwu.code.contains("(c, ea,"));
     // Single mode with fmr to itself (a no-op, naming no register): it isn't a read of the
     // register, which would check a float the function never declares (qilin_seqtest found it).
     LiftInput self;
@@ -1625,6 +1657,15 @@ void test_cfg_switches() {
                  {0x800032FC, blr}})
             c.code.push_back(w);
         CHECK(proven_two(run_switch(c), 0x800032F0, 0x800032F8));
+        // A compare into another CR field in between leaves the proof as it was (cmpwi cr1,r4,0) ...
+        SwitchCase other = c;
+        other.code[5].second = 0x2C840000;
+        CHECK(proven_two(run_switch(other), 0x800032F0, 0x800032F8));
+        // ... but one into cr0 means the bgt no longer tests the bound (cmpwi r4,0).
+        SwitchCase clobbered = c;
+        clobbered.code[5].second = 0x2C040000;
+        const auto f = run_switch(clobbered);
+        CHECK(f && (f->jtabs.empty() || !f->jtabs[0].proven));
     }
     // A loop whose table base is set (lis r31) after an earlier, unrelated use
     // of r31: constant from the loop's head on.
@@ -1822,6 +1863,46 @@ void test_cfg_data() {
 
 
 // Poll loops (idle.hpp): waiting on memory, not scanning it.
+// The helpers behind the overflow-enable forms, mcrfs, the string forms and the locked cache's DMA.
+void test_cpu_helpers() {
+    CHECK(rt::add_overflow(0x7FFFFFFFu, 1u, 0x80000000u) == 1 && rt::add_overflow(1u, 2u, 3u) == 0);
+    CHECK(rt::add_overflow(0x80000000u, 0x80000000u, 0u) == 1 && rt::add_overflow(0xFFFFFFFFu, 1u, 0u) == 0);
+    CHECK(rt::add_overflow(~1u, 0x80000000u, 0x7FFFFFFFu) == 1);  // subfo: 0x80000000 - 1
+    CHECK(rt::mullw_overflow(0x10000u, 0x8000u) == 1 && rt::mullw_overflow(0xFFFF0000u, 0x8000u) == 0);
+    CHECK(rt::divw_overflow(0x80000000u, 0xFFFFFFFFu) == 1 && rt::divw_overflow(5u, 0u) == 1 && rt::divw_overflow(5u, 2u) == 0);
+    {
+        rt::Cpu c{};
+        c.fpscr = 0xA1000000u;  // FX, VX, VXSNAN
+        CHECK(rt::fp::move_fpscr_field(c, 0) == 0xAu && c.fpscr == 0x21000000u);  // FX cleared; VX stays (VXSNAN)
+        CHECK(rt::fp::move_fpscr_field(c, 1) == 0x1u && c.fpscr == 0u);           // VXSNAN cleared, so VX too
+        c.fpscr = 0x000000F8u | 0x4000u;  // the enables and FPRF: copied, never cleared
+        CHECK(rt::fp::move_fpscr_field(c, 7) == 0x8u && rt::fp::move_fpscr_field(c, 4) == 0x4u && c.fpscr == 0x000040F8u);
+    }
+    rt::GuestMemory mem;
+    const bool mapped = mem.reserve() && mem.commit(0x80000000u, 0x01800000u) && mem.commit(0xE0000000u, 0x4000u);
+    CHECK(mapped);
+    if (!mapped) return;
+    rt::Cpu c{};
+    c.mem = mem.base();
+    const rt::Mem m{c.mem, c};
+    for (uint32_t k = 0; k < 8; ++k) c.mem[0x80100000u + k] = static_cast<uint8_t>(k + 1);
+    CHECK(rt::string_word(m, 0x80100000u, 3) == 0x01020300u && rt::string_word(m, 0x80100004u, 4) == 0x05060708u);
+    rt::string_put(m, 0x80100010u, 0xAABBCCDDu, 2);
+    CHECK(c.mem[0x80100010u] == 0xAA && c.mem[0x80100011u] == 0xBB && c.mem[0x80100012u] == 0);
+    // Two lines from memory to the locked cache (DMA_LD), then one back to another place.
+    for (uint32_t k = 0; k < 64; ++k) c.mem[0x80200000u + k] = static_cast<uint8_t>(k * 3 + 1);
+    c.dmau = 0x00200000u;
+    rt::lock_dma(c, 0x80003000u, 0xE0000100u | 2u << 2 | 16u | 2u);
+    CHECK(std::memcmp(c.mem + 0xE0000100u, c.mem + 0x80200000u, 64) == 0 && c.mem[0xE0000140u] == 0 && !(c.dmal & 2u));
+    c.mem[0xE0000100u] = 0x5A;
+    c.dmau = 0x80300000u;  // (an effective address: the physical part is used)
+    rt::lock_dma(c, 0x80003000u, 0xE0000100u | 1u << 2 | 2u);
+    CHECK(c.mem[0x80300000u] == 0x5A && c.mem[0x8030001Fu] == c.mem[0x8020001Fu] && c.mem[0x80300020u] == 0);
+    // Without T, DMA_L is only written.
+    rt::lock_dma(c, 0x80003000u, 0xE0000000u | 16u);
+    CHECK(c.dmal == 0xE0000010u && c.mem[0xE0000000u] == 0);
+}
+
 void test_poll_loops() {
     using namespace qilin;
     const auto loop = [](std::initializer_list<uint32_t> words) {
@@ -1847,6 +1928,13 @@ void test_poll_loops() {
     CHECK(!loop({0x2C1F0000, 0x4082000C, 0x38600001, 0x48000014, 0x80630000, 0x2C030000, 0x4082FFE8}));
     // bdnz counts down CTR: a delay loop, not a poll.
     CHECK(!loop({0x800DC7B8, 0x4200FFF8}));
+    // A CR field carried from the pass before: beq cr1,+8 tests what the last pass's
+    // cmpwi cr1,r3,0 left; then lwz r0,-14408(r13); cmpwi r0,0; beq back.
+    CHECK(!loop({0x41860008, 0x2C830000, 0x800DC7B8, 0x2C000000, 0x4182FFF0}));
+    // ... but compared first in the same pass, it isn't carried.
+    CHECK(loop({0x2C830000, 0x41860008, 0x38A00000, 0x800DC7B8, 0x2C000000, 0x4182FFEC}));  // (li r5,0 skipped)
+    // An overflow-enable form sets the sticky SO, which the next pass's compare copies: addo r4,r3,r3.
+    CHECK(!loop({0x800DC7B8, 0x7C831E14, 0x2C000000, 0x4182FFF4}));
 }
 
 // Single mode's psq_l and psq_st (rt::psq_load_s, psq_store_s) at a GQR other than GQR0, inline
@@ -1983,6 +2071,7 @@ int main() {
     test_lift();
     test_fp();
     test_fp_single_mode();
+    test_cpu_helpers();
     test_poll_loops();
     if (failures) {
         std::println(stderr, "{} check(s) failed", failures);

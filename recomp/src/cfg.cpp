@@ -38,6 +38,25 @@ bool writes_gpr(const Insn& in, unsigned r) {
     return false;
 }
 
+// Does the instruction (possibly) write CR field f? A call may write any (the EABI keeps only
+// cr2-cr4, and hand-written code keeps nothing).
+bool writes_cr(const Insn& in, unsigned f) {
+    const ppc::Spec& s = ppc::spec(in.op);
+    if ((s.flags & ppc::kLk) && in.lk()) return true;
+    if ((s.flags & ppc::kRc) && in.rc()) return f == ((s.flags & (ppc::kFloat | ppc::kPaired)) ? 1u : 0u);
+    switch (in.op) {
+    case Op::andi_rc: case Op::andis_rc: case Op::addic_rc: case Op::stwcx_rc: return f == 0;
+    case Op::cmp: case Op::cmpi: case Op::cmpl: case Op::cmpli: case Op::fcmpu: case Op::fcmpo:
+    case Op::ps_cmpu0: case Op::ps_cmpo0: case Op::ps_cmpu1: case Op::ps_cmpo1:
+    case Op::mcrf: case Op::mcrxr: case Op::mcrfs:
+        return in.crfd() == f;
+    case Op::crand: case Op::crandc: case Op::creqv: case Op::crnand: case Op::crnor: case Op::cror: case Op::crorc: case Op::crxor:
+        return (in.rd() >> 2) == f;
+    case Op::mtcrf: return (in.crm() & (0x80u >> f)) != 0;
+    default: return false;
+    }
+}
+
 // Code above `in` can reach the instruction after it only by falling through it.
 bool ends_straight_line(const Insn& in) { return Cfg::is_terminator(in); }
 
@@ -556,12 +575,14 @@ bool Cfg::resolve_table(uint32_t start, uint32_t bound, uint32_t fend, uint32_t 
     // may branch in between the check and the bctr.
     std::optional<uint32_t> count;
     std::optional<std::pair<unsigned, unsigned>> exit;  // CR bit, branch-if-true
+    uint32_t exit_at = 0;
     for (uint32_t p = *lw; p > lo && !count;) {
         p -= 4;
         const Insn in = insn(p);
         if (!in.valid() || ends_straight_line(in)) break;
         if ((in.op == Op::bc || in.op == Op::bclr) && !in.lk() && !exit) {  // bgt default, or bgtlr
             exit = std::pair{in.ra(), (in.rd() & 0x1E) == 12 ? 1u : (in.rd() & 0x1E) == 4 ? 0u : 2u};
+            exit_at = p;
             continue;
         }
         // Above the shift, the index must not change on the way down to it
@@ -576,6 +597,10 @@ bool Cfg::resolve_table(uint32_t start, uint32_t bound, uint32_t fend, uint32_t 
             }
             if (!index && !scaled_index(start, fend, at, load.rb(), in.ra(), regions)) break;
             const unsigned crf = in.crfd();
+            // The exit must test the bound check's result: nothing in between may set its CR field.
+            bool clobbered = false;
+            for (uint32_t q = p + 4; q < exit_at; q += 4) clobbered |= writes_cr(insn(q), crf);
+            if (clobbered) break;
             if (exit->first == 4 * crf + 1 && exit->second == 1) count = in.uimm() + 1;  // bgt
             else if (exit->first == 4 * crf + 0 && exit->second == 0) count = in.uimm();  // bge
             if (count && branched_into(p, at, start, fend)) count.reset();

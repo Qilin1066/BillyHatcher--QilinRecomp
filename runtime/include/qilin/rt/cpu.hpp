@@ -162,6 +162,8 @@ struct Cpu {
     uint32_t mmcr0 = 0;
     uint32_t pmc[4] = {};
     void set_l2cr(uint32_t value) { l2cr = value & ~1u; } // L2IP is read-only.
+    // The locked cache's DMA registers (DMA_U, SPR 922; DMA_L, SPR 923): lock_dma, below.
+    uint32_t dmau = 0, dmal = 0;
     uint32_t xer_so = 0, xer_ov = 0, xer_ca = 0, xer_bc = 0;  // XER's bits, one per word
     uint32_t gqr[8] = {};
     double ps0[32] = {}, ps1[32] = {};  // FPRs: ps0 is the double the FP instructions use, ps1 the paired-single half
@@ -435,6 +437,51 @@ QILIN_INLINE uint32_t mulhw(uint32_t a, uint32_t b) {
 }
 QILIN_INLINE uint32_t mulhwu(uint32_t a, uint32_t b) { return static_cast<uint32_t>((uint64_t{a} * b) >> 32); }
 
+// The overflow-enable forms ("o"): XER[OV] for them, which also sets the sticky XER[SO].
+// x + y (+ a carry in, of 0 or 1) overflowed as a signed sum when x and y have one sign and the
+// 32-bit result r the other (subf and its kin add the complement of rA: the same rule).
+QILIN_INLINE uint32_t add_overflow(uint32_t x, uint32_t y, uint32_t r) { return (~(x ^ y) & (x ^ r)) >> 31; }
+QILIN_INLINE uint32_t mullw_overflow(uint32_t a, uint32_t b) {
+    const int64_t p = int64_t{static_cast<int32_t>(a)} * static_cast<int32_t>(b);
+    return p < INT32_MIN || p > INT32_MAX;
+}
+QILIN_INLINE uint32_t divw_overflow(uint32_t a, uint32_t b) { return b == 0 || (a == 0x80000000u && b == 0xFFFFFFFFu); }
+
+// lswi, lswx, stswi and stswx: one register's share of a string, n bytes of it at a (four or
+// more: the whole word), in the register's high bytes first; a short last share leaves the
+// register's low bytes zero, and stores only its own bytes.
+QILIN_INLINE uint32_t string_word(Mem m, uint32_t a, uint32_t n) {
+    if (n >= 4) return read32(m, a);
+    uint32_t v = 0;
+    for (uint32_t k = 0; k < n; ++k) v |= read8(m, a + k) << (24 - 8 * k);
+    return v;
+}
+QILIN_INLINE void string_put(Mem m, uint32_t a, uint32_t v, uint32_t n) {
+    if (n >= 4) return write32(m, a, v);
+    for (uint32_t k = 0; k < n; ++k) write8(m, a + k, v >> (24 - 8 * k));
+}
+
+// The locked cache's DMA (the SDK's LCLoadBlocks and LCStoreBlocks): DMA_U holds the memory
+// address (bits 5-31, physical) and the length's high five bits; DMA_L the locked cache address
+// (bits 5-31), DMA_LD (16: memory to the locked cache, else back), the length's low two bits
+// (bits 2-3; a length of 0 lines is 128) and the trigger, T (2). A write of DMA_L with T moves the
+// lines at once and clears T, so the queue (HID2's DMAQL, kept 0) is empty when the SDK asks.
+// Anything not wholly in MEM1 and the 16 KB locked cache stops with the trap hook.
+QILIN_OUTLINE void lock_dma(Cpu& c, uint32_t pc, uint32_t value) {
+    c.dmal = value & ~2u;
+    if (!(value & 2u)) return;
+    uint32_t lines = (c.dmau & 31u) << 2 | ((value >> 2) & 3u);
+    if (lines == 0) lines = 128;
+    const uint32_t bytes = 32 * lines;
+    const uint32_t memory = (c.dmau & ~31u) & 0x0FFFFFFFu, cache = value & ~31u;
+    if (memory > 0x01800000u - bytes || cache - 0xE0000000u > 0x4000u - bytes)
+        return c.hooks->trap(c, pc, "locked-cache DMA outside MEM1 or the locked cache");
+    uint8_t* const ram = c.mem + 0x80000000u + memory;
+    uint8_t* const lc = c.mem + cache;
+    if (value & 16u) std::memcpy(lc, ram, bytes);
+    else std::memcpy(ram, lc, bytes);
+}
+
 // ---------------------------------------------------------------- floating point
 //
 // Gekko's floating-point results (Broadway's are the same), bit for bit, as Dolphin's interpreter
@@ -463,6 +510,17 @@ inline bool write_fpscr(Cpu& cpu, uint32_t value, uint32_t mask, bool sticky = f
     if (next & kInvalidCauses) next |= 0x20000000u;
     cpu.fpscr = next;
     return true;
+}
+// mcrfs: FPSCR field `field` (0-7) for a CR field. The exception bits it copied are cleared (FX
+// and the exception causes; FEX and VX are summaries, VX worked out again), the rest stay.
+inline uint32_t move_fpscr_field(Cpu& cpu, unsigned field) {
+    constexpr uint32_t kCleared = 0x9FF80700u, kInvalidCauses = 0x01F80700u;
+    const unsigned shift = 28 - 4 * field;
+    const uint32_t value = (cpu.fpscr >> shift) & 15u;
+    uint32_t next = cpu.fpscr & ~((15u << shift) & kCleared);
+    next = (next & ~0x20000000u) | ((next & kInvalidCauses) ? 0x20000000u : 0u);
+    cpu.fpscr = next;
+    return value;
 }
 // (Compares, not bit tests, wherever the two say the same: MSVC takes a double's bits through memory.)
 QILIN_INLINE bool is_nan(double d) { return d != d; }

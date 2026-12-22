@@ -254,6 +254,31 @@ bool step(State& s, const ppc::Insn& in, uint32_t pc) {
         return static_cast<uint32_t>(t);
     };
     auto cmp_s = [&](int64_t x, int64_t y) { return (x < y ? 8u : x > y ? 4u : 2u) | so(s); };
+    // The overflow-enable forms ("o"): XER[OV], and the sticky SO, from the exact result of the
+    // operands as signed numbers (taken before the instruction changes them), set first so that
+    // a record form copies the new SO.
+    if ((ppc::spec(in.op).flags & ppc::kOe) && (w & 0x400u)) {
+        const int64_t x = static_cast<int32_t>(r[A]), y = static_cast<int32_t>(r[B]), c = ca(s);
+        int64_t v = 0;
+        bool ov = false;
+        switch (in.op) {
+        case Op::add: case Op::addc: v = x + y; break;
+        case Op::adde: v = x + y + c; break;
+        case Op::addme: v = x - 1 + c; break;
+        case Op::addze: v = x + c; break;
+        case Op::subf: case Op::subfc: v = y - x; break;
+        case Op::subfe: v = y - x - 1 + c; break;  // ~x is -x - 1
+        case Op::subfme: v = -x - 2 + c; break;
+        case Op::subfze: v = -x - 1 + c; break;
+        case Op::neg: v = -x; break;
+        case Op::mullw: v = x * y; break;
+        default: break;
+        }
+        if (in.op == Op::divw) ov = y == 0 || (x == INT32_MIN && y == -1);
+        else if (in.op == Op::divwu) ov = r[B] == 0;
+        else ov = v < INT32_MIN || v > INT32_MAX;
+        s.xer = ov ? (s.xer | 0xC0000000u) : (s.xer & ~0x40000000u);
+    }
     switch (in.op) {
     case Op::addi: r[D] = a0 + simm; return true;
     case Op::addis: r[D] = a0 + (uimm << 16); return true;
@@ -375,6 +400,23 @@ bool step(State& s, const ppc::Insn& in, uint32_t pc) {
     }
     case Op::lmw: for (unsigned k = D, ea = ea_d; k < 32; ++k, ea += 4) r[k] = load(s, ea, 4); return true;
     case Op::stmw: for (unsigned k = D, ea = ea_d; k < 32; ++k, ea += 4) store(s, ea, r[k], 4); return true;
+    // The string forms: bytes from the high end of rD on, round past r31; a register's
+    // first byte loaded clears the rest of it.
+    case Op::lswi: case Op::lswx: case Op::stswi: case Op::stswx: {
+        const bool imm = in.op == Op::lswi || in.op == Op::stswi, ld = in.op == Op::lswi || in.op == Op::lswx;
+        const uint32_t ea = imm ? a0 : ea_x;
+        const unsigned n = imm ? (B ? B : 32) : (s.xer & 0x7Fu);
+        for (unsigned k = 0; k < n; ++k) {
+            const unsigned reg = (D + k / 4) & 31, shift = 24 - 8 * (k % 4);
+            if (!ld) {
+                store(s, ea + k, r[reg] >> shift, 1);
+                continue;
+            }
+            if (k % 4 == 0) r[reg] = 0;
+            r[reg] |= load(s, ea + k, 1) << shift;
+        }
+        return true;
+    }
     case Op::lwarx: r[D] = load(s, ea_x, 4); s.reserve = true; s.reserve_addr = ea_x; return true;
     case Op::stwcx_rc: {
         const bool ok = s.reserve && s.reserve_addr == ea_x;
@@ -415,9 +457,17 @@ bool step(State& s, const ppc::Insn& in, uint32_t pc) {
         s.cr = (r[D] & m) | (s.cr & ~m);
         return true;
     }
-    case Op::mffs: case Op::mtfsf: case Op::mtfsfi: case Op::mtfsb0: case Op::mtfsb1: {
+    case Op::mffs: case Op::mtfsf: case Op::mtfsfi: case Op::mtfsb0: case Op::mtfsb1: case Op::mcrfs: {
         if (!(s.msr & 0x2000u)) {
             s.trapped = true;
+            return true;
+        }
+        if (in.op == Op::mcrfs) {  // the field to CR; its exception bits (FX, OX ... VXCVI) cleared, VX again
+            const unsigned shift = 28 - 4 * bits(w, 11, 13);
+            set_crf(s, bits(w, 6, 8), s.fpscr >> shift);
+            uint32_t next = s.fpscr & ~((15u << shift) & 0x9FF80700u) & ~0x20000000u;
+            if (next & 0x01F80700u) next |= 0x20000000u;
+            s.fpscr = next;
             return true;
         }
         uint32_t next = s.fpscr;
@@ -469,6 +519,13 @@ bool step(State& s, const ppc::Insn& in, uint32_t pc) {
                 s.dec_value = r[D];
                 s.dec_written_at = s.time_base;
             }
+            return true;
+        }
+        if (n == 287 || n == 922) {  // PVR (read only: Gekko's), the locked cache's DMA_U
+            if (s.msr & 0x4000u) s.trapped = true;
+            else if (in.op == Op::mfspr) r[D] = n == 287 ? 0x00083214u : s.dmau;
+            else if (n == 287) s.trapped = true;
+            else s.dmau = r[D];
             return true;
         }
         if (n == 920 || n == 1008 || n == 1017) {

@@ -112,6 +112,7 @@ uint32_t random_insn(bool callee) {
             }
         }
         if (s.flags & ppc::kRc) w |= g_rng() & 1;
+        if ((s.flags & ppc::kOe) && below(4) == 0) w |= 0x400;  // now and then an overflow-enable form (SO is sticky)
         if (s.op == Op::mfspr || s.op == Op::mtspr || s.op == Op::mftb) {
             // (Not CTR: the loops count with it. Not LR in a callee. A GQR is written from r26.)
             static const unsigned from[] = {1, 8, 9, 22, 268, 269, 912, 913, 914, 915, 916, 917, 918, 919, 920, 952, 953, 1008, 1017};
@@ -306,14 +307,18 @@ int main(int argc, char** argv) {
     const unsigned psq_count = argc > 4 ? static_cast<unsigned>(std::atoi(argv[4])) : 400;
     if (argc > 5) g_rng.seed(static_cast<unsigned>(std::strtoul(argv[5], nullptr, 10)));
     for (const ppc::Spec& s : ppc::specs()) {
-        if (s.op == Op::invalid || (s.flags & ppc::kBranch) || s.op == Op::lmw) continue;
+        // (Not lmw, nor the string forms: they write registers from rD on, the bases among them.)
+        if (s.op == Op::invalid || (s.flags & ppc::kBranch) || s.op == Op::lmw || s.op == Op::lswi || s.op == Op::lswx || s.op == Op::stswi ||
+            s.op == Op::stswx)
+            continue;
         Insn bare;
         bare.op = s.op;
         bare.word = s.match;
         if (in_slice(bare, nullptr) || s.op == Op::mfspr || s.op == Op::mtspr || s.op == Op::mftb) g_pool.push_back(&s);
     }
     for (const ppc::Spec* s : g_pool)
-        if ((s->flags & ppc::kFloat) && s->op != Op::mffs && s->op != Op::mtfsf && s->op != Op::mtfsfi && s->op != Op::mtfsb0 && s->op != Op::mtfsb1)
+        if ((s->flags & ppc::kFloat) && s->op != Op::mffs && s->op != Op::mtfsf && s->op != Op::mtfsfi && s->op != Op::mtfsb0 && s->op != Op::mtfsb1 &&
+            s->op != Op::mcrfs)
             g_fp_pool.push_back(s);
     for (const ppc::Spec* s : g_pool)
         if (s->op == Op::psq_l || s->op == Op::psq_lu || s->op == Op::psq_lx || s->op == Op::psq_lux || s->op == Op::psq_st || s->op == Op::psq_stu ||

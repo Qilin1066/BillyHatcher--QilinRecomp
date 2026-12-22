@@ -3,11 +3,11 @@
 //
 // Slice 1 (v0.4.0): integer arithmetic, logic, rotates and shifts, compares
 // and the condition register, integer loads and stores (with update, indexed,
-// byte-reversed, multiple, lwarx/stwcx.), dcbz and the cache hints, LR, CTR,
-// XER and the GQRs, traps, and all branches and calls. Anything else (floating
-// point, paired singles, privileged and system instructions, overflow-enable
-// and string forms) makes the function a stub that traps with the reason when
-// it's called, so nothing is skipped silently (docs/recompiler-core.md).
+// byte-reversed, multiple, string, lwarx/stwcx.), the overflow-enable forms, dcbz
+// and the cache hints, LR, CTR, XER and the GQRs, traps, and all branches and
+// calls. Anything outside the slice (the system instructions, most privileged
+// ones) makes the function a stub that traps with the reason when it's called,
+// so nothing is skipped silently (docs/recompiler-core.md).
 #pragma once
 
 #include <cstdint>

@@ -25,9 +25,11 @@
 
 namespace qilin {
 
-// GPRs as bit masks (bit n: rn).
+// GPRs as bit masks (bit n: rn); CR fields likewise (bit n: crn), a compare's result read
+// in the next pass being as much a value carried round as a register's.
 struct RegEffects {
     uint32_t reads = 0, writes = 0;
+    uint32_t cr_reads = 0, cr_writes = 0;
     // A stack slot (offset from r1) read or written: locals kept in memory
     // carry values between passes just as registers do.
     static constexpr int32_t kNone = INT32_MIN;

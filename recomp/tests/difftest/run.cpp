@@ -127,7 +127,7 @@ int main() {
             for (uint32_t& r : c.r) r = value();
             if (t.kind == 0 && memory_op(in.op)) {
                 const uint32_t addr = kWin + 0x900 + (rng() % 0x2600);  // room for d (+-512, psq +-2048), an index (< 0x400) and lmw
-                if (!indexed(in.op)) {
+                if (!indexed(in.op) || in.op == ppc::Op::lswi || in.op == ppc::Op::stswi) {  // (lswi's rB field is its count)
                     c.r[in.ra()] = addr;
                 } else if (in.ra() == 0) {
                     c.r[in.rb()] = addr;
@@ -151,6 +151,7 @@ int main() {
             c.dec_value = c.cr;
             c.dec_written_at = test_time_base() - c.hid0;
             for (auto& counter : c.pmc) counter = value();
+            c.dmau = value();
             if (in.op == ppc::Op::mtspr && (in.spr() == 952 || in.spr() == 956)) {
                 c.msr &= ~rt::Cpu::kProblemState;
                 c.r[in.rd()] = trial % 3 == 0 ? 0u : trial % 3 == 1 ? 0x80000000u : 1u;
@@ -198,6 +199,7 @@ int main() {
             s.l2cr = c.l2cr;
             s.mmcr0 = c.mmcr0;
             for (unsigned i = 0; i < 4; ++i) s.pmc[i] = c.pmc[i];
+            s.dmau = c.dmau;
             s.time_base = test_time_base();
             s.dec_written_at = c.dec_written_at;
             s.dec_value = c.dec_value;
@@ -260,6 +262,7 @@ int main() {
             if (c.fpscr != s.fpscr) diffs.push_back("fpscr differs");
             if (c.l2cr != s.l2cr) diffs.push_back("l2cr differs");
             if (c.mmcr0 != s.mmcr0) diffs.push_back("mmcr0 differs");
+            if (c.dmau != s.dmau) diffs.push_back("dma_u differs");
             if (c.dec_value != s.dec_value || c.dec_written_at != s.dec_written_at)
                 diffs.push_back("decrementer differs");
             for (unsigned i = 0; i < 4; ++i)
