@@ -434,7 +434,18 @@ Buffer Buffer::host_visible(const Gpu& gpu, VkDeviceSize size, VkBufferUsageFlag
     vkGetBufferMemoryRequirements(gpu.device, b.buffer, &req);
     VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
     mai.allocationSize = req.size;
-    mai.memoryTypeIndex = gpu.memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    // What the GPU writes for the CPU to read (TRANSFER_DST: the copies the game reads back, the
+    // picture for a capture or a test) in cached memory where the device has it coherent too: reading
+    // the write-combined kind the first visible type mostly is goes a word at a time past the CPU's
+    // caches, many times slower (a 1080p picture's 8 MB, or each frame's copies). Writes are as fast.
+    constexpr VkMemoryPropertyFlags kVisible = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    mai.memoryTypeIndex = UINT32_MAX;
+    if (usage & VK_BUFFER_USAGE_TRANSFER_DST_BIT)
+        for (uint32_t i = 0; i < gpu.memory.memoryTypeCount && mai.memoryTypeIndex == UINT32_MAX; ++i)
+            if ((req.memoryTypeBits & (1u << i)) &&
+                (gpu.memory.memoryTypes[i].propertyFlags & (kVisible | VK_MEMORY_PROPERTY_HOST_CACHED_BIT)) == (kVisible | VK_MEMORY_PROPERTY_HOST_CACHED_BIT))
+                mai.memoryTypeIndex = i;
+    if (mai.memoryTypeIndex == UINT32_MAX) mai.memoryTypeIndex = gpu.memory_type(req.memoryTypeBits, kVisible);
     check(vkAllocateMemory(gpu.device, &mai, nullptr, &b.memory), "vkAllocateMemory");
     check(vkBindBufferMemory(gpu.device, b.buffer, b.memory, 0), "vkBindBufferMemory");
     check(vkMapMemory(gpu.device, b.memory, 0, VK_WHOLE_SIZE, 0, &b.mapped), "vkMapMemory");

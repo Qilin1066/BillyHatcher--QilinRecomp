@@ -46,9 +46,12 @@ constexpr PadName kPadNames[] = {
     {"LSLeft", "Left stick left", host::kPadLSLeft}, {"LSRight", "Left stick right", host::kPadLSRight},
     {"RSUp", "Right stick up", host::kPadRSUp},       {"RSDown", "Right stick down", host::kPadRSDown},
     {"RSLeft", "Right stick left", host::kPadRSLeft}, {"RSRight", "Right stick right", host::kPadRSRight},
+    {"Misc", "Pad Share", host::kPadMisc},           {"P1", "Pad paddle P1", host::kPadP1},  {"P2", "Pad paddle P2", host::kPadP2},
+    {"P3", "Pad paddle P3", host::kPadP3},           {"P4", "Pad paddle P4", host::kPadP4},  {"Touchpad", "Pad touchpad", host::kPadTouchpad},
 };
 constexpr const char* kPadList =
-    "Up Down Left Right A B X Y Start Back Guide LB RB LT RT L3 R3 LSUp LSDown LSLeft LSRight RSUp RSDown RSLeft RSRight";
+    "Up Down Left Right A B X Y Start Back Guide LB RB LT RT L3 R3 LSUp LSDown LSLeft LSRight RSUp RSDown RSLeft RSRight Misc P1 P2 P3 "
+    "P4 Touchpad";
 
 std::string trim(const std::string& s) {
     size_t a = 0, b = s.size();
@@ -256,6 +259,7 @@ void set_original_display(Settings& s, bool original) {
         s.aspect_w = 4;
         s.aspect_h = 3;
         s.hud_placement = Settings{}.hud_placement;
+        s.draw_distance = 1;  // (the console's: Original showed the extended draw distance)
         return;
     }
     const auto enhanced = std::move(s.enhanced_display);
@@ -276,6 +280,7 @@ void set_original_display(Settings& s, bool original) {
     s.aspect_w = enhanced->aspect_w;
     s.aspect_h = enhanced->aspect_h;
     s.hud_placement = enhanced->hud_placement;
+    s.draw_distance = enhanced->draw_distance;
 }
 
 // Expand preset keys from older settings files.
@@ -335,9 +340,18 @@ void hud_insets(const Settings& s, float& across, float& down) {
     down = custom ? float(std::min(s.hud_inset_y, kHudInsetMost)) / 100.0f : 0.0f;
 }
 
-unsigned render_scale(const Settings& s, int height_pixels) {
+unsigned render_scale(const Settings& s, int height_pixels, int width_pixels, float aspect) {
     if (s.scale) return s.scale < 8 ? s.scale : 8;
     if (height_pixels <= 0) return 3;
+    if (s.scaling == host::Scaling::integer) {
+        // (The smallest multiple that fills the window was drawn a size larger than whole multiples
+        // show it: 3x's 1440 lines shown at 2x's 960 in a 1080-line window, scaled down by a
+        // fraction, blurring the sharpest scaling and drawing twice the pixels for nothing.)
+        int k = height_pixels / 480;
+        const long across = std::lround(480.0 * double(std::isfinite(aspect) && aspect > 0 ? aspect : 4.0f / 3.0f));
+        if (width_pixels > 0 && across > 0) k = std::min<int>(k, int(width_pixels / across));
+        return unsigned(k < 1 ? 1 : k > 8 ? 8 : k);
+    }
     const int k = height_pixels / 480 + (height_pixels % 480 != 0);
     return unsigned(k < 1 ? 1 : k > 8 ? 8 : k);
 }
@@ -454,6 +468,23 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
                 if (!boolean(s.fullscreen)) return false;
             } else if (name == "monitor") {
                 s.monitor = value;
+            } else if (name == "window") {
+                // WxH, as the game last left it; default: the game's own size.
+                const size_t x = v.find('x');
+                unsigned w = 0, h = 0;
+                bool good = v == "default";
+                if (!good && x != std::string::npos && x >= 1 && x <= 5 && v.size() > x + 1 && v.size() <= x + 6) {
+                    good = true;
+                    for (size_t i = 0; good && i < v.size(); ++i) {
+                        if (i == x) continue;
+                        good = std::isdigit(static_cast<unsigned char>(v[i])) != 0;
+                        unsigned& part = i < x ? w : h;
+                        if (good) part = part * 10 + unsigned(v[i] - '0');
+                    }
+                    good = good && w >= 160 && h >= 120 && w <= 16384 && h <= 16384;
+                }
+                if (!good) return fail("window is default or width x height, such as 1280x960 (160x120 to 16384x16384)");
+                s.window_w = w, s.window_h = h;
             } else if (name == "aspect") {
                 if (v == "auto") {
                     s.aspect_w = s.aspect_h = 0;
@@ -574,7 +605,7 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
                 if (!boolean(s.texture_load)) return false;
             } else {
                 return fail("[display] has no '" + name +
-                            "' (fullscreen monitor aspect hud hud_placement hud_inset_x hud_inset_y scaling smooth smaa fsr sharpness fsr3 "
+                            "' (fullscreen monitor window aspect hud hud_placement hud_inset_x hud_inset_y scaling smooth smaa fsr sharpness fsr3 "
                             "fsr3_frame_generation look scanlines mask "
                             "render_resolution anisotropy msaa draw_distance texture_lod_bias true_color vsync low_latency frame_rate interpolation_delay gpu performance_overlay "
                             "match_refresh variable_refresh texture_dump texture_load)");
@@ -729,6 +760,8 @@ std::string settings_text(const Settings& s) {
         "# Borderless full screen (F11 or Alt+Enter switch it), and on which display (its name; empty: the main one).\n"
         "fullscreen = " + std::string(b(s.fullscreen)) + "\n"
         "monitor = " + q(s.monitor) + "\n"
+        "# The window's size as the game was last left (width x height), or default.\n"
+        "window = " + (s.window_w && s.window_h ? std::to_string(s.window_w) + "x" + std::to_string(s.window_h) : std::string("default")) + "\n"
         "# The picture's shape, width:height: 4:3 is the original; a wider one (16:10, 16:9, 21:9, 32:9, any up to\n"
         "# 4:1) shows more at the sides; auto is the screen's own. hud: where the game's HUD goes on a wider\n"
         "# picture: edges, middle (the middle 4:3) or stretched. Menus, loading screens and movies stay 4:3.\n"
@@ -858,7 +891,8 @@ std::string settings_text(const Settings& s) {
         "#   pad:<input>   the port's controller, by an Xbox pad's names: A B X Y (by position: bottom, right,\n"
         "#                 left, top; on a Switch controller by the GameCube's letters: its A is A, B is X,\n"
         "#                 X is B, Y is Y) Start Back Guide LB RB LT RT L3 R3, the D-pad Up Down Left Right, the left\n"
-        "#                 stick LSUp LSDown LSLeft LSRight and the right stick RSUp RSDown RSLeft RSRight\n"
+        "#                 stick LSUp LSDown LSLeft LSRight and the right stick RSUp RSDown RSLeft RSRight; where the\n"
+        "#                 controller has them, Misc (Share, Capture), the back paddles P1 P2 P3 P4 and Touchpad\n"
         "#   key:<name>    a key, as SDL names it: A-Z, 0-9, Up, Down, Left, Right, Space, Return, Backspace,\n"
         "#                 Tab, Left Shift, Right Ctrl, F2 ... (not Escape, F1, F3, F9 or F11: the program's)\n"
         "#   mouse         the mouse's left button\n"

@@ -90,6 +90,12 @@ int main(int argc, char** argv) {
         billy::set_original_display(display, false);
         check(display.scaling == qilin::host::Scaling::stretch, "leaving Original restores stretch scaling");
         check(display.scale == 3 && display.anisotropy == 8, "leaving Original restores the enhanced settings");
+        display.draw_distance = 4;
+        const std::string far = billy::settings_text(display);
+        billy::set_original_display(display, true);
+        check(display.draw_distance == 1 && billy::settings_text(display) == far, "Original shows the console's draw distance, the setting kept");
+        billy::set_original_display(display, false);
+        check(display.draw_distance == 4, "leaving Original restores the draw distance");
     }
     test_cross_game_settings();
     {
@@ -224,6 +230,43 @@ int main(int argc, char** argv) {
               "auto: the smallest multiple of 480 lines that fills the window, 1 to 8");
         s.scale = 4;
         check(billy::render_scale(s, 480) == 4, "a set resolution is itself");
+        s.scale = 0, s.scaling = qilin::host::Scaling::integer;
+        check(billy::render_scale(s, 1080) == 2 && billy::render_scale(s, 1440) == 3 && billy::render_scale(s, 2160) == 4 &&
+                  billy::render_scale(s, 400) == 1 && billy::render_scale(s, 9000) == 8,
+              "auto with whole multiples: the multiple the picture is shown at, 1 to 8");
+        check(billy::render_scale(s, 1440, 1280) == 2 && billy::render_scale(s, 1440, 2560, 16.0f / 9.0f) == 3 &&
+                  billy::render_scale(s, 1440, 2558, 16.0f / 9.0f) == 2,
+              "auto with whole multiples: a narrow window limits the multiple too");
+    }
+    {
+        billy::Settings s;
+        std::string e;
+        check(billy::parse_settings("[display]\nwindow = 1600x1200\n", s, e) && s.window_w == 1600 && s.window_h == 1200, "a window size");
+        billy::Settings back;
+        check(billy::parse_settings(billy::settings_text(s), back, e) && back.window_w == 1600 && back.window_h == 1200,
+              "a window size is written back");
+        billy::Settings plain;
+        check(billy::parse_settings(billy::settings_text(plain), back, e) && back.window_w == 0 && back.window_h == 0 &&
+                  billy::settings_text(plain).find("window = default") != std::string::npos,
+              "no window size: default");
+        for (const char* bad : {"1600", "x1200", "1600x", "16x12", "1600x1200x2", "+1600x1200", "99999x1200", "1600 1200"})
+            check(!billy::parse_settings(std::string("[display]\nwindow = ") + bad + "\n", s, e), (std::string("a window size that isn't one: ") + bad).c_str());
+    }
+    {
+        // The controller's extra buttons can be bound, and read back.
+        billy::Settings s;
+        std::string e;
+        check(billy::parse_settings("[player1]\na = pad:P1, pad:Misc\nb = pad:P4, pad:Touchpad\n", s, e) &&
+                  s.players[0].controls[billy::kCtlA].size() == 2 && s.players[0].controls[billy::kCtlA][0].pad == qilin::host::kPadP1 &&
+                  s.players[0].controls[billy::kCtlA][1].pad == qilin::host::kPadMisc &&
+                  s.players[0].controls[billy::kCtlB][0].pad == qilin::host::kPadP4 &&
+                  s.players[0].controls[billy::kCtlB][1].pad == qilin::host::kPadTouchpad,
+              ("back paddles, Share and the touchpad bind (" + e + ")").c_str());
+        billy::Settings back;
+        check(billy::parse_settings(billy::settings_text(s), back, e) &&
+                  back.players[0].controls[billy::kCtlA] == s.players[0].controls[billy::kCtlA] &&
+                  back.players[0].controls[billy::kCtlB] == s.players[0].controls[billy::kCtlB],
+              "back paddles, Share and the touchpad are written back");
     }
     {
         billy::Settings s;

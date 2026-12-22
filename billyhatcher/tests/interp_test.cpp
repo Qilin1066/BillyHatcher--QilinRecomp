@@ -187,8 +187,27 @@ void many_models() {
 }
 }  // namespace
 
+// The pictures' phase as the next frame comes late: held where the last went, never back.
+void late_phase() {
+    using billy::interp::phase;
+    constexpr double tick = 1e9 * 1.001 / 60.0;
+    const auto at = [&](double ticks) { return uint64_t(ticks * tick); };
+    billy::interp::set_frame_rate(billy::FrameRate::unlimited, 0);
+    billy::interp::set_delay(0.5);
+    check(std::fabs(phase(0, at(0.25)) - 0.75) < 1e-6, "half a tick's delay: a quarter tick on is three quarters of the way");
+    check(std::fabs(phase(0, at(1.2)) - 1.5) < 1e-6, "carried on past the newest up to 2 - delay");
+    check(std::fabs(phase(0, at(1.6)) - 1.5) < 1e-6 && std::fabs(phase(0, at(5.0)) - 1.5) < 1e-6,
+          "the next frame late: held at the furthest, not back to the newest's own picture");
+    billy::interp::set_delay(0.0);
+    check(phase(0, at(1.6)) == 2.0, "no delay: held a whole tick past the newest (2, which a picture may be drawn at)");
+    billy::interp::set_delay(1.0);
+    check(phase(0, at(1.6)) == 1.0 && phase(0, at(0.5)) == 0.5, "the whole delay: late is the newest frame itself");
+    billy::interp::set_frame_rate(billy::FrameRate::original, 0);
+}
+
 int main() {
-    qilin::set_running_build(qilin::pinned_build());  // (the places of GEZE8P, the build these tests are written for: builds.cpp)
+    qilin::set_running_build(qilin::pinned_build());
+    late_phase();  // (the places of GEZE8P, the build these tests are written for: builds.cpp)
     texture_materials();
     changed_texgen();
     many_models();

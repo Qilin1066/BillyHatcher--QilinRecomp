@@ -43,11 +43,19 @@ int main() {
     check(near(s.low01_fps, 20.0), "0.1% low");
     check(near(s.worst_ms, 50.0), "worst");
 
-    // The window rolls: after 1200 more even frames the slow ones are gone.
-    for (size_t i = 0; i < FrameTimes::kWindow; ++i) t.add(10.0);
+    // The window rolls: after 20 s more of even frames the slow ones are gone.
+    for (int i = 0; i < 2000; ++i) t.add(10.0);
     s = t.summary();
-    check(s.frames == FrameTimes::kWindow, "window size");
+    check(s.frames == 2000, "window: the last 20 s");
     check(near(s.fps, 100.0) && near(s.low01_fps, 100.0) && near(s.worst_ms, 10.0), "rolled out");
+    // At 240 Hz the window is still 20 s (it was 1200 frames: 5 s), and a hitch 10 s ago still counts.
+    t.clear();
+    t.add(100.0);
+    for (int i = 0; i < 2400; ++i) t.add(1000.0 / 240.0);
+    s = t.summary();
+    check(s.frames == 2401 && near(s.worst_ms, 100.0), "240 Hz: 20 s of frames, a hitch 10 s back kept");
+    for (int i = 0; i < 4000; ++i) t.add(1000.0 / 240.0);
+    check(t.summary().frames == 4800 && near(t.summary().worst_ms, 1000.0 / 240.0), "240 Hz: older than 20 s rolled out");
 
     // One bad frame in a few: the 0.1% low takes at least one frame.
     t.clear();

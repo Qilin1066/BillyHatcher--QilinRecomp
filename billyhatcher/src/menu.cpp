@@ -22,6 +22,7 @@
 #include "save_history.hpp"
 #include "video.hpp"
 #include "qilin/host/capture.hpp"
+#include "qilin/host/image.hpp"
 #include "qilin/host/pacing.hpp"
 #include "qilin/path.hpp"
 #include "qilin/rt/report.hpp"
@@ -208,6 +209,15 @@ void Menu::notify(const std::string& text, uint64_t ms) {
 
 void Menu::save() {
     s_.fullscreen = display_.fullscreen();
+#if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)
+    // The window's size as it is now, for the next start (full screen, maximised and minimised aren't its own).
+    if (auto* w = static_cast<SDL_Window*>(display_.sdl_window());
+        w && !(SDL_GetWindowFlags(w) & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_MAXIMIZED | SDL_WINDOW_MINIMIZED))) {
+        int ww = 0, wh = 0;
+        if (SDL_GetWindowSize(w, &ww, &wh) && ww >= 160 && wh >= 120 && ww <= 16384 && wh <= 16384)
+            s_.window_w = unsigned(ww), s_.window_h = unsigned(wh);
+    }
+#endif
     if (!save_settings(folder_, s_)) {
         const std::string where = qilin::utf8_path(settings_file(folder_));
         qilin::rt::log("the settings can't be saved to %s", where.c_str());
@@ -238,6 +248,10 @@ bool Menu::handle(const void* event) {
                 capture_ = -1, wait_release_ = true, note_.clear();
             } else if (name && *name && !key_reserved(name)) {
                 bind({Binding::kKey, 0, name});
+            } else if (name && *name) {
+                // (Said: the press was taken in silence, and the countdown went on as if nothing had happened.)
+                note_ = std::string(name) + " is kept for the program (F1 and Esc: this menu, F3: frame times, F9: a capture, "
+                                            "F11: full screen): press another key.";
             }
         }
         return true;
@@ -265,12 +279,27 @@ bool Menu::handle(const void* event) {
                 }
                 return true;
             }
+            // F12: a screenshot, unless the player has made it a control (it isn't kept for the program).
+            if (!e.key.repeat && e.key.scancode == SDL_SCANCODE_F12) {
+                const auto f12 = [](const Binding& b) { return b.kind == Binding::kKey && SDL_GetScancodeFromName(b.key.c_str()) == SDL_SCANCODE_F12; };
+                bool bound = std::any_of(s_.reset.begin(), s_.reset.end(), f12);
+                for (const Player& pl : s_.players)
+                    for (const auto& list : pl.controls) bound = bound || std::any_of(list.begin(), list.end(), f12);
+                if (!bound) {
+                    take_screenshot();
+                    return true;
+                }
+            }
             break;
         case SDL_EVENT_GAMEPAD_BUTTON_DOWN: {
+            SDL_Gamepad* pad = SDL_GetGamepadFromID(e.gbutton.which);
+            // The menu's confirm and cancel by the controller's letters, as the game's buttons are
+            // (pad.hpp's face_buttons): on a Switch controller A (east) confirms and B (south) goes
+            // back. By position its B confirmed and its A went back.
+            if (pad) ImGui::GetIO().ConfigNavSwapGamepadButtons = SDL_GetGamepadButtonLabel(pad, SDL_GAMEPAD_BUTTON_EAST) == SDL_GAMEPAD_BUTTON_LABEL_A;
             if (capture_ >= 0) break;
             // Back and Start together (alone, Start is the game's); with the
             // menu open, Start alone closes it too.
-            SDL_Gamepad* pad = SDL_GetGamepadFromID(e.gbutton.which);
             const bool back = pad && SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_BACK);
             const bool start = pad && SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_START);
             if ((back && start) || (open_ && e.gbutton.button == SDL_GAMEPAD_BUTTON_START)) {
@@ -317,6 +346,14 @@ void Menu::close() {
     drawn_ = false;
     ImGuiIO& io = ImGui::GetIO();
     io.ConfigFlags = (io.ConfigFlags | ImGuiConfigFlags_NavEnableGamepad) & ~ImGuiConfigFlags_NoMouse;
+    // A number being typed (Ctrl+click on a slider) as the menu closes: ImGui, no longer run, never
+    // stops the system's text input, so an input method went on taking the game's keys and a touch
+    // screen's keyboard stayed up over the game. The field is left, and what ImGui thinks is held
+    // forgotten (it no longer sees the keys let go: a key held as the menu closed stayed held in it).
+    ImGui::SetWindowFocus(nullptr);  // (no window focused: the field being typed in is let go)
+    io.ClearInputKeys();
+    io.ClearInputMouse();
+    if (auto* window = static_cast<SDL_Window*>(display_.sdl_window()); window && SDL_TextInputActive(window)) SDL_StopTextInput(window);
     wait_release_ = false;
     request_pause(false);
 }
@@ -487,6 +524,44 @@ void Menu::finish_capture() {
     qilin::rt::log("%s", banner_.c_str());
 }
 
+// F12: the last picture as it is shown (the settings' passes and look; not the menu over it), as a PNG in
+// screenshots/ in the data folder, named by the time.
+void Menu::take_screenshot() {
+    uint32_t w = 0, h = 0;
+    std::vector<uint8_t> rgba;
+    try {
+        rgba = display_.capture(w, h);
+    } catch (const std::bad_alloc&) {
+        rgba.clear();
+    }
+    if (rgba.empty() || size_t{w} * h * 4 != rgba.size()) {
+        notify("No picture to save yet.", kBannerMs);
+        return;
+    }
+    // Opaque whatever the window's format kept in its alpha: a viewer showed a picture with a
+    // transparent alpha as a checkerboard.
+    for (size_t i = 3; i < rgba.size(); i += 4) rgba[i] = 255;
+    char stamp[32] = "unknown";
+    const std::time_t now = std::time(nullptr);
+    if (const std::tm* local = std::localtime(&now)) std::strftime(stamp, sizeof stamp, "%Y%m%d-%H%M%S", local);
+    const std::filesystem::path dir = folder_ / "screenshots";
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    const std::string base = std::string("billy-") + stamp;
+    std::string error;
+    for (int n = 1; n < 100; ++n) {
+        const std::filesystem::path file = dir / ((n == 1 ? base : base + "-" + std::to_string(n)) + ".png");
+        const host::NewPng made = host::save_new_png(file, w, h, rgba.data(), error);
+        if (made == host::NewPng::kept) continue;  // (one this second already: the next name)
+        banner_ = made == host::NewPng::written ? "Screenshot: " + qilin::utf8_path(file)
+                                                : "The screenshot couldn't be saved to " + qilin::utf8_path(file) + ": " + error;
+        banner_until_ = SDL_GetTicks() + kBannerMs;
+        qilin::rt::log("%s", banner_.c_str());
+        return;
+    }
+    notify("The screenshot couldn't be saved: too many in this second.", kBannerMs);
+}
+
 // F3: how evenly frames reach the screen, top left. The lows are the frame
 // rates of the slowest 1% and 0.1% of frames over the last 20 s.
 void Menu::draw_frame_times() {
@@ -510,7 +585,10 @@ void Menu::draw_frame_times() {
         const double hz = billy::g_display_hz.load(std::memory_order_relaxed);
         if (hz > 0) {
             const host::RetraceRate r = host::retrace_rate(uint32_t(std::lround(hz * 1000.0)), 1000, s_.vsync, s_.variable_refresh);
-            if (r.locked && r.every >= 2) ImGui::Text("display %.0f Hz: each frame shown %u times", hz, r.every);
+            // (With pictures between frames the refreshes between show those, not the frame again.)
+            const bool between = interp::between_frames() && (interp::unlimited() || interp::custom() || hz > 60.5);
+            if (between) ImGui::Text("display %.0f Hz: pictures between the game's frames", hz);
+            else if (r.locked && r.every >= 2) ImGui::Text("display %.0f Hz: each frame shown %u times", hz, r.every);
             else if (!r.locked && s_.vsync && !s_.variable_refresh) ImGui::Text("display %.1f Hz: not a multiple of 59.94 (uneven)", hz);
             else ImGui::Text("display %.0f Hz", hz);
         }
@@ -579,7 +657,7 @@ void Menu::draw_menu() {
                                ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoMove)) {
         ImGui::TextUnformatted("Quit Billy Hatcher? Progress since the game last saved is lost.");
         if (ImGui::Button("Keep playing") || ImGui::IsKeyPressed(ImGuiKey_Escape, false) ||
-            ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false))
+            ImGui::IsKeyPressed(ImGui::GetIO().ConfigNavSwapGamepadButtons ? ImGuiKey_GamepadFaceDown : ImGuiKey_GamepadFaceRight, false))
             ImGui::CloseCurrentPopup();
         ImGui::SetItemDefaultFocus();  // (the controller's first press keeps playing)
         ImGui::SameLine();
@@ -613,7 +691,15 @@ void Menu::draw_menu() {
 
 void Menu::controls_page() {
     ImGui::SeparatorText("Controllers");
-    const auto devices = display_.controllers();
+    auto devices = display_.controllers();
+    // Two of a kind told apart: "Xbox Controller (2)" (both were "Xbox Controller", and which to
+    // give a player could only be guessed).
+    for (size_t i = 0; i < devices.size(); ++i) {
+        size_t same = 0, before = 0;
+        for (size_t j = 0; j < devices.size(); ++j)
+            if (devices[j].name == devices[i].name) ++same, before += j < i;
+        if (same > 1) devices[i].name += " (" + std::to_string(before + 1) + ")";
+    }
     if (devices.empty()) ImGui::TextDisabled("None connected: the keyboard plays the first controller port.");
     for (const auto& device : devices) ImGui::BulletText("%s", device.name.c_str());
     // The four ports: who plays each.
@@ -654,7 +740,10 @@ void Menu::controls_page() {
                 for (const Binding& b : pl.controls[c]) keys = keys || b.kind != Binding::kPad;
             const bool pad = display_.pad_connected(int(p));
             ImGui::AlignTextToFramePadding();
-            if (pad) ImGui::Text("%s%s", display_.player_controller_name(int(p)).c_str(), keys ? " + keyboard" : "");
+            std::string now_name = display_.player_controller_name(int(p));
+            for (const auto& device : devices)
+                if (pad && device.key == display_.player_controller_key(int(p))) now_name = device.name;
+            if (pad) ImGui::Text("%s%s", now_name.c_str(), keys ? " + keyboard" : "");
             else ImGui::TextDisabled(keys ? "The keyboard" : "Not connected");
             ImGui::TableNextColumn();
             ImGui::Checkbox("Rumble", &pl.rumble);
@@ -801,11 +890,11 @@ void Menu::controls_page() {
     }
     ImGui::TextWrapped("Pad inputs are the player's own controller's, by an Xbox pad's names; by default its buttons are the GameCube's by "
                        "position (pad X is B, pad B is X); a Switch controller's lettered buttons are the GameCube's of the same letter. "
-                       "A shoulder button is Z and the triggers are L and R. A stick or trigger on the "
+                       "A shoulder button is Z and the triggers are L and R. Back paddles, Share and a touchpad can be added too. A stick or trigger on the "
                        "sticks, L or R is analogue; a key or button there presses all the way. A key presses one control.");
     ImGui::TextWrapped("Reset is the console's button: held while pressed, and the game's own reset follows (back to its start; anything "
                        "not yet saved is lost). Unused by default for that reason.");
-    ImGui::TextDisabled("F1 or Esc (controller: Back + Start): this menu. F3: frame times. F9: capture frames for a report. F11 or Alt+Enter: full screen.");
+    ImGui::TextDisabled("F1 or Esc (controller: Back + Start): this menu. F3: frame times. F9: capture frames for a report. F11 or Alt+Enter: full screen. F12: a screenshot.");
 }
 
 void Menu::display_page() {
@@ -934,6 +1023,12 @@ void Menu::display_page() {
         ImGui::Checkbox("Smooth (bilinear; off: sharp pixels)", &s_.smooth);
     }
     ImGui::Checkbox("Vsync (off: the lowest latency, may tear)", &s_.vsync);
+    // (Unlimited presents without waiting for the display whatever the box says: said, as ticking it
+    // changed nothing to be seen.)
+    if (s_.vsync && s_.frame_rate == FrameRate::unlimited && enhance::frame_rate_supported()) {
+        ImGui::SameLine();
+        ImGui::TextDisabled("(off while the frame rate is Unlimited)");
+    }
     {
         static constexpr const char* kRates[] = {"60 (original)", "60", "The display's refresh rate", "Unlimited", "A number of my own"};
         const bool can = enhance::frame_rate_supported();

@@ -82,7 +82,7 @@ struct Press {
 };
 std::mutex g_lock;
 Press g_press;              // the one in flight
-uint64_t g_next = 0, g_release = 0;
+uint64_t g_next = 0, g_release = 0, g_last_look = 0;
 unsigned g_count = 0;
 bool g_down_next = true;
 std::atomic<uint16_t> g_held{0};
@@ -136,6 +136,18 @@ void sample(GcPad& pad, double game_seconds) {
     std::lock_guard l(g_lock);
     if (g_next == 0) g_next = now + 1'000'000'000;
     if (g_release && now >= g_release) g_release = 0, g_held.store(0, std::memory_order_relaxed);
+    // A press the game never read, or never showed (a pause, a load, the menu open, the window
+    // minimised so nothing is presented): given up after 3 s. Followed for ever, it stopped the
+    // probe, no press after it.
+    if (g_press.at && now - g_press.sampled > 3'000'000'000ull) {
+        rt::log("latency: press %u not %s within 3 s: left out", g_count, g_press.read ? "shown" : "read by the game");
+        g_press = {};
+        g_following.store(false, std::memory_order_relaxed);
+    }
+    // After a gap in the looks (the main loop held up: a load, the menu), the next press is made
+    // from now on: its time lay in the gap, when nothing was looked at, and counted the gap as latency.
+    if (g_last_look && now - g_last_look > 100'000'000 && g_next < now) g_next = now;
+    g_last_look = now;
     if (!g_press.at && !g_following.load(std::memory_order_relaxed) && now >= g_next) {
         // A moment the input changed, anywhere in the time since the last look: as a thumb's would.
         g_press = {};

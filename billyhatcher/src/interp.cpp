@@ -318,7 +318,7 @@ bool Blender::pair(const gx::Frame& prev, const gx::Frame& cur) {
         float eye_a[12];
         invert_rigid(a.m, eye_a);
         for (int i = 0; i < 3; ++i) vp.from.t[i] = eye_a[4 * i + 3], vp.to.t[i] = vp.inverse[4 * i + 3];  // the eyes, not the translations
-        // A cut: a turn of more than 60 degrees in a tick, or the eye moving far beyond its last
+        // A cut: a turn of more than 20 degrees in a tick, or the eye moving far beyond its last
         // step and beyond a hundredth of the view's depth. Then this view isn't blended.
         const float far_z = b.has_projection && b.projection[4] != 0 ? std::fabs(b.projection[5] / b.projection[4]) : 0.0f;
         float step = 0;
@@ -663,7 +663,9 @@ void Blender::pair_textures(const gx::Frame& prev, const gx::Frame& cur) {
 // False: the picture is the newer frame's own. Above 1 (interp::set_delay), the same blend
 // carried on past it.
 bool Blender::begin_picture(const gx::Frame& cur, float phase) {
-    if (phase == 1.0f || !(phase < 2.0f) || prepared_.size() != cur.loads.size() || views_.size() != cur.views.size()) return false;
+    // (Up to 2 itself: with no delay at all the pictures go on to 2 and stay there while the next frame
+    // is late, and 2 refused drew the newest frame's own picture, everything jumping back a tick.)
+    if (phase == 1.0f || !(phase <= 2.0f) || prepared_.size() != cur.loads.size() || views_.size() != cur.views.size()) return false;
     const float t = std::max(phase, 0.0f);
     t_ = t;
     const size_t loads = cur.loads.size(), views = views_.size();
@@ -1015,8 +1017,11 @@ bool custom() { return supported() && FrameRate(g_rate.load(std::memory_order_re
 void set_delay(double delay) { g_delay.store(std::clamp(delay, 0.0, 1.0), std::memory_order_relaxed); }
 double phase(uint64_t arrived_ns, uint64_t now_ns) {
     double p = now_ns > arrived_ns ? double(now_ns - arrived_ns) / kTickNs : 0.0;
-    if (p > 1.5) return 1.0;  // the next frame is late: the newest as it is, not carried on further
     const double delay = g_delay.load(std::memory_order_relaxed);
+    // The next frame is late: the picture stays where the last one went, the furthest it is carried
+    // on (the newest itself with the whole delay). Going back to the newest frame's own picture here
+    // would move everything back by up to a tick's travel, a jerk at every late frame.
+    if (p > 1.5) return 2.0 - delay;
     p += 1.0 - delay;
     if (const FrameRate r = FrameRate(g_rate.load(std::memory_order_relaxed)); r == FrameRate::display || r == FrameRate::custom) {
         // Presents at n times the game's rate (within half a percent): n even steps.

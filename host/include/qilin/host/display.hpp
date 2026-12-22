@@ -65,6 +65,7 @@ public:
     int joined_pads() const;  // how many have had a button pressed
     bool pad_connected(int place) const;
     std::string player_controller_name(int place) const;
+    std::string player_controller_key(int place) const;  // its Controller::key; empty: none there
     // The controller at a place, as of the last poll (not connected: at rest).
     PadState pad_state(int place) const;
     bool focused() const;
@@ -167,7 +168,13 @@ bool use_controller_db(const char* folder);
 // are (UNORM: the picture is gamma-encoded already, and an _SRGB format would encode it again) in
 // sRGB's colour space; 8 bits a channel where offered, else 10 or 16 (a display offering only those);
 // failing those, the first in sRGB's colour space, else the first. UNDEFINED if none is offered.
+// A single UNDEFINED (the surface leaving it to the program) is taken as 8-bit UNORM.
 VkSurfaceFormatKHR choose_surface_format(const std::vector<VkSurfaceFormatKHR>& formats);
+
+// The present mode, of those the surface offers: with vsync FIFO; without, on a variable-refresh
+// display immediate (so the display keeps following the pictures), else mailbox (no tearing), else
+// immediate, else FIFO after all.
+VkPresentModeKHR present_mode(const std::vector<VkPresentModeKHR>& modes, bool vsync, bool variable_refresh);
 
 // A controller's key (controllers() and the settings' choice), from `family` (its kind and serial,
 // or its name where it has none) and a number telling identical ones apart: the number it had when

@@ -21,6 +21,11 @@ enum PadButton : uint32_t {
     kPadL3 = 1u << 16, kPadR3 = 1u << 17,  // the sticks, pressed in
     kPadLSUp = 1u << 18, kPadLSDown = 1u << 19, kPadLSLeft = 1u << 20, kPadLSRight = 1u << 21,  // the left stick
     kPadRSUp = 1u << 22, kPadRSDown = 1u << 23, kPadRSLeft = 1u << 24, kPadRSRight = 1u << 25,  // the right stick
+    // What some controllers have besides: the extra button in the middle (an Xbox Series pad's Share,
+    // a Switch controller's Capture, a PlayStation pad's microphone), the paddles at the back (an
+    // Elite pad's, a DualSense Edge's, a Steam Deck's back buttons: P1 and P3 on the right, P2 and P4
+    // on the left) and a PlayStation pad's touchpad, pressed.
+    kPadMisc = 1u << 26, kPadP1 = 1u << 27, kPadP2 = 1u << 28, kPadP3 = 1u << 29, kPadP4 = 1u << 30, kPadTouchpad = 1u << 31,
 };
 
 // The letter printed on a face button, as SDL reports it (SDL_GetGamepadButtonLabel): a letter,

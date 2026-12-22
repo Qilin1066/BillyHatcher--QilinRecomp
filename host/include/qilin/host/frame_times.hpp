@@ -1,5 +1,7 @@
-// Frame times: the intervals between frames shown, over a rolling window,
-// and what players compare (average fps, 1% and 0.1% lows, the worst frame).
+// Frame times: the intervals between frames shown, over a rolling window of
+// the last 20 s (by their times, whatever the rate: at 144 or 240 Hz a window
+// of a count of frames was 8 or 5 s), and what players compare (average fps,
+// 1% and 0.1% lows, the worst frame).
 //
 // A "low" here is the frame rate of the average of the slowest 1% (or 0.1%)
 // of frame times in the window: stricter than the 99th percentile, so one
@@ -19,7 +21,8 @@ namespace qilin::host {
 
 class FrameTimes {
 public:
-    static constexpr size_t kWindow = 1200;  // 20 s at 60 fps
+    static constexpr size_t kWindow = 8192;      // the most kept: 20 s at up to 400 fps
+    static constexpr double kSpanMs = 20000.0;  // the window: the newest frames adding up to this
 
     struct Summary {
         size_t frames = 0;      // in the window
@@ -51,22 +54,28 @@ public:
 
     Summary summary() const {
         Summary s;
-        s.frames = count_;
         if (count_ == 0) return s;
+        // The newest frames within the span (at least one), newest first.
         std::array<float, kWindow> t;
-        const auto end = std::copy_n(ring_.begin(), count_, t.begin());
+        size_t n = 0;
         double sum = 0;
-        for (auto it = t.begin(); it != end; ++it) sum += *it;
-        s.average_ms = sum / double(count_);
+        for (; n < count_; ++n) {
+            const float ms = ring_[(next_ + kWindow - 1 - n) % kWindow];
+            if (n > 0 && sum + ms > kSpanMs) break;
+            t[n] = ms, sum += ms;
+        }
+        const auto end = t.begin() + static_cast<std::ptrdiff_t>(n);
+        s.frames = n;
+        s.average_ms = sum / double(n);
         s.fps = s.average_ms > 0 ? 1000.0 / s.average_ms : 0;
-        const size_t slowest = std::max<size_t>(1, count_ / 100);
+        const size_t slowest = std::max<size_t>(1, n / 100);
         std::partial_sort(t.begin(), t.begin() + slowest, end, std::greater<float>());
         s.worst_ms = t[0];
         const auto low = [&](size_t per_thousand) {
-            const size_t n = std::max<size_t>(1, count_ * per_thousand / 1000);
+            const size_t worst = std::max<size_t>(1, n * per_thousand / 1000);
             double w = 0;
-            for (size_t i = 0; i < n; ++i) w += t[i];
-            w /= double(n);
+            for (size_t i = 0; i < worst; ++i) w += t[i];
+            w /= double(worst);
             return w > 0 ? 1000.0 / w : 0.0;
         };
         s.low1_fps = low(10);

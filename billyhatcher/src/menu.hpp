@@ -13,7 +13,8 @@
 //
 // F3 switches the frame times, top left. F9 captures the next frames shown
 // for a report: the pictures as PNG, the log and the settings, in one tar in
-// the data folder's captures/.
+// the data folder's captures/. F12 saves the picture as shown, a PNG in the
+// data folder's screenshots/ (unless F12 is bound to a control).
 //
 // Dear ImGui (MIT) with its SDL3 backend for input and its Vulkan backend
 // drawing over the picture (display.hpp's overlay). Everything here runs on
@@ -69,6 +70,9 @@ public:
     bool frame_times_shown() const;
     // Closes the menu, its settings saved, and lets the game run on (a quit waiting for a save to end).
     void close_now() { close(); }
+    // The settings as the menu has them saved now, the menu left as it is (the app sent to the
+    // background, where the system may end it without another word).
+    void save_now() { save(); }
     // Until the game's first picture: "Starting..." in the middle of the black window, with the
     // seconds so far (the main loop presents it a few times a second). The first start can take
     // a minute or more on a busy PC, and a window with nothing in it looked like a hang. The
@@ -90,6 +94,7 @@ private:
     void bind(const Binding& b);
     void take_capture_frame();
     void finish_capture();
+    void take_screenshot();
 
     qilin::host::Display& display_;
     Settings& s_;

@@ -188,6 +188,9 @@ std::vector<uint8_t> png_rgb(std::span<const uint8_t> rgba, uint32_t width, uint
     put32(header, width), put32(header, height);
     header.insert(header.end(), {8, 2, 0, 0, 0});  // 8 bits a channel, RGB, deflate, the one filter set, not interlaced
     chunk(png, "IHDR", header);
+    // The colours are sRGB's (the window's own space, as shown): said, so a viewer that manages
+    // colour (a browser on a wide-gamut screen, an image editor) doesn't take them for another space's.
+    chunk(png, "sRGB", {0});  // perceptual intent
     // Write the stored zlib blocks directly into IDAT, buffering one RGB row
     // rather than keeping both a full unfiltered image and a second zlib stream.
     const size_t stride = size_t{width} * 3 + 1;

@@ -121,6 +121,28 @@ int surface_format_test() {
     expect({{VK_FORMAT_B8G8R8A8_UNORM, hdr}, {VK_FORMAT_B8G8R8A8_UNORM, srgb}}, VK_FORMAT_B8G8R8A8_UNORM, "8-bit in two colour spaces");
     expect({{VK_FORMAT_B8G8R8A8_SRGB, srgb}, {VK_FORMAT_R16G16B16A16_SFLOAT, srgb}}, VK_FORMAT_R16G16B16A16_SFLOAT, "sRGB-encoded or float");
     expect({}, VK_FORMAT_UNDEFINED, "none");
+    expect({{VK_FORMAT_UNDEFINED, srgb}}, VK_FORMAT_B8G8R8A8_UNORM, "any format (a single UNDEFINED)");
+    expect({{VK_FORMAT_UNDEFINED, srgb}, {VK_FORMAT_B8G8R8A8_SRGB, srgb}}, VK_FORMAT_B8G8R8A8_SRGB, "UNDEFINED among others is none");
+    return failures;
+}
+
+// The present mode: FIFO with vsync; without, immediate on a variable-refresh display (mailbox turns it off),
+// else mailbox, else immediate, else FIFO.
+int present_mode_test() {
+    using qilin::host::present_mode;
+    constexpr VkPresentModeKHR fifo = VK_PRESENT_MODE_FIFO_KHR, mailbox = VK_PRESENT_MODE_MAILBOX_KHR, immediate = VK_PRESENT_MODE_IMMEDIATE_KHR;
+    int failures = 0;
+    const auto expect = [&](const std::vector<VkPresentModeKHR>& offered, bool vsync, bool vrr, VkPresentModeKHR want, const char* what) {
+        if (const VkPresentModeKHR got = present_mode(offered, vsync, vrr); got != want)
+            std::printf("vktest: the present mode, %s: %d, not %d\n", what, int(got), int(want)), ++failures;
+    };
+    expect({fifo, mailbox, immediate}, true, false, fifo, "vsync");
+    expect({fifo, mailbox, immediate}, true, true, fifo, "vsync, variable refresh");
+    expect({fifo, mailbox, immediate}, false, false, mailbox, "no vsync");
+    expect({fifo, mailbox, immediate}, false, true, immediate, "no vsync, variable refresh");
+    expect({fifo, mailbox}, false, true, mailbox, "no vsync, variable refresh, no immediate");
+    expect({fifo, immediate}, false, false, immediate, "no vsync, no mailbox");
+    expect({fifo}, false, false, fifo, "FIFO alone");
     return failures;
 }
 }  // namespace
@@ -243,7 +265,7 @@ int result_name_test() {
 }
 
 int main() {
-    if (const int failures = controller_db_test() + save_failures_test() + controller_key_test() + surface_format_test() +
+    if (const int failures = controller_db_test() + save_failures_test() + controller_key_test() + surface_format_test() + present_mode_test() +
                              enumeration_test() + pipeline_cache_bytes_test() + result_name_test())
         return failures;
     if (!vulkan_13_device()) {

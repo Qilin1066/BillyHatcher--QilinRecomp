@@ -376,6 +376,9 @@ void squeeze(gx::Frame& f, float w, Place p, float across, float down) {
         const bool moved = !fl.follows && inset_of(fl.left, fl.right, fl.top, fl.bottom, x0[r], x1[r], y0[r], y1[r], across, down, dx, dy);
         if (!squeezed && !moved) continue;
         const float k = squeezed ? 1.0f / w : 1.0f;
+        // In the middle 4:3 the HUD's sides are that box's: moved in by a share of its width, not the
+        // whole wide picture's (on 32:9 a part went 2.7 times as far, past the middle).
+        if (squeezed && p == Place::middle) dx *= k;
         gx::Draw& d = f.draws[fl.draw];
         if (fl.clip) {  // the pane's clip goes with it (to whole EFB pixels, the scissor's unit)
             const int sl = int(std::lround(at + (float(d.scissor[0]) - at) * k + dx));

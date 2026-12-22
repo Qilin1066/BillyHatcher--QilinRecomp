@@ -89,8 +89,9 @@ bool unlimited();
 // frame itself, reached one tick after it came; with a delay below 1 (set_delay),
 // 1 - delay further on, up to 2 - delay (past the newest, as things were moving).
 // Where the display's rate (or custom's) is a whole multiple n of the game's,
-// phases are the n even steps k/n. Exactly 1 (the newest frame's own picture)
-// once the next frame is half a tick late (a load, a stall).
+// phases are the n even steps k/n. Once the next frame is half a tick late (a
+// load, a stall): held at the furthest, 2 - delay (exactly 1, the newest
+// frame's own picture, with the whole delay), never going back.
 double phase(uint64_t arrived_ns, uint64_t now_ns);
 
 // Whether state `state` of `f` draws the 3D scene (FSR 3's, renderer.cpp): a perspective

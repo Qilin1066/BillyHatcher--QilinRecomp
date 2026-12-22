@@ -170,6 +170,10 @@ static constexpr Map kGamepadButtons[] = {
     {SDL_GAMEPAD_BUTTON_GUIDE, kPadGuide},        {SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, kPadLB},
     {SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, kPadRB},  {SDL_GAMEPAD_BUTTON_LEFT_STICK, kPadL3},
     {SDL_GAMEPAD_BUTTON_RIGHT_STICK, kPadR3},
+    // (They weren't read at all: a back paddle or the Share button couldn't be bound, nor work the menu's capture.)
+    {SDL_GAMEPAD_BUTTON_MISC1, kPadMisc},         {SDL_GAMEPAD_BUTTON_RIGHT_PADDLE1, kPadP1},
+    {SDL_GAMEPAD_BUTTON_LEFT_PADDLE1, kPadP2},    {SDL_GAMEPAD_BUTTON_RIGHT_PADDLE2, kPadP3},
+    {SDL_GAMEPAD_BUTTON_LEFT_PADDLE2, kPadP4},    {SDL_GAMEPAD_BUTTON_TOUCHPAD, kPadTouchpad},
 };
 
 // The face buttons' inputs on this controller, by the letters SDL says are printed on them
@@ -223,7 +227,8 @@ struct Display::Impl {
     Image target;     // headless: what's presented
     bool need_rebuild = false;
     bool fullscreen_changed = false;  // (take_fullscreen_changed)
-    bool vsync_built = true;  // the present mode the swapchain has
+    bool vsync_built = true;  // the present mode the swapchain has: vsync's (FIFO) or not
+    bool vrr_built = false;   // ... and chosen for a variable-refresh display (present_mode)
     // iPadOS: the app isn't in front (in the background, or the system's view
     // over it). Nothing is drawn or submitted then (in_background).
     bool background = false;
@@ -591,22 +596,20 @@ struct Display::Impl {
                      : VkExtent2D{within(w, caps.minImageExtent.width, caps.maxImageExtent.width),
                                   within(h, caps.minImageExtent.height, caps.maxImageExtent.height)};
         if (extent.width == 0 || extent.height == 0) return;  // minimised
-        // vsync: FIFO (every driver has it). Off: mailbox, else immediate, else FIFO after all.
         std::vector<VkPresentModeKHR> modes;
         const VkResult moded = detail::enumerate(modes, [&](uint32_t* count, VkPresentModeKHR* out) {
             return vkGetPhysicalDeviceSurfacePresentModesKHR(gpu.physical, surface, count, out);
         });
         if (moded == VK_ERROR_SURFACE_LOST_KHR) return recreate_surface();
         check(moded, "vkGetPhysicalDeviceSurfacePresentModesKHR");
-        const auto has = [&](VkPresentModeKHR m) { return std::find(modes.begin(), modes.end(), m) != modes.end(); };
-        VkPresentModeKHR mode = VK_PRESENT_MODE_FIFO_KHR;
-        if (!picture.vsync) mode = has(VK_PRESENT_MODE_MAILBOX_KHR)     ? VK_PRESENT_MODE_MAILBOX_KHR
-                                   : has(VK_PRESENT_MODE_IMMEDIATE_KHR) ? VK_PRESENT_MODE_IMMEDIATE_KHR
-                                                                        : VK_PRESENT_MODE_FIFO_KHR;
-        vsync_built = picture.vsync;
+        const VkPresentModeKHR mode = present_mode(modes, picture.vsync, picture.variable_refresh);
+        vsync_built = picture.vsync, vrr_built = picture.variable_refresh;
         VkSwapchainCreateInfoKHR sci{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
         sci.surface = surface;
-        sci.minImageCount = std::min(caps.minImageCount + 1, caps.maxImageCount ? caps.maxImageCount : 8u);
+        // One more than the least, and three at least for mailbox: with two, the one being shown and
+        // the one queued, there is none to draw the next picture into and mailbox waits as FIFO does.
+        const uint32_t least = std::max(caps.minImageCount + 1, mode == VK_PRESENT_MODE_MAILBOX_KHR ? 3u : 2u);
+        sci.minImageCount = std::min(least, caps.maxImageCount ? caps.maxImageCount : 8u);
         sci.imageFormat = chosen.format;
         sci.imageColorSpace = chosen.colorSpace;
         sci.imageExtent = extent;
@@ -700,7 +703,11 @@ struct Display::Impl {
     void prepare(VkImageView view, uint32_t sw, uint32_t sh, VkExtent2D dst_size, float aspect, uint32_t lines) {
         const VkRect2D r = place(dst_size, aspect, lines);
         // FSR where the picture is shown larger than it is: at whole multiples its pixels are the point.
-        const bool fsr = picture.fsr && picture.scaling != Scaling::integer && (r.extent.width > sw || r.extent.height > sh);
+        // Larger both ways, not one: stretched into a window wider and less tall than the render (3x's
+        // 1920x1440 in 1920x1080), EASU was asked to shrink the height, which it isn't made for (its
+        // edges ring), where the plain filter does that well.
+        const bool fsr = picture.fsr && picture.scaling != Scaling::integer && r.extent.width >= sw && r.extent.height >= sh &&
+                         (r.extent.width > sw || r.extent.height > sh);
         const Post::Result shown = post.prepare(view, sw, sh, picture.smaa, fsr, r.extent.width, r.extent.height, picture.sharpness);
         VkDescriptorImageInfo ii{picture.smooth || picture.look == Look::crt ? linear : nearest, shown.view,
                                  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
@@ -767,6 +774,7 @@ VkSurfaceFormatKHR choose_surface_format(const std::vector<VkSurfaceFormatKHR>& 
     const auto rank = [](const VkSurfaceFormatKHR& f) {
         if (f.colorSpace != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) return 0;
         switch (f.format) {
+            case VK_FORMAT_UNDEFINED: return -1;  // (among others: none at all)
             case VK_FORMAT_B8G8R8A8_UNORM: case VK_FORMAT_R8G8B8A8_UNORM: return 4;
             case VK_FORMAT_A2B10G10R10_UNORM_PACK32: case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
             case VK_FORMAT_R16G16B16A16_UNORM: case VK_FORMAT_A8B8G8R8_UNORM_PACK32: return 3;
@@ -774,11 +782,26 @@ VkSurfaceFormatKHR choose_surface_format(const std::vector<VkSurfaceFormatKHR>& 
             default: return 2;
         }
     };
+    // A single UNDEFINED is the surface leaving the format to the program (Vulkan 1.0's drivers, some
+    // old Android ones): 8-bit UNORM, as is wanted. Taken as a format, it was "no pixel format".
+    if (formats.size() == 1 && formats[0].format == VK_FORMAT_UNDEFINED) return {VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR};
     VkSurfaceFormatKHR chosen{VK_FORMAT_UNDEFINED, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR};
     int best = -1;
     for (const VkSurfaceFormatKHR& f : formats)
         if (const int r = rank(f); r > best || (r == best && r == 4)) chosen = f, best = r;  // (8-bit: the last listed, as before)
     return chosen;
+}
+
+VkPresentModeKHR present_mode(const std::vector<VkPresentModeKHR>& modes, bool vsync, bool variable_refresh) {
+    const auto has = [&](VkPresentModeKHR m) { return std::find(modes.begin(), modes.end(), m) != modes.end(); };
+    if (vsync) return VK_PRESENT_MODE_FIFO_KHR;  // (every driver has it; a variable-refresh display follows it)
+    // Off on a variable-refresh display: immediate, which keeps the display following each picture
+    // (mailbox turns that off on the desktop drivers, the display back at its fixed rate and frames
+    // shown unevenly). Otherwise mailbox, which doesn't tear, else immediate.
+    if (variable_refresh && has(VK_PRESENT_MODE_IMMEDIATE_KHR)) return VK_PRESENT_MODE_IMMEDIATE_KHR;
+    if (has(VK_PRESENT_MODE_MAILBOX_KHR)) return VK_PRESENT_MODE_MAILBOX_KHR;
+    if (has(VK_PRESENT_MODE_IMMEDIATE_KHR)) return VK_PRESENT_MODE_IMMEDIATE_KHR;
+    return VK_PRESENT_MODE_FIFO_KHR;
 }
 
 bool use_controller_db(const char* folder) {
@@ -824,8 +847,16 @@ Display::Display(const Options& options) : impl_(std::make_unique<Impl>()) {
         const SDL_DisplayID on = display_named(options.monitor);
         SDL_PropertiesID props = SDL_CreateProperties();
         SDL_SetStringProperty(props, SDL_PROP_WINDOW_CREATE_TITLE_STRING, options.title);
-        SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER, options.width);
-        SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, options.height);
+        // A size remembered from a larger display (or one since unplugged) kept inside this one's usable
+        // area, the shape kept: a window taller than the screen opened with its title bar out of reach.
+        uint32_t width = std::max<uint32_t>(options.width, 160), height = std::max<uint32_t>(options.height, 120);
+        if (SDL_Rect usable{}; SDL_GetDisplayUsableBounds(on, &usable) && usable.w > 0 && usable.h > 0) {
+            const int room = usable.h > 240 ? usable.h - 48 : usable.h;  // (the title bar's, above the window's own size)
+            const double k = std::min({1.0, double(usable.w) / double(width), double(room) / double(height)});
+            width = std::max<uint32_t>(160, uint32_t(double(width) * k)), height = std::max<uint32_t>(120, uint32_t(double(height) * k));
+        }
+        SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER, width);
+        SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, height);
         SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_X_NUMBER, SDL_WINDOWPOS_CENTERED_DISPLAY(on));
         SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_Y_NUMBER, SDL_WINDOWPOS_CENTERED_DISPLAY(on));
 #if defined(QILIN_IOS)
@@ -1066,11 +1097,10 @@ bool Display::poll() {
         d.menu_pad_buttons |= pad.menu_tapped | pad.consumed_buttons;
         held |= physical_buttons & ~pad.consumed_buttons;
         held |= pad.tapped;  // (SDL's held state may be up again already after a quick tap)
-        // A trigger squeezed and let go within the poll: its farthest point, for this poll only.
-        const auto trigger = [&](SDL_GamepadAxis axis, int peak) {
-            const int now = SDL_GetGamepadAxis(p, axis);
-            return now > 0 ? now : peak;
-        };
+        // A trigger squeezed and let go within the poll: its farthest point, for this poll only. (The
+        // farther of that and where it is now: one resting a little in, as worn ones do, read where
+        // it rests and the squeeze was lost.)
+        const auto trigger = [&](SDL_GamepadAxis axis, int peak) { return std::max(static_cast<int>(SDL_GetGamepadAxis(p, axis)), peak); };
         const int left_trigger = trigger(SDL_GAMEPAD_AXIS_LEFT_TRIGGER, pad.trigger_peak_l);
         const int right_trigger = trigger(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, pad.trigger_peak_r);
         uint32_t analog = 0;
@@ -1159,6 +1189,10 @@ std::string Display::player_controller_name(int place) const {
     const char* name = pad ? SDL_GetGamepadName(pad->pad) : nullptr;
     return name ? name : "Disconnected";
 }
+std::string Display::player_controller_key(int place) const {
+    const Impl::Pad* pad = impl_->pad_at(place);
+    return pad ? pad->key : std::string();
+}
 void Display::set_input_thresholds(unsigned stick, unsigned trigger) {
     impl_->stick_threshold = std::clamp(stick, 5u, 95u);
     impl_->trigger_threshold = std::clamp(trigger, 5u, 95u);
@@ -1196,7 +1230,19 @@ bool Display::Impl::show(VkImage src, VkImageView view, uint32_t sw, uint32_t sh
     uint32_t index = 0;
     if (d.window) {
         if (d.background) return false;  // iPadOS: nothing drawn in the background
-        if (d.need_rebuild || d.vsync_built != d.picture.vsync || !d.swapchain) d.build_swapchain();
+        // Minimised: nothing can be shown, and the swapchain is made again once the window is
+        // restored (its event asks for that). Asking for one meanwhile waited for the GPU to go idle
+        // and asked the surface for its size and lists, every picture (60 a second) while minimised.
+#if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)
+        if (SDL_GetWindowFlags(d.window) & SDL_WINDOW_MINIMIZED) {
+            d.need_rebuild = true;
+            d.wait_hidden();
+            return false;
+        }
+#endif
+        if (d.need_rebuild || d.vsync_built != d.picture.vsync || (!d.picture.vsync && d.vrr_built != d.picture.variable_refresh) ||
+            !d.swapchain)
+            d.build_swapchain();
         if (d.extent.width == 0 || d.extent.height == 0 || !d.swapchain) {  // minimised, or no height (build_swapchain stops at either)
             d.wait_hidden();
             return false;
@@ -1496,6 +1542,17 @@ void Display::move_to(const std::string& monitor) {
     const SDL_DisplayID id = display_named(monitor);
     const bool full = fullscreen();
     if (full) SDL_SetWindowFullscreen(w, false);
+    // A window from a larger display made to fit the smaller one's usable area, its shape kept, as at
+    // the start: centred there as it was, its title bar was above the screen's top, out of reach.
+    if (SDL_Rect usable{}; !(SDL_GetWindowFlags(w) & SDL_WINDOW_MAXIMIZED) && SDL_GetDisplayUsableBounds(id, &usable) && usable.w > 0 &&
+                           usable.h > 0) {
+        int ww = 0, wh = 0;
+        if (SDL_GetWindowSize(w, &ww, &wh) && ww > 0 && wh > 0) {
+            const int room = usable.h > 240 ? usable.h - 48 : usable.h;  // (the title bar's, above the window's own size)
+            const double k = std::min({1.0, double(usable.w) / double(ww), double(room) / double(wh)});
+            if (k < 1.0) SDL_SetWindowSize(w, std::max(160, int(double(ww) * k)), std::max(120, int(double(wh) * k)));
+        }
+    }
     const int at = int(SDL_WINDOWPOS_CENTERED_DISPLAY(id));
     SDL_SetWindowPosition(w, at, at);
     // (Not the mode chosen before: that is the old display's, and would take the window back there.)

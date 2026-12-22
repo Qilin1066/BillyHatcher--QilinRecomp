@@ -666,6 +666,7 @@ int main(int argc, char** argv) {
         o.title = "Billy Hatcher and the Giant Egg";
         o.headless = offscreen;
         if (offscreen) o.width = 1280, o.height = 960;  // what BILLY_DUMP saves: the picture as shown (4:3, the game's frame filling it), 960 lines
+        else if (settings.window_w && settings.window_h) o.width = settings.window_w, o.height = settings.window_h;  // as last left
         o.fullscreen = settings.fullscreen;
         o.monitor = settings.monitor;
         o.picture = billy::picture_of(settings);
@@ -688,7 +689,8 @@ int main(int argc, char** argv) {
         int window_w = 0, window_h = 0;
         if (auto* w = static_cast<SDL_Window*>(display->sdl_window())) SDL_GetWindowSizeInPixels(w, &window_w, &window_h);
         else window_w = int(o.width), window_h = int(o.height);  // offscreen: its picture's (2x for 960 lines, not the 3x of no size)
-        unsigned scale = billy::render_scale(settings, window_h);
+        unsigned scale = billy::render_scale(settings, window_h, window_w,
+                                             billy::aspect_ratio(settings, window_h > 0 ? float(window_w) / float(window_h) : 4.0f / 3.0f));
         if (settings.scale == 0) rt::log("render resolution auto: %ux for a window %d pixels high", scale, window_h);
         if (billy::enhance::aspect_supported()) {
             aspect = billy::aspect_ratio(settings, window_h > 0 ? float(window_w) / float(window_h) : 4.0f / 3.0f);
@@ -849,6 +851,21 @@ int main(int argc, char** argv) {
     // (the menu closed, frames shown) until the card has been quiet a moment, a few seconds at most.
     std::optional<std::chrono::steady_clock::time_point> quit_by;
     constexpr uint64_t kCardQuietNs = 500'000'000;
+    // The window's size into the settings, where it is a plain window (not full screen, maximised or
+    // minimised: those aren't its own size): true if it changed.
+    const auto remember_window_size = [&] {
+#if defined(QILIN_IOS) || defined(QILIN_ANDROID)
+        return false;  // (the whole screen, always)
+#else
+        auto* w = display ? static_cast<SDL_Window*>(display->sdl_window()) : nullptr;
+        if (!w || (SDL_GetWindowFlags(w) & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_MAXIMIZED | SDL_WINDOW_MINIMIZED))) return false;
+        int ww = 0, wh = 0;
+        if (!SDL_GetWindowSize(w, &ww, &wh) || ww < 160 || wh < 120 || ww > 16384 || wh > 16384) return false;
+        if (unsigned(ww) == settings.window_w && unsigned(wh) == settings.window_h) return false;
+        settings.window_w = unsigned(ww), settings.window_h = unsigned(wh);
+        return true;
+#endif
+    };
     const auto leave = [&](const char* why) {
         if (!quit_by && billy::card_saving(kCardQuietNs)) {
             rt::log("%s while the game is saving: it finishes first", why);
@@ -859,6 +876,9 @@ int main(int argc, char** argv) {
         if (quit_by && billy::card_saving(kCardQuietNs) && std::chrono::steady_clock::now() < *quit_by) return;
         if (quit_by) rt::log(billy::card_saving(kCardQuietNs) ? "the save didn't finish in time: leaving anyway" : "the save is done");
         else rt::log("%s", why);
+        // The window's size kept for the next start (each start opened at 960x720 again).
+        if (remember_window_size() && !(menu && menu->is_open()) && !billy::save_settings(data, settings))
+            rt::log("the settings can't be saved");
         // The menu's changes saved, as its own Close saves them: the menu's Quit and the window
         // closed with the menu open lost them.
         if (menu && menu->is_open()) menu->close_now();
@@ -917,6 +937,9 @@ int main(int argc, char** argv) {
         if (display && display->in_background()) {
             if (!parked_for_background) {
                 parked_for_background = true;
+                // The menu's changes saved now: the system may end an app in the background without
+                // a word, and they were saved only as the menu closed.
+                if (menu && menu->is_open()) menu->save_now();
                 billy::request_background_pause(true);
                 if (audio) audio->set_paused(true);
                 display->rumble_off();
@@ -981,6 +1004,28 @@ int main(int argc, char** argv) {
         {
             float across = 0, down = 0;
             billy::hud_insets(settings, across, down);
+            // A phone's notch, punch-hole camera or rounded corners (SDL's safe area; the whole
+            // window on a desktop): the HUD at the picture's edges is moved in at least clear of
+            // them where the picture reaches under them (a wide picture on a 20:9 screen), rather
+            // than the parts there being cut off.
+            if (auto* w = display ? static_cast<SDL_Window*>(display->sdl_window()) : nullptr) {
+                int ww = 0, wh = 0;
+                SDL_Rect safe{};
+                if (SDL_GetWindowSize(w, &ww, &wh) && ww > 0 && wh > 0 && SDL_GetWindowSafeArea(w, &safe) && safe.w > 0 && safe.h > 0 &&
+                    (safe.x > 0 || safe.y > 0 || safe.w < ww || safe.h < wh)) {
+                    // The picture's place in the window as Fit shows it (Stretch fills the window;
+                    // Whole multiples sit further in, so this is the most they can need).
+                    const float shape = aspect > 0 ? aspect : 4.0f / 3.0f;
+                    float pw = float(ww), ph = float(ww) / shape;
+                    if (settings.scaling == qilin::host::Scaling::stretch) ph = float(wh);
+                    else if (ph > float(wh)) ph = float(wh), pw = float(wh) * shape;
+                    const float px = (float(ww) - pw) / 2, py = (float(wh) - ph) / 2;
+                    const float cut_x = std::max(float(safe.x) - px, (px + pw) - float(safe.x + safe.w));
+                    const float cut_y = std::max(float(safe.y) - py, (py + ph) - float(safe.y + safe.h));
+                    if (cut_x > 0) across = std::max(across, std::min(cut_x / pw, 0.25f));
+                    if (cut_y > 0) down = std::max(down, std::min(cut_y / ph, 0.25f));
+                }
+            }
             billy::hud::set_insets(across, down);
         }
         const auto sample_input = [&] {  // (without a display, --headless: the scripts alone)
@@ -1211,7 +1256,7 @@ int main(int argc, char** argv) {
                 if (!scale_override) {
                     int ww = 0, wh = 0;
                     if (auto* w = static_cast<SDL_Window*>(display->sdl_window())) SDL_GetWindowSizeInPixels(w, &ww, &wh);
-                    const unsigned want = wh > 0 || settings.scale ? billy::render_scale(settings, wh) : renderer->requested_scale();
+                    const unsigned want = wh > 0 || settings.scale ? billy::render_scale(settings, wh, ww, aspect) : renderer->requested_scale();
                     // (Against the scale asked for: one the GPU can't make is lowered, and isn't asked for again every second.)
                     if (want != renderer->requested_scale()) {
                         rt::log("render resolution: %ux (was %ux)", want, renderer->scale());

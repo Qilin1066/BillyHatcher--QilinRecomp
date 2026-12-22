@@ -456,6 +456,27 @@ void test_insets() {
         gx::recycle_frame(std::move(plain));
         gx::recycle_frame(std::move(moved));
     }
+    {
+        // The HUD in the middle 4:3 of a wider picture: its sides are that box's, so a part moves
+        // in by a share of the 4:3's width (at 16:9, three quarters of the whole picture's share).
+        hud::set_place(hud::Place::middle);
+        g_test_widening = 4.0f / 3.0f;
+        Gx g;
+        hud::set_insets(0, 0);
+        g.setup(), parts(g), g.backdrop(g_test_widening);
+        auto plain = g.end();
+        hud::set_insets(0.1f, 0.05f);
+        g.setup(), parts(g), g.backdrop(g_test_widening);
+        auto moved = g.end();
+        hud::set_insets(0, 0);
+        const bool recorded = plain && moved && plain->draws.size() == 5 && moved->draws.size() == 5;
+        check(recorded && close(span_of(*moved, 0).x0 - span_of(*plain, 0).x0, 48, 0.05f) &&
+                  close(span_down(*moved, 0).x0 - span_down(*plain, 0).x0, 24, 0.05f),
+              "insets in the middle 4:3 at 16:9: the top left part moves by a share of the 4:3's width (48, 24)");
+        if (plain) gx::recycle_frame(std::move(plain));
+        if (moved) gx::recycle_frame(std::move(moved));
+        hud::set_place(hud::Place::edges);
+    }
     g_test_widening = 1.0f;
 }
 
