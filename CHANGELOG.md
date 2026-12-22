@@ -2,6 +2,70 @@
 
 ## [Unreleased]
 
+### Graphics
+
+- Indirect-texture effects that use the smaller offset formats or bump alpha use the console's bits, so distortion and bump effects no longer come out too strong or banded.
+- Models no longer show black or random-coloured specks where a normal is missing or a spot or specular light sits exactly on a vertex; embossed surfaces no longer get their coordinates transformed twice.
+- Point sprites show their whole texture across the point instead of one colour. Depth textures read the texture's swapped channels, as the console does.
+- Pictures drawn into a 16-bit (RGB565) frame buffer, and copies made from it, have the console's colour depth; screen clears store the frame buffer's reduced colour depth too, so cleared areas match drawn ones in effects that copy the screen.
+- Textures drawn smaller than their size use the game's own minifying filter. Drawing while the frame buffer is set up for a depth copy keeps its depth testing. With FSR 3 upscaling, lines and points keep their size.
+- A texture whose mipmaps would run past the end of memory no longer stops the game.
+
+### Display and controls
+
+- Press F12 to save a screenshot to the `screenshots` folder in the data folder. Screenshots and capture pictures are tagged as sRGB.
+- The window opens at the size you last left it, and is kept inside the screen, also when moved to a smaller monitor.
+- With integer scaling and automatic resolution, the game is drawn at exactly the size it is shown: sharper and cheaper. A render resolution above the window's is downsampled properly instead of shimmering.
+- Vsync off on a variable-refresh (G-Sync/FreeSync) display keeps variable refresh working; triple buffering really uses three images; a minimised game no longer keeps the GPU busy; older drivers that name no preferred pixel format start.
+- Pictures between frames no longer jump back when a game frame arrives late, including with no delay.
+- Original display mode also uses the console's draw distance; your own comes back when you leave it.
+- The controller's back paddles, Share/Capture button and touchpad can be bound. Two identical controllers are told apart in the menu. On Nintendo-layout controllers, A confirms and B goes back in the menu, as in the game. A trigger resting slightly pressed no longer loses quick squeezes.
+- Touch controls: each stick comes whole from the touch stick or the controller, whichever is pushed further, and responds from the first bit of travel like a controller's.
+- The HUD stays clear of notches and rounded screen corners, and custom HUD insets with the HUD in the middle no longer push parts too far on very wide screens.
+- Phones and tablets: menu changes are saved as soon as you switch away from the game.
+- The menu: closing it while typing a number no longer leaves the keyboard or held keys behind; binding a reserved key says so; the vsync box says when Unlimited turns vsync off; the frame-time readout names pictures between frames, and its lows cover the last 20 seconds at any refresh rate.
+- A settings file that is a link stays a link when saved; on Linux and macOS it keeps its permissions.
+
+### Sound
+
+- Sound runs on the GameCube's own audio clock (32028 Hz rather than a round 32000), so music and effects keep time with the game instead of drifting 0.09% slow, and reach the speakers 5 ms sooner. After a long hitch no slice of sound is dropped.
+- Sounds that use the console's high-quality resampler, the audio interface's timed interrupt and several DSP register uses no longer stop the game.
+- Unplug your chosen audio device and plug it back in, and sound goes back to it within seconds; after an audio failure your chosen device is tried first. No click when the audio buffer is trimmed.
+- Simulated surround's rear channels cover 100 Hz–7 kHz with proper edges, keeping bass and hiss out of the rear speakers.
+- Exclusive sound mode (Windows): follows a change of default device or an unplugged device at once, keeps playing through short driver hiccups, places speakers correctly on devices that report no layout, applies Windows volume within a tenth of a second, and gives plain error messages.
+
+### Saves and the console
+
+- Saves copied in from other card managers are found; a save file replaced in the card folder while the game runs is read as it now is; read-only save files can be saved over, deleted and restored on Windows; your own `.tmp` files in the card folder are left alone.
+- A save replaced while the card was out by a copy of another save, or grown too big for the card, is left off the card with a note in `billy.log` instead of mixing up saves; a new save no longer overwrites a file copied into the folder at the same moment.
+- Restoring a save no longer fails when the game saved again before restarting, and restores cut short no longer pile up and eventually stop every restore.
+- The game's timing and the translated code's time base are one clock: no jump after the settings menu has been open.
+- After the game resets itself it knows it was a reset, as on the console; a shutdown request closes the game cleanly. Resetting on Linux and macOS no longer carries the old process's sound and GPU devices into the new one. A thread cancelled from an interrupt no longer freezes the game.
+- European release: the console starts at 50 Hz until the game picks its video mode.
+- `billy.log` keeps its last lines across a restart from the menu; the Japanese release's console text is readable; crash reports name the game's memory address; SDK error messages show their values.
+
+### Recompiler
+
+- Game code using the overflow-checking arithmetic, the string loads and stores, `mcrfs`, the processor version register, the locked cache's DMA, or the floating-point and paired-single record forms is translated instead of stopping the game when reached; NaN compares record the console's invalid-operation flags.
+- DSP microcode: status flags tested after a conditionally skipped return or jump, or after a call into the DSP ROM, are no longer dropped.
+
+### Discs
+
+- GCZ images: each block's checksum is checked, so a damaged block is reported instead of read as wrong game data; images of stored blocks read faster.
+- WIA and RVZ images whose raw data starts partway into a block are read; images from Dolphin's early pre-release versions, whose layout differs, are refused with a message to convert them again.
+- An NKit image's message says how to restore it. An extracted disc folder without its `files` folder, or with a file in its place, is said plainly.
+- `qilin-disc dol` no longer destroys the disc image when given it as the output, and a failed copy leaves an earlier `main.dol` as it was. Windows: extracting into deep folders (over 260 characters) works.
+
+### Launcher and downloads
+
+- Windows: the launcher finds a disc image or Dolphin at a path over 260 characters, and Dolphin from a quoted PATH entry.
+- The start-up cleanup no longer removes a folder of yours whose name only looks like an update folder, and two launchers on one download no longer delete each other's update files. An update already installed by another launcher is not installed again.
+- Stopping an update goes back to the update offer and says nothing was changed; after an update the launcher reopens on your game and says so if the new version doesn't start; an incomplete installation is found before downloading.
+- macOS: the launcher asks you to move the app to Applications before updating from a temporary copy; saves made through the launcher and RecompLauncher go to the right folder again.
+- RecompLauncher: stopping setup also stops the compilers it started, and launcher updates are left to RecompLauncher.
+- The disc path box takes `file://` links and paths starting with `~`. If the built game has gone missing (an antivirus), Play builds it again. The free-space check before unpacking a compressed image uses the full disc size. Linux: the menu entry hides itself once the download is moved or deleted; source builds respect memory limits in older (cgroup v1) containers.
+- Android: a disc copy cut short (a cloud drive) is reported with advice instead of failing later as damaged; the APK is attached to its release even when the Mac download builds slowly, and the release notes list every image type the app reads.
+
 ## [0.5.4] - 2026-12-21
 
 - Expand GameCube disc support and graphics controls.
