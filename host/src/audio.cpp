@@ -117,6 +117,9 @@ bool AudioOut::open(bool fallback) {
     transitions_.set_rate(rate_);
     gain_ramp_.set_rate(rate_);
     gain_ramp_.jump(gain_);  // (no callback yet: nothing sounding)
+    pause_ramp_.set_rate(rate_);
+    pause_ramp_.jump(paused_ ? 0.0f : 1.0f);
+    pause_faded_.store(paused_, std::memory_order_relaxed);
     discontinuity_ = false;
     // The device asks for sound as it needs it (feed): nothing waits inside SDL.
     const SDL_AudioStreamCallback feed_it = [](void* self, SDL_AudioStream* stream, int additional, int) {
@@ -188,12 +191,13 @@ bool AudioOut::open(bool fallback) {
 
 AudioOut::~AudioOut() {
     SDL_RemoveEventWatch(removal_watch, this);
-    close();
+    close(true);
     if (audio_up_) SDL_QuitSubSystem(SDL_INIT_AUDIO);
 }
 
 // The stream and its device gone (exclusive: its thread stopped first, which owns the stream).
-void AudioOut::close() {
+void AudioOut::close(bool fade) {
+    if (fade) fade_out();
     stream_device_.store(0, std::memory_order_release);
 #if defined(_WIN32)
     if (exclusive_) {
@@ -296,7 +300,7 @@ std::string AudioOut::return_to_chosen(uint64_t now) {
     if (!listed) return {};
     const std::string was = device_name_;
     const std::lock_guard l(device_lock_);
-    close();
+    close(true);  // (the default is playing: faded out, not cut off)
     silent_ = 0;
     if (open(false)) {
         if (on_fallback_) return {};  // (gone again between the look and the open: on the default as before)
@@ -376,6 +380,8 @@ void AudioOut::feed(SDL_AudioStream* stream, int bytes) {
     transitions_.process(feeding_.data(), n, frames, discontinuity_);
     discontinuity_ = false;
     gain_ramp_.process(feeding_.data(), frames);  // (the volume)
+    pause_ramp_.process(feeding_.data(), frames);  // (a pause's or a close's fade)
+    pause_faded_.store(pause_ramp_.now() == 0.0f, std::memory_order_relaxed);
     const int16_t* data = feeding_.data();
     if (channels_ == 6) {
         decoded_.resize(frames * 6);
@@ -395,18 +401,23 @@ void AudioOut::push(const int16_t* lr, size_t frames, unsigned rate) {
     const StreamLock stream_lock(stream_);
     size_t before, dropped;
     {
-        if (rate != rate_) {  // what is queued was made for the old rate: it goes
-            if (!SDL_ClearAudioStream(stream_)) return lose(lost_, "the old sound format can't be cleared");
-            smoothed_ms_ = target_ms_;
+        if (rate != rate_) {
+            // The game's DMA rate changed (32 <-> 48 kHz). What is queued was made at the old rate: it
+            // is made again at the new one (AudioQueue::resample) and plays on, as do the edges' ramp,
+            // the surround's delay and filters and the volume's ramp. (All of it was dropped: a gap
+            // of the whole queue, which ran dry, faded out and in again at every change.) What SDL's
+            // stream still holds stays as it is: SDL converts it in the format it was put in.
             const SDL_AudioSpec spec{SDL_AUDIO_S16, static_cast<int>(channels_), static_cast<int>(rate)};
             if (!SDL_SetAudioStreamFormat(stream_, &spec, nullptr)) return lose(lost_, "the sound rate can't change");
+            queue_.resample(rate_, rate);
             rate_ = rate;
-            surround_.set_rate(rate_);
-            transitions_.set_rate(rate_);
+            surround_.change_rate(rate_);
+            transitions_.retime(rate_);
             gain_ramp_.set_rate(rate_);
-            discontinuity_ = false;
-            queue_.clear();
+            pause_ramp_.set_rate(rate_);
+            const size_t resampled = queue_.size();
             queue_.set_limits(frames_of(target_ms_, rate_), frames_of(cap_ms_, rate_));
+            if (queue_.size() < resampled) discontinuity_ = true;  // (trimmed to the cap in frames of the new rate: bridged)
         }
         before = queue_.size();
         dropped = queue_.push(lr, frames);
@@ -459,8 +470,34 @@ void AudioOut::set_paused(bool paused) {
 #if defined(_WIN32)
     if (exclusive_) return exclusive_->set_paused(paused);
 #endif
+    // A pause fades the sound out over 10 ms before the device stops, and playing again fades it
+    // in: the device stopped and started in the middle of a waveform, a click each way.
+    if (paused) {
+        fade_out();
+    } else {
+        const StreamLock stream_lock(stream_);
+        pause_ramp_.set(1.0f);
+    }
     if (!(paused ? SDL_PauseAudioStreamDevice(stream_) : SDL_ResumeAudioStreamDevice(stream_)))
         std::fprintf(stderr, "billy: the sound device can't be %s: %s\n", paused ? "paused" : "resumed", SDL_GetError());
+}
+
+// The sound brought to silence by feed over 10 ms, then a device period for that to be heard
+// before the caller stops the device: at most about 60 ms, for one that has stopped asking.
+// (Exclusive mode fades in its own thread: wasapi.cpp.) Under device_lock_.
+void AudioOut::fade_out() {
+    if (!stream_ || lost_.load(std::memory_order_acquire) || pause_faded_.load(std::memory_order_relaxed)) return;
+#if defined(_WIN32)
+    if (exclusive_) return;
+#endif
+    {
+        const StreamLock stream_lock(stream_);
+        pause_ramp_.set(0.0f);
+        pause_faded_.store(false, std::memory_order_relaxed);
+    }
+    const uint64_t start = SDL_GetTicksNS();
+    while (!pause_faded_.load(std::memory_order_relaxed) && SDL_GetTicksNS() - start < 40'000'000) SDL_Delay(1);
+    if (pause_faded_.load(std::memory_order_relaxed)) SDL_DelayNS(static_cast<uint64_t>(std::clamp(device_period_ms_, 1.0, 20.0) * 1e6));
 }
 
 AudioOut::Stats AudioOut::take_stats() {

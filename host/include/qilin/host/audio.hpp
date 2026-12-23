@@ -93,6 +93,34 @@ public:
 
     void clear() { data_.clear(), head_ = 0, playing_ = false; }
 
+    // The sound queued, made again at another rate (the game's audio DMA went from 32 to 48 kHz or
+    // back): the same time's worth at the same pitch, by a cubic through each four samples (Catmull-
+    // Rom). It was dropped, a gap of the whole queue at every change; played as it was at the new
+    // rate, it would have come out half as high again or two thirds as low. Playing or not, as it was.
+    void resample(unsigned from, unsigned to) {
+        const size_t n = size();
+        if (!n || !from || !to || from == to) return;
+        const size_t m = std::max<size_t>(1, static_cast<size_t>((uint64_t(n) * to + from / 2) / from));
+        std::vector<int16_t> out(m * 2);
+        const int16_t* in = data_.data() + head_;
+        const auto at = [&](std::ptrdiff_t i, unsigned c) {
+            return float(in[2 * size_t(std::clamp<std::ptrdiff_t>(i, 0, std::ptrdiff_t(n) - 1)) + c]);
+        };
+        const double step = double(from) / double(to);
+        for (size_t j = 0; j < m; ++j) {
+            const double x = double(j) * step;
+            const auto i = static_cast<std::ptrdiff_t>(x);
+            const float t = float(x - double(i));
+            for (unsigned c = 0; c < 2; ++c) {
+                const float p0 = at(i - 1, c), p1 = at(i, c), p2 = at(i + 1, c), p3 = at(i + 2, c);
+                const float v = p1 + 0.5f * t * (p2 - p0 + t * (2.0f * p0 - 5.0f * p1 + 4.0f * p2 - p3 + t * (3.0f * (p1 - p2) + p3 - p0)));
+                out[2 * j + c] = static_cast<int16_t>(std::lround(std::clamp(v, -32768.0f, 32767.0f)));
+            }
+        }
+        data_.swap(out);
+        head_ = 0;
+    }
+
 private:
     std::vector<int16_t> data_;
     size_t head_ = 0;  // index of the oldest sample
@@ -112,6 +140,13 @@ public:
         remaining_ = 0;
         last_[0] = last_[1] = 0;
         sounding_ = false;
+    }
+    // The rate changed under sound that goes on (its queue made again at the new rate): the ramp's
+    // length follows, the place and the last samples stay. (set_rate started again from silence,
+    // so every change of rate ramped the sound down to nothing and up again: a 2 ms dip.)
+    void retime(unsigned rate) {
+        ramp_ = std::max(1u, rate / 500);
+        remaining_ = std::min(remaining_, ramp_);
     }
     // `data` has room for `frames` stereo pairs, of which the first `valid` hold sound: the rest
     // become silence, with a short ramp down to it.
@@ -189,6 +224,29 @@ public:
         high_pass_ = Biquad::butterworth(100.0, rate_, true);
         low_pass_ = Biquad::butterworth(7000.0, rate_, false);
     }
+    // The same, under sound that goes on: the rear's 10 ms of delay made again at the new rate (in
+    // order, oldest first) and the filters' state kept, so the rear doesn't fall silent for 10 ms
+    // and start again with a click at every change of rate (set_rate empties both).
+    void change_rate(unsigned rate) {
+        if (!rate || rate == rate_ || delay_.empty()) return set_rate(rate);
+        std::vector<float> ordered(delay_.size());
+        for (size_t i = 0; i < ordered.size(); ++i) ordered[i] = delay_[(at_ + i) % delay_.size()];
+        rate_ = rate;
+        delay_.assign(std::max<size_t>(1, size_t(rate_) / 100), 0.0f);
+        for (size_t j = 0; j < delay_.size(); ++j) {
+            const double x = delay_.size() > 1 ? double(j) * double(ordered.size() - 1) / double(delay_.size() - 1) : 0.0;
+            const auto i = static_cast<size_t>(x);
+            const double t = x - double(i);
+            delay_[j] = float(ordered[i] + (i + 1 < ordered.size() ? (ordered[i + 1] - ordered[i]) * t : 0.0));
+        }
+        at_ = 0;
+        const Biquad high = high_pass_, low = low_pass_;
+        high_pass_ = Biquad::butterworth(100.0, rate_, true);
+        low_pass_ = Biquad::butterworth(7000.0, rate_, false);
+        high_pass_.z1 = high.z1, high_pass_.z2 = high.z2, low_pass_.z1 = low.z1, low_pass_.z2 = low.z2;
+    }
+    unsigned rate() const { return rate_; }
+    size_t delay_frames() const { return delay_.size(); }
     void decode(const int16_t* lr, size_t frames, int16_t* out) {
         if (delay_.empty()) set_rate(rate_);
         constexpr float half_power = 0.70710678f;
@@ -322,7 +380,10 @@ private:
     std::string follow_device_period();
     std::string return_to_chosen(uint64_t now);
     void set_device_period(double period_ms);
-    void close();
+    // `fade`: a device still playing is faded out first (fade_out), not cut off in the middle of a
+    // waveform (a click when going back to the settings' device, and at the end).
+    void close(bool fade = false);
+    void fade_out();
 
     Options options_;
     // Taken before the stream's lock by push and set_volume, and by
@@ -357,6 +418,10 @@ private:
     float gain_ = 1.0f;
     AudioQueue queue_{0, 0};
     AudioGain gain_ramp_;  // gain_ on the samples (feed)
+    // The fade at a pause and before a playing device is closed (feed; 0 while paused), and whether
+    // feed has brought it to silence (fade_out waits for that, then a period for it to be heard).
+    AudioGain pause_ramp_;
+    std::atomic<bool> pause_faded_{false};
     AudioTransitions transitions_;
     bool discontinuity_ = false;  // under the stream lock: a producer trimmed the queue
     std::vector<int16_t> feeding_;  // the device thread's own

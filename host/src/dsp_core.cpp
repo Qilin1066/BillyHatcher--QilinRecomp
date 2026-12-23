@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cmath>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -104,9 +105,66 @@ bool Core::idle_slow() {
     return false;
 }
 
+// The coefficient ROM's stand-in (dsp_core.hpp), made once on first use: in doubles, rounded to Q15.
+namespace {
+struct CoefficientRom {
+    uint16_t w[kCoefRomWords] = {};
+    CoefficientRom() {
+        constexpr double pi = 3.14159265358979323846;
+        const auto sinc = [](double x) { return std::fabs(x) < 1e-12 ? 1.0 : std::sin(pi * x) / (pi * x); };
+        // The polyphase converter: at each of 128 places between taps 1 and 2 (the microcode's
+        // order: the sample at the voice's position and the three after it), a sinc low-passed to a
+        // fraction of the band under a Lanczos window two samples wide. Each place's four taps sum
+        // to one; where one tap alone would be one (the full band, on a sample), it is the largest
+        // Q15 has, a half of a step short (the DSP's signed multiplier has no +1.0).
+        static constexpr double kBand[3] = {0.5, 0.75, 1.0};  // "8 kHz", "12 kHz", "16 kHz" of a 32 kHz voice
+        for (unsigned t = 0; t < 3; ++t) {
+            for (unsigned p = 0; p < 128; ++p) {
+                const double phase = p / 128.0;
+                double weight[4], sum = 0;
+                for (unsigned k = 0; k < 4; ++k) {
+                    const double d = double(k) - 1.0 - phase;
+                    weight[k] = kBand[t] * sinc(kBand[t] * d) * sinc(d / 2.0);
+                    sum += weight[k];
+                }
+                int32_t q[4], total = 0;
+                unsigned largest = 0;
+                for (unsigned k = 0; k < 4; ++k) {
+                    q[k] = static_cast<int32_t>(std::lround(weight[k] / sum * 32768.0));
+                    total += q[k];
+                    if (std::abs(q[k]) > std::abs(q[largest])) largest = k;
+                }
+                q[largest] += 32768 - total;
+                for (unsigned k = 0; k < 4; ++k)
+                    w[kRomPolyphase - kCoefRomAt + kRomPolyphaseStride * t + 4 * p + k] =
+                        static_cast<uint16_t>(std::clamp(q[k], -32768, 32767));
+            }
+        }
+        // The surround's quarter turn: the ideal Hilbert transformer of an even length, its centre
+        // between taps 63 and 64 (all taps 1 / (pi t) at the half-integer t from it, odd about it),
+        // under a Blackman window, times 1/sqrt 2 (the surround goes into each of left and right
+        // 3 dB down, as Dolby Surround's matrix puts it). Tap k is for the sample k steps old.
+        for (unsigned k = 0; k < kRomSurroundTaps; ++k) {
+            const double t = double(k) - (kRomSurroundTaps - 1) / 2.0;
+            const double x = 2.0 * pi * double(k) / double(kRomSurroundTaps - 1);
+            const double window = 0.42 - 0.5 * std::cos(x) + 0.08 * std::cos(2.0 * x);
+            const double h = window / (pi * t) * 0.70710678118654752;
+            w[kRomSurround - kCoefRomAt + k] = static_cast<uint16_t>(static_cast<int16_t>(std::lround(h * 32768.0)));
+        }
+    }
+};
+}  // namespace
+
+const uint16_t* coefficient_rom() {
+    static const CoefficientRom rom;
+    return rom.w;
+}
+
 uint16_t Core::rd_slow(uint16_t a) {
     if (a >= 0xFF00) return hw_read(a);
-    if (a < 0x1800) die("the microcode reads the DSP's coefficient ROM at %04X (at %04X): the ROM is not here", a, pc);
+    // The coefficient ROM: our own tables (a read of it stopped the game: a voice on the polyphase
+    // converter, or AX's surround encoder, with the lifted microcode).
+    if (a >= kCoefRomAt && a < kCoefRomAt + kCoefRomWords) return coefficient_rom()[a - kCoefRomAt];
     die("the microcode reads data memory at %04X, where there is none", a);
 }
 void Core::wr_slow(uint16_t a, uint16_t v) {
@@ -382,9 +440,10 @@ unsigned Core::accelerator_samples(uint16_t* out, unsigned n) {
         const unsigned coef = 0xA0u + 2u * ((predictor_scale >> 4) & 7u);
         const int64_t gain = reg(0xDE), c1 = reg(coef), c2 = reg(coef + 1);
         while (k < n) {
-            const uint16_t encoded = size == 1 ? ram[at & mask] : static_cast<uint16_t>((ram[(at * 2) & mask] << 8) | ram[(at * 2 + 1) & mask]);
+            const int64_t encoded = size == 1 ? int64_t{static_cast<int8_t>(ram[at & mask])}  // (signed, as accelerator_sample's)
+                                              : s16(static_cast<uint16_t>((ram[(at * 2) & mask] << 8) | ram[(at * 2 + 1) & mask]));
             ++reads;
-            const int64_t scaled = gain * s16(encoded);
+            const int64_t scaled = gain * encoded;
             const auto sample = static_cast<uint16_t>((scaled >> shift) + ((c1 * s16(y1)) >> shift) + ((c2 * s16(y2)) >> shift));
             ++at;
             y2 = y1;

@@ -40,6 +40,7 @@ constexpr GUID kIidRender = {0xF294ACFC, 0x3146, 0x4483, {0xA7, 0xBF, 0xAD, 0xDC
 constexpr GUID kIidVolume = {0x5CDF2C82, 0x841E, 0x4546, {0x97, 0x22, 0x0C, 0xF7, 0x40, 0x78, 0x22, 0x9A}};
 constexpr GUID kIidUnknown = {0x00000000, 0x0000, 0x0000, {0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
 constexpr GUID kIidNotification = {0x7991EEC9, 0x7E89, 0x4D85, {0x83, 0x90, 0x6C, 0x70, 0x3C, 0xEC, 0x60, 0xC0}};  // IMMNotificationClient
+constexpr GUID kIidVolumeCallback = {0x657804FA, 0xD6AD, 0x4496, {0x8A, 0x60, 0x35, 0x27, 0x52, 0xAF, 0x4F, 0x89}};  // IAudioEndpointVolumeCallback
 constexpr GUID kSubPcm = {0x00000001, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71}};
 constexpr GUID kSubFloat = {0x00000003, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71}};
 const PROPERTYKEY kFriendlyName = {{0xA45C254E, 0xDF1C, 0x4EFD, {0x80, 0x20, 0x67, 0xD1, 0x46, 0xA8, 0x50, 0xE0}}, 14};  // PKEY_Device_FriendlyName (SDL's names)
@@ -174,6 +175,51 @@ private:
     std::atomic<const char*> why_{nullptr};
 };
 
+// Windows' word that the device's volume or mute changed (IAudioEndpointVolumeCallback), on a
+// thread of Windows': only noted, for the device's thread to read the level at its next period
+// (within a few milliseconds). Before, the level was read every 100 ms whether or not it changed,
+// and a change heard up to that late.
+class VolumeWatch final : public IAudioEndpointVolumeCallback {
+public:
+    VolumeWatch() = default;
+    VolumeWatch(const VolumeWatch&) = delete;
+    VolumeWatch& operator=(const VolumeWatch&) = delete;
+    bool take() { return changed_.exchange(false, std::memory_order_acq_rel); }
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** out) override {
+        if (!out) return E_POINTER;
+        if (std::memcmp(&riid, &kIidUnknown, sizeof(GUID)) == 0 || std::memcmp(&riid, &kIidVolumeCallback, sizeof(GUID)) == 0) {
+            *out = static_cast<IAudioEndpointVolumeCallback*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *out = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return refs_.fetch_add(1, std::memory_order_relaxed) + 1; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG left = refs_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (left == 0) delete this;
+        return left;
+    }
+    HRESULT STDMETHODCALLTYPE OnNotify(PAUDIO_VOLUME_NOTIFICATION_DATA) override {
+        changed_.store(true, std::memory_order_release);
+        return S_OK;
+    }
+
+private:
+    ~VolumeWatch() = default;  // (Release's)
+    std::atomic<ULONG> refs_{1};
+    std::atomic<bool> changed_{false};
+};
+
+// A period's samples of the device's format through the gain's ramp.
+void apply_gain(RampedGain& gain, BYTE* data, UINT32 frames, unsigned channels, const SampleFormat& f) {
+    if (f.is_float) gain.process(reinterpret_cast<float*>(data), frames, channels);
+    else if (f.bits == 32) gain.process(reinterpret_cast<int32_t*>(data), frames, channels);
+    else gain.process(reinterpret_cast<int16_t*>(data), frames, channels);
+}
+
 // MMCSS's "Pro Audio" class for the device's thread, from avrt.dll when it's there (not linked:
 // a thread at its normal priority still plays, only with less margin).
 struct Mmcss {
@@ -302,6 +348,16 @@ void serve(Exclusive::State* st, const std::string& wanted, const SDL_AudioSpec&
     } else {
         volume.reset();
     }
+    // Windows' volume as it is now, the gain the first period plays at (it was read only after the
+    // first period, which played at full volume whatever Windows' was: a blip at the start).
+    const auto system_gain_now = [&] {
+        BOOL mute = FALSE;
+        float db = 0.0f;
+        if (FAILED(volume->GetMute(&mute))) mute = FALSE;
+        if (FAILED(volume->GetMasterVolumeLevel(&db))) db = 0.0f;
+        return windows_gain(uint32_t(hardware), mute != FALSE, db);
+    };
+    float system_gain = volume.p ? system_gain_now() : 1.0f;
     const SDL_AudioFormat sdl_format = chosen->is_float ? SDL_AUDIO_F32LE : chosen->bits == 32 ? SDL_AUDIO_S32LE : SDL_AUDIO_S16LE;
     const SDL_AudioSpec device_spec{sdl_format, int(channels), int(chosen->rate)};
     SDL_AudioStream* stream = SDL_CreateAudioStream(&source, &device_spec);
@@ -337,12 +393,25 @@ void serve(Exclusive::State* st, const std::string& wanted, const SDL_AudioSpec&
     if (watch && FAILED(enumerator->RegisterEndpointNotificationCallback(watch))) watch->Release(), watch = nullptr;
     const HANDLE waits[] = {st->stop, event, wake};
     const DWORD wait_count = watch ? 3 : 2;
-    float system_gain = 1.0f;  // the stream's gain: Windows' volume only (the game's is on the samples: AudioOut's feed)
-    ULONGLONG looked = GetTickCount64();
-    ULONGLONG volume_looked = 0;  // (0: at the first period)
+    VolumeWatch* volume_watch = volume.p ? new VolumeWatch() : nullptr;
+    if (volume_watch && FAILED(volume->RegisterControlChangeNotify(volume_watch))) volume_watch->Release(), volume_watch = nullptr;
+    // The game's own volume is on the samples (AudioOut's feed); Windows' is here, on the device's
+    // samples, through a 10 ms ramp, as are the fades at a pause and at the stop.
+    RampedGain gain;
+    gain.set_length(std::max(1u, chosen->rate / 100));
+    gain.jump(st->paused.load(std::memory_order_relaxed) ? 0.0f : system_gain);
+    bool stopping = false;
+    ULONGLONG looked = GetTickCount64(), volume_looked = looked, stop_asked = 0;
     for (;;) {
-        const DWORD woke = WaitForMultipleObjects(wait_count, waits, FALSE, 200);
-        if (woke == WAIT_OBJECT_0) break;          // told to stop
+        DWORD woke;
+        if (stopping) woke = WaitForSingleObject(event, 200) == WAIT_OBJECT_0 ? WAIT_OBJECT_0 + 1 : WAIT_TIMEOUT;
+        else woke = WaitForMultipleObjects(wait_count, waits, FALSE, 200);
+        if (woke == WAIT_OBJECT_0) {  // told to stop: the sound faded out first, then a silent period (it was cut off: a click)
+            if (gain.now() == 0.0f) break;
+            stopping = true, stop_asked = GetTickCount64();
+            continue;
+        }
+        if (stopping && (woke != WAIT_OBJECT_0 + 1 || GetTickCount64() - stop_asked > 100)) break;  // (a device that no longer asks)
         if (woke == WAIT_FAILED) {                 // (would return at once again: a busy spin of a core, no sound)
             st->gone = "the device's wait failed";
             break;
@@ -365,25 +434,31 @@ void serve(Exclusive::State* st, const std::string& wanted, const SDL_AudioSpec&
             // in a while): this period's fill waits for the next event. Anything else: the device
             // went away (AudioOut sees its callbacks stop), as before; this one dropped it too.
             if (got_buffer == AUDCLNT_E_BUFFER_TOO_LARGE) continue;
-            st->gone = "the device went away";
+            if (!stopping) st->gone = "the device went away";
             break;
         }
+        // Paused (the app in the background) or stopping: faded to silence, then the stream left
+        // alone; playing again, faded in. (A pause went silent at once, a click each way.)
+        gain.set(stopping || st->paused.load(std::memory_order_relaxed) ? 0.0f : system_gain);
+        const bool silent = gain.target() == 0.0f && gain.now() == 0.0f;
         int got = 0;
         // SDL takes the stream's lock and asks AudioOut for what it needs (its feed): the same path as shared.
-        if (!st->paused.load(std::memory_order_relaxed)) got = std::max(SDL_GetAudioStreamData(stream, data, bytes), 0);
+        if (!silent) got = std::max(SDL_GetAudioStreamData(stream, data, bytes), 0);
         if (got < bytes) std::memset(data + got, 0, size_t(bytes - got));
+        if (!silent) apply_gain(gain, data, frames, channels, *chosen);
         render->ReleaseBuffer(frames, 0);
-        // Windows' volume, ten times a second (it was every 128 periods: with a device's 10 ms
-        // periods, a change of the volume or the mute was heard 1.3 s late).
-        if (const ULONGLONG at = GetTickCount64(); volume.p && (volume_looked == 0 || at - volume_looked >= 100)) {
+        if (stopping && silent) break;  // (the faded period before this one has been heard)
+        // Windows' volume: when Windows says it changed (VolumeWatch), and once a second besides; where
+        // it can't say, ten times a second.
+        if (const ULONGLONG at = GetTickCount64();
+            volume.p && ((volume_watch && volume_watch->take()) || at - volume_looked >= (volume_watch ? 1000u : 100u))) {
             volume_looked = at;
-            BOOL mute = FALSE;
-            float db = 0.0f;
-            if (FAILED(volume->GetMute(&mute))) mute = FALSE;
-            if (FAILED(volume->GetMasterVolumeLevel(&db))) db = 0.0f;
-            const float g = windows_gain(uint32_t(hardware), mute != FALSE, db);
-            if (g != system_gain) system_gain = g, SDL_SetAudioStreamGain(stream, g);
+            system_gain = system_gain_now();
         }
+    }
+    if (volume_watch) {
+        volume->UnregisterControlChangeNotify(volume_watch);
+        volume_watch->Release();
     }
     client->Stop();
     if (watch) {

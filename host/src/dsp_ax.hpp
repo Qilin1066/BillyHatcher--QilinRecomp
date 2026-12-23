@@ -10,10 +10,11 @@
 // across a wait for the CPU (the command list's length, the mails of a task switch), and the
 // order of the reads from memory.
 //
-// The microcode's polyphase sample-rate converter and its command 8 read the coefficient ROM
-// inside the DSP, which isn't here (the lifted program stops at the read). The converter is
-// written here with filters of its own (a voice set to it plays, close to but not bit for bit
-// as the console would; BILLY_AX=check can't compare it); command 8 still stops.
+// The microcode's polyphase sample-rate converter and its command 8 (the Dolby Surround encoder)
+// read the coefficient ROM inside the DSP, which isn't here: both programs read dsp_core.hpp's
+// stand-in for it, filters of our own at the places the microcode looks, so a voice on the
+// converter and the encoder play (close to, not bit for bit as, the console) and the two programs
+// agree word for word there too (BILLY_AX=check compares them).
 #pragma once
 
 #include "dsp_core.hpp"

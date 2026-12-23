@@ -17,8 +17,6 @@
 #include "dsp_ax.hpp"
 
 #include <array>
-#include <cmath>
-#include <cstdlib>
 
 namespace qilin::dsp {
 namespace {
@@ -47,41 +45,6 @@ enum : uint16_t {
     kPbLoopPredScale = 0x0BDA, kPbLoopYn1, kPbLoopYn2, kPbLpfOn = 0x0BDD, kPbLpfYn1, kPbLpfA0, kPbLpfB0, kPbLoops = 0x0BE1,
 };
 constexpr unsigned kPbWords = 0x62;
-
-// The polyphase sample-rate converter's filters (resampler type 0), made here: the microcode's
-// own read the coefficient ROM inside the DSP, which isn't here, so a voice set to it stopped the
-// game. Four taps at each of 128 places between two samples, a windowed sinc low-passed to a
-// fraction of the input's band (by the voice's coefficient choice: 0 the "8 kHz" filter for ratios
-// up to 2, 1 "12 kHz" for up to 4/3, 2 "16 kHz", none, for up to 1), each place's four summing to
-// one exactly (Q15).
-struct Polyphase {
-    std::array<std::array<std::array<int32_t, 4>, 128>, 3> c{};
-    Polyphase() {
-        constexpr double pi = 3.14159265358979323846;
-        const auto sinc = [](double x) { return std::fabs(x) < 1e-12 ? 1.0 : std::sin(pi * x) / (pi * x); };
-        static constexpr double kBand[3] = {0.5, 0.75, 1.0};
-        for (unsigned t = 0; t < 3; ++t) {
-            for (unsigned p = 0; p < 128; ++p) {
-                const double phase = p / 128.0;
-                double w[4], sum = 0;
-                for (unsigned k = 0; k < 4; ++k) {
-                    const double d = double(k) - 1.0 - phase;  // from the place, between taps 1 and 2
-                    w[k] = kBand[t] * sinc(kBand[t] * d) * sinc(d / 2.0);
-                    sum += w[k];
-                }
-                int32_t total = 0;
-                unsigned largest = 0;
-                for (unsigned k = 0; k < 4; ++k) {
-                    c[t][p][k] = static_cast<int32_t>(std::lround(w[k] / sum * 32768.0));
-                    total += c[t][p][k];
-                    if (std::abs(c[t][p][k]) > std::abs(c[t][p][largest])) largest = k;
-                }
-                c[t][p][largest] += 32768 - total;
-            }
-        }
-    }
-};
-const Polyphase g_polyphase;
 
 // High word of an accumulator as a store in 40-bit mode reads it: saturated.
 inline uint16_t hi_sat(int64_t a) {
@@ -288,35 +251,46 @@ struct Ax {
         }
         m[kSrcAt] = dst;
     }
-    // Type 0, the polyphase converter (dsp_ax.hpp): positions stepped by the ratio as the linear
-    // converter steps them, each output from the four samples around its place. The last four
-    // samples kept in the parameter block are the history, so a voice moves between the two
-    // converters (or none) without a jump.
+    // Type 0, the polyphase converter (0x06A3), as the microcode runs it: the samples read as the
+    // linear converter reads them (in fours and the rest) behind the last four kept in the
+    // parameter block; 32 places stepped by the ratio, each kept beside the coefficients for its
+    // fraction (0D80: the sample's address, then the four taps' address in the coefficient ROM:
+    // the voice's table, chosen at its set-up, plus four times the fraction's top seven bits);
+    // then each output the sum of the four samples from the place times their taps, products
+    // doubled, the high word saturated (not rounded). The filters are the ROM's stand-in's
+    // (dsp_core.hpp), which the lifted microcode reads too.
     void resample_polyphase() {  // 06A3
         ++s.polyphase_ms;
         accelerator_from_pb();
         const int64_t ratio = ax(m[kPbRatioHi], m[kPbRatioLo]);
         const uint16_t frac = m[kPbFrac];
         for (unsigned k = 0; k < 4; ++k) m[kScratch + k] = m[kPbLast + k];
-        const int64_t needed = (32 * ratio + frac) >> 16;  // the samples the 32 places move over
-        if (ratio < 0 || needed > 128)
-            die("an AX voice resamples by more than 4 (ratio %08X): its positions overrun", static_cast<uint32_t>(ratio));
-        const uint16_t first = kScratch + 4, out = static_cast<uint16_t>(first + needed);
-        samples(&m[first], static_cast<unsigned>(needed));
-        const auto& table = g_polyphase.c[std::min<unsigned>(m[kPbCoefSel], 2)];
-        uint16_t dst = m[kSrcAt];
-        int64_t pos = (int64_t(first - 1) << 16) | frac;
-        for (unsigned j = 0; j < 32; ++j) {
-            pos += ratio;
-            const auto where = static_cast<uint16_t>(pos >> 16), f = static_cast<uint16_t>(pos);
-            m[kPositions + 2 * j] = where, m[kPositions + 2 * j + 1] = f;
-            const auto& c = table[f >> 9];
-            int64_t acc = 16384;
-            for (unsigned k = 0; k < 4; ++k) acc += int64_t(c[k]) * s16(m[where - 3 + k]);
-            at(dst++) = static_cast<uint16_t>(std::clamp<int64_t>(acc >> 15, -32768, 32767));
+        const int64_t quarter = lsr(add(lsl(ratio, 5), frac), 2);
+        const uint16_t fours = acm(quarter), rest = static_cast<uint16_t>(acl(quarter) >> 14);
+        const uint16_t tail = acl(neg(asr(add(quarter, -(int64_t(32) << 16)), 16)));
+        if (fours > 32) die("an AX voice resamples by more than 4 (ratio %08X): its positions overrun", static_cast<uint32_t>(ratio));
+        const uint16_t out = static_cast<uint16_t>(kScratch + 4 + 4 * fours + rest);
+        samples(&m[kScratch + 4], 4u * fours + rest);
+        const uint16_t table = m[kCoefTable];
+        int64_t pos = (int64_t(kScratch) << 16) | frac;
+        uint16_t p = kPositions;
+        for (unsigned n = 0u + fours + tail; n; --n) {
+            pos = add(pos, ratio);
+            at(p++) = acm(pos);
+            at(p++) = static_cast<uint16_t>(table + ((acl(pos) >> 7) & 0x1FC));
         }
-        keep_last(out, static_cast<uint16_t>(pos));
+        keep_last(out, acl(pos));
         accelerator_to_pb();
+        uint16_t dst = m[kSrcAt];
+        for (unsigned j = 0; j < 32; ++j) {
+            const uint16_t where = m[kPositions + 2 * j], taps = m[kPositions + 2 * j + 1];
+            int64_t acc = 0;
+            for (unsigned k = 0; k < 4; ++k) {
+                const uint16_t x = at(uint32_t(where) + k), c = s.rd_second(static_cast<uint16_t>(where + k), static_cast<uint16_t>(taps + k));
+                acc = add(acc, s16(x) * s16(c) * 2);
+            }
+            at(dst++) = hi_sat(acc);
+        }
         m[kSrcAt] = dst;
     }
 
@@ -669,6 +643,45 @@ struct Ax {
         }
     }
 
+    // 8: 0D15, the Dolby Surround encoder. The filter's last 128 inputs (a ring in 0E80, its place
+    // at 0E1B) from main memory; the surround bus from main memory; each of its 160 samples into
+    // the ring (saturated to 16 bits) and through the coefficient ROM's 128 taps at 16B4 (the
+    // newest sample times the first; products doubled, summed in 40 bits, the high word saturated)
+    // into 0F00, the ring stepping back one a sample; then the surround bus cleared, left given
+    // the filtered sound and right its negative (both replaced, not added to); the ring back to
+    // main memory. It stopped the game: the ROM's taps weren't here (dsp_core.hpp has its own).
+    void surround(uint16_t& list) {
+        constexpr uint16_t kHistory = 0x0E80, kFiltered = 0x0F00;
+        const uint16_t hi = next(list), lo = next(list);
+        dma(hi, lo, kHistory, 0, 0x100);
+        const uint16_t shi = next(list), slo = next(list);
+        dma(shi, slo, kMainS, 0, 0x280);
+        uint16_t ring = m[kRing];
+        for (unsigned i = 0; i < 160; ++i) {
+            at(ring) = hi_sat(lsl(ax(m[kMainS + 2 * i], m[kMainS + 2 * i + 1]), 16));
+            int64_t p = 0;
+            uint16_t a = ring;
+            for (unsigned k = 0; k < kRomSurroundTaps; ++k) {
+                const uint16_t x = at(a), c = s.rd_second(a, static_cast<uint16_t>(kRomSurround + k));
+                p = sx40(p + s16(x) * s16(c) * 2);
+                if (k + 1 < kRomSurroundTaps) a = ar_inc(a, 127);  // (not after the last: the next sample goes one back)
+            }
+            m[kFiltered + i] = hi_sat(p);
+            ring = a;
+        }
+        m[kRing] = ring;
+        for (unsigned i = 0; i < 160; ++i) {
+            int64_t v = s16(m[kFiltered + i]);
+            m[kMainS + 2 * i] = m[kMainS + 2 * i + 1] = 0;
+            m[kMainL + 2 * i] = hi_sat(v);
+            m[kMainL + 2 * i + 1] = acl(v);
+            v = neg(v);
+            m[kMainR + 2 * i] = hi_sat(v);
+            m[kMainR + 2 * i + 1] = acl(v);
+        }
+        dma(hi, lo, kHistory, 1, 0x100);
+    }
+
     // The list from 0x0C00 until its end (15). False: a bad command halted the DSP.
     bool run_list() {
         uint16_t list = kList;
@@ -683,7 +696,7 @@ struct Ax {
                 case 5: aux(list, kAuxB); break;
                 case 6: upload(list); break;
                 case 7: set_lr(list, false); break;
-                case 8: die("AX command 8 reads the DSP's coefficient ROM, which isn't here");
+                case 8: surround(list); break;
                 case 9: {
                     aux_return(list, kAuxB);
                     break;

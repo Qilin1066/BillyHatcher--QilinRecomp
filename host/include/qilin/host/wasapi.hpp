@@ -80,6 +80,35 @@ inline float windows_gain(uint32_t hardware, bool mute, float level_db) {
     return (hardware & 1u) ? 1.0f : std::pow(10.0f, std::min(level_db, 0.0f) / 20.0f);
 }
 
+// A gain on the device's own samples (exclusive mode) that moves to a new value over a ramp rather
+// than at once: Windows' volume and mute as they change (SDL's stream gain stepped, a click at
+// every change), and the fade at a pause and at the stop. Samples of the device's format:
+// interleaved float, or integers of 16 or 32 bits. Full gain, settled, leaves them as they are.
+class RampedGain {
+public:
+    void set_length(unsigned frames) { length_ = std::max(1u, frames); }  // full scale's change takes this long
+    void jump(float gain) { now_ = target_ = std::clamp(gain, 0.0f, 1.0f); }
+    void set(float gain) { target_ = std::clamp(gain, 0.0f, 1.0f); }
+    float now() const { return now_; }
+    float target() const { return target_; }
+    template <class Sample>
+    void process(Sample* data, size_t frames, unsigned channels) {
+        if (now_ == 1.0f && target_ == 1.0f) return;
+        const float step = 1.0f / float(length_);
+        for (size_t i = 0; i < frames; ++i) {
+            if (now_ != target_) now_ = now_ < target_ ? std::min(target_, now_ + step) : std::max(target_, now_ - step);
+            for (unsigned c = 0; c < channels; ++c) data[i * channels + c] = scaled(data[i * channels + c], now_);
+        }
+    }
+
+private:
+    static float scaled(float v, float g) { return v * g; }
+    static int16_t scaled(int16_t v, float g) { return static_cast<int16_t>(std::lround(float(v) * g)); }
+    static int32_t scaled(int32_t v, float g) { return static_cast<int32_t>(std::llround(double(v) * double(g))); }
+    unsigned length_ = 480;
+    float now_ = 1.0f, target_ = 1.0f;
+};
+
 #if defined(_WIN32)
 // The device held exclusively, its thread filling each period from stream().
 class Exclusive {

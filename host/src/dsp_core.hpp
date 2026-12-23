@@ -61,6 +61,21 @@ uint32_t ector_hash(const uint8_t* p, size_t n);
 
 inline constexpr size_t kAramSize = 16u << 20;
 
+// The DSP's coefficient ROM, data memory 0x1000-0x17FF, as a stand-in of our own: the console's
+// tables aren't here (and never will be), so the filters at the places the AX microcode reads are
+// designed here from first principles (dsp_core.cpp), the same for the lifted microcode and the
+// native one, which BILLY_AX=check can then compare word for word.
+//   0x1000 + 0x200 * n (n = 0, 1, 2): the polyphase sample-rate converter's filters, a voice's
+//     coefficient choice: 128 places between two samples, four taps each (Q15, the taps of each
+//     place summing to one), low-passed to half, three quarters and all of the input's band.
+//   0x16B4: 128 taps (Q15) that turn the surround channel a quarter period (a windowed Hilbert
+//     transformer, 3 dB down), for AX's Dolby Surround encoder (its command 8).
+// Everything else reads as 0.
+inline constexpr uint16_t kCoefRomAt = 0x1000, kCoefRomWords = 0x800;
+inline constexpr uint16_t kRomPolyphase = 0x1000, kRomPolyphaseStride = 0x200, kRomSurround = 0x16B4;
+inline constexpr unsigned kRomSurroundTaps = 128;
+const uint16_t* coefficient_rom();  // kCoefRomWords words, the first at kCoefRomAt
+
 // Status register bits.
 enum : uint16_t {
     kC = 0x0001, kO = 0x0002, kZ = 0x0004, kS = 0x0008, kAS = 0x0010, kTB = 0x0020, kLZ = 0x0040, kOS = 0x0080,
@@ -290,8 +305,8 @@ struct Core {
 
     uint64_t back_jumps = 0;  // (statistics) backward jumps taken
     uint64_t dma_bytes = 0, aram_reads = 0, aram_writes = 0;
-    // (statistics) milliseconds of a voice the native AX microcode resampled with its own
-    // polyphase filters, which the lifted microcode can't run here (dsp_ax.hpp)
+    // (statistics) milliseconds of a voice the native AX microcode put through its polyphase
+    // converter (the coefficient ROM's stand-in's filters; BILLY_AX=check counts its runs with one)
     uint64_t polyphase_ms = 0;
 
     // The host's side. All are called rarely (a DMA, a mail, an error), never per sample.
@@ -469,7 +484,10 @@ BILLY_DSP_INLINE uint16_t Core::accelerator_sample() {
         if (gain_mode >= std::size(gain_shift))
             die("the accelerator reads PCM with reserved gain scale (FORMAT %04X)", format);
         const auto shift = gain_shift[gain_mode];
-        const int64_t scaled = int64_t(signed_reg(0xDE)) * std::bit_cast<int16_t>(encoded);
+        // 8-bit PCM from ARAM is signed, as the 16-bit is: a byte of 0x80 and over is below zero
+        // (it was taken as 128 to 255, which only came out right at a gain of 0x100 with no shift).
+        const int64_t value = !(decode & 1u) && (format & 3u) == 1 ? int64_t{static_cast<int8_t>(encoded)} : int64_t{std::bit_cast<int16_t>(encoded)};
+        const int64_t scaled = int64_t(signed_reg(0xDE)) * value;
         sample = static_cast<uint16_t>((scaled >> shift) + (history_1 >> shift) + (history_2 >> shift));
         if (decode != 1u) ++acc_current;
     }

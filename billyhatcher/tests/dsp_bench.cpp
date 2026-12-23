@@ -325,20 +325,15 @@ int main(int argc, char** argv) {
         Dsp a(c, lifted), b(c, &qilin::dsp::kAxNative);
         a.log_writes = b.log_writes = true;
         bool same = true;
-        bool comparable = true;
-        for (unsigned n = 0; n < frames && same && comparable; ++n) {
-            // The native frame first: one with a voice on the polyphase converter is one the lifted
-            // microcode can't mix here (it stopped the bench at the coefficient ROM): said, and the
-            // capture's comparison ends there.
+        uint64_t polyphase_frames = 0;
+        for (unsigned n = 0; n < frames && same; ++n) {
+            // (Frames with a voice on the polyphase converter are compared as any: both programs read
+            // the coefficient ROM's stand-in, where the lifted one stopped the bench and the comparison
+            // ended at the first such frame.)
             const uint64_t polyphase = b.core->polyphase_ms;
             b.frame(c.mails);
             g_voices = false;
-            if (b.core->polyphase_ms != polyphase) {
-                std::printf("%s: frame %u has a voice on the polyphase converter, which the lifted microcode can't run here: compared up to it\n",
-                            path.c_str(), n);
-                comparable = false;
-                break;
-            }
+            polyphase_frames += b.core->polyphase_ms != polyphase;
             a.frame(c.mails);
             if (const std::string d = differ(a, b); !d.empty()) {
                 std::printf("%s: frame %u differs (lifted / native): %s\n", path.c_str(), n, d.c_str());
@@ -346,9 +341,10 @@ int main(int argc, char** argv) {
                 status = 1;
             }
         }
-        if (!same || !comparable) continue;
+        if (!same) continue;
         if (a.main != b.main) fail(path + ": main memory differs outside the DMAs logged");
-        std::printf("%s: %u frames the same (hash %016llX)\n", path.c_str(), frames, static_cast<unsigned long long>(a.hash(false)));
+        std::printf("%s: %u frames the same, %llu of them with a voice on the polyphase converter (hash %016llX)\n", path.c_str(), frames,
+                    static_cast<unsigned long long>(polyphase_frames), static_cast<unsigned long long>(a.hash(false)));
         Dsp ta(c, lifted), tb(c, &qilin::dsp::kAxNative);
         const double la = time_frames(ta, c, frames, false), nb = time_frames(tb, c, frames, false);
         std::printf("  lifted %.4f ms a frame, native %.4f ms a frame (%.1f times as fast)\n", la, nb, la / nb);

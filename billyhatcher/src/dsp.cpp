@@ -26,7 +26,8 @@
 // loader (the mails 80F3xxxx that hand it a microcode; the entry at 0x80B5 a
 // microcode jumps to when the CPU switches tasks; reset at 0x8000), which
 // finds the lifted program by the image's hash, and the stub
-// __OSInitAudioSystem uploads, which only has to answer.
+// __OSInitAudioSystem uploads, which only has to answer; and its coefficient
+// ROM, filters of our own at the places AX reads (dsp_core.hpp).
 //
 // ARAM, the 16 MB behind the DSP, is here (aram_base): the microcode reads
 // and writes it through the accelerator, the AR library through the DMA
@@ -237,9 +238,9 @@ AxMode g_ax_mode = AxMode::Native;
 // compared: the mails, interrupts, halt and stopping place, each DMA into main memory (address,
 // length, and the bytes that stayed), data memory, the hardware registers, the accelerator and
 // the call stack. Differences are logged (the first 20) and counted; the lifted run is the
-// one the game gets. A run in which the native microcode put a voice through its polyphase
-// converter is one the lifted microcode can't make here (it stops at the coefficient ROM, which
-// isn't here, and the game with it): the game gets the native run then, uncompared and counted.
+// one the game gets. Runs with a voice on the polyphase converter or AX's surround encoder are
+// compared too: both programs read the coefficient ROM's stand-in (dsp_core.hpp), where the
+// lifted one stopped the game and the native run was given to it uncompared.
 namespace check {
 struct Write {
     uint32_t address;
@@ -252,8 +253,7 @@ std::vector<uint8_t> g_merged;
 unsigned g_native_irqs = 0, g_lifted_irqs = 0;
 uint16_t g_native_rom = 0;  // where the native run jumped into the ROM, or 0
 bool g_active = false;      // a lifted run being checked is under way
-bool g_native_only = false;  // the native run used the polyphase converter: the game gets it (adopt)
-uint64_t g_runs = 0, g_rom_runs = 0, g_differences = 0, g_native_runs = 0;
+uint64_t g_runs = 0, g_rom_runs = 0, g_differences = 0, g_polyphase_runs = 0;
 
 uint8_t* shadow_memory(void*, uint32_t address, uint32_t bytes) {
     const uint32_t a = address & 0x1FFFFFFFu;
@@ -294,8 +294,7 @@ void before() {
     g_native_rom = 0;
     const uint64_t polyphase = g_shadow->polyphase_ms;
     g_shadow->run();
-    g_native_only = g_shadow->polyphase_ms != polyphase;
-    if (g_native_only) return;
+    g_polyphase_runs += g_shadow->polyphase_ms != polyphase;
     g_lifted_writes.clear();
     g_lifted_irqs = 0;
     g_active = true;
@@ -336,23 +335,6 @@ std::string differ() {
     return {};
 }
 
-// The native run as the game's: the DSP as it left it, its DMAs into main memory made, its
-// interrupt raised, and a jump into the ROM taken from there (run_core).
-void adopt() {
-    std::vector<std::pair<const void*, size_t>> from;
-    dsp::for_each_plain_field(*g_shadow, [&](const void* p, size_t n) { from.emplace_back(p, n); });
-    size_t i = 0;
-    dsp::for_each_plain_field(g_core, [&](void* p, size_t n) { std::memcpy(p, from[i++].first, n); });
-    g_core.halted = g_shadow->halted.load(), g_core.ext_int = g_shadow->ext_int.load();
-    g_core.cpu_mail = g_shadow->cpu_mail.load(), g_core.dsp_mail = g_shadow->dsp_mail.load();
-    for (const Write& w : g_native_writes)
-        std::memcpy(dsp::physical(nullptr, w.address, static_cast<uint32_t>(w.data.size())), w.data.data(), w.data.size());
-    if (g_native_irqs) raise_flag(kDspFlag);
-    if (++g_native_runs == 1)
-        rt::log("dsp: BILLY_AX=check: a voice uses the polyphase converter, which the lifted microcode can't run here: such runs are the native "
-                "microcode's, not compared");
-}
-
 void after() {
     g_active = false;
     ++g_runs;
@@ -371,15 +353,10 @@ void run_core() {  // (timed always: a thousand or so runs a second, two clock r
     const bool checked = g_ax_mode == AxMode::Check && g_core.program && g_core.program->hash == dsp::kAxHash && !g_core.halted;
     if (checked) check::before();
     const auto t0 = std::chrono::steady_clock::now();
-    if (checked && check::g_native_only) {
-        check::adopt();
-        if (g_core.pc >= 0x8000 && !g_core.halted) g_core.run();  // (the native run ended at a jump into the ROM: taken here)
-    } else {
-        g_core.run();
-    }
+    g_core.run();
     g_dsp_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()),
                        std::memory_order_relaxed);
-    if (checked && !check::g_native_only) check::after();
+    if (checked) check::after();
 }
 
 // --- the DSP's side ---
@@ -1004,10 +981,10 @@ void audio_report() {
     rt::log("  the DSP: %.3f ms of host time an AX frame (%.2f%% of the sound's time) in %.1f runs a frame", frames ? dsp_ms / double(frames) : 0.0,
             played_ms > 0 ? dsp_ms / played_ms * 100.0 : 0.0, frames ? double(a.dsp_runs - last.dsp_runs) / double(frames) : 0.0);
     if (g_ax_mode == AxMode::Check)
-        rt::log("  BILLY_AX=check: %llu runs of the AX microcode compared, %llu differed, %llu went into the ROM (not compared), %llu with a "
-                "polyphase voice were the native microcode's (not compared)",
-                static_cast<unsigned long long>(check::g_runs), static_cast<unsigned long long>(check::g_differences),
-                static_cast<unsigned long long>(check::g_rom_runs), static_cast<unsigned long long>(check::g_native_runs));
+        rt::log("  BILLY_AX=check: %llu runs of the AX microcode compared (%llu with a voice on the polyphase converter), %llu differed, "
+                "%llu went into the ROM (not compared)",
+                static_cast<unsigned long long>(check::g_runs), static_cast<unsigned long long>(check::g_polyphase_runs),
+                static_cast<unsigned long long>(check::g_differences), static_cast<unsigned long long>(check::g_rom_runs));
     last = a;
     g_stats.voices_max = 0;
 }

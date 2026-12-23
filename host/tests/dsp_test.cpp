@@ -12,10 +12,12 @@
 // 3. The native AX microcode (dsp_ax.hpp) through a frame: its handshake, a
 //    command list with one 16-bit PCM voice mixed into L and R, the 16-bit
 //    output, the voice's parameter block written back, and the yield; a voice that
-//    reaches its end inside the frame, looping and not. (Its
+//    reaches its end inside the frame, looping and not; the polyphase converter and the Dolby
+//    Surround encoder against the coefficient ROM's stand-in. (Its
 //    exactness against the lifted microcode is billyhatcher_dsp_bench's
 //    --compare, which needs the game.)
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -664,14 +666,11 @@ void ax_loop_and_end(bool loop) {
     if (loop) CHECK_EQ(get16(pb + 2 * 0x3E), at);  // where the next frame goes on
 }
 
-// A voice on the polyphase converter (type 0), which the microcode can't run here (its filters are
-// in the DSP's ROM) and the native one does with its own: at a ratio of one the "16 kHz" filter
-// passes each sample as it is, two places late (the history before it kept in the parameter
-// block); the "8 kHz" one passes a steady level as it is (each place's taps sum to one); the last
-// four samples and the position go back to the parameter block.
-void ax_polyphase(unsigned coef) {
+// The AX core set up as the frame tests use it: the microcode's tables in instruction memory as
+// far as these frames read them (resampler `type`, the main mixer for L and R, no aux mixers),
+// booted and past its first mail; main memory is g_ax_mem.
+void ax_core(Core& c, unsigned type, uint16_t resampler) {
     std::fill(g_ax_mem.begin(), g_ax_mem.end(), uint8_t{0});
-    Core c;
     c.aram = g_aram.data();
     c.memory = [](void*, uint32_t address, uint32_t bytes) -> uint8_t* {
         const uint32_t a = address & 0x0FFFFFFFu;
@@ -680,8 +679,8 @@ void ax_polyphase(unsigned coef) {
     };
     g_irqs = 0;
     c.irq = [](void*) { ++g_irqs; };
-    c.iram[0x0D0F + 0] = 0x06A3;  // type 0: the polyphase converter
-    c.iram[0x0D12 + coef] = static_cast<uint16_t>(0x1000 + 0x200 * coef);
+    c.iram[0x0D0F + type] = resampler;
+    for (unsigned k = 0; k < 3; ++k) c.iram[0x0D12 + k] = static_cast<uint16_t>(qilin::dsp::kRomPolyphase + qilin::dsp::kRomPolyphaseStride * k);
     c.iram[0x0C9F + 3] = 0x087C;
     c.iram[0x0CAF] = c.iram[0x0CCF] = 0x0863;
     c.boot(&qilin::dsp::kAxNative, 0x0010);
@@ -689,13 +688,64 @@ void ax_polyphase(unsigned coef) {
     c.run();
     c.dsp_mail &= 0x7FFFFFFFu;
     c.run();
+}
+void ax_frame(Core& c, uint32_t list) {
+    c.cpu_mail = 0x80000000u | 0xBABE0000u | 0x40;
+    c.run();
+    c.cpu_mail = 0x80000000u | list;
+    c.run();
+    CHECK(c.waiting);
+    CHECK_EQ(c.dsp_mail, 0xDCD10002u);
+}
+int64_t sat_high(int64_t v) { return v > 0x7FFFFFFFll ? 0x7FFF : v < -0x80000000ll ? -0x8000 : v >> 16; }
 
+// The coefficient ROM's stand-in (dsp_core.hpp): the polyphase filters' places each sum to one
+// (a steady level passes as it is) but where one tap alone is the largest Q15 has; the full band's
+// place 0 is the sample itself; the surround's filter is odd about its centre, and turns a tone a
+// quarter period with 3 dB less, from 1 kHz to the top of the band.
+void rom_tables() {
+    using namespace qilin::dsp;
+    const uint16_t* rom = qilin::dsp::coefficient_rom();
+    const auto at = [&](unsigned a) { return int(static_cast<int16_t>(rom[a - kCoefRomAt])); };
+    int bad = 0;
+    for (unsigned t = 0; t < 3; ++t)
+        for (unsigned p = 0; p < 128; ++p) {
+            int sum = 0, largest = 0;
+            for (unsigned k = 0; k < 4; ++k) sum += at(kRomPolyphase + kRomPolyphaseStride * t + 4 * p + k), largest = std::max(largest, at(kRomPolyphase + kRomPolyphaseStride * t + 4 * p + k));
+            if (sum != 32768 && !(sum == 32767 && largest == 32767)) ++bad;
+        }
+    CHECK_EQ(bad, 0);
+    const unsigned full = kRomPolyphase + 2 * kRomPolyphaseStride;
+    CHECK(at(full) == 0 && at(full + 1) == 32767 && at(full + 2) == 0 && at(full + 3) == 0);
+    for (unsigned k = 0; k < kRomSurroundTaps; ++k) CHECK_EQ(at(kRomSurround + k), -at(kRomSurround + kRomSurroundTaps - 1 - k));
+    for (const double hz : {1000.0, 4000.0, 12000.0, 15000.0}) {
+        // The response at hz (of 32 kHz), its delay of 63.5 samples taken out: -j times 0.707.
+        const double w = 2.0 * 3.14159265358979323846 * hz / 32000.0;
+        double re = 0, im = 0;
+        for (unsigned k = 0; k < kRomSurroundTaps; ++k) {
+            const double c = at(kRomSurround + k) / 32768.0, phase = w * (double(k) - 63.5);
+            re += c * std::cos(phase), im -= c * std::sin(phase);
+        }
+        CHECK(std::fabs(re) < 0.02 && std::fabs(im + 0.7071) < 0.02);
+    }
+    CHECK_EQ(at(0x1600), 0);  // (the rest reads as 0)
+}
+
+// A voice on the polyphase converter (type 0), which both programs run with the ROM's stand-in:
+// every output as the microcode makes it (the four samples from each place times the taps for its
+// fraction, products doubled, the high word saturated), across the frame's five milliseconds, with
+// the last four samples and the fraction carried in the parameter block; the places kept beside
+// the taps' addresses. At a ratio of one the full band's filter passes each sample within a step,
+// two places late; a steady level passes as it is.
+void ax_polyphase(unsigned coef, uint32_t ratio) {
+    Core c;
+    ax_core(c, 0, 0x06A3);
     constexpr uint32_t list = 0x1000, pb = 0x2000, setup = 0x3000, updates = 0x3100, out_s = 0x4000, out_lr = 0x5000;
     constexpr uint32_t sample_at = 0x800;
     const auto sample = [&](unsigned i) {
-        return coef == 2 ? static_cast<int16_t>(((int(i) * 389) % 8000 - 4000) * 4) : int16_t{12000};
+        return coef != 0 ? static_cast<int16_t>(((int(i) * 389) % 8000 - 4000) * 4) : int16_t{12000};
     };
-    for (unsigned i = 0; i < 170; ++i) {
+    for (unsigned i = 0; i < 400; ++i) {
         const auto v = static_cast<uint16_t>(sample(i));
         g_aram[2 * (sample_at + i)] = static_cast<uint8_t>(v >> 8), g_aram[2 * (sample_at + i) + 1] = static_cast<uint8_t>(v);
     }
@@ -716,24 +766,89 @@ void ax_polyphase(unsigned coef) {
     pb_word(0x3B, 0), pb_word(0x3C, sample_at + 1000);
     pb_word(0x3D, 0), pb_word(0x3E, sample_at);
     pb_word(0x4F, 0x0800);
-    pb_word(0x53, 1), pb_word(0x54, 0);  // a ratio of one
+    pb_word(0x53, static_cast<uint16_t>(ratio >> 16)), pb_word(0x54, static_cast<uint16_t>(ratio));
+    ax_frame(c, list);
 
-    c.cpu_mail = 0x80000000u | 0xBABE0000u | 0x40;
-    c.run();
-    c.cpu_mail = 0x80000000u | list;
-    c.run();
-    CHECK(c.waiting);
-    CHECK_EQ(c.dsp_mail, 0xDCD10002u);
-    for (unsigned i = coef == 2 ? 0 : 3; i < 160; ++i) {
-        const int y = (i < 2 ? 0 : sample(i - 2)) / 2;
-        CHECK_EQ(static_cast<int16_t>(get16(out_lr + 4 * i + 2)), y);
-        CHECK_EQ(static_cast<int16_t>(get16(out_lr + 4 * i)), y / 2);
+    // The reference: the stream with the four (silent) samples of history before it, its place
+    // stepped by the ratio from 0.
+    const uint16_t* rom = qilin::dsp::coefficient_rom();
+    const auto stream = [&](uint64_t i) { return i < 4 ? int64_t{0} : int64_t{sample(static_cast<unsigned>(i - 4))}; };
+    uint64_t place = 0;
+    for (unsigned i = 0; i < 160; ++i) {
+        place += ratio;
+        const uint64_t where = place >> 16;
+        const unsigned taps = qilin::dsp::kRomPolyphase + qilin::dsp::kRomPolyphaseStride * coef + ((place & 0xFFFF) >> 9) * 4 - qilin::dsp::kCoefRomAt;
+        int64_t sum = 0;
+        for (unsigned k = 0; k < 4; ++k) sum += 2 * stream(where + k) * static_cast<int16_t>(rom[taps + k]);
+        const int64_t y = sat_high(sum), e = y >> 1;  // (the envelope's half)
+        CHECK_EQ(static_cast<int16_t>(get16(out_lr + 4 * i + 2)), e);
+        CHECK_EQ(static_cast<int16_t>(get16(out_lr + 4 * i)), e >> 1);
+        if (ratio == 0x10000 && coef == 2) CHECK(std::abs(y - (i < 2 ? 0 : sample(i - 2))) <= 1);
+        if (coef == 0 && i >= 8) CHECK_EQ(y, 12000);
     }
-    CHECK_EQ(get16(pb + 2 * 0x3E), sample_at + 160);
-    CHECK_EQ(static_cast<int16_t>(get16(pb + 2 * 0x59)), sample(159));
-    CHECK_EQ(static_cast<int16_t>(get16(pb + 2 * 0x56)), sample(156));
-    CHECK_EQ(get16(pb + 2 * 0x55), 0);  // the fraction
-    CHECK_EQ(c.polyphase_ms, 5);  // (BILLY_AX=check gives the game such a run of the native microcode)
+    const uint64_t read = place >> 16;  // the samples the frame took
+    CHECK_EQ(get16(pb + 2 * 0x3E), sample_at + read);
+    CHECK_EQ(static_cast<int16_t>(get16(pb + 2 * 0x59)), stream(read + 3));
+    CHECK_EQ(static_cast<int16_t>(get16(pb + 2 * 0x56)), stream(read));
+    CHECK_EQ(get16(pb + 2 * 0x55), place & 0xFFFF);  // the fraction
+    // The last millisecond's places: the sample's address, then its taps' (in the coefficient ROM).
+    CHECK_EQ(c.dram[0x0D80 + 2 * 31 + 1], qilin::dsp::kRomPolyphase + qilin::dsp::kRomPolyphaseStride * coef + ((place & 0xFFFF) >> 9) * 4);
+    CHECK_EQ(c.polyphase_ms, 5);
+}
+
+// AX's command 8, the Dolby Surround encoder: the surround bus from main memory through the ROM's
+// 128 taps (its last 128 inputs a ring kept in main memory between frames), onto left as it comes
+// and right negated, the surround bus left silent; the ring written back.
+void ax_surround() {
+    Core c;
+    ax_core(c, 2, 0x0802);
+    constexpr uint32_t list = 0x1000, history = 0x2000, surround = 0x2400, setup = 0x3000, out_s = 0x4000, out_lr = 0x5000;
+    int16_t ring[128];
+    for (unsigned k = 0; k < 128; ++k) ring[k] = static_cast<int16_t>((int(k) * 1237) % 20000 - 10000), put16(history + 2 * k, static_cast<uint16_t>(ring[k]));
+    int32_t s[160];
+    for (unsigned i = 0; i < 160; ++i) {
+        s[i] = i == 40 ? 40000 : i == 41 ? -50000 : (int(i) * 2911) % 30000 - 15000;  // (two past 16 bits: saturated into the filter)
+        put16(surround + 4 * i, static_cast<uint16_t>(uint32_t(s[i]) >> 16)), put16(surround + 4 * i + 2, static_cast<uint16_t>(s[i]));
+    }
+    const uint16_t words[] = {0, setup >> 16, setup & 0xFFFF, 8, history >> 16, history & 0xFFFF, surround >> 16, surround & 0xFFFF,
+                              14, out_s >> 16, out_s & 0xFFFF, out_lr >> 16, out_lr & 0xFFFF, 15};
+    for (unsigned i = 0; i < std::size(words); ++i) put16(list + 2 * i, words[i]);
+    ax_frame(c, list);
+    const uint16_t* rom = qilin::dsp::coefficient_rom();
+    unsigned at = 0;
+    for (unsigned i = 0; i < 160; ++i) {
+        ring[at] = static_cast<int16_t>(std::clamp(s[i], -32768, 32767));
+        int64_t sum = 0;
+        for (unsigned k = 0; k < 128; ++k) sum += 2 * int64_t{ring[(at + k) % 128]} * static_cast<int16_t>(rom[qilin::dsp::kRomSurround - qilin::dsp::kCoefRomAt + k]);
+        const int64_t y = sat_high(sum);
+        CHECK_EQ(static_cast<int16_t>(get16(out_lr + 4 * i + 2)), y);
+        CHECK_EQ(static_cast<int16_t>(get16(out_lr + 4 * i)), std::min<int64_t>(-y, 32767));
+        CHECK_EQ(get16(out_s + 4 * i), 0);
+        CHECK_EQ(get16(out_s + 4 * i + 2), 0);
+        at = (at + 127) % 128;
+    }
+    for (unsigned k = 0; k < 128; ++k) CHECK_EQ(static_cast<int16_t>(get16(history + 2 * k)), ring[k]);
+    CHECK_EQ(c.dram[0x0E1B], 0x0E80 + at);
+}
+
+// 8-bit PCM from ARAM is signed: a byte of 0x80 is -128 (it read as 128), one at a time and in runs.
+void pcm8() {
+    std::vector<uint8_t> aram(qilin::dsp::kAramSize);
+    aram[0x100] = 0x80, aram[0x101] = 0xFF, aram[0x102] = 0x7F, aram[0x103] = 0x01;
+    for (const bool runs : {false, true}) {
+        Core c;
+        c.aram = aram.data();
+        c.hw_write(0xFFD1, 0x09);  // PCM8, the gain over 2048
+        c.hw_write(0xFFDE, 0x0800);
+        c.acc_start = 0x100, c.acc_end = 0x200, c.acc_current = 0x100;
+        uint16_t got[4];
+        if (runs) CHECK_EQ(c.accelerator_samples(got, 4), 4);
+        else for (uint16_t& g : got) g = c.hw_read(0xFFDD);
+        CHECK_EQ(static_cast<int16_t>(got[0]), -128);
+        CHECK_EQ(static_cast<int16_t>(got[1]), -1);
+        CHECK_EQ(static_cast<int16_t>(got[2]), 127);
+        CHECK_EQ(static_cast<int16_t>(got[3]), 1);
+    }
 }
 
 }  // namespace
@@ -748,8 +863,13 @@ int main() {
     ax_native();
     ax_loop_and_end(true);
     ax_loop_and_end(false);
-    ax_polyphase(2);
-    ax_polyphase(0);
+    rom_tables();
+    ax_polyphase(2, 0x10000);
+    ax_polyphase(0, 0x10000);
+    ax_polyphase(1, 0x0000B000);   // slower than the output (a voice pitched down)
+    ax_polyphase(2, 0x00017AE1);   // faster, with a fraction that wanders over every place
+    ax_surround();
+    pcm8();
     if (g_failed) {
         std::printf("%d checks failed\n", g_failed);
         return 1;
