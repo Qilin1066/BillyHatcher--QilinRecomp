@@ -4,6 +4,9 @@
 
 ### Graphics
 
+- Fog that thins toward the screen's sides (range fog) follows the game's own table instead of a guessed curve, measured from the right place on the screen.
+- The 16-bit depth mode keeps 16 bits of depth, as the console does; dithering comes after fog.
+- Textures preloaded into texture memory, palettes kept high in texture memory, decals drawn flat on the surface under them (co-planar drawing) and the indirect-texture LOD option are now handled; several things that stopped the game (a preload, an unknown texture format, a display list calling another, palettes past the end of texture memory) now draw on and are logged.
 - Indirect-texture effects that use the smaller offset formats or bump alpha use the console's bits, so distortion and bump effects no longer come out too strong or banded.
 - Models no longer show black or random-coloured specks where a normal is missing or a spot or specular light sits exactly on a vertex; embossed surfaces no longer get their coordinates transformed twice.
 - Point sprites show their whole texture across the point instead of one colour. Depth textures read the texture's swapped channels, as the console does.
@@ -55,6 +58,7 @@
 
 ### Sound
 
+- After a hitch the sound fades out and back in instead of clicking, comes back about 40 ms sooner, and no longer stutters while catching up; dropping late sound crossfades instead of jumping.
 - Sound runs on the GameCube's own audio clock (32028 Hz rather than a round 32000), so music and effects keep time with the game instead of drifting 0.09% slow, and reach the speakers 5 ms sooner. After a long hitch no slice of sound is dropped.
 - Sounds that use the console's high-quality resampler, the audio interface's timed interrupt and several DSP register uses no longer stop the game.
 - Unplug your chosen audio device and plug it back in, and sound goes back to it within seconds; after an audio failure your chosen device is tried first. No click when the audio buffer is trimmed.
@@ -69,6 +73,10 @@
 
 ### Saves and the console
 
+- A memory card manager on the Game page: each card's saves with name, size and date; export a save as .gci, import .gci, .gcs (GameShark/Action Replay) or .sav (MaxDrive), delete (kept in the save history), and put card B in or take it out.
+- .gcs and .sav saves dropped into a card folder are converted to .gci, keeping the original. Saves the card can't use, a full disk and other save problems are now shown on screen, not only in billy.log.
+- A missing disc image no longer stops the game: it shows its own disc message and carries on when the image is back.
+- A controller's trigger rest position is kept across the game's controller resets; hold X+Y+Start for 3 seconds to recalibrate, as on a real controller. Rumble stops when the console is reset.
 - Saves copied in from other card managers are found; a save file replaced in the card folder while the game runs is read as it now is; read-only save files can be saved over, deleted and restored on Windows; your own `.tmp` files in the card folder are left alone.
 - A save replaced while the card was out by a copy of another save, or grown too big for the card, is left off the card with a note in `billy.log` instead of mixing up saves; a new save no longer overwrites a file copied into the folder at the same moment.
 - Restoring a save no longer fails when the game saved again before restarting, and restores cut short no longer pile up and eventually stop every restore.
@@ -102,6 +110,9 @@
 
 ### Launcher and downloads
 
+- The macOS download is built for macOS 14.5 as documented (it was built for the build machine's macOS), its app says so, and a macOS update needing a newer macOS is refused before it replaces anything.
+- Android: Cancel during the disc check stops at once.
+- qilin-disc reports a failed write to its output instead of leaving a cut-short file.
 - Windows: the launcher finds a disc image or Dolphin at a path over 260 characters, and Dolphin from a quoted PATH entry.
 - The start-up cleanup no longer removes a folder of yours whose name only looks like an update folder, and two launchers on one download no longer delete each other's update files. An update already installed by another launcher is not installed again.
 - Stopping an update goes back to the update offer and says nothing was changed; after an update the launcher reopens on your game and says so if the new version doesn't start; an incomplete installation is found before downloading.
