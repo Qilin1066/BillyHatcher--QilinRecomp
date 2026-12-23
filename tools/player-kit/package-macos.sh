@@ -32,8 +32,23 @@
 #   BUILD_DIR         where to build (default build-player-kit-macos)
 #   CMAKE_EXTRA       more cmake arguments (e.g. -DFETCHCONTENT_SOURCE_DIR_IMGUI=...)
 set -eu
+# (Set in the caller's shell, CDPATH sends a relative cd elsewhere and makes it print the
+# folder: every $(cd ... && pwd) below would hold two lines.)
+unset CDPATH
+if [ "$#" -ne 2 ] || [ -z "$1" ] || [ -z "$2" ]; then
+    echo "usage: package-macos.sh <version> <out.dmg>" >&2
+    exit 2
+fi
+fail() { echo "package-macos.sh: $*" >&2; exit 1; }
 version=$1
-out=$(cd "$(dirname "$2")" && pwd)/$(basename "$2")
+# In two steps: in one, set -e sees only basename's status, and a missing output folder
+# made the output /<name>, found only after the hour-long build.
+out_dir=$(cd "$(dirname "$2")" && pwd -P) || fail "no folder $(dirname "$2") for $2"
+out=$out_dir/$(basename "$2")
+zip_out="${out%.dmg}-universal.zip"
+for archive in "$out" "$zip_out"; do
+    [ ! -d "$archive" ] || fail "the output must be a file, not a folder: $archive"
+done
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 . "$here/game.sh"
@@ -41,6 +56,25 @@ EXE=${EXE%.exe}  # no .exe on macOS
 build=${BUILD_DIR:-$root/build-player-kit-macos}
 moltenvk="${MOLTENVK:?set MOLTENVK to the unpacked MoltenVK-macos.tar}/MoltenVK"
 notices=${MOLTENVK_NOTICES:?set MOLTENVK_NOTICES to the folder of MoltenVK contents licences}
+: "${MOLTENVK_VERSION:?set MOLTENVK_VERSION}" "${MOLTENVK_SHA256:?set MOLTENVK_SHA256}" "${MOLTENVK_IOS_SHA256:?set MOLTENVK_IOS_SHA256}"
+# Everything taken from outside, checked before the build rather than after it: a MoltenVK
+# release unpacked without a part, or the wrong one (one processor only), failed or
+# shipped only at the end.
+moltenvk_library="$moltenvk/MoltenVK/dynamic/dylib/macOS/libMoltenVK.dylib"
+for f in "$moltenvk_library" "$moltenvk/LICENSE" "$notices/SPIRV-Cross-LICENSE" "$notices/SPIRV-Tools-LICENSE" \
+         "$notices/SPIRV-Headers-LICENSE" "$notices/cereal-LICENSE"; do
+    [ -s "$f" ] || fail "missing or empty: $f"
+done
+moltenvk_archs=$(lipo -archs "$moltenvk_library") || fail "can't read $moltenvk_library's architectures"
+case " $moltenvk_archs " in *" arm64 "*) ;; *) fail "MoltenVK has no arm64 ($moltenvk_archs)";; esac
+case " $moltenvk_archs " in *" x86_64 "*) ;; *) fail "MoltenVK has no x86_64 ($moltenvk_archs)";; esac
+# An iOS kit given ready-made: checked now too, not after the macOS build.
+check_ios_kit() {
+    [ -f "$1/lib/libbilly_ios_kit.a" ] || fail "no iOS kit in $1"
+    [ -f "$1/VERSION" ] && [ "$(cat "$1/VERSION")" = "$version" ] || fail "the iOS kit in $1 isn't $version's"
+}
+ios_kit=${IOS_KIT:-}
+if [ -n "$ios_kit" ]; then check_ios_kit "$ios_kit"; fi
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"; if [ -n "${archive_stage:-}" ]; then rm -rf "$archive_stage"; fi' EXIT
 image="$stage/image"
@@ -50,7 +84,10 @@ kit="$contents/Resources/kit"
 launcher="Play $TITLE"
 
 # shellcheck disable=SC2086
+# For the oldest macOS the download is for, whatever this Mac runs (CMakeLists.txt's default,
+# given here too so an existing build folder configured before it gets it).
 cmake -S "$root" -B "$build" -DCMAKE_BUILD_TYPE=Release "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64" \
+      "-DCMAKE_OSX_DEPLOYMENT_TARGET=$MACOS_MINIMUM" \
       -DQILIN_PLAYER_KIT=ON -DQILIN_WERROR=ON -DBUILD_TESTING=OFF ${CMAKE_EXTRA:-}
 cmake --build "$build" --target qilin qilin_disc_tool qilin-dsp qilin_launcher billy_kit billy_kit_link_check --parallel
 mkdir -p "$contents/MacOS" "$contents/Frameworks" "$contents/Resources"
@@ -59,22 +96,22 @@ for f in qilin qilin-disc qilin-dsp lib/libbilly_kit.a build-flags.txt plan.tsv 
     [ -f "$kit/$f" ] || { echo "package-macos.sh: kit/$f is missing" >&2; exit 1; }
 done
 # The iOS kit: built for iPadOS and iOS (a CMake build of its own), as it is.
-ios_kit=${IOS_KIT:-}
 if [ -z "$ios_kit" ]; then
     ios_kit="$stage/ios-kit"
     "$here/package-ios-kit.sh" "$version" "$ios_kit" device
 fi
-[ -f "$ios_kit/lib/libbilly_ios_kit.a" ] || { echo "package-macos.sh: no iOS kit in $ios_kit" >&2; exit 1; }
-[ "$(cat "$ios_kit/VERSION")" = "$version" ] || { echo "package-macos.sh: the iOS kit is $(cat "$ios_kit/VERSION")'s, not $version's" >&2; exit 1; }
+check_ios_kit "$ios_kit"
 cp -R "$ios_kit" "$contents/Resources/ios-kit"
 cp "$build/qilin_launcher" "$contents/MacOS/$launcher"
-cp "$moltenvk/MoltenVK/dynamic/dylib/macOS/libMoltenVK.dylib" "$contents/Frameworks/"
+cp "$moltenvk_library" "$contents/Frameworks/"
 python3 "$here/launcher/make_icns.py" "$contents/Resources/AppIcon.icns"
 
 # The bundle's version: the release's X.Y.Z (an untagged build's describe text
 # starts with the last tag's).
 short=$(printf '%s\n' "$version" | sed -n 's/^v\{0,1\}\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\).*/\1/p')
 [ -n "$short" ] || short=0.0.0
+# The version as XML text: a describe text with & or < in it made the plist unreadable.
+plist_version=$(printf '%s\n' "$version" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g')
 cat > "$contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -103,11 +140,11 @@ cat > "$contents/Info.plist" <<EOF
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.games</string>
 	<key>LSMinimumSystemVersion</key>
-	<string>13.3</string>
+	<string>$MACOS_MINIMUM</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSHumanReadableCopyright</key>
-	<string>$TITLE QilinRecomp $version, All rights reserved. Built from your own disc; no game data included.</string>
+	<string>$TITLE QilinRecomp $plist_version, All rights reserved. Built from your own disc; no game data included.</string>
 </dict>
 </plist>
 EOF
@@ -130,9 +167,9 @@ mkdir -p "$lic/MoltenVK"
 cp "$moltenvk/LICENSE" "$lic/MoltenVK/LICENSE.txt"
 for f in SPIRV-Cross SPIRV-Tools SPIRV-Headers cereal; do cp "$notices/$f-LICENSE" "$lic/MoltenVK/$f-LICENSE.txt"; done
 cat > "$lic/MoltenVK/ABOUT.txt" <<EOF
-Contents/Frameworks/libMoltenVK.dylib is MoltenVK ${MOLTENVK_VERSION:?set MOLTENVK_VERSION}
+Contents/Frameworks/libMoltenVK.dylib is MoltenVK ${MOLTENVK_VERSION}
 (https://github.com/KhronosGroup/MoltenVK), Vulkan over Apple's Metal, from
-its release's MoltenVK-macos.tar (SHA-256 ${MOLTENVK_SHA256:?set MOLTENVK_SHA256}),
+its release's MoltenVK-macos.tar (SHA-256 ${MOLTENVK_SHA256}),
 unchanged but for its code signature: it is signed again, ad hoc, with the
 rest of the app. Its licence is LICENSE.txt (Apache-2.0). The library also
 contains SPIRV-Cross and SPIRV-Tools (Apache-2.0), tables from SPIRV-Headers
@@ -142,7 +179,7 @@ ExternalRevisions folder: their licences are the other files here.
 Contents/Resources/ios-kit/lib/libbilly_ios_kit.a (the iOS kit, for "Play on
 iPad") contains MoltenVK ${MOLTENVK_VERSION} too, built for iPadOS and iOS:
 the static library (MoltenVK.xcframework, ios-arm64) from its release's
-MoltenVK-ios.tar (SHA-256 ${MOLTENVK_IOS_SHA256:?set MOLTENVK_IOS_SHA256}),
+MoltenVK-ios.tar (SHA-256 ${MOLTENVK_IOS_SHA256}),
 unchanged, with the same contents and licences. The iOS kit's other parts
 (SDL3, Dear ImGui, Vulkan-Headers, volk, the Western font) are the ones whose
 licences are beside this folder.
@@ -167,12 +204,8 @@ codesign --verify --deep --strict --verbose=2 "$app"
 # The disk image: the app, a link to /Applications to drag it onto, the readme.
 cp "$root/recomplauncher.json" "$image/recomplauncher.json"
 ln -s /Applications "$image/Applications"
-if [ -d "$out" ]; then
-    echo "Archive output path must be a file: $out" >&2
-    exit 1
-fi
 # Create beside the destination so a failed build leaves its previous image intact.
-archive_stage=$(mktemp -d "$(dirname "$out")/.qilin-package.XXXXXXXX")
+archive_stage=$(mktemp -d "$out_dir/.qilin-package.XXXXXXXX")
 made=no
 for attempt in 1 2 3; do
     # hdiutil is known to fail now and then on a busy machine ("Resource busy").
@@ -182,7 +215,6 @@ for attempt in 1 2 3; do
 done
 [ "$made" = yes ] || { echo "can't make the disk image" >&2; exit 1; }
 # Package both files before replacing either existing download.
-zip_out="${out%.dmg}-universal.zip"
 rm "$image/Applications"
 ditto -c -k "$image" "$archive_stage/package.zip"
 mv -f "$archive_stage/package.zip" "$zip_out"

@@ -4,6 +4,15 @@ cmake_minimum_required(VERSION 3.25)
 if(CMAKE_SYSTEM_NAME STREQUAL "iOS" AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
     set(CMAKE_OSX_DEPLOYMENT_TARGET 16.0 CACHE STRING "oldest iOS the runtime runs on")
 endif()
+# macOS: macOS 14.5, the oldest the download is for (README.md; Xcode 16's command line
+# tools, which compile the game on the player's Mac, need it too). Without it, everything was
+# built for the build machine's own macOS: a release made on a newer Mac held a launcher,
+# tools and kit library that a Mac on 14.5 refused or linked with warnings
+# (tools/player-kit/check-macos.sh checks each binary's minimum). Set before project(),
+# which reads it, for a build on a Mac for the Mac itself.
+if(CMAKE_HOST_APPLE AND (NOT CMAKE_SYSTEM_NAME OR CMAKE_SYSTEM_NAME STREQUAL "Darwin") AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
+    set(CMAKE_OSX_DEPLOYMENT_TARGET 14.5 CACHE STRING "oldest macOS the runtime runs on")
+endif()
 project(BillyHatcherQilinRecomp VERSION 0.5.4 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 23)

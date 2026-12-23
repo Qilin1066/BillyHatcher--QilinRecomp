@@ -110,7 +110,7 @@ public final class LauncherActivity extends Activity {
             if (!importing.get()) return;
             stopImport.set(true);
             stop.setEnabled(false);
-            progress("Stopping the copy…");
+            progress("Stopping…");
         });
         play = new Button(this); play.setText("Play"); play.setAllCaps(false); view.addView(play);
         play.setOnClickListener(v -> {
@@ -267,7 +267,8 @@ public final class LauncherActivity extends Activity {
                     }
                     if (DeviceBuild.installed(app)) {
                         progress("Checking your game image…");
-                        DeviceBuild.checkDisc(app, temporary);
+                        // Cancel stops the check too (identify reads the whole image), at once.
+                        DeviceBuild.checkDisc(app, temporary, stopImport);
                     }
                     // Cancel pressed during the check: the old image stays, as for one during the copy.
                     if (stopImport.get()) throw new ImportCopy.Cancelled();

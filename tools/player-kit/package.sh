@@ -19,8 +19,17 @@
 #   BUILD_DIR           where to build (default build-player-kit)
 #   CMAKE_EXTRA         more cmake arguments (e.g. -DFETCHCONTENT_SOURCE_DIR_IMGUI=...)
 set -eu
+unset CDPATH  # (set, a relative cd prints where it went: $(cd ... && pwd) would hold two lines)
+if [ "$#" -ne 2 ] || [ -z "$1" ] || [ -z "$2" ]; then
+    echo "usage: package.sh <version> <out>" >&2
+    exit 2
+fi
 version=$1
-out=$(cd "$(dirname "$2")" && pwd)/$(basename "$2")
+# In two steps: in one, set -e sees only basename's status, and a missing output folder made
+# the output /<name>, found only after the whole build.
+out_dir=$(cd "$(dirname "$2")" && pwd -P) || { echo "package.sh: no folder $(dirname "$2") for $2" >&2; exit 2; }
+out=$out_dir/$(basename "$2")
+[ ! -d "$out" ] || { echo "package.sh: the output must be a file, not a folder: $out" >&2; exit 2; }
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 . "$here/game.sh"
@@ -67,7 +76,7 @@ LC_ALL=C sort -u "$stage/files.raw" > "$stage/files.sorted"
 sed -e 's|^\./||' -e 's/$/\r/' "$stage/files.sorted" > "$pkg/kit/files.txt"
 
 # Create beside the destination so a failed pack leaves its previous archive intact.
-archive_stage=$(mktemp -d "$(dirname "$out")/.qilin-package.XXXXXXXX")
+archive_stage=$(mktemp -d "$out_dir/.qilin-package.XXXXXXXX")
 (cd "$stage" && zip -q -r -9 "$archive_stage/package.zip" "$PACKAGE")
 mv -fT "$archive_stage/package.zip" "$out"
 echo "Packaged $out ($(du -h "$out" | cut -f1))"

@@ -18,7 +18,16 @@ cp -r "$src/include" "$dst/"
 find "$dst/include" -name '*.idl' -delete      # interface sources: headers made from them are kept
 mkdir -p "$dst/x86_64-w64-mingw32"
 cp -r "$src/x86_64-w64-mingw32/lib" "$dst/x86_64-w64-mingw32/"
-version=$(ls "$src/lib/clang")
+# The one Clang resource folder (lib/clang/<version>) with x86_64's headers and builtins: `ls`
+# gave every entry there, and with two (a release carrying an older one, a stray file) the
+# paths below were made of both names and the copy failed or took the wrong one.
+version=
+for dir in "$src"/lib/clang/*; do
+    [ -d "$dir/include" ] && [ -s "$dir/lib/windows/libclang_rt.builtins-x86_64.a" ] || continue
+    [ -z "$version" ] || { echo "trim-toolchain.sh: more than one x86_64 Clang resource folder in $src/lib/clang" >&2; exit 1; }
+    version=${dir##*/}
+done
+[ -n "$version" ] || { echo "trim-toolchain.sh: no x86_64 Clang resource folder in $src/lib/clang" >&2; exit 1; }
 mkdir -p "$dst/lib/clang/$version/lib/windows"
 cp -r "$src/lib/clang/$version/include" "$dst/lib/clang/$version/"
 cp "$src/lib/clang/$version/lib/windows/libclang_rt.builtins-x86_64.a" "$dst/lib/clang/$version/lib/windows/"

@@ -15,6 +15,12 @@ BUILD_TITLE="Billy Hatcher and the Giant Egg (USA)"
 PRODUCT="disc GEZE8P revision 0"
 RELEASE="the USA release, disc GEZE8P, revision 0 (other GEZE8P, GEZP8P and GEZJ8P releases are tried by code shape and remain untested)"
 STUDIO="Sonic Team / SEGA, GameCube, 2003"
+# The oldest macOS the Mac download is for (README.md; Xcode 16's command line tools need it):
+# package-macos.sh builds everything for it and writes it as the app's LSMinimumSystemVersion,
+# check-macos.sh fails any binary in the app that needs a newer one. CMakeLists.txt's default.
+MACOS_MINIMUM=14.5
+# The iOS kit's (package-ios-kit.sh, ios/QilinGame.xcconfig).
+IOS_MINIMUM=16.0
 # Fills a template's @NAME@ places with the game's details.
 fill() {
     sed -e "s|@GAME@|$game|g" -e "s|@TITLE@|$TITLE|g" -e "s|@FULL_TITLE@|$FULL_TITLE|g" -e "s|@PACKAGE@|$PACKAGE|g" \

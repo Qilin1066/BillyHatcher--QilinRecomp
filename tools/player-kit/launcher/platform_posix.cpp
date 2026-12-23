@@ -422,6 +422,8 @@ std::expected<void, std::string> unpack(const fs::path& archive, const fs::path&
     const std::string name = archive.filename().string();
     std::error_code ec;
     fs::create_directories(into, ec);
+    // Said as it is: before, tar's -C then failed and the player read only "exited with 2".
+    if (ec) return std::unexpected("can't make the folder " + show(into) + " to unpack into (" + ec.message() + ")");
     if (name.ends_with(".dmg")) {
 #if defined(__APPLE__)
         // Mounted read-only and out of sight, its contents copied, unmounted. Its
@@ -471,7 +473,13 @@ std::expected<void, std::string> unpack(const fs::path& archive, const fs::path&
     }
     const fs::path tar = find_program("tar");
     if (tar.empty()) return std::unexpected(std::string("this system has no tar to unpack it"));
-    const auto code = run(tool(tar, {name.ends_with(".tar") ? "-xf" : "-xzf", archive.string(), "-C", into.string()}, into, log), cancel);
+    std::vector<std::string> args{name.ends_with(".tar") ? "-xf" : "-xzf", archive.string(), "-C", into.string()};
+    // Run as root (sudo, a container, a kiosk set-up), tar gives every file the owner and group
+    // the archive records (the packaging machine's account, or the player's for a capture): an
+    // account that isn't the one running the launcher. The unpacking account owns them, as for
+    // everyone else (GNU tar and bsdtar both take this).
+    if (::geteuid() == 0) args.insert(args.begin(), "--no-same-owner");
+    const auto code = run(tool(tar, args, into, log), cancel);
     if (!code) return std::unexpected(code.error());
     if (*code != 0) return std::unexpected(describe_exit(*code));
     return {};

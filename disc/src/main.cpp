@@ -7,7 +7,10 @@
 //   qilin-disc verify  <image|folder>             structure checks
 //
 // Exit status: 0, 1 on an error or a failed check (the message on stderr), 2 for a wrong command line.
+#include <cerrno>
 #include <cstdio>
+#include <cstring>
+#include <exception>
 #include <filesystem>
 #include <print>
 #include <string>
@@ -177,5 +180,22 @@ int main(int argc, char** argv) {
 #else
     for (int i = 1; i < argc; ++i) args.emplace_back(argv[i]);
 #endif
-    return run(args);
+    int code = 1;
+    try {
+        code = run(args);
+    } catch (const std::exception& e) {
+        // std::print throws when its stream can't be written (a full disk, a closed pipe), as
+        // does an allocation a damaged image asks for: said, exit 1, not an abort.
+        std::fprintf(stderr, "qilin-disc: %s\n", e.what());
+        return 1;
+    }
+    // What is still buffered is written at exit, where a failure went unsaid and the exit
+    // status was 0: `qilin-disc info --json > full-disk/info.json` left a cut-short file that
+    // the caller took as whole. Written now, and a failure is an error.
+    errno = 0;
+    if (std::fflush(stdout) != 0 || std::ferror(stdout)) {
+        std::fprintf(stderr, "qilin-disc: can't write its output: %s\n", errno ? std::strerror(errno) : "write error");
+        return 1;
+    }
+    return code;
 }

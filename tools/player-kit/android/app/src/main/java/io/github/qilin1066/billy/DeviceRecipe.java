@@ -15,14 +15,17 @@ final class DeviceRecipe {
     static File identityFile(Context context) { return input(context); }
     static List<String> compilerFlags() { return List.of(); }
 
-    static void checkDisc(Context context, Path work, File disc) throws IOException, InterruptedException {
+    static void checkDisc(Context context, Path work, File disc, java.util.concurrent.atomic.AtomicBoolean cancel)
+            throws IOException, InterruptedException {
         // A refused disc is said in identify's own words (the wrong game, region or revision, and what
         // to do), from what it wrote to the build log, rather than only "Disc check failed (3)".
         File log = DeviceBuild.log(context);
         long before = log.length();
         try {
             DeviceBuild.run(context, work, "Disc check", List.of(DeviceBuild.tool(context, "qilin_lift").getPath(),
-                "identify", disc.getPath(), "--json", "--build", "Billy Hatcher and the Giant Egg (USA)"));
+                "identify", disc.getPath(), "--json", "--build", "Billy Hatcher and the Giant Egg (USA)"), cancel);
+        } catch (ImportCopy.Cancelled e) {
+            throw e;  // the player's Cancel, not the disc's fault
         } catch (IOException e) {
             String said = null;
             try (RandomAccessFile in = new RandomAccessFile(log, "r")) {

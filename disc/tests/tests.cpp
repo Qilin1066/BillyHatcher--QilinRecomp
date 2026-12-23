@@ -14,11 +14,20 @@
 #include <thread>
 #include <vector>
 
-#if !defined(_WIN32)
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <sys/stat.h>
 #endif
 
 #include "compressed_disc_test.hpp"
+#include "file.hpp"
 #include "qilin/disc/disc.hpp"
 
 using namespace qilin::disc;
@@ -756,6 +765,25 @@ int main() {
         const auto pipe = Disc::open(dir / "pipe.iso");
         CHECK(!pipe && pipe.error().find("a pipe or a device") != std::string::npos);
         fs::remove(dir / "pipe.iso");
+    }
+#else
+    // The same on Windows: a named pipe given as the disc (\\.\pipe\...) is refused at once by
+    // File::open, whose reads would wait for the pipe's writer for ever. Several instances, so
+    // each open (Disc::open's look at the path, then File::open) has one to connect to.
+    {
+        const std::wstring name = L"\\\\.\\pipe\\qilin-disc-test-" + std::to_wstring(GetCurrentProcessId());
+        HANDLE servers[4];
+        for (HANDLE& server : servers)
+            server = CreateNamedPipeW(name.c_str(), PIPE_ACCESS_OUTBOUND, PIPE_TYPE_BYTE | PIPE_WAIT, PIPE_UNLIMITED_INSTANCES, 4096, 4096, 0,
+                                      nullptr);
+        CHECK(servers[0] != INVALID_HANDLE_VALUE);
+        if (servers[0] != INVALID_HANDLE_VALUE) {
+            const auto file = File::open(fs::path(name));
+            CHECK(!file && file.error().contains("a pipe or a device"));
+            CHECK(!Disc::open(fs::path(name)));
+        }
+        for (const HANDLE server : servers)
+            if (server != INVALID_HANDLE_VALUE) CloseHandle(server);
     }
 #endif
 

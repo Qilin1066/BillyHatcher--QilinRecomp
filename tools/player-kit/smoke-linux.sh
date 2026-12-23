@@ -12,8 +12,18 @@
 # launcher, the tools and the game need nothing newer than the given glibc,
 # and no C++ or SDL library from the system.
 set -eu
-tarball=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
+unset CDPATH  # (set, a relative cd prints where it went: $(cd ... && pwd) would hold two lines)
+if [ "$#" -lt 1 ] || [ "$#" -gt 2 ] || [ -z "$1" ]; then
+    echo "usage: smoke-linux.sh <download.tar.gz> [oldest glibc, default 2.35]" >&2
+    exit 2
+fi
+# In two steps: in one, set -e sees only basename's status, and a missing folder made the
+# path /<name>, reported as tar's own error.
+tarball_dir=$(cd "$(dirname "$1")" && pwd -P) || { echo "smoke test: no folder $(dirname "$1")" >&2; exit 2; }
+tarball=$tarball_dir/$(basename "$1")
 floor=${2:-2.35}
+# A floor such as "2.35x" or "" compared as text let anything through.
+printf '%s\n' "$floor" | LC_ALL=C grep -Eqx '[0-9]+(\.[0-9]+)+' || { echo "smoke test: not a glibc version: $floor" >&2; exit 2; }
 here=$(cd "$(dirname "$0")" && pwd)
 . "$here/smoke-flags.sh"
 root=$(cd "$here/../.." && pwd)
@@ -129,11 +139,32 @@ cmp -s main.dol expected.dol || fail "qilin-disc's main.dol differs from the dis
 [ "$dsp_code" = 2 ] || [ "$dsp_code" = 1 ] || fail "qilin-dsp without arguments said $dsp_code"
 echo "tools: ok"
 
-# Nothing newer than the oldest glibc, and only the system's own libraries.
+# For this computer's processor, nothing newer than the oldest glibc, and only the system's
+# own libraries.
+case $(uname -m) in
+    x86_64) machine='Advanced Micro Devices X86-64' ;;
+    aarch64|arm64) machine=AArch64 ;;
+    *) fail "no Linux download for $(uname -m)" ;;
+esac
 for f in "$top/Play $title" "$kit/qilin" "$kit/qilin-disc" "$kit/qilin-dsp" "$scratch/$exe"; do
-    symbols=$(objdump -T "$f") || fail "can't read dynamic symbols from $f"
-    newest=$(printf '%s\n' "$symbols" | grep -o 'GLIBC_[0-9][0-9.]*' | sed 's/GLIBC_//' | sort -uV | tail -1)
-    [ "$(printf '%s\n%s\n' "$newest" "$floor" | sort -V | tail -1)" = "$floor" ] || fail "$(basename "$f") needs glibc $newest (newer than $floor)"
+    # (A program for the other processor still ran here where binfmt and qemu are set up.)
+    header=$(LC_ALL=C readelf -hW "$f") || fail "can't read the ELF header of $f"
+    found=$(printf '%s\n' "$header" | sed -n 's/^[[:space:]]*Machine:[[:space:]]*//p')
+    [ "$found" = "$machine" ] || fail "$(basename "$f") is for ${found:-an unknown processor}, not $machine"
+    # From the version needs, not the dynamic symbols: a need with no symbol of its own was
+    # missed, GLIBC_ABI_DT_RELR above all (packed relocations, glibc 2.36 and newer), with
+    # which a program passed the 2.35 floor and then didn't start on Ubuntu 22.04.
+    versions=$(LC_ALL=C readelf -VW "$f") || fail "can't read the version needs of $f"
+    minimums=$(printf '%s\n' "$versions" | LC_ALL=C awk '
+        /^Version .*section/ { needs = /^Version needs section/ }
+        needs && $2 == "Name:" && $3 ~ /^GLIBC_/ {
+            if ($3 == "GLIBC_ABI_DT_RELR") print "2.36"
+            else if ($3 ~ /^GLIBC_[0-9]+(\.[0-9]+)+$/) print substr($3, 7)
+            else { print "an unknown glibc need " $3 > "/dev/stderr"; unknown = 1 }
+        }
+        END { exit unknown }') || fail "can't tell which glibc $(basename "$f") needs"
+    newest=$(printf '%s\n' "$minimums" | LC_ALL=C sort -uV | tail -1)
+    [ "$(printf '%s\n%s\n' "$newest" "$floor" | LC_ALL=C sort -V | tail -1)" = "$floor" ] || fail "$(basename "$f") needs glibc $newest (newer than $floor)"
     dynamic=$(readelf -d "$f") || fail "can't read dynamic section from $f"
     needed=$(printf '%s\n' "$dynamic" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' | tr '\n' ' ')
     for n in $needed; do

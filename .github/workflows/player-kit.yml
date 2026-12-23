@@ -280,9 +280,12 @@ jobs:
           clang++ --version
           tools/player-kit/check-macos.sh "$PWD/$1" "$PWD/${1%.dmg}-universal.zip"
 
-  # On a version tag: every download attached to its release, once all are built and checked.
+  # On a version tag: every download attached to its release once its jobs are done, each one
+  # whose own jobs passed. Before, one failed or flaky job (the Intel Mac's check, say) held back
+  # every download, and the Android APK, which waits for this release, with them; now the others
+  # are attached, and this job still fails, naming what is missing, for a rerun of that job.
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') }}
     needs: [windows, linux, macos, macos-intel]
     runs-on: avrea-ubuntu-24.04-2-vcpu
     timeout-minutes: 15
@@ -295,10 +298,23 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          WINDOWS_RESULT: ${{ needs.windows.result }}
+          LINUX_RESULT: ${{ needs.linux.result }}
+          MACOS_RESULT: ${{ needs.macos.result == 'success' && needs.macos-intel.result || needs.macos.result }}
         run: |
           version="${GITHUB_REF_NAME#v}"
-          files="$PACKAGE-$version-windows-x64.zip $PACKAGE-$version-linux-x86_64.tar.gz $PACKAGE-$version-linux-arm64.tar.gz $PACKAGE-$version-macos.dmg $PACKAGE-$version-macos-universal.zip"
-          for f in $files; do [ -f "$f" ] || { echo "missing: $f" >&2; exit 1; }; done
+          files= missing=
+          # Only a download whose jobs all passed (the macOS one is uploaded before the Intel check).
+          take() {
+            result=$1; shift
+            for f in "$@"; do
+              if [ "$result" = success ] && [ -s "$f" ]; then files="$files $f"; else missing="$missing $f ($result)"; fi
+            done
+          }
+          take "$WINDOWS_RESULT" "$PACKAGE-$version-windows-x64.zip"
+          take "$LINUX_RESULT" "$PACKAGE-$version-linux-x86_64.tar.gz" "$PACKAGE-$version-linux-arm64.tar.gz"
+          take "$MACOS_RESULT" "$PACKAGE-$version-macos.dmg" "$PACKAGE-$version-macos-universal.zip"
+          [ -n "$files" ] || { echo "::error::No download passed its checks:$missing"; exit 1; }
           notes="The game boots and reaches the start of the first stage (see the README).
 
           You need your own disc: Billy Hatcher and the Giant Egg for the USA, GEZE8P, revision 0, as an .iso, .gcm, .ciso, .gcz, .rvz or .wia image (read by the download itself: no Dolphin needed). The European (GEZP8P) and Japanese (GEZJ8P) releases are taken too, untested: the README says how. Choose it in the launcher (or drag it onto the window); the first start builds the game from it in a few minutes. Nothing from the game is in these downloads.
@@ -316,4 +332,8 @@ jobs:
             gh release upload "$GITHUB_REF_NAME" $files --clobber
           else
             gh release create "$GITHUB_REF_NAME" $files --title "Billy Hatcher QilinRecomp $version" --notes "$notes"
+          fi
+          if [ -n "$missing" ]; then
+            echo "::error::Not attached (its job failed; rerun it, then this one):$missing"
+            exit 1
           fi

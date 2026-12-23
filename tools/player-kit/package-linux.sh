@@ -24,12 +24,23 @@
 #   BUILD_DIR      where to build (default build-player-kit-linux)
 #   CMAKE_EXTRA    more cmake arguments (e.g. -DFETCHCONTENT_SOURCE_DIR_IMGUI=...)
 set -eu
+unset CDPATH  # (set, a relative cd prints where it went: $(cd ... && pwd) would hold two lines)
+if [ "$#" -ne 2 ] || [ -z "$1" ] || [ -z "$2" ]; then
+    echo "usage: package-linux.sh <version> <out>" >&2
+    exit 2
+fi
 version=$1
-out=$(cd "$(dirname "$2")" && pwd)/$(basename "$2")
+# In two steps: in one, set -e sees only basename's status, and a missing output folder made
+# the output /<name>, found only after the whole build.
+out_dir=$(cd "$(dirname "$2")" && pwd -P) || { echo "package-linux.sh: no folder $(dirname "$2") for $2" >&2; exit 2; }
+out=$out_dir/$(basename "$2")
+[ ! -d "$out" ] || { echo "package-linux.sh: the output must be a file, not a folder: $out" >&2; exit 2; }
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 . "$here/game.sh"
-zig_dir=$(cd "${ZIG_DIR:?set ZIG_DIR to the unpacked zig release}" && pwd)
+zig_dir=$(cd "${ZIG_DIR:?set ZIG_DIR to the unpacked zig release}" && pwd -P)
+[ -x "$zig_dir/zig" ] && [ -d "$zig_dir/lib" ] && [ -s "$zig_dir/LICENSE" ] ||
+    { echo "package-linux.sh: ZIG_DIR ($zig_dir) isn't an unpacked zig release (zig, lib/, LICENSE)" >&2; exit 2; }
 build=${BUILD_DIR:-$root/build-player-kit-linux}
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"; if [ -n "${archive_stage:-}" ]; then rm -rf "$archive_stage"; fi' EXIT
@@ -37,10 +48,17 @@ pkg="$stage/$PACKAGE"
 exe=${EXE%.exe}   # no .exe on Linux
 
 # zig as CMake's compilers and archiver, through wrappers (CMake wants one
-# program per tool).
+# program per tool). In a folder named after the zig they run: under one name for every zig,
+# a build folder made with another zig (a new release pinned) kept its objects and CMake's
+# idea of the compiler, as nothing CMake looks at had changed.
 mkdir -p "$build"
 build=$(cd "$build" && pwd -P)
-tools="$build/zig-tools"
+zig_identity=$(printf '%s\n%s\n' "$zig_dir" "$(sha256sum < "$zig_dir/zig")" | sha256sum | cut -d' ' -f1)
+tools="$build/zig-tools/$zig_identity"
+fresh=
+if [ -f "$build/CMakeCache.txt" ] && [ "$(sed -n 's/^CMAKE_C_COMPILER:[^=]*=//p' "$build/CMakeCache.txt")" != "$tools/zig-cc" ]; then
+    fresh=--fresh  # (CMake's own reconfigure on a compiler change drops the -D options given)
+fi
 mkdir -p "$tools"
 zig_program=$(printf '%s' "$zig_dir/zig" | sed "s/'/'\\\\''/g")
 wrap() {
@@ -53,7 +71,7 @@ wrap zig-ar ar
 wrap zig-ranlib ranlib
 
 # shellcheck disable=SC2086
-cmake -S "$root" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+cmake $fresh -S "$root" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
       -DCMAKE_C_COMPILER="$tools/zig-cc" -DCMAKE_CXX_COMPILER="$tools/zig-c++" \
       -DCMAKE_AR="$tools/zig-ar" -DCMAKE_RANLIB="$tools/zig-ranlib" \
       -DQILIN_PLAYER_KIT=ON -DQILIN_WERROR=ON ${CMAKE_EXTRA:-}
@@ -71,7 +89,10 @@ chmod 755 "$pkg/Play $TITLE" "$pkg/kit/qilin" "$pkg/kit/qilin-disc" "$pkg/kit/qi
 # zig, without the C libraries and headers of systems it won't compile for
 # here (Windows, macOS, the BSDs, WebAssembly): about 130 MB of 300.
 mkdir -p "$pkg/kit/toolchain"
-cp -R "$zig_dir" "$pkg/kit/toolchain/zig"
+# Links resolved (-L): a zig installed through links (a package manager's, a shared lib
+# folder) was copied as links, so the pruning below deleted the installation's own files, and
+# the download held links to this machine's folders.
+cp -RL "$zig_dir" "$pkg/kit/toolchain/zig"
 z="$pkg/kit/toolchain/zig"
 rm -rf "$z/doc" "$z/lib/libc/mingw" "$z/lib/libc/darwin" "$z/lib/libc/wasi" \
        "$z/lib/libc/freebsd" "$z/lib/libc/netbsd" "$z/lib/libc/openbsd"
@@ -97,7 +118,7 @@ lic="$pkg/LICENSES"
 mkdir -p "$lic/zig"
 (cd "$z" && find . -type f \( -iname 'LICENSE*' -o -iname 'COPYING*' -o -iname 'COPYRIGHT*' -o -iname 'NOTICE*' \)) > "$stage/zig-licenses.raw"
 LC_ALL=C sort "$stage/zig-licenses.raw" > "$stage/zig-licenses.txt"
-while read -r f; do
+while IFS= read -r f; do
     mkdir -p "$lic/zig/$(dirname "$f")"
     cp "$z/$f" "$lic/zig/$f"
 done < "$stage/zig-licenses.txt"
@@ -124,7 +145,7 @@ sed -e 's|^\./||' "$stage/files.sorted" > "$pkg/kit/files.txt"
 # Readable by everyone, writable by the owner; programs stay runnable.
 chmod -R u+rwX,go+rX,go-w "$pkg"
 # Let tar check creation and compressor status before replacing the previous archive.
-archive_stage=$(mktemp -d "$(dirname "$out")/.qilin-package.XXXXXXXX")
+archive_stage=$(mktemp -d "$out_dir/.qilin-package.XXXXXXXX")
 (cd "$stage" && tar --owner=0 --group=0 --numeric-owner -I 'gzip -9' -cf "$archive_stage/package.tar.gz" "$PACKAGE")
 mv -fT "$archive_stage/package.tar.gz" "$out"
 echo "Packaged $out ($(du -h "$out" | cut -f1))"

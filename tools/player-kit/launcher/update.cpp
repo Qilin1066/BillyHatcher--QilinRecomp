@@ -1,7 +1,9 @@
 // The Update button (update.hpp).
 #include "update.hpp"
 
+#include <charconv>
 #include <chrono>
+#include <cstring>
 #include <map>
 #include <mutex>
 #include <cmath>
@@ -15,6 +17,10 @@
 #include "kit_text.hpp"
 #include "platform.hpp"
 #include "process.hpp"
+
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#endif
 
 namespace qilin::launcher {
 
@@ -189,6 +195,50 @@ std::expected<void, std::string> check_download_version(const fs::path& folder, 
         return std::unexpected("The download's kit version doesn't match release " + release.tag + ".");
     return {};
 }
+
+#if defined(__APPLE__)
+// The LSMinimumSystemVersion of an app's Info.plist (XML, as package-macos.sh writes it), or ""
+// when it gives none this can read.
+std::string minimum_macos(const fs::path& plist) {
+    const auto text = read_file(plist, 1 << 20);
+    if (!text) return {};
+    constexpr std::string_view key = "<key>LSMinimumSystemVersion</key>";
+    const auto at = text->find(key);
+    if (at == std::string::npos) return {};
+    const auto open = text->find_first_not_of(" \t\r\n", at + key.size());
+    if (open == std::string::npos || text->compare(open, 8, "<string>") != 0) return {};
+    const auto close = text->find("</string>", open + 8);
+    return close == std::string::npos ? std::string() : text->substr(open + 8, close - open - 8);
+}
+
+// This Mac's macOS ("14.6.1"), or "" if it doesn't say.
+std::string this_macos() {
+    char text[64] = {};
+    std::size_t size = sizeof text - 1;
+    if (sysctlbyname("kern.osproductversion", text, &size, nullptr, 0) != 0) return {};
+    return std::string(text, strnlen(text, sizeof text));
+}
+
+// Whether dotted version `a` is older than `b` (14.5 < 14.10 < 15); false if either isn't one.
+bool older_version(std::string_view a, std::string_view b) {
+    const auto parts = [](std::string_view text, std::uint32_t (&out)[3]) {
+        for (std::uint32_t& part : out) {
+            if (text.empty()) return true;
+            const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), part);
+            if (error != std::errc{}) return false;
+            text.remove_prefix(static_cast<std::size_t>(end - text.data()));
+            if (!text.empty() && text.front() != '.') return false;
+            if (!text.empty()) text.remove_prefix(1);
+        }
+        return text.empty();
+    };
+    std::uint32_t x[3] = {}, y[3] = {};
+    if (!parts(a, x) || !parts(b, y)) return false;
+    for (int i = 0; i < 3; ++i)
+        if (x[i] != y[i]) return x[i] < y[i];
+    return false;
+}
+#endif
 
 }  // namespace
 
@@ -381,6 +431,11 @@ std::expected<fs::path, std::string> install_update(const Kit& kit, const Releas
             if (it->path().extension() == ".app") app = it->path(), ++apps;
         if (ec || apps != 1 || !plain_directory(app)) return give_up("The download doesn't hold one app.");
     }
+    // A new version for a newer macOS than this Mac's was put in place, and then didn't start:
+    // the player was left with an app macOS refuses and no way back but the old download.
+    if (const std::string needs = minimum_macos(app / "Contents" / "Info.plist"), has = this_macos();
+        !needs.empty() && !has.empty() && older_version(has, needs))
+        return give_up("The new version needs macOS " + needs + " or newer, and this Mac has macOS " + has + ".");
     const fs::path downloaded_kit = app / "Contents" / "Resources" / "kit";
     if (const auto ok = check_download_version(downloaded_kit, release); !ok) return give_up(ok.error());
     const auto about_text = read_file(downloaded_kit / "game.txt", 1 << 20);

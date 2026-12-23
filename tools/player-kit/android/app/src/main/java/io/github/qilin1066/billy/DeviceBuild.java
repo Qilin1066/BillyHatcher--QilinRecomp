@@ -93,6 +93,13 @@ final class DeviceBuild {
 
     static void run(Context context, Path directory, String stage, List<String> args)
             throws IOException, InterruptedException {
+        run(context, directory, stage, args, null);
+    }
+
+    // As run, stopped when `cancel` is set (looked at every 200 ms): the program is ended and
+    // ImportCopy.Cancelled thrown. The disc check of a large compressed image reads all of it.
+    static void run(Context context, Path directory, String stage, List<String> args,
+                    java.util.concurrent.atomic.AtomicBoolean cancel) throws IOException, InterruptedException {
         // The self-test APK runs each program under its tracer (selftest-trace.c): a call the system
         // call filter refuses is named in the log, and x86_64's older calls are made as their newer ones.
         File tracer = tool(context, "qilin_trace");
@@ -113,6 +120,15 @@ final class DeviceBuild {
         process.redirectOutput(ProcessBuilder.Redirect.appendTo(log(context)));
         Process child = process.start();
         try {
+            if (cancel != null) {
+                while (!child.waitFor(200, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                    if (cancel.get()) {
+                        child.destroyForcibly();
+                        child.waitFor();
+                        throw new ImportCopy.Cancelled();
+                    }
+                }
+            }
             int code = child.waitFor();
             if (code != 0) throw new IOException(stage + " failed (" + code + "). See the build log.");
         } catch (InterruptedException e) {
@@ -122,7 +138,13 @@ final class DeviceBuild {
     }
 
     static void checkDisc(Context context, File disc) throws IOException, InterruptedException {
-        DeviceRecipe.checkDisc(context, work(context), disc);
+        DeviceRecipe.checkDisc(context, work(context), disc, null);
+    }
+
+    // The check of a disc image being imported, which the player's Cancel stops.
+    static void checkDisc(Context context, File disc, java.util.concurrent.atomic.AtomicBoolean cancel)
+            throws IOException, InterruptedException {
+        DeviceRecipe.checkDisc(context, work(context), disc, cancel);
     }
 
     interface LockedOperation {
