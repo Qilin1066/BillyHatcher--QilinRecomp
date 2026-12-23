@@ -1539,8 +1539,10 @@ int main(int argc, char** argv) {
         // Counted from BILLY_DUMP_FROM, and only passes that presented a picture: the dumps land at the
         // same point of the game however many pictures came before (pictures between frames on or
         // off, a slower start), and a pass that showed nothing new isn't dumped as a picture of its own.
+        // The first is the one at the window's start (counted after, it came `every` pictures late:
+        // a second late with BILLY_DUMP_EVERY's 60, where frame_dump.py looks for it at the start).
         if (!dump.empty() && presented_now && dump_window < dump_windows.size() && billy::frame_count() >= dump_windows[dump_window].from &&
-            ++window_shown % dump_windows[dump_window].every == 0) {
+            window_shown++ % dump_windows[dump_window].every == 0) {
             ++dumped;
             const auto write = [&](const char* name, const std::vector<uint8_t>& px, double phase) {
                 const auto path = dump / name;
