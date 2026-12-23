@@ -170,6 +170,44 @@ static_assert(sizeof(DrawConstants) == 512 && offsetof(DrawConstants, fog) == 24
 // texdims to misc[1], one run in both.
 static_assert(offsetof(State, misc) + 2 * 16 - offsetof(State, texdims) == offsetof(DrawConstants, fog));
 
+// Draw::expand's kinds, and where a quad's vertices keep what gx.vert needs: texture coordinate 6
+// holds the other end's x and y, 7 its z and then the other end's position matrix row plus 64 times
+// the corner (0-3: for a line, bit 0 the side; bit 1 the end; for a point, bit 0 right, bit 1 down).
+constexpr uint8_t kExpandLines = 1, kExpandPoints = 2;
+constexpr unsigned kExpandUv = 6;  // the first of the two texture coordinates used
+constexpr uint32_t kExpandHas = (kHasUv0 << 6) | (kHasUv0 << 7);  // a format with either is drawn as Vulkan's lines or points
+// A float as IEEE half precision's bits, rounded to nearest (positive, finite values; above the
+// largest half, the largest; below the smallest subnormal, zero): as GLSL's unpackHalf2x16 reads it.
+constexpr uint16_t half_bits(float v) {
+    if (!(v > 0.0f)) return 0;
+    const uint32_t b = std::bit_cast<uint32_t>(v), mant = b & 0x7FFFFFu;
+    const int e = int((b >> 23) & 0xFFu) - 112;  // the half's exponent field
+    if (e >= 31) return 0x7BFFu;
+    if (e <= 0) {  // subnormal
+        if (e < -10) return 0;
+        const unsigned shift = unsigned(14 - e);
+        return uint16_t(((mant | 0x800000u) + (1u << (shift - 1))) >> shift);
+    }
+    const uint32_t h = (uint32_t(e) << 10) + ((mant + 0x1000u) >> 13);  // (a carry rounds up into the exponent)
+    return uint16_t(std::min<uint32_t>(h, 0x7BFFu));
+}
+static_assert(half_bits(1.0f) == 0x3C00 && half_bits(0.5f) == 0x3800 && half_bits(65504.0f) == 0x7BFF && half_bits(1e9f) == 0x7BFF &&
+              half_bits(0.0f) == 0 && half_bits(std::bit_cast<float>(0x33800000u)) == 1);  // (2^-24: the smallest subnormal)
+// A draw of lines or points as quads: its half extents in Vulkan's normalised device coordinates (gx.vert's EXPAND), packed
+// as two halves (x low): a line's half width, a point's half size, across and down. `size` in EFB
+// pixels (Draw::line_width or point_size over 6), the viewport `vp_w` x `vp_h` target pixels over
+// `efb_w` x `efb_h` EFB pixels (Draw::viewport). At least one target pixel, as Vulkan's own lines and
+// points are, so that a line of width 0 or below a pixel still shows.
+inline uint32_t expand_extents(float size, float efb_w, float efb_h, float vp_w, float vp_h) {
+    if (!(vp_w > 0.0f) || !(vp_h > 0.0f) || !(efb_w > 0.0f) || !(efb_h > 0.0f)) return 0;
+    // One size in target pixels both ways, by the viewport's vertical scale: a widened picture's
+    // viewport is wider in target pixels than its EFB pixels, but its pixels stay square, so a
+    // line across it is as thick as one down it.
+    const float pixels = size * (vp_h / efb_h);
+    const float x = std::max(pixels / vp_w, 1.0f / vp_w), y = std::max(pixels / vp_h, 1.0f / vp_h);
+    return uint32_t(half_bits(x)) | (uint32_t(half_bits(y)) << 16);
+}
+
 // What a pipeline is made from: everything Vulkan 1.3 can't change dynamically.
 struct PipelineKey {
     uint8_t topology = 0;     // 0 triangles, 1 lines, 2 points
@@ -200,15 +238,15 @@ constexpr unsigned kShapeWords = 71;
 using ShapeWords = std::array<uint32_t, kShapeWords>;
 // The last word: what the pixel does after the TEV (gx.frag's KOUT): bits 0-3 the fog's
 // projection and function (BP 0xF1 bits 20-23) and bit 4 its range adjustment (0xE8 bit 10),
-// both only with fog; bit 5 an EFB of six bits a channel (0x43 format 1) and bit 6 its dither
-// (0x41 bit 2), only then; bit 7 the constant destination alpha (0x42 bit 8); bit 8 an EFB of
-// five, six and five bits (0x43 format 2, RGB565_Z16).
-constexpr uint32_t kOutRgba6 = 1u << 5, kOutDstAlpha = 1u << 7, kOutRgb565 = 1u << 8;
+// both only with fog; bit 5 an EFB of six bits a channel (0x43 format 1); bit 6 the dither
+// (0x41 bit 2), only with that EFB or the next; bit 7 the constant destination alpha (0x42 bit 8);
+// bit 8 an EFB of five, six and five bits (0x43 format 2, RGB565_Z16), which the console dithers too.
+constexpr uint32_t kOutRgba6 = 1u << 5, kOutDither = 1u << 6, kOutDstAlpha = 1u << 7, kOutRgb565 = 1u << 8;
 inline uint32_t out_shape(const uint32_t* bp) {
     uint32_t w = 0;
     if ((bp[0xF1] >> 21) & 7) w |= ((bp[0xF1] >> 20) & 0xFu) | (((bp[0xE8] >> 10) & 1u) << 4);
     if ((bp[0x43] & 7) == 1) w |= kOutRgba6 | (((bp[0x41] >> 2) & 1u) << 6);
-    if ((bp[0x43] & 7) == 2) w |= kOutRgb565;
+    if ((bp[0x43] & 7) == 2) w |= kOutRgb565 | (((bp[0x41] >> 2) & 1u) << 6);
     if ((bp[0x42] >> 8) & 1) w |= kOutDstAlpha;
     return w;
 }
@@ -295,6 +333,12 @@ struct Draw {
     float viewport[6];     // x, y, width, height, min, max depth (EFB pixels)
     int32_t scissor[4];    // x, y, width, height (EFB pixels)
     uint8_t line_width = 6, point_size = 6;  // lines and points: in sixths of an EFB pixel (BP 0x22)
+    // Lines and points drawn as quads (kExpandLines, kExpandPoints; 0: neither): the recorder makes four
+    // vertices of each segment or point (expand_lines_and_points), triangles indexed, and gx.vert moves each
+    // to its corner, GX's width or size from it. The corner and, for a line, the other end's position
+    // and position matrix are in the vertices' texture coordinates 6 and 7 (the layout is the full one,
+    // and the format has neither: else the draw is of Vulkan's own lines or points, as topology says).
+    uint8_t expand = 0;
     int32_t textures[8];   // texture ids (-1: none)
     Sampler samplers[8];
     uint32_t primitive = 0;  // the decoder's serial number of the primitive it came from (BILLY_DFF's .prims)

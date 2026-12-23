@@ -302,7 +302,10 @@ int wrap(int coord, uint mode) {
     return 0;
 }
 
-int tev_lerp(int A, int B, int C, int D, uint bias, bool op, uint scale) {
+// The combiner's lerp: (D +- lerp(A, B, C)) scaled, with the hardware's rounding of the lerp, which
+// differs between the two combiners: the colour's rounds unless it divides by two, the alpha's
+// only when it does (Dolphin's hardware tests of the TEV; `alpha` says which).
+int tev_lerp(int A, int B, int C, int D, uint bias, bool op, bool alpha, uint scale) {
     C += C >> 7;
     if (bias == 1u) D += 128;
     else if (bias == 2u) D -= 128;
@@ -310,16 +313,16 @@ int tev_lerp(int A, int B, int C, int D, uint bias, bool op, uint scale) {
     if (scale != 3u) {
         lerp = lerp << scale;
         D = D << scale;
-        lerp = lerp + (op ? 127 : 128);
     }
+    if ((scale == 3u) == alpha) lerp = lerp + (op ? 127 : 128);
     int result = lerp >> 8;
     result = op ? D - result : D + result;
     if (scale == 3u) result = result >> 1;
     return result;
 }
 ivec3 tev_lerp3(ivec3 A, ivec3 B, ivec3 C, ivec3 D, uint bias, bool op, uint scale) {
-    return ivec3(tev_lerp(A.r, B.r, C.r, D.r, bias, op, scale), tev_lerp(A.g, B.g, C.g, D.g, bias, op, scale),
-                 tev_lerp(A.b, B.b, C.b, D.b, bias, op, scale));
+    return ivec3(tev_lerp(A.r, B.r, C.r, D.r, bias, op, false, scale), tev_lerp(A.g, B.g, C.g, D.g, bias, op, false, scale),
+                 tev_lerp(A.b, B.b, C.b, D.b, bias, op, false, scale));
 }
 
 bool tev_compare(uint op, ivec3 a, ivec3 b) {
@@ -528,7 +531,7 @@ void tev_stage(uint stage, uint genmode, inout ivec3 tevcoord) {
     int aD = alpha_input(bits(ac, 4u, 3u), order, ac, k);
     int alpha;
     if (a_bias != 3u) {
-        alpha = tev_lerp(aA, aB, aC, aD, a_bias, a_op, a_scale);
+        alpha = tev_lerp(aA, aB, aC, aD, a_bias, a_op, true, a_scale);
     } else {
         uint cmp = (a_scale << 1) | uint(a_op);
         if (cmp == 6u) alpha = aA > aB ? aC : 0;
@@ -655,10 +658,14 @@ void main() {
     // The EFB with alpha has six bits a channel, dithered if the game asks. In
     // true colour (pc.flags bit 8, the "true colour" setting) all eight bits
     // are kept and nothing is dithered.
+    // An RGB565 EFB is dithered alike, by the steps of its five bits (twice the six's) for red and blue.
     bool rgba6 = efb_rgba6() && (draw_flags() & 0x100u) == 0u;
-    if (rgba6 && efb_dither()) {  // dither, 2x2 Bayer
+    bool rgb565 = efb_rgb565() && (draw_flags() & 0x100u) == 0u;
+    if ((rgba6 || rgb565) && efb_dither()) {  // dither, 2x2 Bayer
         ivec2 d = ivec2(gl_FragCoord.xy / vec2(pc.scale_x, pc.scale)) & 1;
-        TevResult.rgb = (TevResult.rgb - (TevResult.rgb >> 6)) + (d.x ^ d.y) * 2 + d.y;
+        int k = (d.x ^ d.y) * 2 + d.y;
+        if (rgba6) TevResult.rgb = (TevResult.rgb - (TevResult.rgb >> 6)) + k;
+        else TevResult.rgb = (TevResult.rgb - (TevResult.rgb >> ivec3(5, 6, 5))) + k * ivec3(2, 1, 2);
     }
 
     // Fog.
@@ -686,7 +693,6 @@ void main() {
     }
 
     // An RGB565 EFB keeps five, six and five bits (copy.frag widens them again), unless in true colour.
-    bool rgb565 = efb_rgb565() && (draw_flags() & 0x100u) == 0u;
     if (rgba6) ocol0.rgb = vec3(TevResult.rgb >> 2) / 63.0;
     else if (rgb565) ocol0.rgb = vec3(TevResult.rgb >> ivec3(3, 2, 3)) / vec3(31.0, 63.0, 31.0);
     else ocol0.rgb = vec3(TevResult.rgb) / 255.0;

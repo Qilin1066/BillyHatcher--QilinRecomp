@@ -580,34 +580,34 @@ void logic_ops(Target& t, Gx& g, bool exact_only, const char* how) {
     }
 }
 
-void lines_and_points(Target& t, Gx& g, bool wide, const char* how) {
+// Lines and points are quads (gx.vert), on any GPU: GX's widths, a line across the screen widened up
+// and down and one down it left and right, wider than many GPUs' widest lines too.
+void lines_and_points(Target& t, Gx& g, const char* how) {
     g.BP(0x22, 36u | (60u << 8));                        // lines 6 pixels wide, points 10 pixels
     draw(g, 0xA8, {{100.0f, 200.0f, -0.5f, 255, 255, 255, 255}, {540.0f, 200.0f, -0.5f, 255, 255, 255, 255}});
+    draw(g, 0xA8, {{60.0f, 100.0f, -0.5f, 255, 255, 255, 255}, {60.0f, 500.0f, -0.5f, 255, 255, 255, 255}});
     draw(g, 0xB8, {{320.0f, 400.0f, -0.5f, 255, 255, 255, 255}});
+    g.BP(0x22, 240u | (6u << 8));                        // a line 40 pixels wide
+    draw(g, 0xA8, {{400.0f, 60.0f, -0.5f, 255, 255, 255, 255}, {600.0f, 70.0f, -0.5f, 255, 255, 255, 255}});
     g.BP(0x22, 6u | (6u << 8));
     const auto px = t.finish(g);
-    const int line = lit(px, 320, 180, 321, 220);   // the line's thickness, down one column
-    const int point = lit(px, 300, 380, 340, 420);  // the point's area
-    if (wide) {
-        check(std::abs(line - 6) <= 1, "a line 6 pixels wide is " + std::to_string(line) + " (" + how + ")");
-        check(std::abs(point - 100) <= 21, "a point 10 pixels across covers " + std::to_string(point) + " pixels (" + how + ")");
-    } else if (t.renderer.msaa() > 1) {
-        // Multisampled, a pixel-wide line or point on the pixels' boundary is shared out between the
-        // pixels each side (half to each, or a quarter to four): a pixel's worth of light all the same.
-        const double line_light = light(px, 320, 180, 321, 220), point_light = light(px, 300, 380, 340, 420);
-        check(std::abs(line_light - 1.0) <= 0.2 && std::abs(point_light - 1.0) <= 0.2,
-              std::string("without wide lines and large points, multisampled: a pixel's light each (") + how + "), got " +
-                  std::to_string(line_light) + " and " + std::to_string(point_light));
-    } else {
-        check(line == 1 && point == 1, std::string("without wide lines and large points: 1 pixel each (") + how + "), got " +
-                                           std::to_string(line) + " and " + std::to_string(point));
-    }
+    // (In pixels' worth of light: multisampled, an edge's pixels are partly covered.)
+    const double line = light(px, 320, 180, 321, 220);   // the line's thickness, down one column
+    const double down = light(px, 40, 300, 80, 301);     // the line down the screen's, across one row
+    const double point = light(px, 300, 380, 340, 420);  // the point's area
+    const double wide = light(px, 500, 20, 501, 120);    // the wide line's, down one column
+    check(std::fabs(line - 6) <= 1, "a line 6 pixels wide is " + std::to_string(line) + " (" + how + ")");
+    check(std::fabs(down - 6) <= 1, "a line 6 pixels wide down the screen is " + std::to_string(down) + " across (" + how + ")");
+    check(std::fabs(point - 100) <= 21, "a point 10 pixels across covers " + std::to_string(point) + " pixels (" + how + ")");
+    check(std::fabs(wide - 40) <= 1, "a line 40 pixels wide is " + std::to_string(wide) + " (" + how + ")");
 }
 
-// A copy's clear of the colour without the alpha (RGB8: no alpha to clear) is drawn by the clear
+// A copy's clear of the colour without the alpha (RGBA6 with alpha updates off) is drawn by the clear
 // pipeline, whose topology is dynamic as the draws' is: after lines or points it still covers
-// its whole rectangle (left as theirs, it drew a line, or three points).
+// its whole rectangle (left as theirs, it drew a line, or three points). (An RGB8 EFB's clears
+// take the GPU's own clear: its alpha is never read.)
 void clear_after_lines(Target& t, Gx& g) {
+    g.BP(0x43, 1);
     for (const uint8_t opcode : {uint8_t(0xA8), uint8_t(0xB8)}) {
         quad(g, 0, 0, 640, 528, -0.5f, 255, 255, 255);
         draw(g, opcode, {{100.0f, 200.0f, -0.5f, 255, 255, 255, 255}, {540.0f, 200.0f, -0.5f, 255, 255, 255, 255}});
@@ -617,6 +617,7 @@ void clear_after_lines(Target& t, Gx& g) {
         check(left == 0, std::string("a clear after ") + (opcode == 0xA8 ? "lines" : "points") + " covers the frame buffer: " +
                              std::to_string(left) + " pixels left lit");
     }
+    g.BP(0x43, 0);
 }
 
 // Triangle strips and lists are drawn as Vulkan strips and lists, without
@@ -2849,6 +2850,121 @@ void rgb565_efb() {
     if (f) gx::recycle_frame(std::move(f));
 }
 
+// Lines and points are drawn as quads (gx::Draw::expand): four full-layout vertices a segment or a
+// point, each its end (or the point) with its corner and the other end's position and position
+// matrix row in texture coordinates 6 and 7 (gx.vert widens them from there), two triangles each,
+// not culled; a format that sends texture coordinate 7 itself keeps Vulkan's own lines.
+void lines_as_quads() {
+    Stream st;
+    stream_begin(st);
+    st.bp(0x00, (1u << 4) | (1u << 14));  // culling back faces: not lines' or points'
+    st.bp(0x22, 36u | (60u << 8));
+    st.cp(0x50, (1u << 9) | (1u << 13)), st.cp(0x60, 0), st.cp(0x70, 1u | (4u << 1) | (5u << 14));
+    const auto vertex = [&](float x, float y, float z) { st.u32(f2u(x)), st.u32(f2u(y)), st.u32(f2u(z)), st.u32(0xFFFFFFFFu); };
+    st.u8(0xB0), st.u16(3);  // a line strip: two segments
+    vertex(10, 20, -0.5f), vertex(110, 20, -0.25f), vertex(110, 220, -0.75f);
+    st.u8(0xB8), st.u16(2);  // two points
+    vertex(300, 300, -0.5f), vertex(400, 310, -0.5f);
+    st.cp(0x60, 1u << 14), st.cp(0x90, (1u << 23) | (4u << 24));  // texture coordinate 7, s and t as floats
+    st.u8(0xA8), st.u16(2);  // lines, of a format with texture coordinate 7
+    for (int i = 0; i < 2; ++i) vertex(float(10 + 100 * i), 400, -0.5f), st.u32(f2u(0.5f)), st.u32(f2u(0.25f));
+    st.bp(0x00, 1u << 4);
+    st.end_frame();
+    st.send();
+    std::unique_ptr<gx::Frame> f = gx::next_frame(0);
+    if (!f || f->draws.size() != 3) {
+        check(false, "decode: a line strip, points and lines of texture coordinate 7 make three draws (" + std::to_string(f ? f->draws.size() : 0) + ")");
+        if (f) gx::recycle_frame(std::move(f));
+        return;
+    }
+    const gx::Draw &strip = f->draws[0], &points = f->draws[1], &lines = f->draws[2];
+    check(strip.expand == gx::kExpandLines && strip.pipeline.topology == 0 && strip.pipeline.small_vertices == gx::kLayoutFull &&
+              !strip.direct && strip.index_count == 12 && strip.cull == 0 && strip.line_width == 36,
+          "decode: a line strip of three vertices is two quads of triangles, full layout, not culled");
+    check(points.expand == gx::kExpandPoints && points.index_count == 12 && points.point_size == 60 && points.cull == 0,
+          "decode: two points are two quads");
+    check(lines.expand == 0 && lines.pipeline.topology == 1 && lines.direct == 1 && lines.index_count == 2,
+          "decode: lines of a format with texture coordinate 7 stay Vulkan's lines");
+    // The strip's second segment (110,20 to 110,220): corners 0 and 1 at its first end, 2 and 3 at its last.
+    bool corners = strip.index_count == 12;
+    const uint32_t base = corners ? f->indices[strip.first_index + 6] : 0;
+    for (uint32_t c = 0; corners && c < 4; ++c) {
+        const gx::Vertex& v = f->vertices[base + c];
+        const float self_y = c & 2 ? 220.0f : 20.0f, other_y = c & 2 ? 20.0f : 220.0f, other_z = c & 2 ? -0.25f : -0.75f;
+        corners = v.pos[1] == self_y && v.uv[gx::kExpandUv][0] == 110.0f && v.uv[gx::kExpandUv][1] == other_y &&
+                  v.uv[gx::kExpandUv + 1][0] == other_z && v.uv[gx::kExpandUv + 1][1] == float(64 * c) && v.color0[0] == 255;
+    }
+    const uint32_t* ix = f->indices.data() + strip.first_index + 6;
+    corners = corners && ix[1] == base + 1 && ix[2] == base + 2 && ix[3] == base + 2 && ix[4] == base + 1 && ix[5] == base + 3;
+    check(corners, "decode: a segment's quad has its ends' copies with their corners and the other end, as two triangles");
+    bool point_corners = points.index_count == 12;
+    const uint32_t pbase = point_corners ? f->indices[points.first_index + 6] : 0;
+    for (uint32_t c = 0; point_corners && c < 4; ++c) {
+        const gx::Vertex& v = f->vertices[pbase + c];
+        point_corners = v.pos[0] == 400.0f && v.pos[1] == 310.0f && v.uv[gx::kExpandUv][0] == 400.0f && v.uv[gx::kExpandUv + 1][1] == float(64 * c);
+    }
+    check(point_corners, "decode: a point's quad is four copies of it, one a corner");
+    gx::recycle_frame(std::move(f));
+}
+
+// The half extents a quad drawn draw hands gx.vert: a width over the viewport's, as halves, at
+// least a target pixel's.
+void quad_extents() {
+    const auto value = [](uint16_t h) {  // (IEEE half to float: normal and subnormal values)
+        const int e = (h >> 10) & 31, m = h & 1023;
+        return e ? std::ldexp(1.0f + float(m) / 1024.0f, e - 15) : std::ldexp(float(m), -24);
+    };
+    const uint32_t six = gx::expand_extents(6.0f, 640.0f, 528.0f, 1280.0f, 1056.0f);
+    const float x = value(uint16_t(six)), y = value(uint16_t(six >> 16));
+    check(std::fabs(x - 6.0f / 640.0f) < 1e-5f && std::fabs(y - 6.0f / 528.0f) < 1e-5f,
+          "decode: a 6-pixel line's half extents are its width over the viewport's (" + std::to_string(x) + ", " + std::to_string(y) + ")");
+    const uint32_t thin = gx::expand_extents(0.0f, 640.0f, 528.0f, 2560.0f, 2112.0f);
+    check(std::fabs(value(uint16_t(thin)) - 1.0f / 2560.0f) < 1e-6f && std::fabs(value(uint16_t(thin >> 16)) - 1.0f / 2112.0f) < 1e-6f,
+          "decode: a line of width 0 is a target pixel wide");
+    check(gx::expand_extents(6.0f, 0.0f, 528.0f, 0.0f, 1056.0f) == 0, "decode: an empty viewport has no extents");
+}
+
+// A texture copy's command can carry gamma bits too; only the copy to the frame buffer applies them.
+// An RGB565 EFB with dithering on has the shape that dithers it. A game in RGB8 that copies depth
+// (Z24) and then draws in RGBA6 has its picture turned into RGBA6's reading of it; one in RGBA6
+// that copies depth and comes back isn't.
+void gamma_dither_and_formats() {
+    Stream st;
+    stream_begin(st);
+    st.bp(0x43, 2), st.bp(0x41, (1u << 3) | (1u << 2));  // RGB565, dithered
+    stream_quad(st, 10, 10, 50, 50, -0.5f, 0xFFFFFFFFu);
+    st.bp(0x41, 1u << 3), st.bp(0x43, 0);
+    st.bp(0x49, 0), st.bp(0x4A, 63u | (63u << 10)), st.bp(0x4B, kCopyTex >> 5);
+    st.bp(0x52, (12u << 3) | (2u << 7));      // an RGBA8 texture copy, with gamma 2.2's bits
+    st.bp(0x43, 3), st.bp(0x43, 1);           // RGB8, a depth copy's format, then RGBA6: turned
+    stream_quad(st, 10, 10, 50, 50, -0.5f, 0xFFFFFFFFu);
+    st.bp(0x43, 3), st.bp(0x43, 1);           // RGBA6 again after Z24: as it was
+    st.bp(0x43, 0);                           // back to RGB8: turned
+    st.bp(0x4F, 0), st.bp(0x50, 0), st.bp(0x51, 0xFFFFFF);
+    st.bp(0x49, 0), st.bp(0x4A, 639u | (527u << 10));
+    st.bp(0x4B, kXfb >> 5), st.bp(0x4D, 640 / 16), st.bp(0x4E, 256);
+    st.bp(0x52, (1u << 14) | (1u << 11) | (2u << 7));  // to the frame buffer, gamma 2.2
+    st.send();
+    std::unique_ptr<gx::Frame> f = gx::next_frame(0);
+    if (!f) {
+        check(false, "decode: a frame of copies and format changes");
+        return;
+    }
+    float texture_gamma = 0, xfb_gamma = 0;
+    for (const gx::Copy& c : f->copies) (c.to_xfb ? xfb_gamma : texture_gamma) = c.gamma;
+    check(texture_gamma == 1.0f && xfb_gamma == 2.2f, "decode: gamma is the frame buffer copy's alone (texture " + std::to_string(texture_gamma) +
+                                                          ", frame buffer " + std::to_string(xfb_gamma) + ")");
+    check(!f->draws.empty() && (gx::shape_words(f->draws[0].shape)[gx::kShapeWords - 1] & (gx::kOutRgb565 | gx::kOutDither)) ==
+                                   (gx::kOutRgb565 | gx::kOutDither),
+          "decode: a dithered RGB565 EFB's draw has the shape that dithers");
+    std::vector<uint32_t> turns;
+    for (const gx::Packet& p : f->packets)
+        if (p.kind == gx::Packet::kConvert) turns.push_back(p.index);
+    check(turns.size() == 2 && turns[0] == 0 && turns[1] == 1,
+          "decode: RGB8, Z24, RGBA6 turns the picture once, and back to RGB8 once (" + std::to_string(turns.size()) + " turns)");
+    gx::recycle_frame(std::move(f));
+}
+
 int decode_test() {
     using namespace decode;
     const bool force_full = [] { const char* e = std::getenv("BILLY_FULL_VERTICES"); return e && *e && *e != '0'; }();
@@ -3072,6 +3188,9 @@ int decode_test() {
     degenerate_after_change();
     subtract_and_scaled_copy();
     rgb565_efb();
+    lines_as_quads();
+    quad_extents();
+    gamma_dither_and_formats();
     check(force_full ? layouts_seen[gx::kLayoutFull] == layouts().size()
                      : layouts_seen[0] && layouts_seen[1] && layouts_seen[2] && layouts_seen[3] && layouts_seen[4],
           "decode: every vertex layout was met (full " + std::to_string(layouts_seen[0]) + ", small " + std::to_string(layouts_seen[1]) +
@@ -3576,7 +3695,7 @@ int main(int argc, char** argv) {
         presented_phases();
         copy_filter(t, g);
         if (gpu.logic_op) logic_ops(t, g, false, "the GPU's");
-        lines_and_points(t, g, gpu.wide_lines && gpu.large_points, "the GPU's");
+        lines_and_points(t, g, "the GPU's");
         clear_after_lines(t, g);
         strips_and_lists(t, g);
         z_textures(t, g);
@@ -3624,7 +3743,7 @@ int main(int argc, char** argv) {
         g.scratch = 0x00700000u;
         g.setup();
         logic_ops(t, g, true, "approximated");
-        lines_and_points(t, g, false, "fallback");
+        lines_and_points(t, g, "without wide lines and large points");
         t.finish(g, false);
     }
     {

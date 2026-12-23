@@ -44,6 +44,9 @@ namespace {
 
 RecorderStats g_stats;
 std::unique_ptr<Frame> g_frame = std::make_unique<Frame>();
+// How the picture being recorded holds its bits across the EFB's format changes (record_pixel_format):
+// 0 RGB8's, 1 RGBA6's; 0xFF until the frame's first change says (each frame starts from what it has).
+uint32_t g_held_format = 0xFFu;
 
 // The switches read for every primitive, read once at start-up (a function's own static is a guard to
 // check each time it runs).
@@ -1604,9 +1607,34 @@ static void check_state_built(const Registers& r, const States& states, uint32_t
         rt::fatal(nullptr, "BILLY_CHECK_DECODE: a state built from the one before differs (parts %X)", parts);
 }
 
+// Lines and points as quads (Draw::expand): the `count` vertices decoded at `first` give way to four
+// for each segment of a line list (type 5) or strip (6), or each point (7), copies of the segment's ends
+// (or the point) with their corner and the other end in texture coordinates 6 and 7 (gx.hpp's
+// kExpandUv), which gx.vert moves to the corners. Returns the quads made.
+static uint32_t expand_lines_and_points(std::vector<Vertex, Unfilled<Vertex>>& v, uint32_t first, uint32_t count, unsigned type) {
+    thread_local std::vector<Vertex> in;
+    in.assign(v.begin() + first, v.begin() + first + count);
+    const uint32_t quads = type == 7 ? count : type == 6 ? (count >= 2 ? count - 1 : 0) : count / 2;
+    v.resize(first + size_t(quads) * 4);
+    for (uint32_t q = 0; q < quads; ++q) {
+        const uint32_t a = type == 7 ? q : type == 6 ? q : 2 * q, b = type == 7 ? q : a + 1;
+        for (uint32_t c = 0; c < 4; ++c) {
+            const Vertex& self = in[(c & 2) ? b : a];
+            const Vertex& other = in[(c & 2) ? a : b];
+            Vertex& o = v[first + 4 * q + c];
+            o = self;
+            o.uv[kExpandUv][0] = other.pos[0], o.uv[kExpandUv][1] = other.pos[1];
+            o.uv[kExpandUv + 1][0] = other.pos[2];
+            o.uv[kExpandUv + 1][1] = float((other.matrices[0] & 63u) + 64u * c);
+        }
+    }
+    return quads;
+}
+
 static void record_primitive_timed(const Registers& r, uint8_t opcode, const uint8_t* data, uint32_t count) {
     if (count == 0) return;
     Frame& f = *g_frame;
+    const unsigned type = (opcode >> 3) & 7;
     if (const unsigned vat = opcode & 7; !g_kept.valid || g_kept.vat != vat) {
         const uint32_t key[7] = {r.cp[0x50], r.cp[0x60], r.cp[0x70 + vat], r.cp[0x80 + vat], r.cp[0x90 + vat], r.cp[0x30], r.cp[0x40]};
         const auto it = std::find_if(g_layouts.begin(), g_layouts.end(), [&](const Layout& l) { return same_words(l.key, key); });
@@ -1635,7 +1663,7 @@ static void record_primitive_timed(const Registers& r, uint8_t opcode, const uin
     constexpr uint32_t kBig = kHasTangent | kHasBinormal | (((1u << (8 - kSmallUvs)) - 1) * (kHasUv0 << kSmallUvs));
     static_assert(kBig == (kHasTangent | kHasBinormal | (kHasUv0 << 4) | (kHasUv0 << 5) | (kHasUv0 << 6) | (kHasUv0 << 7)));
     static constexpr float kZero3[3] = {};
-    const bool force_full = g_force_full;
+    const bool force_full = g_force_full || type >= 5;  // (lines and points: the full layout has room for their quads' corners)
     const auto zero_bytes = [](const float* v) {  // (all 12 bytes: -0 isn't zero here)
         uint32_t w[3];
         std::memcpy(w, v, 12);
@@ -1700,8 +1728,16 @@ static void record_primitive_timed(const Registers& r, uint8_t opcode, const uin
     if (g_dff_use) [[unlikely]]
         for (unsigned a = 0; a < 16; ++a)
             if (g_use_lo[a] < g_use_hi[a]) dff_use_memory(r.cp[0xA0 + a] + g_use_lo[a], g_use_hi[a] - g_use_lo[a]);
+    // Lines and points as quads, unless the format sends texture coordinates 6 or 7 (where the quads'
+    // corners go): those are drawn as Vulkan's lines and points, one pixel wide where the GPU has no
+    // wide lines or large points.
+    uint8_t expand = 0;
+    uint32_t quads = 0;
+    if (type >= 5 && small == kLayoutFull && !(has & kExpandHas)) {
+        expand = type == 7 ? kExpandPoints : kExpandLines;
+        quads = expand_lines_and_points(f.vertices, first, count, type);
+    }
     auto& ix = f.indices;
-    const unsigned type = (opcode >> 3) & 7;
     // Sized once, then written through a pointer.
     const auto grow = [&](size_t n) {
         const size_t at = ix.size();
@@ -1808,9 +1844,21 @@ static void record_primitive_timed(const Registers& r, uint8_t opcode, const uin
         case 2: d.direct = 1, d.first_index = first, d.index_count = count / 3 * 3; break;    // triangles
         case 3: d.direct = 2, d.first_index = first, d.index_count = count >= 3 ? count : 0; break;  // strip
         case 4: triangles(type, first, count); break;  // fan
-        case 5: d.direct = 1, d.first_index = first, d.index_count = count / 2 * 2; break;            // lines
-        case 6: d.direct = 2, d.first_index = first, d.index_count = count >= 2 ? count : 0; break;  // line strip
-        default: d.direct = 1, d.first_index = first, d.index_count = count; break;                  // points
+        case 5: case 6: case 7:
+            if (expand) {  // two triangles a quad: corners 0, 1, 2 and 2, 1, 3
+                uint32_t* o = grow(size_t(quads) * 6);
+                for (uint32_t q = 0; q < quads; ++q, o += 6) {
+                    const uint32_t v = first + 4 * q;
+                    o[0] = v, o[1] = v + 1, o[2] = v + 2, o[3] = v + 2, o[4] = v + 1, o[5] = v + 3;
+                }
+            } else if (type == 5) {
+                d.direct = 1, d.first_index = first, d.index_count = count / 2 * 2;  // lines
+            } else if (type == 6) {
+                d.direct = 2, d.first_index = first, d.index_count = count >= 2 ? count : 0;  // line strip
+            } else {
+                d.direct = 1, d.first_index = first, d.index_count = count;  // points
+            }
+            break;
     }
     if (!d.direct) d.index_count = uint32_t(ix.size()) - d.first_index;
     if (d.index_count == 0) {  // nothing to draw; but the state may be new (g_dirty, above), so nothing joins the draw before it
@@ -1824,11 +1872,12 @@ static void record_primitive_timed(const Registers& r, uint8_t opcode, const uin
     d.pipeline.small_vertices = small;
     if (small == kLayoutGround || small == kLayoutLit)
         std::memcpy(d.constants.normal, constant_normal, 12), std::memcpy(d.constants.matrices, plan.mtx_words, 12);
-    d.pipeline.topology = type <= 4 ? 0 : type <= 6 ? 1 : 2;
+    d.pipeline.topology = type <= 4 || expand ? 0 : type <= 6 ? 1 : 2;
+    d.expand = expand;
     d.shape = g_look.shape;
     f.alpha_target = g_look.alpha_target;
     d.line_width = g_look.line_width, d.point_size = g_look.point_size;
-    d.cull = d.pipeline.topology == 0 ? g_look.cull : 0;
+    d.cull = type <= 4 ? g_look.cull : 0;  // (GX culls triangles only: not lines or points, nor their quads)
     d.depth_test = g_look.depth_test, d.depth_func = g_look.depth_func, d.depth_write = g_look.depth_write;
     std::memcpy(d.viewport, g_look.viewport, sizeof d.viewport), std::memcpy(d.scissor, g_look.scissor, sizeof d.scissor);
     std::memcpy(d.textures, g_look.textures, sizeof d.textures), std::memcpy(d.samplers, g_look.samplers, sizeof d.samplers);
@@ -1901,17 +1950,21 @@ void tev_register_writes(const Registers& r, uint32_t out[16]) {
 // RGB8 (0) and RGBA6 (1) are two readings of one pixel's 24 bits, and the renderer turns
 // its picture from one into the other. RGB565 (2, with 16-bit depth, the antialiased
 // modes' format) lays a pixel out differently again, in a way with no source to check
-// against: the picture is left as it is there, and said once.
+// against: the picture is left as it is there, and said once. Z24 (3, set for a copy of the
+// depth) and the YUV formats (4-7) leave the picture held as it was: it is turned when the EFB
+// next takes RGB8 or RGBA6, if that reads it the other way (a game in RGB8 that copies depth and
+// then draws in RGBA6; one in RGBA6 that copies depth and goes back is left alone, as before).
 void record_pixel_format(uint32_t from, uint32_t to) {
-    if (from > 1 || to > 1) {
-        if ((from == 2 || to == 2) && from <= 2 && to <= 2) {
-            static bool said = false;
-            if (!said) rt::log("gx: the EFB's pixel format changes to or from RGB565 (%u to %u): what was drawn before is kept as it was (the console would reinterpret its bits)", from, to);
-            said = true;
-        }
-        return;
+    uint32_t& held = g_held_format;
+    if (held == 0xFFu) held = from == 1 ? 1u : 0u;
+    if ((from == 2 || to == 2) && from <= 2 && to <= 2) {
+        static bool said = false;
+        if (!said) rt::log("gx: the EFB's pixel format changes to or from RGB565 (%u to %u): what was drawn before is kept as it was (the console would reinterpret its bits)", from, to);
+        said = true;
     }
-    g_frame->packets.push_back({Packet::kConvert, from == 0 ? 0u : 1u});
+    if (to > 1) return;
+    if (from != 2 && held != to) g_frame->packets.push_back({Packet::kConvert, held == 0 ? 0u : 1u});
+    held = to;
 }
 
 void record_tlut_load(const Registers& r, uint32_t command) {
@@ -1954,7 +2007,7 @@ void survey(const Frame& f, uint64_t frame_number) {
     Survey& s = *g_survey;
     for (const Draw& d : f.draws) {
         const State st = f.states[d.state];  // (a copy: the frame keeps them as blocks)
-        if (st.projection[3][2] != -1.0f || d.pipeline.topology != 0) continue;
+        if (st.projection[3][2] != -1.0f || d.pipeline.topology != 0 || d.expand) continue;
         float lo = 2.0f, hi = -1.0f;
         const auto vertex = [&](uint32_t i) {
             const float* p;
@@ -2028,6 +2081,7 @@ static void end_frame(Frame& f) {
     submit(std::move(g_frame));
     if (counted) latency::frame_handed(++passes);
     g_frame = spare_frame();
+    g_held_format = 0xFFu;
     g_dirty = true;
     g_join.valid = false;
     std::fill(std::begin(g_slot_load), std::end(g_slot_load), kNoLoad);  // loads don't outlive their frame
@@ -2231,8 +2285,11 @@ static Copy copy_state(const uint32_t* bp, uint32_t command) {
     c.from_depth = (bp[0x43] & 7) == 3;  // Z24: the EFB copy reads depth
     c.efb_alpha = (bp[0x43] & 7) == 1;   // RGBA6_Z24: the only format that keeps alpha
     c.efb_rgb565 = (bp[0x43] & 7) == 2;  // RGB565_Z16: colour of five, six and five bits
+    // Gamma (bits 7-8: 1.0, 1.7, 2.2) is the copy to the frame buffer's alone (GXSetDispCopyGamma):
+    // the display's. A texture copy's command has the same bits, and the console's texture copies
+    // don't apply them: a copy of the picture drawn again (a blur, a reflection) isn't brightened twice.
     static constexpr float kGamma[4] = {1.0f, 1.7f, 2.2f, 2.2f};
-    c.gamma = kGamma[(command >> 7) & 3];
+    c.gamma = c.to_xfb ? kGamma[(command >> 7) & 3] : 1.0f;
     // The copy filter, which every EFB copy (to a texture or the frame buffer)
     // applies: GX's vertical filter, used for deflicker and to blend
     // alternate-line patterns. Weights w0-w3 in BP 0x53, w4-w6 in BP 0x54.

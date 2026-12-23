@@ -2036,8 +2036,11 @@ struct Renderer::Impl {
         sci.mipLodBias = s.mip ? std::clamp(float(s.lod_bias) / 32.0f + lod_bias, -most, most) : 0.0f;
         // Anisotropic filtering: the game's own (GX filters up to 4x, a floor
         // at a grazing angle relies on it), or more as an enhancement. Linear
-        // filtering throughout while it's on, as Dolphin has it.
-        const float wanted = std::max(float(1u << s.max_aniso), anisotropy);
+        // filtering throughout while it's on, as Dolphin has it. Not the player's for a texture
+        // the game filters with neither filter (nearest both ways: text, a HUD's pixel art, a
+        // lookup table), which it would blur: those keep the game's own.
+        const bool nearest = !s.mag_linear && !s.min_linear;
+        const float wanted = std::max(float(1u << s.max_aniso), nearest ? 1.0f : anisotropy);
         if (wanted > 1.0f && gpu.max_anisotropy > 1.0f) {
             sci.anisotropyEnable = VK_TRUE;
             sci.maxAnisotropy = std::min(wanted, gpu.max_anisotropy);
@@ -2644,7 +2647,12 @@ struct Renderer::Impl {
     // What a copy clears of the EFB once it is made (inside the EFB's rendering).
     void clear_after(VkCommandBuffer cmd, const gx::Copy& c) {
         if (c.clear && (c.clear_color || c.clear_alpha || c.clear_depth)) {
-            const unsigned mask = (c.clear_color ? 7u : 0u) | (c.clear_alpha ? 8u : 0u);
+            unsigned mask = (c.clear_color ? 7u : 0u) | (c.clear_alpha ? 8u : 0u);
+            // An EFB without alpha (RGB8, RGB565, Z24) never has the alpha it holds read (its copies
+            // read 255, blending 1, a change of format the colour alone): clearing it with the colour
+            // lets the colour take the GPU's own clear rather than a draw over the rectangle (on a
+            // tiled GPU, a Pi's or a phone's, nearly free where the draw costs a pass over it).
+            if (!c.efb_alpha && mask == 7u) mask = 15u;
             if (mask == 15u || mask == 0u) {
                 // All of the colour, or none, and the depth: the GPU's own clear (no
                 // pixel shader; a GPU can clear a whole surface without writing it
@@ -3361,7 +3369,14 @@ struct Renderer::Impl {
             // smaller pixels, as the viewport's).
             const float px = scene.drawing ? sc * scene.ky : sc;
             float point = 1.0f;
-            if (d.pipeline.topology == 1) {
+            uint32_t expand_flags = 0;
+            if (d.expand) {
+                // As quads (gx.vert): any width, on any GPU, widened as GX widens them. The half extents
+                // go in point_size's place, as two halves; bit 11 lines, bit 12 points.
+                const float size = float(d.expand == gx::kExpandLines ? d.line_width : d.point_size) / 6.0f;
+                point = std::bit_cast<float>(gx::expand_extents(size, d.viewport[2], d.viewport[3], vp.width, vp.height));
+                expand_flags = d.expand == gx::kExpandLines ? 0x800u : 0x1000u;
+            } else if (d.pipeline.topology == 1) {
                 const float width = float(d.line_width) / 6.0f * px;
                 if (gpu.wide_lines) {
                     // Always: only line pipelines have it dynamic, so another
@@ -3384,7 +3399,8 @@ struct Renderer::Impl {
             }
             // (In FSR 3's scene the EFB's pixels are smaller: the dither's grid and the fog's range go by them.)
             // (Bit 10 of the flags: a point, whose texture coordinates may be offset across it: gx.frag.)
-            Push push{{}, d.state, d.has, db.flags | (d.pipeline.topology == 2 ? 0x400u : 0u), px, point, float(xscale) * (scene.drawing ? scene.kx : 1.0f), table};
+            Push push{{}, d.state, d.has, db.flags | (d.pipeline.topology == 2 ? 0x400u : 0u) | expand_flags, px, point,
+                      float(xscale) * (scene.drawing ? scene.kx : 1.0f), table};
             f.states.place(d.state, push.blocks);
             push_draw(rec, push, push_all);
             if (db.second_pass) begin_mark(rec);

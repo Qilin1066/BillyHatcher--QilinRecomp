@@ -19,6 +19,9 @@ layout(location = 1) out vec4 colors_1;
 layout(location = 2) out vec3 tex[8];
 
 const uint HAS_COL0 = 16u;
+// pc.flags: the draw's lines (EXPAND_LINES) or points (EXPAND_POINTS) drawn as quads (gx.hpp's
+// Draw::expand): pc.point_size holds the half extents, as two halves (gx.hpp's expand_extents).
+const uint EXPAND_LINES = 0x800u, EXPAND_POINTS = 0x1000u;
 
 uint mtx_index(uint i) {  // 0: position, 1-8: texture matrices
     return (a_mtx[i >> 2] >> ((i & 3u) * 8u)) & 0xFFu;
@@ -70,6 +73,53 @@ ivec4 lighting(uint index, uint attnfunc, uint diffusefunc, vec3 pos, vec3 norma
 // differently per pipeline (fusing a multiply-add in one and not another),
 // so the second pass fails in bands and triangles.
 invariant gl_Position;
+
+// Where a position lands, as vertex_main places it (x, y and w: a line's other end, for its direction).
+vec3 placed(vec3 raw, uint posidx) {
+    vec4 rawpos = vec4(raw, 1.0);
+    vec4 pos = vec4(dot(st_posmtx(posidx), rawpos), dot(st_posmtx(posidx + 1u), rawpos), dot(st_posmtx(posidx + 2u), rawpos), 1.0);
+    vec4 o = vec4(dot(st_projection(0), pos), dot(st_projection(1), pos), 0.0, dot(st_projection(3), pos));
+    o.xy *= sign(st_pixel_center().xy * vec2(1.0, -1.0));
+    o.xy = o.xy - o.w * st_pixel_center().xy;
+    return vec3(o.x, -o.y, o.w);
+}
+
+// A line's or point's quad (gx.hpp's kExpandUv): this vertex moved out to its corner, as GX's setup
+// unit widens them. A line is widened across its minor axis: up and down where it runs more across
+// the screen than down it (in pixels), else left and right, half its width each way, its ends not
+// extended; a point is a square of its size about its vertex. With BP 0x22 bit 22 (GXSetFieldMode's
+// half aspect ratio: each EFB line shown twice) the height is halved. Texture coordinates whose
+// SU_SSIZE says so (bit 18 for lines, 19 for points) grow across the quad by BP 0x22's offset (bits
+// 16-18 for lines, 19-21 for points): a line's s on its far side, a point's s and t to its right and
+// bottom, as the hardware's point sprites.
+void expand(inout vec4 position, inout vec3 o_tex[8]) {
+    bool points = (pc.flags & EXPAND_POINTS) != 0u;
+    uint code = uint(a_uv[7].y);
+    uint corner = code >> 6;
+    vec2 ext = unpackHalf2x16(floatBitsToUint(pc.point_size));
+    uint lp = bp_dyn(0x22u);
+    float down = bits(lp, 22u, 1u) != 0u ? ext.y * 0.5 : ext.y;
+    vec2 offset, grow;
+    if (points) {
+        vec2 c = vec2(float(corner & 1u), float(corner >> 1));
+        offset = (c * 2.0 - 1.0) * vec2(ext.x, down);
+        grow = c;
+    } else {
+        vec3 other = placed(vec3(a_uv[6], a_uv[7].x), code & 63u);
+        // The direction in device coordinates, times both ends' w (the signs of the two agree; only
+        // the two components' sizes are compared, in pixels: ext is a pixel's share of each axis).
+        vec2 d = other.xy * position.w - position.xy * other.z;
+        float side = (corner & 1u) != 0u ? 1.0 : -1.0;
+        offset = abs(d.x) * ext.y >= abs(d.y) * ext.x ? vec2(0.0, side * down) : vec2(side * ext.x, 0.0);
+        grow = vec2(float(corner & 1u), 0.0);
+    }
+    position.xy += offset * position.w;
+    const float kOffsets[8] = float[8](0.0, 1.0 / 16.0, 1.0 / 8.0, 1.0 / 4.0, 1.0 / 2.0, 1.0, 1.0, 1.0);
+    float amount = kOffsets[points ? bits(lp, 19u, 3u) : bits(lp, 16u, 3u)];
+    uint enable = points ? 19u : 18u;
+    for (uint i = 0u; i < 8u; i++)
+        if (bits(bp_dyn(0x30u + 2u * i), enable, 1u) != 0u) o_tex[i].xy += grow * amount;
+}
 
 void vertex_main() {
     vec4 rawpos = vec4(a_pos, 1.0);
@@ -167,7 +217,9 @@ void vertex_main() {
             uint post = st_xf(4u + (texgen >> 2))[texgen & 3u];
             uint base = bits(post, 0u, 6u);
             vec4 Q0 = st_postmtx(base & 63u), Q1 = st_postmtx((base + 1u) & 63u), Q2 = st_postmtx((base + 2u) & 63u);
-            if (bits(post, 8u, 1u) != 0u) out_tex = normalize(out_tex);
+            // (Normalised first if asked: a zero vector, an environment map's coordinate from a zero
+            // normal, stays zero rather than NaN, which sampled black or garbage.)
+            if (bits(post, 8u, 1u) != 0u && dot(out_tex, out_tex) != 0.0) out_tex = normalize(out_tex);
             out_tex = vec3(dot(Q0.xyz, out_tex) + Q0.w, dot(Q1.xyz, out_tex) + Q1.w, dot(Q2.xyz, out_tex) + Q2.w);
         }
         if (type == 0u && out_tex.z == 0.0)
@@ -184,10 +236,12 @@ void vertex_main() {
     o_pos.xy *= sign(st_pixel_center().xy * vec2(1.0, -1.0));
     o_pos.xy = o_pos.xy - o_pos.w * st_pixel_center().xy;
 
+    vec4 position = vec4(o_pos.x, -o_pos.y, o_pos.z, o_pos.w);
+    if ((pc.flags & (EXPAND_LINES | EXPAND_POINTS)) != 0u) expand(position, o_tex);
     colors_0 = o_colors_0;
     colors_1 = o_colors_1;
     tex = o_tex;
-    gl_Position = vec4(o_pos.x, -o_pos.y, o_pos.z, o_pos.w);
+    gl_Position = position;
     gl_PointSize = pc.point_size;  // used only when drawing points
 }
 
