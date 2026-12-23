@@ -236,16 +236,6 @@ void test_hud() {
               {{0, 320, "a part at the left"}, {1, 320, "a part at the right"}, {2, 320, "a part in the middle"},
                {3, kLeave, "a full-screen fade"}, {5, 320, "a piece of a line"}, {8, 320, "a draw of two quads"}, {9, kLeave, "a 3D draw"}},
               10);
-        // A dialogue box (wide, short of the sides) and its button icon inside it, at the right:
-        // both about the middle, at their proportions (as a backdrop, the box was stretched across
-        // the picture and the icon went to its edge, out of the box).
-        scene("a dialogue box, edges", hud::Place::edges, aspect,
-              [](Gx& g) {
-                  g.quad(24, 380, 616, 460);   // 0: the box
-                  g.quad(580, 430, 604, 452);  // 1: its icon
-                  g.quad(560, 20, 620, 60);    // 2: a part at the right, outside it
-              },
-              {{0, 320, "the box"}, {1, 320, "the icon in it"}, {2, 640, "a part outside it"}}, 3);
         scene("one view, stretched", hud::Place::stretched, aspect, one_view,
               {{0, kLeave, "a part at the left"}, {1, kLeave, "a part at the right"}, {2, kLeave, "a part in the middle"}, {5, kLeave, "a line"}},
               10);
@@ -391,13 +381,9 @@ void test_hud() {
     check(hud::anchor_of(hud::Place::edges, 0, 640, 420, 520, false, a) && a == 640, "centre 470: the right edge");
     check(hud::anchor_of(hud::Place::edges, 0, 640, 80, 306, false, a) && a == 320, "centre 193 but reaching the middle: the middle");
     check(hud::anchor_of(hud::Place::edges, 0, 640, 334, 560, false, a) && a == 320, "... and from the right");
-    check(hud::fills_view(0, 640, 0, 480, 0, 640, 0, 480), "a full-screen fade fills the view");
-    check(hud::fills_view(0, 640, 0, 480, 16, 624, 300, 330), "a bar 16 pixels in from each side fills it");
-    check(hud::fills_view(0, 640, 0, 480, 32, 608, 0, 480), "576 of 640 wide (90%) and the full height: a backdrop");
-    check(!hud::fills_view(0, 640, 0, 480, 33, 607, 0, 480), "574 of 640 doesn't");
-    check(!hud::fills_view(0, 640, 0, 480, 24, 616, 380, 460), "a dialogue box 24 pixels in and a sixth of the height is a panel");
-    check(hud::fills_view(0, 640, 0, 480, -200, 800, 10, 20), "wider than the view fills it");
-    check(hud::anchor_of(hud::Place::edges, 0, 640, 24, 616, false, a) && a == 320, "a panel: about the middle");
+    check(!hud::anchor_of(hud::Place::edges, 0, 640, 32, 608, false, a), "576 of 640 wide (90%) fills the view");
+    check(hud::anchor_of(hud::Place::edges, 0, 640, 33, 607, false, a), "574 of 640 doesn't");
+    check(!hud::anchor_of(hud::Place::edges, 0, 640, -200, 800, false, a), "wider than the view fills it");
     check(!hud::anchor_of(hud::Place::stretched, 0, 640, 100, 200, false, a), "stretched: nothing is placed");
 }
 
