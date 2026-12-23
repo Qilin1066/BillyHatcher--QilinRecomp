@@ -129,6 +129,14 @@ uint32_t g_dma_source = 0;
 uint16_t g_dma_control = 0;  // bit 15 enable, bits 0-14 blocks
 uint32_t g_dma_current = 0, g_dma_blocks = 0;
 uint64_t g_dma_t0 = 0;       // time base at the start of the playing buffer
+// When the playing buffer really began (poll's look, or the start), and whether the game has given
+// the DMA its next buffer since (a write to its source or length: AIInitDMA, from AX's handler of
+// the interrupt that buffer raised). A buffer that began after it was due to end (the DMA catching
+// up after it was late, or refilling the host's cushion after a stall) ends only once the game has
+// answered, or after its own length at most: two looks before AX's handler ran (its interrupts off)
+// played the same buffer again, a stutter of 5 ms.
+uint64_t g_dma_started_at = 0;
+bool g_dma_answered = false;
 
 // The audio clocks. The console's are 54 MHz divided by 1124 ("48 kHz": 48042.7 Hz) and by 1686
 // ("32 kHz": 32028.5 Hz), not the round rates: in time-base ticks a whole number for two frames at
@@ -137,6 +145,8 @@ uint64_t g_dma_t0 = 0;       // time base at the start of the playing buffer
 constexpr uint64_t kTwoFramesAt48 = 2 * kTimerHz * 1124 / 54000000, kTwoFramesAt32 = 2 * kTimerHz * 1686 / 54000000;
 static_assert(2 * kTimerHz * 1124 % 54000000 == 0 && 2 * kTimerHz * 1686 % 54000000 == 0, "the time base divides the audio clocks");
 constexpr unsigned kRateAt48 = 48043, kRateAt32 = 32028;  // (to the nearest hertz: what the sink is told)
+// After a stall, the DMA goes on this far behind the clock (poll): the host's cushion at its default latency.
+constexpr uint64_t kStallCushion = kTimerHz / 25;
 uint32_t g_dma_rate = kRateAt32;
 uint64_t g_dma_two_frames = kTwoFramesAt32;  // ticks for two frames at the DMA's rate
 
@@ -155,6 +165,9 @@ uint64_t g_last_poll = 0, g_poll_gap_worst = 0, g_dma_late_worst = 0, g_aid_rais
 
 uint64_t dma_duration() { return uint64_t(g_dma_blocks) * 4 * g_dma_two_frames; }  // (8 frames a block)
 uint64_t dma_end() { return g_dma_t0 + dma_duration(); }
+bool dma_catching_up() { return dma_end() <= g_dma_started_at; }  // the playing buffer was due to end as it began
+// When the playing buffer may end: at its end, or, catching up, not before the game has answered it.
+uint64_t dma_due() { return g_dma_answered || !dma_catching_up() ? dma_end() : g_dma_started_at + dma_duration(); }
 uint64_t ai_stream_two_frames() { return (g_ai_control & 2) ? kTwoFramesAt48 : kTwoFramesAt32; }
 uint32_t ai_counter();
 
@@ -661,21 +674,26 @@ void poll() {
     g_last_poll = now;
     g_poll_gap_worst = std::max(g_poll_gap_worst, gap);
     const uint64_t end = dma_end();
-    if (now < end) return;
-    // More than 100 ms behind (a stall): the next period starts now rather than when it was due
-    // (the time is lost; the buffer whose end was late went to the host as it started, so no sound
-    // is dropped); the source is reloaded and the game asked for the buffer after it, at once (as
-    // Mario Kart: Double Dash!! QilinRecomp's).
-    const bool stalled = now - end >= kTimerHz / 10;
+    // More than 100 ms behind (a stall): the time is lost (the buffer whose end was late went to the
+    // host as it started, so no sound is dropped), but by then the host has played out its cushion
+    // and gone quiet, and with the next period starting now it waited a further 40 ms of sound mixed
+    // at the normal pace before it played again. The DMA goes on from 40 ms behind instead: the
+    // buffers of those 40 ms play back to back (each as soon as AX has queued the next, dma_due), the
+    // host's cushion is full at once and the sound comes back that much sooner. (As Mario Kart: Double
+    // Dash!! QilinRecomp's, which started the next period at that moment.)
+    const bool stalled = now >= end && now - end >= kTimerHz / 10;
+    if (!stalled && now < dma_due()) return;
     if (stalled) {
-        rt::log("audio: %llu ms behind, skipping ahead (the timers were last polled %llu ms before this: %s)",
+        rt::log("audio: %llu ms behind, skipping ahead to 40 ms behind (the timers were last polled %llu ms before this: %s)",
                 static_cast<unsigned long long>((now - end) * 1000 / kTimerHz), static_cast<unsigned long long>(gap * 1000 / kTimerHz),
                 gap >= kTimerHz / 20 ? "the game's thread did not run, or ran without a safe point" : "the DMA fell behind while the timers were polled");
         ++g_stats.late_buffers;
     }
     g_dma_late_worst = std::max(g_dma_late_worst, now - end);
     g_aid_raised = now;
-    g_dma_t0 = stalled ? now : end;
+    g_dma_t0 = stalled ? now - kStallCushion : end;
+    g_dma_started_at = now;
+    g_dma_answered = false;
     g_dma_current = g_dma_source;
     g_dma_blocks = g_dma_control & 0x7FFF;
     if (!g_dma_blocks) rt::fatal(nullptr, "the audio DMA reloaded a buffer of 0 blocks");
@@ -684,8 +702,13 @@ void poll() {
 }
 uint64_t deadline() {
     uint64_t t = ai_deadline();
-    if (dma_on()) t = std::min(t, dma_end());
+    if (dma_on()) t = std::min(t, dma_due());
     return t;
+}
+// The game gave the DMA its next buffer (or changed its length): a buffer held for that may end.
+void dma_answered() {
+    if (std::exchange(g_dma_answered, true) || !dma_on() || !dma_catching_up()) return;
+    note_deadline(dma_end());
 }
 
 // --- registers ---
@@ -703,7 +726,10 @@ uint16_t dsp_read16(Cpu& c, uint32_t off) {
         case 0x3A: {
             if (!dma_on()) return 0;
             const uint64_t now = time_base();
-            const uint64_t elapsed = now <= g_dma_t0 ? 0 : now - g_dma_t0;
+            // (A buffer catching up is counted from when it began: from its due start it read as
+            // played out the moment it began.)
+            const uint64_t from = dma_catching_up() ? g_dma_started_at : g_dma_t0;
+            const uint64_t elapsed = now <= from ? 0 : now - from;
             if (elapsed >= dma_duration()) return 0;
             const uint64_t played = elapsed / (4 * g_dma_two_frames);
             const uint64_t left = played >= g_dma_blocks ? 0 : g_dma_blocks - played;
@@ -741,8 +767,14 @@ void dsp_write16(Cpu& c, uint32_t off, uint16_t v) {
             update_line();
             return;
         }
-        case 0x30: g_dma_source = (g_dma_source & 0xFFFF) | (uint32_t(v & 0x1FFF) << 16); return;
-        case 0x32: g_dma_source = (g_dma_source & 0xFFFF0000u) | (v & 0xFFE0); return;
+        case 0x30:
+            g_dma_source = (g_dma_source & 0xFFFF) | (uint32_t(v & 0x1FFF) << 16);
+            dma_answered();
+            return;
+        case 0x32:
+            g_dma_source = (g_dma_source & 0xFFFF0000u) | (v & 0xFFE0);
+            dma_answered();
+            return;
         case 0x36: {
             const bool was = dma_on();
             g_dma_control = v;
@@ -750,14 +782,16 @@ void dsp_write16(Cpu& c, uint32_t off, uint16_t v) {
                 g_dma_current = g_dma_source;
                 g_dma_blocks = v & 0x7FFF;
                 if (!g_dma_blocks) rt::fatal(&c, "the audio DMA was started with 0 blocks");
-                g_dma_t0 = time_base();
+                g_dma_t0 = g_dma_started_at = time_base();
+                g_dma_answered = false;
                 g_last_poll = g_dma_t0;
                 note_deadline(dma_end());  // the poll clock: set by the game's code, not an interrupt
                 if (g_trace) dsp::trace::event("audio DMA started: source", g_dma_source), dsp::trace::event("audio DMA started: blocks", g_dma_blocks);
                 play(&c, g_dma_current, g_dma_blocks);
                 raise_flag(kAid);
-            } else if (g_trace && was != dma_on()) {
-                dsp::trace::event("audio DMA control written", v);
+            } else {
+                if (dma_on()) dma_answered();
+                if (g_trace && was != dma_on()) dsp::trace::event("audio DMA control written", v);
             }
             return;
         }

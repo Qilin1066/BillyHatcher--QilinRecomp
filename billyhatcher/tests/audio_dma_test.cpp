@@ -1,7 +1,8 @@
 // billyhatcher_audio_dma_test: the audio interface's real registers and DMA clock (dsp.cpp) with
 // made-up stereo buffers: the order of left and right, a buffer sent as it starts and its end asking
 // for the next, a stall of 150 ms (no buffer lost or played twice, the interrupt comes at once, the
-// next period starts then), the console's own clocks (32028 and 48043 Hz), and the AI's sample
+// DMA goes on 40 ms behind to refill the host's cushion, a buffer catching up waits for the game to
+// queue the next), the console's own clocks (32028 and 48043 Hz), and the AI's sample
 // counter across a change of the stream's rate; a change of the DMA's rate in the middle of a
 // buffer, the AI's own interrupt at its timing (once until acknowledged, held by "valid", seen by a
 // look that comes late), the ARAM DMA registers' unwired bits, and the stores the hardware ignores
@@ -22,6 +23,7 @@
 namespace {
 std::vector<billy::MmioRange> ranges;
 unsigned interrupts = 0;
+bool answer = false;  // the handler queues the next buffer, as AX's does (AIInitDMA)
 std::vector<int16_t> played;
 std::vector<uint32_t> raised;  // OS interrupts raised by number (the AI's own, 8)
 }  // namespace
@@ -35,6 +37,7 @@ bool call_interrupt_handler(qilin::rt::Cpu& c, uint32_t n) {
     harness::check(n == 5, "the audio DMA's interrupt is number 5");
     ++interrupts;
     ranges[0].write(c, 0xCC00500A, 0x18, 2);  // AID acknowledged, its enable kept
+    if (answer) ranges[0].write(c, 0xCC005030, 0x0010, 2), ranges[0].write(c, 0xCC005032, 0x1000, 2);  // (buffer b)
     return true;
 }
 }  // namespace billy
@@ -92,7 +95,8 @@ int main(int argc, char**) {
     now += ms(150);
     deliver(c);
     check(interrupts == 3, "after a stall the next buffer is asked for at once");
-    check(next_deadline() == now + 80 * two32, "and the next period starts at that moment (160 frames at 32028 Hz)");
+    check(next_deadline() == now + 80 * two32,
+          "and the next, due at once to refill the host's cushion, waits for the game to queue it (here never: its own length)");
     const auto recovered = played.size();
     check(recovered == 960 && played[640] == 100, "after the stall the buffer that starts then plays; none is lost or played twice");
     advance(c, ms(5));
@@ -101,6 +105,25 @@ int main(int argc, char**) {
     write(0x36, 0);
     advance(c, ms(20));
     check(interrupts == 4, "stopping the DMA stops its clock");
+    // A game that queues its next buffer at each interrupt (AX): after a stall the buffer then and
+    // the 40 ms of buffers behind it play at once, one each time the game has answered, and the
+    // clock is caught up after them (the host's cushion full again at once, not 40 ms later).
+    answer = true;
+    write(0x36, 0x8000 | 20);
+    deliver(c);
+    advance(c, ms(5));
+    const size_t before_stall = played.size();
+    const unsigned asked = interrupts;
+    now += ms(150);
+    deliver(c);
+    check(played.size() == before_stall + 9 * 320 && interrupts == asked + 9 && played[before_stall + 8 * 320] == 300,
+          "after a stall, 40 ms of buffers play back to back, each after the game queued it");
+    check(next_deadline() == now - ms(40) + 9 * 80 * two32, "and then the clock is caught up: the next comes at its time");
+    advance(c, ms(5));
+    check(played.size() == before_stall + 10 * 320, "one buffer a period again");
+    write(0x36, 0);
+    answer = false;
+    deliver(c);
     ai_write(0x41);  // running, the stream at 32 kHz
     const uint64_t started = now;
     advance(c, ms(10));

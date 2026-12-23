@@ -1,6 +1,8 @@
 // The 2 ms bridge at the edges of a gap in the sound (audio.hpp's AudioTransitions): a start, a
 // trim of the queue, running dry and starting again, continuous sound left bit for bit, ramps
-// across short callbacks, and silence carrying the surround decoder's delay line on; the queue, the
+// across short callbacks, and silence carrying the surround decoder's delay line on; the sound's
+// own last 2 ms faded out where the queue runs dry, a start faded in, and a drop of queued sound
+// crossfaded (AudioQueue) rather than jumped; the queue, the
 // ramp and the surround decoder across a change of rate, and exclusive mode's ramped gain. No device.
 // (From Mario Kart: Double Dash!! QilinRecomp.)
 #include "qilin/host/audio.hpp"
@@ -62,6 +64,62 @@ int main() {
         t.process(lr.data(), 0, lr.size() / 2);
         surround.decode(lr.data(), lr.size() / 2, six.data());
         check(six[six.size() - 2] == 0 && six[six.size() - 1] == 0, "a silent callback drains old surround history");
+    }
+    // Where the queue runs dry in the middle of a callback, the sound it still had fades out over its
+    // last 2 ms (it stopped where it was and its last value was held down to nothing: a tick); a
+    // start after silence fades in (a square wave started at full swing under a falling offset).
+    for (unsigned rate : {32000u, 48000u}) {
+        AudioTransitions t;
+        t.set_rate(rate);
+        const size_t ramp = rate / 500, n = 4 * ramp;
+        std::vector<int16_t> data(2 * n);
+        const auto square = [&] { for (size_t i = 0; i < n; ++i) data[2 * i] = int16_t(i % 2 ? 12000 : -12000), data[2 * i + 1] = int16_t(-data[2 * i]); };
+        square();
+        t.process(data.data(), n, n);
+        bool rising = true;
+        for (size_t i = 0; i <= ramp; ++i) rising &= std::abs(int(data[2 * i])) <= int(12000 * i / ramp) + 1 && data[2 * i + 1] == -data[2 * i];
+        check(rising && std::abs(int(data[2 * (ramp + 1)])) == 12000, "a start after silence fades in: no full swing in its first 2 ms");
+        square();
+        const size_t valid = 2 * ramp;
+        t.process(data.data(), valid, n);
+        bool falling = std::abs(int(data[2 * (valid - ramp - 1)])) == 12000;
+        for (size_t i = valid - ramp; i < valid; ++i)
+            falling &= std::abs(int(data[2 * i])) < std::abs(int(data[2 * (i - 1)])) && data[2 * i + 1] == -data[2 * i];
+        check(falling && std::abs(int(data[2 * (valid - 1)])) <= 12000 / int(ramp) + 1, "running dry fades the sound's own last 2 ms out");
+        bool quiet = true;
+        for (size_t i = valid; i < n; ++i) quiet &= std::abs(int(data[2 * i])) <= 12000 / int(ramp) + 1;
+        check(quiet && data[2 * (n - 1)] == 0, "and what follows is silence, with no step into it");
+    }
+    // A drop of queued sound (over the cap) goes from what would have played next into what plays
+    // over the crossfade; without one, the jump is left (for AudioTransitions' bridge).
+    for (const size_t fade : {size_t{20}, size_t{0}}) {
+        AudioQueue q(100, 200);
+        q.set_crossfade(fade);
+        std::vector<int16_t> ramp_in(2 * 200), more(2 * 50), out(2 * 100);
+        for (size_t i = 0; i < 200; ++i) ramp_in[2 * i] = int16_t(i * 10), ramp_in[2 * i + 1] = int16_t(-int(i) * 10);
+        for (size_t i = 0; i < 50; ++i) more[2 * i] = int16_t(2000 + i * 10), more[2 * i + 1] = int16_t(-2000 - int(i) * 10);
+        bool dry = false;
+        q.push(ramp_in.data(), 200);
+        q.pull(out.data(), 10, dry);  // (playing; frame 10 is next)
+        const size_t dropped = q.push(more.data(), 50);
+        q.pull(out.data(), 100, dry);
+        if (fade) {
+            bool smooth = true;
+            for (size_t j = 1; j < fade; ++j) smooth &= std::abs(int(out[2 * j]) - out[2 * (j - 1)]) < 200 && out[2 * j + 1] == -out[2 * j];
+            check(dropped == 140 && q.crossfaded() && std::abs(int(out[0]) - 100) < 100 && smooth && std::abs(int(out[2 * (fade - 1)]) - 1690) < 40 &&
+                      out[2 * fade] == 1700,
+                  "a drop over the cap crossfades from the next frame into the kept sound, then leaves it as it is");
+        } else {
+            check(dropped == 140 && !q.crossfaded() && out[0] == 1500, "with no crossfade the drop is a plain jump");
+        }
+        AudioQueue trim(100, 200);
+        trim.set_crossfade(fade);
+        trim.push(ramp_in.data(), 200);
+        trim.pull(out.data(), 10, dry);
+        const bool trimmed = trim.set_limits(50, 60);
+        trim.pull(out.data(), 50, dry);
+        check(trimmed && trim.crossfaded() == (fade != 0) && (fade ? std::abs(int(out[0]) - 100) < 100 : out[0] == 1500),
+              "a trim to a shorter cap crossfades as well");
     }
     // The volume: a change (the mute when another window takes the focus) reaches the samples over
     // 10 ms, not in one step; full volume leaves them bit for bit.

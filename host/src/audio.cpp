@@ -219,6 +219,7 @@ void AudioOut::set_target() {
     ratio_ppm_.store(1000000, std::memory_order_relaxed);
     queue_.clear();
     queue_.set_limits(frames_of(target_ms_, rate_), frames_of(cap_ms_, rate_));
+    queue_.set_crossfade(frames_of(kCrossfadeMs, rate_));
 }
 
 // The main thread, each pass: a device that has stopped asking for sound (its
@@ -348,11 +349,9 @@ void AudioOut::set_device_period(double period_ms) {
     }
     const StreamLock stream_lock(stream_);
     target_ms_ = limits.target_ms, cap_ms_ = limits.cap_ms;
-    const size_t before = queue_.size();
-    queue_.set_limits(frames_of(target_ms_, rate_), frames_of(cap_ms_, rate_));
-    // A shorter cap trims the queue's oldest sound: a jump in the samples, bridged as any trim
-    // (feed's AudioTransitions); it was played straight through, a click.
-    if (queue_.size() < before) discontinuity_ = true;
+    // A shorter cap trims the queue's oldest sound: crossfaded into what plays on (AudioQueue); without
+    // a crossfade, a jump in the samples bridged as any trim (feed's AudioTransitions).
+    if (queue_.set_limits(frames_of(target_ms_, rate_), frames_of(cap_ms_, rate_)) && !queue_.crossfaded()) discontinuity_ = true;
 }
 void AudioOut::set_device_period_for_test(double period_ms) { set_device_period(period_ms); }
 
@@ -415,15 +414,15 @@ void AudioOut::push(const int16_t* lr, size_t frames, unsigned rate) {
             transitions_.retime(rate_);
             gain_ramp_.set_rate(rate_);
             pause_ramp_.set_rate(rate_);
-            const size_t resampled = queue_.size();
-            queue_.set_limits(frames_of(target_ms_, rate_), frames_of(cap_ms_, rate_));
-            if (queue_.size() < resampled) discontinuity_ = true;  // (trimmed to the cap in frames of the new rate: bridged)
+            queue_.set_crossfade(frames_of(kCrossfadeMs, rate_));
+            // (Trimmed to the cap in frames of the new rate: crossfaded, else bridged.)
+            if (queue_.set_limits(frames_of(target_ms_, rate_), frames_of(cap_ms_, rate_)) && !queue_.crossfaded()) discontinuity_ = true;
         }
         before = queue_.size();
         dropped = queue_.push(lr, frames);
     }
     if (dropped) {
-        discontinuity_ = true;
+        if (!queue_.crossfaded()) discontinuity_ = true;  // (crossfaded: nothing is left to bridge)
         dropped_.fetch_add(1, std::memory_order_relaxed);
         dropped_us_.fetch_add(static_cast<uint64_t>(double(dropped) * 1e6 / double(rate)), std::memory_order_relaxed);
         smoothed_ms_ = target_ms_;
