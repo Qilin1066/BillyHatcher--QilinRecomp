@@ -1336,6 +1336,15 @@ constexpr uint32_t kDetSpinLooks = 1024, kDetStillLooks = 64;  // 4 M back edges
 // The guest's threads run one at a time (threads.cpp): these are only ever the running one's.
 uint32_t g_det_edges = 0, g_det_still = 0;
 int64_t g_det_seen = -1;
+// Whether the clock stands where the last kick left it: within kDetKickNear of it, for the loop,
+// or what it called, reads the clock a few times after a kick before it spins still again (each
+// read moves it kDetReadStep). Compared for equality, the loop waiting out a load always took
+// the 4 M edges, never the 256 K.
+constexpr int64_t kDetKickNear = 50'000;  // ns: 1250 reads
+bool det_near_kick(int64_t now) {
+    const int64_t kick = g_det_after_kick.load(std::memory_order_relaxed);
+    return kick >= 0 && now >= kick && now - kick < kDetKickNear;
+}
 // A back edge in a deterministic run: true when poll_point's work is due (an interrupt's time
 // came, or the loop spins and the clock is to move on: g_det_kick).
 bool det_back_edge() {
@@ -1351,7 +1360,7 @@ bool det_back_edge() {
         g_det_still = 0;
         return false;
     }
-    const bool still_spinning = now == g_det_after_kick.load(std::memory_order_relaxed);
+    const bool still_spinning = det_near_kick(now);
     if (++g_det_still < (still_spinning ? kDetStillLooks : kDetSpinLooks)) return false;
     g_det_still = 0;
     if (g_det_host_waits.load(std::memory_order_relaxed) != 0) return false;
@@ -1492,11 +1501,12 @@ void poll_point(Cpu& c) {
         const uint64_t now = time_base(), next = next_timer_deadline();
         if (next != UINT64_MAX && next > now) {
             static unsigned said = 0, spins = 0;
-            if (g_det_after_kick.load(std::memory_order_relaxed) != g_det_ns.load(std::memory_order_relaxed)) ++spins;
+            const bool again = det_near_kick(g_det_ns.load(std::memory_order_relaxed));
+            if (!again) ++spins;
             if (said++ < 5)
                 rt::log("deterministic run: the game's thread (in a function called from %08X) spun with its clock standing still "
                         "(%u back edges): on to the next deadline, as an interrupt's wait would (spin %u)",
-                        c.lr, kDetEdgeLook * kDetSpinLooks, spins);
+                        c.lr, kDetEdgeLook * (again ? kDetStillLooks : kDetSpinLooks), spins);
             idle_sleep((next - now) * 2000 / 81, true);
             kicked = true;
         }
