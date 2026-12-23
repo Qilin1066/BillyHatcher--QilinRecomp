@@ -45,6 +45,7 @@ constexpr uint32_t kRetraceQueue = 0x00000100u;  // threads in VIWaitForRetrace 
 uint32_t g_post_cb = 0;
 uint32_t g_retraces = 0;       // VIGetRetraceCount
 uint64_t g_next_retrace = 0;   // time base of the next retrace
+uint64_t g_vi_start = 0;       // time base at VIInit: BILLY_THREADS counts its seconds of game time from there
 bool g_retrace_pending = false;
 std::atomic<uint64_t> g_next_retrace_seen{0};  // the same, for the main thread (next_retrace_ns)
 // What the game has set, what VIFlush has passed on for the next retrace, and
@@ -207,10 +208,14 @@ void poll_retrace() {
                 log_threads();
                 log_dvd_state();
             }
+            // By the game's clock (its time base, which the menu's pauses leave out), not frames counted at
+            // 60 a second: a PAL console's 50, or a game drawing at 30, listed them at a time well past the
+            // one asked for.
             static size_t threads_said = 0;
-            if (threads_said < threads_at.size() && g_frames >= threads_at[threads_said] * 60) {
+            const double seconds = double(time_base() - g_vi_start) / double(kTimerHz);
+            if (threads_said < threads_at.size() && seconds >= threads_at[threads_said]) {
                 ++threads_said;
-                rt::log("guest threads at %.0f s of game time:", double(g_frames) / 60.0);
+                rt::log("guest threads at %.1f s of game time:", seconds);
                 log_threads();
                 // BILLY_PEEK=<address>:<words> (hex): that much guest memory with it.
                 unsigned at = 0, words = 0;
@@ -235,6 +240,9 @@ void poll_retrace() {
             }
             show_frame(g_shown.black ? 0 : g_shown.fb, g_shown.width, g_shown.height);
             if (g_post_cb) guest_callback(c, g_post_cb, g_retraces, 0);
+            // The controllers polled this field have sent their data: the serial interface's interrupt
+            // for it (SI, OS interrupt 20), unless the OS has it masked.
+            if (!(interrupt_mask() & (0x80000000u >> 20))) si_field(c);
             wake_all(c, kRetraceQueue);
         });
     }
@@ -247,7 +255,8 @@ void VIInit(Cpu&) {
     const uint32_t tv = build::current().video == qilin::Video::Pal ? 1u : 0u;
     g_set.tv = g_flushed.tv = g_shown.tv = tv;
     set_pal50(tv == 1);
-    g_next_retrace = time_base() + g_period.load(std::memory_order_relaxed);
+    g_vi_start = time_base();
+    g_next_retrace = g_vi_start + g_period.load(std::memory_order_relaxed);
     g_next_retrace_seen.store(g_next_retrace, std::memory_order_relaxed);  // (the main thread's pacing: from the first)
     add_timer_source(poll_retrace, [] { return g_next_retrace; }, true);  // it paces the frames
 }

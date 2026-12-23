@@ -7,6 +7,7 @@
 
 #include "boot.hpp"
 #include "input.hpp"
+#include "later.hpp"
 #include "device_harness.hpp"
 #include "builds.hpp"
 
@@ -186,6 +187,84 @@ int main() {
     pads[2] = {true, 0, 0, 0, 0, 0, 220, 0};
     call("PADReset", 0x20000000u);
     advance(cpu, ms(2));
-    check((read(), *rt::guest_ptr(status + 24 + 6)) == 220, "a trigger held in as its port resets isn't taken for its rest");
+    check((read(), *rt::guest_ptr(status + 24 + 6)) == 180,
+          "PADReset reads the controller's origin back: a trigger held as the game resets the port doesn't become its rest");
+    call("PADRecalibrate", 0x20000000u);
+    advance(cpu, ms(2));
+    check((read(), *rt::guest_ptr(status + 24 + 6)) == 220, "a trigger held in as its port recalibrates isn't taken for its rest");
+    pads[2] = {false, 0, 0, 0, 0, 0, 20, 0};
+    check((read(), err(2)) == -1, "pulled out");
+    pads[2].connected = true;
+    call("PADReset", 0x20000000u);
+    advance(cpu, ms(2));
+    check((read(), err(2)) == 0 && *rt::guest_ptr(status + 24 + 6) == 0, "a controller plugged in again takes its origin anew at its first reset");
+
+    // X, Y and START held for three seconds: the controller's own recalibration.
+    pads[2] = {true, 0x1C00, 0, 0, 0, 0, 35, 0};
+    read();
+    advance(cpu, ms(2900));
+    check((read(), *rt::guest_ptr(status + 24 + 6)) == 15, "X, Y and START held under three seconds: nothing yet");
+    advance(cpu, ms(200));
+    check((read(), *rt::guest_ptr(status + 24 + 6)) == 0, "after three seconds the triggers' rest is taken anew");
+    pads[2].buttons = 0, pads[2].l = 100;
+    check((read(), *rt::guest_ptr(status + 24 + 6)) == 65, "and read from there");
+
+    // The serial interface's transfers (SITransfer, the GBA library's): one in flight a channel, the
+    // answer of what is in the port, the callback (channel, error bits, context) after the transfer's time.
+    constexpr uint32_t out = 0x80100300u, in = 0x80100340u, cb = 0x80200200u;
+    const auto transfer = [&](uint32_t port, uint8_t command, uint32_t out_bytes, uint32_t in_bytes, uint64_t delay) {
+        rt::poke8(out, command);
+        cpu.r[6] = in, cpu.r[7] = in_bytes, cpu.r[8] = cb, cpu.r[9] = uint32_t(delay >> 32), cpu.r[10] = uint32_t(delay);
+        return call("SITransfer", port, out, out_bytes);
+    };
+    advance(cpu, ms(100));
+    callbacks.clear();
+    rt::poke32(0x800000D4u, 0x80190000u);  // (the current context, as the OS keeps it)
+    check(call("SIBusy") == 0 && call("SIIsChanBusy", 2) == 0, "nothing in flight: the bus and the channels are free");
+    const uint64_t sent = now;
+    check(transfer(2, 0x14, 1, 5, 0) == 1 && call("SIIsChanBusy", 2) == 1 && call("SIBusy") == 1 && call("SIIsChanBusy", 1) == 0,
+          "a GBA command to an empty port goes out: that channel and the bus are busy");
+    check(transfer(2, 0x14, 1, 5, 0) == 0, "a second transfer on the channel is refused while the first is in flight");
+    advance(cpu, ms(1));
+    check(callbacks.size() == 1 && callbacks[0].fn == cb && callbacks[0].a0 == 2 && callbacks[0].a1 == 0x08 && callbacks[0].at > sent &&
+              callbacks_r5.size() == 1 && callbacks_r5[0] == 0x80190000u,
+          "no Game Boy Advance answers: the callback hears no response, with the context interrupted");
+    check(call("SIIsChanBusy", 2) == 0 && call("SIBusy") == 0, "and the channel is free again");
+    callbacks.clear();
+    std::memset(rt::guest_ptr(in), 0xAA, 16);
+    const uint64_t typed = now, took = billy::ticks_from_us(4 * 9 + 4 * 25);  // (a byte out, three back: 4 us a bit, a stop bit each way)
+    check(transfer(0, 0x00, 1, 3, 0) == 1, "a type command to the controller in port 1");
+    advance(cpu, ms(1));
+    check(callbacks.size() == 1 && callbacks[0].a1 == 0 && *rt::guest_ptr(in) == 0x09 && *rt::guest_ptr(in + 1) == 0 &&
+              *rt::guest_ptr(in + 2) == 0 && *rt::guest_ptr(in + 3) == 0xAA,
+          "it answers its three bytes of type, the status clear");
+    callbacks.clear();
+    check(transfer(0, 0x00, 1, 3, ms(5)) == 1 && (advance(cpu, ms(4)), callbacks.empty()) && (advance(cpu, ms(2)), callbacks.size()) == 1 &&
+              callbacks[0].at == typed + took + ms(5) + took,
+          "a transfer's delay counts from the channel's last transfer's end");
+
+    // Polling handlers (SIRegisterPollingHandler): four places, each called once a field while a port is polled.
+    callbacks.clear();
+    check(call("SIRegisterPollingHandler", 0x80200300u) == 1 && call("SIRegisterPollingHandler", 0x80200300u) == 1 &&
+              call("SIRegisterPollingHandler", 0x80200304u) == 1 && call("SIRegisterPollingHandler", 0x80200308u) == 1 &&
+              call("SIRegisterPollingHandler", 0x8020030Cu) == 1 && call("SIRegisterPollingHandler", 0x80200310u) == 0,
+          "four handlers fit, once each; a fifth is refused");
+    billy::si_field(cpu);
+    check(callbacks.size() == 4 && callbacks[0] == Callback{0x80200300u, 20, 0x80190000u, now}, "each hears the field's data (SI's interrupt, the context)");
+    check(call("SIUnregisterPollingHandler", 0x80200304u) == 1 && call("SIUnregisterPollingHandler", 0x80200304u) == 0,
+          "one taken away, once");
+    for (uint32_t h : {0x80200300u, 0x80200308u, 0x8020030Cu}) call("SIUnregisterPollingHandler", h);
+    callbacks.clear();
+    billy::si_field(cpu);
+    check(callbacks.empty(), "with none left the interrupt is off");
+
+    // SIDisablePolling: a polled controller gets no new data (PAD_ERR_TRANSFER) until its port is reset.
+    const uint32_t poll = call("SIDisablePolling", 0x80000000u);
+    check((poll & 0x80u) == 0 && (poll & 0x20u) != 0, "SIDisablePolling stops port 1's polling; port 3's goes on");
+    check((read() & 0x80000000u) != 0 && err(0) == -3 && rt::peek16(status) == 0 && err(2) == 0,
+          "port 1 reads the transfer error, zeros, and can still rumble");
+    call("PADReset", 0x80000000u);
+    advance(cpu, ms(2));
+    check((read(), err(0)) == 0, "its reset polls it again");
     return failures ? 1 : 0;
 }

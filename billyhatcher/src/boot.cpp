@@ -146,7 +146,6 @@ void load_game(const std::filesystem::path& path) {
 [[noreturn]] void start_game() {
     rt::Cpu c = rt::new_cpu();
     rt::set_thread_cpu(&c);  // for a crash report's call stack
-    init_threads(c);
     // __init_registers: the stack and the two small-data bases.
     c.r[1] = build::at("_stack_addr");
     c.r[2] = build::at("_SDA2_BASE_");
@@ -165,6 +164,10 @@ void load_game(const std::filesystem::path& path) {
     }
     for (uint32_t e = build::at("_bss_init_info"); rt::peek32(e + 4) != 0; e += 8)
         std::memset(rt::guest_ptr(rt::peek32(e)), 0, rt::peek32(e + 4));
+    // The threads, as OSInit's __OSThreadInit makes them: after the BSS is cleared, where the default
+    // thread and the scheduler's queues are. (Made before it, the clear wiped the default thread's base
+    // priority, exit value, stack bounds and detached flag from the guest's copy.)
+    init_threads(c);
     rt::poke32(0x80000044u, 0);  // the debugger's exception mask
     // BI2's debug flag is 0 on a retail disc (no MetroTRK) and it gives no
     // arguments: checked, since the rest of __start is skipped on that account.

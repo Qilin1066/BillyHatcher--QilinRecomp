@@ -170,5 +170,11 @@ void preempt(qilin::rt::Cpu& c);
 // Call guest function `fn` with r3, r4 as if from an interrupt: on a fresh
 // frame below the current stack, with every register restored afterwards.
 void guest_callback(qilin::rt::Cpu& c, uint32_t fn, uint32_t a0, uint32_t a1);
+// The same with r5 too (the serial interface's transfer callbacks: channel, status, context).
+void guest_callback(qilin::rt::Cpu& c, uint32_t fn, uint32_t a0, uint32_t a1, uint32_t a2);
+
+// pad.cpp: at each retrace, the serial interface's polling handlers (SIRegisterPollingHandler), as
+// the hardware's interrupt for the polled controllers' data calls them once a field.
+void si_field(qilin::rt::Cpu& c);
 
 }  // namespace billy

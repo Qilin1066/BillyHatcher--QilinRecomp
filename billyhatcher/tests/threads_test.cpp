@@ -36,6 +36,7 @@ uint64_t ai_counter_next_step() { return UINT64_MAX; }  // nor its sample counte
 bool card_busy() { return false; }      // nor memory cards
 unsigned card_finish_now() { return 0; }
 void set_audio_sink(AudioSink, void*) {}  // nor sound
+void gc_rumble(int, bool) {}              // nor controllers
 }  // namespace billy
 
 namespace {
@@ -134,7 +135,8 @@ constexpr uint32_t kFnHigh = 0x80004000u, kFnLowWaker = 0x80004010u, kFnCounter 
                    kFnNothing = 0x800040F0u, kFnResumeA = 0x80004100u, kFnLoopingHandler = 0x80004110u,
                    kFnReset = 0x80004120u, kFnRanInReset = 0x80004130u, kFnCancelledAlarm = 0x80004140u,
                    kFnRaiser = 0x80004150u, kFnRescheduler = 0x80004160u, kFnWhichAlarm = 0x80004170u,
-                   kFnCancelInterrupted = 0x80004180u, kFnCancelledByAlarm = 0x80004190u, kFnSleeper = 0x800041A0u;
+                   kFnCancelInterrupted = 0x80004180u, kFnCancelledByAlarm = 0x80004190u, kFnSleeper = 0x800041A0u,
+                   kFnIdleLook = 0x800041B0u;
 
 // A lifted loop as qilin lift emits it: each time round its back edge tests
 // the poll flag and, when it's set, calls the poll hook (a safe point).
@@ -208,6 +210,11 @@ void fn_which_alarm(Cpu& c) {  // an alarm handler that says which alarm fired
     note(c.r[3] == kAlarm ? "alarm A" : "alarm B");
 }
 void fn_nothing(Cpu&) {}
+void fn_idle_look(Cpu& c) {  // an alarm handler that says what the OS's words in low memory show, then wakes main
+    note(rt::peek32(0x800000E4u) == 0 ? "no current thread" : "a current thread");
+    note(rt::peek32(0x800000D4u) == 0x802875C8u && c.r[4] == 0x802875C8u ? "idle context" : "another context");
+    os(c, kWakeupThread, kSleepQueue);
+}
 void fn_cancel_interrupted(Cpu& c) {  // an alarm handler that cancels the thread it interrupted (its context)
     note("alarm-cancels");
     os(c, kCancelThread, c.r[4]);
@@ -280,6 +287,7 @@ const rt::FunctionEntry kFunctions[] = {  // sorted at start-up
     {kFnCancelInterrupted, fn_cancel_interrupted},
     {kFnCancelledByAlarm, fn_cancelled_by_alarm},
     {kFnSleeper, fn_sleeper},
+    {kFnIdleLook, fn_idle_look},
     {kDVDInit, fn_nothing},  // OSInit calls these four: other libraries', or lifted
     {kInitAudioSystem, fn_nothing},
     {kEXIInit, fn_nothing},
@@ -589,6 +597,54 @@ void test_queue_structure(Cpu& c) {
 
 // A new thread's context, as OSInitContext makes it: its entry (SRR0), stack, argument, return
 // to OSExitThread, MSR; and a detached thread's exit value is left as it was.
+// The scheduler's structures in guest memory as the SDK lays them out (GEZE8P's places, builds.cpp):
+// the run queues and their bits, the current thread, the alarm queue.
+void test_published_structures(Cpu& c) {
+    constexpr uint32_t kRunQueue = 0x80286E98u, kBits = 0x802C5D88u, kHint = 0x802C5D8Cu, kAlarmQueue = 0x802C5D00u;
+    const uint32_t main_thread = os(c, kGetCurrentThread);
+    note(main_thread && rt::peek32(0x800000E4u) == main_thread ? "main is current" : "no current thread");
+    create(c, kThreadA, kFnNothing, 0, kStackA, 20);
+    create(c, kThreadB, kFnNothing, 0, kStackB, 20);
+    os(c, kResumeThread, kThreadA), os(c, kResumeThread, kThreadB);  // both below main: ready, not run
+    const uint32_t q = kRunQueue + 20 * 8;
+    note(rt::peek32(q) == kThreadA && rt::peek32(q + 4) == kThreadB && rt::peek32(kThreadA + 0x2E0) == kThreadB &&
+                 rt::peek32(kThreadB + 0x2E4) == kThreadA && rt::peek32(kThreadA + 0x2DC) == q && rt::peek32(kThreadB + 0x2DC) == q
+             ? "run queue 20: A, B"
+             : "run queue 20 wrong");
+    note((rt::peek32(kBits) & (0x80000000u >> 20)) && rt::peek32(kHint) == 1 ? "bit 20 set, hint set" : "bits wrong");
+    join(c, kThreadA), join(c, kThreadB);
+    note(rt::peek32(q) == 0 && rt::peek32(q + 4) == 0 && !(rt::peek32(kBits) & (0x80000000u >> 20)) ? "run queue 20 empty"
+                                                                                                    : "run queue 20 not empty");
+
+    // Two alarms: the queue in time order, each linked by the address it was set by.
+    const uint64_t ms = billy::kTimerHz / 1000;
+    constexpr uint32_t kAlarmB = kAlarm + 0x40;
+    for (const auto& [alarm, ticks] : {std::pair{kAlarm, 300 * ms}, std::pair{kAlarmB, 200 * ms}}) {
+        os(c, kCreateAlarm, alarm);
+        c.r[3] = alarm, c.r[4] = 0, c.r[5] = 0, c.r[6] = static_cast<uint32_t>(ticks), c.r[7] = kFnCancelledAlarm;
+        rt::call(c, kSetAlarm);
+    }
+    note(rt::peek32(kAlarmQueue) == kAlarmB && rt::peek32(kAlarmQueue + 4) == kAlarm && rt::peek32(kAlarmB + 0x14) == kAlarm &&
+                 rt::peek32(kAlarm + 0x10) == kAlarmB && rt::peek32(kAlarmB + 0x10) == 0 && rt::peek32(kAlarm + 0x14) == 0
+             ? "alarm queue: B, A"
+             : "alarm queue wrong");
+    os(c, kCancelAlarm, kAlarmB);
+    note(rt::peek32(kAlarmQueue) == kAlarm && rt::peek32(kAlarmQueue + 4) == kAlarm && rt::peek32(kAlarm + 0x10) == 0 ? "alarm queue: A"
+                                                                                                                       : "alarm queue wrong");
+    os(c, kCancelAlarm, kAlarm);
+    note(rt::peek32(kAlarmQueue) == 0 && rt::peek32(kAlarmQueue + 4) == 0 ? "alarm queue empty" : "alarm queue not empty");
+
+    // Every thread asleep: no current thread, the idle loop's context, as an interrupt then finds them.
+    os(c, kCreateAlarm, kAlarm);
+    c.r[3] = kAlarm, c.r[4] = 0, c.r[5] = 0, c.r[6] = static_cast<uint32_t>(2 * ms), c.r[7] = kFnIdleLook;
+    rt::call(c, kSetAlarm);
+    os(c, kSleepThread, kSleepQueue);
+    note(rt::peek32(0x800000E4u) == main_thread && rt::peek32(0x800000D4u) == main_thread ? "main is current again" : "current wrong");
+    expect("the run queues, the current thread and the alarm queue are in guest memory as the OS keeps them",
+           {"main is current", "run queue 20: A, B", "bit 20 set, hint set", "run queue 20 empty", "alarm queue: B, A", "alarm queue: A",
+            "alarm queue empty", "no current thread", "idle context", "main is current again"});
+}
+
 void test_new_thread(Cpu& c) {
     std::memset(rt::guest_ptr(kThreadA), 0xA5, 0x2C8);
     create(c, kThreadA, kFnHigh, 77, kStackA, 8);
@@ -895,6 +951,7 @@ int main(int argc, char** argv) {
     test_cancellation(c);
     test_cancel_from_interrupt(c);
     test_queue_structure(c);
+    test_published_structures(c);
     test_new_thread(c);
     test_alarm_and_sleep(c);
     test_alarm_order(c);

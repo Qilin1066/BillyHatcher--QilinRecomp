@@ -34,6 +34,7 @@
 #include "build.hpp"
 #include "card.hpp"
 #include "guest_clock.hpp"
+#include "input.hpp"
 #include "priority.hpp"
 #include "qilin/rt/options.hpp"
 #include "qilin/rt/report.hpp"
@@ -241,7 +242,7 @@ void OSInit(Cpu& c) {  // once: the game calls it again
     rt::call(c, build::at("EXIInit"));
     rt::call(c, build::at("SIInit"));
     init_sram();
-    // __OSThreadInit is init_threads (threads.cpp), done before the game starts.
+    // __OSThreadInit is init_threads (threads.cpp), done as the game starts, once its BSS is cleared (boot.cpp).
     rt::call(c, build::at("__OSInitAudioSystem"));  // lifted: it runs a stub program on the DSP (dsp.cpp) and resets it
     rt::log("OSInit: Dolphin OS, console type %08X, %u MB, arena %08X-%08X", rt::peek32(0x8000002Cu), rt::peek32(0x80000028u) >> 20,
             rt::peek32(arena_lo), rt::peek32(arena_hi));
@@ -731,6 +732,10 @@ void OSResetSystem(Cpu& c) {  // (reset: 0 restart, 1 hot reset, 2 shutdown; res
     // Then the sound stops, as __OSStopAudioSystem stops the DSP and the audio DMA: the last
     // buffers played on (looping, or the music going on) through every wait below.
     set_audio_sink(nullptr, nullptr);
+    // And every controller's motor, as the reset function PAD registers stops them (it recalibrates
+    // every port: pad.cpp's PADInit says why that one isn't registered): a controller rumbling as the
+    // player reset went on through every wait below, a card's write the longest.
+    for (int port = 0; port < 4; ++port) gc_rumble(port, false);
     // Given ten seconds of the game's time, not a count of waits: each wait ends at the next timer's
     // deadline, which can be microseconds away (the audio counter's steps, dsp.cpp), so ten thousand
     // of them could pass in a fraction of a second on one machine and not on another.
@@ -1417,16 +1422,18 @@ bool deliver_interrupts_idle(Cpu& c) {
     return ran;
 }
 
-void guest_callback(Cpu& c, uint32_t fn, uint32_t a0, uint32_t a1) {
+void guest_callback(Cpu& c, uint32_t fn, uint32_t a0, uint32_t a1, uint32_t a2) {
     const Cpu saved = c;
     // A frame of its own below the interrupted code's, chained to it for backtraces.
     c.r[1] = (saved.r[1] - 0x100u) & ~15u;
     rt::poke32(c.r[1], saved.r[1]);
     c.r[3] = a0;
     c.r[4] = a1;
+    c.r[5] = a2;
     c.lr = 0;
     rt::call(c, fn);
     c = saved;
 }
+void guest_callback(Cpu& c, uint32_t fn, uint32_t a0, uint32_t a1) { guest_callback(c, fn, a0, a1, c.r[5]); }
 
 }  // namespace billy

@@ -57,6 +57,14 @@ constexpr Place kGeze8pPlaces[] = {
     // OSThread.c's own data (__OSThreadInit, 801D8624).
     {"__OSThreadInit", 0x801D8624u, true},
     {"DefaultThread", 0x802872B0u, false, "__OSThreadInit"},
+    // The scheduler's own (threads.cpp publishes them): the run queues, one OSThreadQueue a priority;
+    // the OSContext the idle loop runs in; the bits of the queues with a thread in them, the hint that
+    // one was added since the last choice, and OSDisableScheduler's count (r13 - 23416, - 23412, - 23408).
+    {"RunQueue", 0x80286E98u, false, "__OSThreadInit"},
+    {"IdleContext", 0x802875C8u, false, "__OSThreadInit"},
+    {"RunQueueBits", 0x802C5D88u, false, "__OSThreadInit"},
+    {"RunQueueHint", 0x802C5D8Cu, false, "__OSThreadInit"},
+    {"Reschedule", 0x802C5D90u, false, "__OSThreadInit"},
     // OSRtc.c's copy of the console's SRAM and its bookkeeping (__OSInitSram, 801D7A60).
     {"__OSInitSram", 0x801D7A60u, true},
     {"Scb", 0x80286E40u, false, "__OSInitSram"},
@@ -153,6 +161,7 @@ constexpr Place kGeze8pPlaces[] = {
     {"OSCreateAlarm", 0x801D29D8u, true},
     {"OSSetAlarm", 0x801D2C38u, true},
     {"OSCancelAlarm", 0x801D2CA0u, true},
+    {"AlarmQueue", 0x802C5D00u, false, "OSInitAlarm"},  // OSAlarm.c's queue (head, tail): r13 - 23552
     // dolphin/dvd (dvd.cpp)
     {"DVDConvertPathToEntrynum", 0x801DBE18u, true},
     {"DVDOpen", 0x801DC10Cu, true},
@@ -187,6 +196,13 @@ constexpr Place kGeze8pPlaces[] = {
     {"PADControlAllMotors", 0x801E2594u, true},
     {"PADControlMotor", 0x801E264Cu, true},
     {"PADSetSpec", 0x801E26F0u, true},
+    {"SIBusy", 0x8023AC14u, true},
+    {"SIIsChanBusy", 0x8023AC34u, true},
+    {"SIEnablePollingInterrupt", 0x8023B158u, true},  // (static: SIRegisterPollingHandler's and SIUnregisterPollingHandler's)
+    {"SIRegisterPollingHandler", 0x8023B200u, true},
+    {"SIUnregisterPollingHandler", 0x8023B2C8u, true},
+    {"SIDisablePolling", 0x8023B8FCu, true},
+    {"SITransfer", 0x8023BBFCu, true},
     {"SIGetType", 0x8023C118u, true},
     {"SIGetTypeAsync", 0x8023C310u, true},
     {"SIProbe", 0x8023C5B8u, true},

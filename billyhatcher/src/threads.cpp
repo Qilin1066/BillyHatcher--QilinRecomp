@@ -18,6 +18,17 @@
 // priority, first come first served within one). Who waits on what is kept
 // here, by the guest address of the queue waited on, and the guest's copy is
 // written from it whenever it changes.
+//
+// The scheduler's own structures are kept the same way, as OSThread.c lays them
+// out: the run queues (RunQueue, one OSThreadQueue a priority, the ready threads
+// linked through +0x2E0 with +0x2DC naming their queue), the bits of the queues
+// with a thread in them and the hint that one was added (RunQueueBits,
+// RunQueueHint), OSDisableScheduler's count (Reschedule); and OSAlarm.c's queue
+// of armed alarms (AlarmQueue, linked through each alarm's +0x10 and +0x14 in
+// the order they fire). While every thread waits, the current thread reads
+// NULL and the current context is the idle loop's (IdleContext), as the OS's
+// idle leaves them: a debugger, a crash report or lifted code walking them sees
+// what the scheduler here holds.
 #include <algorithm>
 #include <atomic>
 #include <bit>
@@ -29,6 +40,7 @@
 #include <cstdio>
 #include <map>
 #include <string>
+#include <string_view>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -81,6 +93,16 @@ uint32_t default_thread() { return build::at("DefaultThread"); }
 uint32_t os_exit_thread() { return build::at("OSExitThread"); }
 uint32_t fpe_handler() { return build::at("__OSErrorTable") + 4 * 16; }
 constexpr size_t kHostStack = 16u << 20;
+// The scheduler's data in the running build (builds.cpp), or 0 where its description has none (then
+// it isn't published).
+uint32_t place(std::string_view name) {
+    const qilin::Build* b = qilin::running_build();
+    return b ? b->address(name) : 0;
+}
+uint32_t run_queues() {
+    static const uint32_t a = place("RunQueue");
+    return a;
+}
 
 // A guest object's one address: MEM1 named through its uncached mirror (0xC0000000) is the same
 // memory as its cached view, so a queue, a thread or an alarm named either way is one object. (A
@@ -112,6 +134,7 @@ struct Thread {
     bool detached = false;
     bool enabled = true;         // its interrupt-enable flag while it isn't running
     uint32_t waiting_on = 0;     // the queue it sleeps on, or 0
+    bool on_run = false;         // in g_ready[priority]: ready, not suspended, not running
     uint32_t entry = 0;
     bool started = false, go = false;
     bool cancelled = false;  // under g_lock: wake a parked host so it can unwind
@@ -151,12 +174,72 @@ void active_remove(uint32_t t) {
 // The priority a thread has in the queue it sleeps on (and at +0x2D0 meanwhile).
 int queue_priority(const Thread* t) { return t->state == kWaiting && t->suspend > 0 ? kSuspendedPriority : t->priority; }
 
+// The run queue of a priority in guest memory (RunQueue[priority]), or 0 without the place.
+uint32_t run_queue(int priority) { return run_queues() ? run_queues() + kThreadQueueSize * static_cast<uint32_t>(priority) : 0; }
+
 void store(Thread* t) {
     // A finished thread reads as moribund until it's detached, then as 0.
     rt::poke16(t->guest + kState, t->state == kMoribund && t->detached ? 0 : t->state);
     rt::poke32(t->guest + kSuspend, static_cast<uint32_t>(t->suspend));
     rt::poke32(t->guest + kPriority, static_cast<uint32_t>(queue_priority(t)));
+    // The queue it is in: the one it sleeps on, or a ready thread's run queue (SetRun's
+    // thread->queue); the running thread and a suspended one are in none.
+    rt::poke32(t->guest + kQueue, t->waiting_on ? t->waiting_on : t->on_run ? run_queue(t->priority) : 0);
+}
+
+// The scheduler's words: which run queues have a thread (bit 31 - priority), and
+// OSDisableScheduler's count. A thread readied sets the hint until the next choice.
+void publish_bits() {
+    static const uint32_t bits_at = place("RunQueueBits");
+    if (!bits_at) return;
+    uint32_t bits = 0;
+    for (int p = 0; p < 32; ++p)
+        if (!g_ready[p].empty()) bits |= 0x80000000u >> p;
+    rt::poke32(bits_at, bits);
+}
+void publish_hint(bool on) {
+    static const uint32_t hint_at = place("RunQueueHint");
+    if (hint_at) rt::poke32(hint_at, on ? 1 : 0);
+}
+void publish_scheduler() {
+    static const uint32_t at = place("Reschedule");
+    if (at) rt::poke32(at, static_cast<uint32_t>(g_scheduler_off));
+}
+// RunQueue[priority] as the OS's AddTail and RemoveHead leave it: head and tail, and each ready
+// thread's links and queue. (It stood empty with threads ready: a look at what would run next found
+// nothing, and a ready thread's +0x2DC read 0.)
+void publish_run(int priority) {
+    const uint32_t queue = run_queue(priority);
+    if (!queue) return;
+    uint32_t prev = 0;
+    for (const Thread* t : g_ready[priority]) {
+        rt::poke32(t->guest + kLinkPrev, prev);
+        rt::poke32(prev ? prev + kLinkNext : queue, t->guest);
+        rt::poke32(t->guest + kQueue, queue);
+        prev = t->guest;
+    }
+    if (prev) rt::poke32(prev + kLinkNext, 0);
+    else rt::poke32(queue, 0);
+    rt::poke32(queue + 4, prev);
+    publish_bits();
+}
+void run_push(Thread* t) {
+    g_ready[t->priority].push_back(t);
+    t->on_run = true;
+    publish_run(t->priority);
+    publish_hint(true);  // (SetRun's RunQueueHint)
+}
+// Off its run queue (chosen to run, suspended, its priority changed): its links and queue cleared.
+void run_remove(Thread* t) {
+    auto& q = g_ready[t->priority];
+    const auto it = std::find(q.begin(), q.end(), t);
+    if (it == q.end()) return;
+    q.erase(it);
+    t->on_run = false;
+    rt::poke32(t->guest + kLinkNext, 0);
+    rt::poke32(t->guest + kLinkPrev, 0);
     rt::poke32(t->guest + kQueue, t->waiting_on);
+    publish_run(t->priority);
 }
 
 // The guest's copy of a queue: its head and tail, and each sleeper's link to the ones before and
@@ -207,18 +290,23 @@ Thread* thread_at(Cpu& c, uint32_t guest) {
 void make_ready(Thread* t) {
     t->state = kReady;
     t->waiting_on = 0;
-    rt::poke32(t->guest + kLinkNext, 0);  // (out of every queue the guest can see: the run queues are the OS's own)
+    rt::poke32(t->guest + kLinkNext, 0);  // (out of the queue it slept on: a run queue's links follow)
     rt::poke32(t->guest + kLinkPrev, 0);
-    if (t->suspend == 0) g_ready[t->priority].push_back(t);
+    if (t->suspend == 0 && !t->on_run) run_push(t);
     store(t);
 }
-void unready(Thread* t) {
-    auto& q = g_ready[t->priority];
-    for (auto it = q.begin(); it != q.end(); ++it)
-        if (*it == t) {
-            q.erase(it);
-            return;
-        }
+void unready(Thread* t) { run_remove(t); }
+
+// The current thread and context in low memory: a thread's own, or, with `t` null, none and the
+// idle loop's context, as the OS's idle loop leaves them (SelectThread: __OSCurrentThread NULL,
+// OSSetCurrentContext(&IdleContext)) while every thread waits.
+void publish_current(const Thread* t) {
+    static const uint32_t idle = place("IdleContext");
+    const uint32_t thread = t ? t->guest : 0, context = t ? t->guest : idle;  // (a thread's context is its first member)
+    rt::poke32(kCurrentThread, thread);
+    if (!context) return;
+    rt::poke32(kCurrentContext, context);
+    rt::poke32(kCurrentContextPhysical, context & 0x3FFFFFFFu);
 }
 Thread* best_ready() {
     for (auto& q : g_ready)
@@ -264,9 +352,8 @@ void switch_to(Thread* next, bool leaving = false) {
     next->state = kRunning;
     store(next);
     g_current = next;
-    rt::poke32(kCurrentThread, next->guest);
-    rt::poke32(kCurrentContext, next->guest);  // its OSContext is its first member
-    rt::poke32(kCurrentContextPhysical, next->guest & 0x3FFFFFFFu);
+    publish_current(next);
+    publish_hint(false);  // (SelectThread's choice made)
     if (!next->started) start_host(next);
     {
         std::lock_guard l(g_lock);
@@ -299,6 +386,8 @@ void block(Cpu& c, bool leaving = false) {
                 unready(me);
                 me->state = kRunning;
                 store(me);
+                publish_current(me);
+                publish_hint(false);
                 end_if_cancelled(me);
                 return;
             }
@@ -306,6 +395,9 @@ void block(Cpu& c, bool leaving = false) {
             if (!leaving) end_if_cancelled(me);
             return;
         }
+        // Every thread waits: the OS's idle loop, no thread current, the idle context the
+        // interrupted one (what an interrupt's handler is given, and OSGetCurrentThread's NULL).
+        publish_current(nullptr);
         if (deliver_interrupts_idle(c)) continue;
         bool exact;
         const uint64_t deadline = next_timer_deadline(exact);
@@ -409,6 +501,32 @@ struct Alarm {
 std::map<uint32_t, Alarm> g_alarms;
 uint64_t g_generation = 0, g_order = 0;
 
+// OSAlarm.c's queue in guest memory: AlarmQueue's head and tail, and each armed alarm's prev (+0x10)
+// and next (+0x14), in the order InsertAlarm keeps (by time; equal times in the order set), each link
+// the address the alarm was set by. An alarm leaves it as it fires or is cancelled; its own links are
+// left as they were, as the OS leaves them. (The queue read empty however many were armed.)
+constexpr uint32_t kAlarmPrev = 0x10, kAlarmNext = 0x14;
+void publish_alarms() {
+    static const uint32_t queue = place("AlarmQueue");
+    if (!queue) return;
+    std::vector<std::pair<uint32_t, const Alarm*>> armed;
+    for (const auto& [a, al] : g_alarms)
+        if (al.handler) armed.emplace_back(a, &al);
+    std::ranges::sort(armed, [](const auto& x, const auto& y) {
+        return x.second->fire != y.second->fire ? x.second->fire < y.second->fire : x.second->order < y.second->order;
+    });
+    uint32_t prev = 0;
+    for (const auto& [a, al] : armed) {
+        rt::poke32(a + kAlarmPrev, prev);
+        rt::poke32(a + kAlarmNext, 0);
+        if (prev) rt::poke32(object_address(prev, kAlarmSize) + kAlarmNext, al->given);
+        else rt::poke32(queue, al->given);
+        prev = al->given;
+    }
+    if (!prev) rt::poke32(queue, 0);
+    rt::poke32(queue + 4, prev);
+}
+
 void poll_alarms() {
     const uint64_t now = time_base();
     // What is due goes to the interrupts in the order the OS's alarm queue fires it: by time, and
@@ -430,11 +548,15 @@ void poll_alarms() {
             if (it == g_alarms.end() || it->second.generation != gen) return;  // cancelled or set again since
             g_alarms.erase(it);
             rt::poke32(alarm, 0);
-            guest_callback(c, handler, given, g_current ? g_current->guest : 0);
+            // (alarm, the context interrupted): the running thread's, or the idle loop's while every
+            // thread waits, as the decrementer's handler passes it. (It was the sleeping thread's.)
+            guest_callback(c, handler, given, rt::peek32(kCurrentContext));
         };
     }
+    if (due.empty()) return;
     std::ranges::sort(due, [](const Due& x, const Due& y) { return x.fire != y.fire ? x.fire < y.fire : x.order < y.order; });
     for (Due& d : due) post_interrupt(std::move(d.work));
+    publish_alarms();  // (taken off the queue as the decrementer's interrupt takes them)
 }
 uint64_t alarm_deadline() {
     uint64_t t = UINT64_MAX;
@@ -453,11 +575,14 @@ void arm(uint32_t given, uint64_t fire, uint32_t handler) {
     rt::poke32(a + 12, static_cast<uint32_t>(fire));
     rt::poke32(a + 0x18, 0);  // no period
     rt::poke32(a + 0x1C, 0);
+    publish_alarms();
 }
 uint64_t arg64(const Cpu& c, unsigned r) { return uint64_t{c.r[r]} << 32 | c.r[r + 1]; }
 
 // ---- the API: threads
-void OSGetCurrentThread(Cpu& c) { c.r[3] = g_current->guest; }
+// The word in low memory, as the OS's reads it: NULL in an interrupt's handler run while every thread
+// waits (the idle loop's), not the thread asleep whose host thread the handler borrows.
+void OSGetCurrentThread(Cpu& c) { c.r[3] = rt::peek32(kCurrentThread); }
 
 void OSCreateThread(Cpu& c) {  // (thread, func, param, stack, stackSize, priority, attr) -> BOOL
     const uint32_t t = object_address(c.r[3], kThreadSize), func = c.r[4], param = c.r[5], stack = c.r[6], size = c.r[7], attr = c.r[9];
@@ -612,8 +737,14 @@ void OSCancelThread(Cpu& c) {
 // While the count is above 0 the running thread keeps the CPU whatever is
 // readied; as on the OS, enabling again doesn't itself switch (the next
 // interrupt's end, or the next call that would, does).
-void OSDisableScheduler(Cpu& c) { c.r[3] = static_cast<uint32_t>(g_scheduler_off++); }
-void OSEnableScheduler(Cpu& c) { c.r[3] = static_cast<uint32_t>(g_scheduler_off--); }
+void OSDisableScheduler(Cpu& c) {
+    c.r[3] = static_cast<uint32_t>(g_scheduler_off++);
+    publish_scheduler();
+}
+void OSEnableScheduler(Cpu& c) {
+    c.r[3] = static_cast<uint32_t>(g_scheduler_off--);
+    publish_scheduler();
+}
 // __OSReschedule (801D8CA4): the switch an interrupt handler asks for at its end, should it
 // have readied a thread above the one it interrupted. Billy Hatcher's GBA library calls it
 // from its SI callback (8023FD2C, every GBA command's answer, "no GBA" included) after the
@@ -634,10 +765,10 @@ void OSInitThreadQueue(Cpu& c) {
 
 void set_priority(Thread* t, int priority) {
     if (t->priority == priority) return;
-    const bool queued = t->state == kReady && t->suspend == 0;
-    if (queued) unready(t);
+    const bool queued = t->on_run;
+    if (queued) run_remove(t);
     t->priority = priority;
-    if (queued) g_ready[priority].push_back(t);
+    if (queued) run_push(t);  // (UpdatePriority's: to the tail of its new run queue)
     requeue(t);  // a sleeper moves within its queue, as the OS's UpdatePriority moves it
     store(t);
 }
@@ -668,15 +799,17 @@ void OSGetThreadPriority(Cpu& c) { c.r[3] = static_cast<uint32_t>(thread_at(c, c
 // fired all the same.)
 void OSCreateAlarm(Cpu& c) {
     const uint32_t a = object_address(c.r[3], kAlarmSize);
-    g_alarms.erase(a);
+    const bool armed = g_alarms.erase(a) != 0;
     rt::poke32(a, 0);
     rt::poke32(a + 4, 0);
+    if (armed) publish_alarms();
 }
 void OSSetAlarm(Cpu& c) { arm(c.r[3], time_base() + arg64(c, 5), c.r[7]); }  // (alarm, ticks, handler)
 void OSCancelAlarm(Cpu& c) {
     const uint32_t a = object_address(c.r[3], kAlarmSize);
-    g_alarms.erase(a);
+    const bool armed = g_alarms.erase(a) != 0;
     rt::poke32(a, 0);
+    if (armed) publish_alarms();
 }
 
 const build::Native kReplacements[] = {
@@ -739,6 +872,12 @@ void init_threads(Cpu& main_cpu) {
     active_add(t);
     store(th.get());
     g_threads[t] = std::move(th);
+    // The scheduler's own, as __OSThreadInit leaves them: every run queue empty, no bit, no hint, the
+    // scheduler on; and OSInitAlarm's empty alarm queue.
+    for (int p = 0; p < 32; ++p) publish_run(p);
+    publish_hint(false);
+    publish_scheduler();
+    publish_alarms();
     add_timer_source(poll_alarms, alarm_deadline, true);  // (a thread sleeping until then)
 }
 
