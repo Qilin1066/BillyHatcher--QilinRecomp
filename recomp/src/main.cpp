@@ -675,8 +675,10 @@ int cmd_lift(const Args& a) {
     }
     // A lifted function that changes the rounding direction: every file asks for the strict
     // floating-point environment (lift.hpp, changes_rounding). Replaced and dropped code isn't
-    // lifted. And whether anything at all writes GQR0 (LiftInput::gqr0_float): every function
-    // the analysis found, whatever the plan does with it (the runtime's own code never does).
+    // lifted. And whether anything that runs writes GQR0 (LiftInput::gqr0_float): the lifted
+    // functions. Replaced and dropped code never runs as guest code, and the runtime's natives
+    // never write a GQR (Billy Hatcher's one other mtspr GQR0 is in MetroTRK's register restore,
+    // dropped with the rest of the debugger stub: counting it kept every psq on the slow path).
     bool strict_fp = false, gqr0_float = true;
     for (const auto& [start, f] : cfg.functions()) {
         const PlanRange* r = plan_of(start);
@@ -684,7 +686,7 @@ int cmd_lift(const Args& a) {
         for (uint32_t at : f.insns) {
             const ppc::Insn in = cfg.insn(at);
             if (lifted_here && changes_rounding(in)) strict_fp = true;
-            if (in.op == ppc::Op::mtspr && in.spr() == 912) gqr0_float = false;
+            if (lifted_here && in.op == ppc::Op::mtspr && in.spr() == 912) gqr0_float = false;
         }
     }
     if (strict_fp) std::println(stderr, "qilin: the program changes FPSCR[RN]: the lifted files ask for the strict floating-point environment");

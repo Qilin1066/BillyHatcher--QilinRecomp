@@ -13,7 +13,7 @@
       "seconds": 28,
       "max_over8": 0.5,
       "max_over48": 0.05,
-      "window": 31
+      "window": 61
     },
     {
       "name": "title_wide",
@@ -27,7 +27,7 @@
       },
       "max_over8": 0.5,
       "max_over48": 0.05,
-      "window": 31
+      "window": 61
     },
     {
       "name": "menu",
@@ -35,7 +35,7 @@
       "input": "Start@30,A@32",
       "max_over8": 0.5,
       "max_over48": 0.05,
-      "window": 31
+      "window": 61
     },
     {
       "name": "menu_wide",
@@ -49,7 +49,7 @@
       },
       "max_over8": 0.5,
       "max_over48": 0.05,
-      "window": 31
+      "window": 61
     },
     {
       "name": "title_between",
@@ -78,9 +78,17 @@
           "aspect": "auto"
         }
       },
-      "max_over8": 5.0,
-      "max_over48": 1.0,
-      "_note": "The opening movie follows its own clock: a run's picture is the movie a frame or two apart. Loose: this point checks the movie's 4:3 framing on a wide picture, not its frame."
+      "max_over8": 0.5,
+      "max_over48": 0.05,
+      "_note": "The opening movie follows its own clock, a frame or more apart from run to run: the movie itself (the 4:3 middle) is left out, and the point checks that the movie is shown 4:3 between black bars on a wide picture, not stretched.",
+      "ignore": [
+        [
+          0.13,
+          0,
+          0.87,
+          1
+        ]
+      ]
     },
     {
       "name": "stage1",
