@@ -49,6 +49,13 @@ for k, (start, count) in enumerate(windows):
         (dump / name).write_bytes(b"P6\n%d %d\n255\n" % (w, h) + bytes(px))
         lines.append("%s,%d,%s,1.000,%d" % (name, n, start, k))
 (dump / "frames.csv").write_text("\n".join(lines) + "\n")
+# BILLY_MENU's shots: menu_<name>.ppm, a grey of MENU_LEVEL; the script kept beside them.
+if "BILLY_MENU" in os.environ:
+    (dump / "menu.txt").write_text(os.environ["BILLY_MENU"])
+    for step in os.environ["BILLY_MENU"].split(";"):
+        if step.startswith("shot:"):
+            px = bytes([int(os.environ.get("MENU_LEVEL", "50"))]) * (w * h * 3)
+            (dump / ("menu_" + step[5:] + ".ppm")).write_bytes(b"P6\n%d %d\n255\n" % (w, h) + px)
 ini = Path(os.environ["BILLY_SAVE_DIR"]) / "billy.ini"
 if ini.exists():
     (dump / "ini.txt").write_text(ini.read_text())
@@ -113,7 +120,9 @@ class Points(unittest.TestCase):
             for points in ([{"name": "a"}], [{"name": "a", "seconds": 1}, {"name": "a", "seconds": 2}], [{"name": "a b", "seconds": 1}],
                            [{"name": "a", "seconds": -1}], [{"name": "a", "seconds": 1, "window": 4}],
                            [{"name": "a", "seconds": 1, "window": 3, "count": 2}],
-                           [{"name": "a", "seconds": 1, "ignore": [[0.5, 0, 0.4, 1]]}]):
+                           [{"name": "a", "seconds": 1, "ignore": [[0.5, 0, 0.4, 1]]}],
+                           [{"name": "a", "seconds": 1, "menu": "page:Game"}], [{"name": "a", "seconds": 1, "menu": "open@3;shot:x"}],
+                           [{"name": "a", "seconds": 1, "menu": "shot:x", "window": 3}], [{"name": "a", "seconds": 1, "menu": "shot:x;shot:x"}]):
                 f.write_text(json.dumps({"points": points}))
                 with self.assertRaises(ValueError):
                     frame_dump.load_points(f)
@@ -218,6 +227,48 @@ class Runs(unittest.TestCase):
             code, text = self.run_tool(*common)
             self.assertEqual(code, 0, text)
             self.assertEqual(text.count("ok "), 4, text)
+
+    def test_menu_points_add_and_jobs(self):
+        # A menu point shares the run of a point alike (BILLY_MENU opens at its time and closes
+        # after its steps), its shots are its pictures; --add records only the point without
+        # references; --jobs runs the two runs at once, reporting in the plan's order.
+        a = {"name": "a", "seconds": 5, "size": "16x12", "input": "A@1"}
+        m = {"name": "m", "seconds": 8, "size": "16x12", "input": "A@1", "menu": "page:Game;shot:game;page:Display;shot:display"}
+        c = {"name": "c", "seconds": 6, "size": "16x12", "input": "B@1"}
+        self.assertEqual([[p["name"] for p in r] for r in frame_dump.plan_runs([a, m, c])], [["a", "m"], ["c"]])
+        self.assertEqual(frame_dump.menu_shots(m), ["menu_game.ppm", "menu_display.ppm"])
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            game, disc, refs, out = d / "game.py", d / "disc.iso", d / "refs", d / "out"
+            game.write_text(FAKE_GAME)
+            disc.write_bytes(b"")
+            points = d / "points.json"
+            points.write_text(json.dumps({"points": [a, m, c]}))
+            common = ["--game", game, "--disc", disc, "--refs", refs, "--points", points, "--out", out, "--timeout", 60, "--jobs", 2]
+            code, text = self.run_tool(*common, "--only", "a,c", "--update")
+            self.assertEqual(code, 0, text)
+            self.assertFalse((out / "a" / "dump" / "menu.txt").exists())  # (a alone: no menu in its run)
+            code, text = self.run_tool(*common)
+            self.assertEqual(code, 1, text)
+            self.assertIn("m/menu_game.ppm: no reference", text)
+            code, text = self.run_tool(*common, "--add")
+            self.assertEqual(code, 0, text)
+            self.assertIn("m: 2 reference picture(s) written", text)
+            self.assertIn("a/frame00001.ppm: ok", text)
+            self.assertEqual((out / "_run_a" / "dump" / "menu.txt").read_text(),
+                             "open@8.0000;page:Game;shot:game;page:Display;shot:display;close")
+            self.assertEqual(sorted(f.name for f in (refs / "m").iterdir()), ["menu_display.ppm", "menu_game.ppm"])
+            self.assertLess(text.index("a/frame00001.ppm"), text.index("c/frame00001.ppm"))
+            os.environ["MENU_LEVEL"] = "90"  # the menu drawn otherwise: its point fails, the rest pass
+            try:
+                code, text = self.run_tool(*common, "--add")
+            finally:
+                del os.environ["MENU_LEVEL"]
+            self.assertEqual(code, 1, text)
+            self.assertIn("m/menu_display.ppm: FAIL", text)
+            self.assertIn("frame_dump: 2 of 3 points passed", text)
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                self.run_tool(*common, "--add", "--update")
 
     def test_ctest_skips_without_a_disc(self):
         saved = {k: os.environ.pop(k) for k in ("QILIN_DISC_IMAGE", "BILLY_DISC", "BILLY_DUMP_REFS") if k in os.environ}

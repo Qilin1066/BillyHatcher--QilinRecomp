@@ -1,5 +1,5 @@
 {
-  "_comment": "Points for tools/frame_dump/frame_dump.py. Each runs the game with --offscreen from a fresh data folder to `seconds` of game time (the game's frames over 60), driven by `input` (BILLY_INPUT's script; a list for more ports: input_map.hpp has the syntax), with billy.ini's `settings` (the rest at their defaults) and any `env`, and dumps `count` pictures (default 1), `every` pictures apart (default 1), at `size` (BILLY_DUMP_SIZE; default 1280x960) and with `burst` pictures between frames each (BILLY_DUMP_BURST, with a frame rate above the game's); with a `window` of n (odd), the n pictures around the point, of which the closest to the reference is compared. The file's own `env` is every point's: BILLY_DETERMINISTIC runs the game on its own clock, so two runs show the same pictures at the same time and the windows are small. Points with the same input, size, settings and env share one run of the game (frame_dump.py). `max_over8` and `max_over48` are the largest shares (percent) of pixels more than 8 or 48 of 255 off the reference. The stage points go from a fresh card through the menus (a new file, the first slot, a new game) and the opening movie into Forest Village's first mission; record the references with --update and look at them before trusting them.",
+  "_comment": "Points for tools/frame_dump/frame_dump.py. Each runs the game with --offscreen from a fresh data folder to `seconds` of game time (the game's frames over 60), driven by `input` (BILLY_INPUT's script; a list for more ports: input_map.hpp has the syntax), with billy.ini's `settings` (the rest at their defaults) and any `env`, and dumps `count` pictures (default 1), `every` pictures apart (default 1), at `size` (BILLY_DUMP_SIZE; default 1280x960) and with `burst` pictures between frames each (BILLY_DUMP_BURST, with a frame rate above the game's); with a `window` of n (odd), the n pictures around the point, of which the closest to the reference is compared. The file's own `env` is every point's: BILLY_DETERMINISTIC runs the game on its own clock, so two runs show the same pictures at the same time and the windows are small. Points with the same input, size, settings and env share one run of the game (frame_dump.py). `max_over8` and `max_over48` are the largest shares (percent) of pixels more than 8 or 48 of 255 off the reference. The stage points go from a fresh card through the menus (a new file, the first slot, a new game) and the opening movie into Forest Village's first mission; record the references with --update (--add for new points alone) and look at them before trusting them. A point's `menu` is the settings menu's pictures at its time (frame_dump.py).",
   "env": {
     "BILLY_DETERMINISTIC": "1",
     "BILLY_SPEED": "3"
@@ -224,6 +224,15 @@
       "_note": "Pictures between frames while Billy and the camera move."
     },
     {
+      "name": "settings_menu",
+      "seconds": 178,
+      "input": "Start@30,A@32,A@37*44/2.5,Start@38*32/3.3,Walk:0@165+6,Walk:90@172+5,A@178*4/1.5",
+      "menu": "page:Display;shot:display;page:Controls;shot:controls;page:Game;expand;shot:game",
+      "max_over8": 0.5,
+      "max_over48": 0.05,
+      "_note": "The settings menu over the elder's dialogue (BILLY_MENU, menu.hpp): its Display, Controls and Game pages as they open, the last with the cards' saves listed. It shares the 4:3 stage run; the game parks on the same frame every run."
+    },
+    {
       "name": "battle_mode",
       "seconds": 51,
       "window": 3,
@@ -246,6 +255,37 @@
       "max_over8": 0.5,
       "max_over48": 0.05,
       "_note": "Battle's character select with a second player joined on port 2 (BILLY_INPUT2)."
+    },
+    {
+      "name": "battle_match",
+      "seconds": 90,
+      "window": 3,
+      "input": [
+        "Start@30,A@32,A@37*4/2.5,Right@50,A@51.5,A@54,A@64,Start@66,A@69*8/2.5",
+        "Right@60,A@62"
+      ],
+      "max_over8": 0.5,
+      "max_over48": 0.05,
+      "_note": "A two-player match (Billy and Rolly): the screen split top and bottom, each half with its own hearts, the timer between. Port 2 joins by moving (Right) at the character select and decides Rolly; port 1 decides Billy and starts. (An A from port 2 before its Right, as battle_select's, leaves it on Billy.)"
+    },
+    {
+      "name": "battle_match_ultrawide",
+      "seconds": 90,
+      "window": 3,
+      "input": [
+        "Start@30,A@32,A@37*4/2.5,Right@50,A@51.5,A@54,A@64,Start@66,A@69*8/2.5",
+        "Right@60,A@62"
+      ],
+      "size": "2240x960",
+      "settings": {
+        "display": {
+          "aspect": "auto",
+          "hud": "edges"
+        }
+      },
+      "max_over8": 0.5,
+      "max_over48": 0.05,
+      "_note": "The same match at 21:9: both halves wider, each half's hearts at its own left edge, the timer in the middle."
     }
   ]
 }
