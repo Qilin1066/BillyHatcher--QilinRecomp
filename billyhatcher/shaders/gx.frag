@@ -387,7 +387,9 @@ int konst_alpha(uint sel) {
     return c_konst((sel - 16u) & 3u)[(sel - 16u) >> 2];
 }
 
-ivec4 Reg[4];
+// The four TEV registers (and one never used: an ivec4[4] would be the state block's type, with its
+// ArrayStride, which SPIR-V allows only in blocks: VUID-StandaloneSpirv-None-10684).
+ivec4 Reg[5];
 ivec4 TexColor, RawTexColor;
 int AlphaBump;
 
@@ -489,8 +491,11 @@ void tev_stage(uint stage, uint genmode, inout ivec3 tevcoord) {
                 } else if (matrix_id == 2u) {
                     indtevtrans = (fixedPoint_uv * indcoord.yy) >> 8;
                 }
+                // (Scaled up by 2^24 or more, nothing is left in the 24 bits a coordinate keeps: GXSetIndTexMtx's
+                // exponents run to 46, which a shift of 32 or more doesn't give in GLSL.)
                 if (shift >= 0) indtevtrans = indtevtrans >> shift;
-                else indtevtrans = indtevtrans << ((-shift) & 31);
+                else if (shift > -24) indtevtrans = indtevtrans << (-shift);
+                else indtevtrans = ivec2(0);
             }
         }
         ivec2 wrapped = ivec2(wrap(fixedPoint_uv.x, bits(tevind, 13u, 3u)), wrap(fixedPoint_uv.y, bits(tevind, 16u, 3u)));

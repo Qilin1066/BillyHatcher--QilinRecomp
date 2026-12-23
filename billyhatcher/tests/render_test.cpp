@@ -561,6 +561,67 @@ void scale_change(Target& t, Gx& g) {
     check(back.size() == one.size() && near(at(back, 320, 264), 30, 30, 200), "and back again");
 }
 
+// Indirect texturing (GXSetIndTexMtx, GXSetTevIndirect): TEV stage 0 reads a 64x4 I8 texture (texels
+// 0-7 black, 8-31 grey, 32-63 white, clamped) one texel a pixel, its coordinate offset through
+// indirect stage 0 (an I8 texture of one value on map 1, the same coordinate) and matrix 0. At pixel 2
+// the offset picks the colour: none black, 8 texels grey, 32 or more white.
+void indirect(Target& t, Gx& g) {
+    constexpr uint32_t kMain = 0x00390000u, kMip = 0x00390400u, kInd = 0x00390800u;
+    uint8_t* main_tex = rt::guest_ptr(0x80000000u | kMain);
+    std::memset(main_tex, 0x00, 32), std::memset(main_tex + 32, 0x80, 96), std::memset(main_tex + 128, 0xFF, 128);
+    uint8_t* levels = rt::guest_ptr(0x80000000u | kMip);
+    std::memset(levels, 0xFF, 256), std::memset(levels + 256, 0x00, 64), std::memset(levels + 320, 0x80, 32);  // 16x16 white, 8x8 black, 4x4 grey
+    uint32_t next_ind = kInd;
+    // One draw: the indirect texture's value, TEV stage 0's indirect command, matrix 0's top-left
+    // element (in 1/1024) and its scale (the exponent plus 17, six bits over the three registers).
+    const auto run = [&](uint8_t value, uint32_t tevind, uint32_t m00, uint32_t scale, bool mips) {
+        std::memset(rt::guest_ptr(0x80000000u | next_ind), value, 32);
+        const uint32_t w = mips ? 16 : 64, h = mips ? 16 : 4;
+        g.texture(mips ? kMip : kMain, w, h, 1);
+        if (mips) g.BP(0x80, 1u | (1u << 2) | (1u << 5)), g.BP(0x84, 32u << 8);  // repeat, the nearest level, levels 0-2
+        g.BP(0x81, 1u | (1u << 2)), g.BP(0x85, 0);                                // map 1: repeat, nearest, no mips
+        g.BP(0x89, 7u | (3u << 10) | (1u << 20)), g.BP(0x95, next_ind >> 5);    // 8x4 I8
+        next_ind += 32;
+        g.BP(0x00, 1u | (1u << 4) | (1u << 16));  // 1 texgen, 1 colour channel, 1 TEV stage, 1 indirect stage
+        g.BP(0x27, 1u);                            // indirect stage 0: map 1, coordinate 0
+        g.BP(0x25, 0);                             // its coordinate unscaled
+        g.BP(0x06, (m00 & 0x7FF) | ((scale & 3) << 22));
+        g.BP(0x07, ((scale >> 2) & 3) << 22);
+        g.BP(0x08, ((scale >> 4) & 3) << 22);
+        g.BP(0x10, tevind);
+        g.color_from(8, 4);
+        const float right = float(w), bottom = float(h);
+        draw(g, 0x80, {{0, 0, -0.5f, 255, 255, 255, 255, 0, 0}, {right, 0, -0.5f, 255, 255, 255, 255, 1, 0},
+                       {right, bottom, -0.5f, 255, 255, 255, 255, 1, 1}, {0, bottom, -0.5f, 255, 255, 255, 255, 0, 1}},
+             true);
+        const auto px = t.finish(g);
+        g.BP(0x10, 0), g.BP(0x06, 0), g.BP(0x07, 0), g.BP(0x08, 0), g.BP(0x27, 0), g.BP(0x00, 1u << 4);
+        g.BP(0x80, 0), g.BP(0x84, 0);
+        g.color_from(10, 5);
+        g.no_texture();
+        return int(at(px, mips ? 4 : 2, 2)[0]);
+    };
+    constexpr uint32_t kMtx0 = 1u << 9;  // matrix 0, format 8 bits, no bias
+    const int none = run(1, kMtx0, 8, 17, false);
+    check(none == 0, "indirect: an offset of 1/128 texel leaves the texel (" + std::to_string(none) + ", want 0)");
+    // Exponent 15 (scale 32: only the third register's bits): 8/1024 * 1 << 15 is 256 texels, clamped to the last.
+    const int high = run(1, kMtx0, 8, 32, false);
+    check(high == 255, "indirect: a matrix scale of 2^15, its top bit in the third register, offsets 256 texels (" + std::to_string(high) +
+                           ", want 255)");
+    // Exponent 46 (scale 63): everything shifted out of the 24 bits a coordinate keeps.
+    const int top = run(1, kMtx0, 8, 63, false);
+    check(top == 0, "indirect: a matrix scale of 2^46 leaves no offset in the coordinate's 24 bits (" + std::to_string(top) + ", want 0)");
+    // GX_ITF_5: the offset is a component's low 5 bits (0x21: 1), the bump alpha the 3 above; 0.5 * 1 * 2^4 = 8 texels.
+    const int five = run(0x21, kMtx0 | (1u << 2), 512, 21, false);
+    check(five == 0x80, "indirect: the 5-bit format offsets by the low 5 bits (" + std::to_string(five) + ", want 128)");
+    // The S dynamic matrix (5) of matrix 0's scale 2^2: the coordinate plus about 4 times itself, the
+    // level of detail about 2.3 (level 2, grey); with utc_lod (bit 19), from the unmodified coordinate (level 0, white).
+    const int warped = run(0xFF, 5u << 9, 0, 19, true);
+    const int utc = run(0xFF, (5u << 9) | (1u << 19), 0, 19, true);
+    check(warped != 255 && utc == 255, "indirect: utc_lod takes the level of detail from the unmodified coordinate (" + std::to_string(warped) +
+                                           " without, " + std::to_string(utc) + " with; want not 255, then 255)");
+}
+
 // The copy filter: deflicker weights 16/32/16 (above, the line, below)
 // blend the line where white meets black, as the hardware's integer maths:
 // the last white line (16*255 + 32*255) / 64 = 191, the first black one
@@ -3907,6 +3968,7 @@ int main(int argc, char** argv) {
         copy_memory_rewritten(t, g);
         rg8_gb8(t, g);
         range_fog(t, g);
+        indirect(t, g);
         t.finish(g, false);  // everything this renderer's textures are in, drawn by it
         Stream st;
         joined_primitives(t, st);

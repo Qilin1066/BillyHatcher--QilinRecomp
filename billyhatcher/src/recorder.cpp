@@ -978,6 +978,35 @@ uint32_t g_parts = kPartAll;  // changed since the last state was built
 // The load each matrix slot holds (the frame's loads), and the view last given.
 uint32_t g_slot_load[kMatrixSlots] = {kNoLoad, kNoLoad, kNoLoad, kNoLoad, kNoLoad, kNoLoad, kNoLoad, kNoLoad, kNoLoad, kNoLoad};
 uint16_t g_view = kNoView;
+// An indirect matrix's scale (GXSetIndTexMtx: its exponent plus 17), six bits: two at bits 22-23
+// of each of its three registers, the low two in the first.
+int ind_mtx_scale(uint32_t A, uint32_t B, uint32_t C) {
+    return int(((A >> 22) & 3) | (((B >> 22) & 3) << 2) | (((C >> 22) & 3) << 4));
+}
+// Each indirect stage set-up the run draws with, logged the first time (up to 16): which TEV stage,
+// its indirect stage, format, bias, bump alpha, matrix (static 0-2, or S/T dynamic), the matrix's
+// scale as a power of two, wrap, add-previous and the LOD from the unmodified coordinate.
+void log_indirect(const Registers& r) {
+    static uint64_t seen[16];
+    static unsigned n_seen = 0;
+    const uint32_t gen = r.bp[0x00];
+    if (n_seen >= 16 || ((gen >> 16) & 7) == 0) return;
+    const unsigned stages = ((gen >> 10) & 15) + 1;
+    for (unsigned st = 0; st < stages && n_seen < 16; ++st) {
+        const uint32_t ind = r.bp[0x10 + st] & 0x1FFFFF;
+        if (ind == 0) continue;
+        const unsigned mid = (ind >> 9) & 15, m = mid & 3;
+        const int scale = m ? ind_mtx_scale(r.bp[0x03 + 3 * m], r.bp[0x04 + 3 * m], r.bp[0x05 + 3 * m]) : 17;
+        const uint64_t key = uint64_t(ind) | uint64_t(st) << 21 | uint64_t(scale) << 25;
+        if (std::find(seen, seen + n_seen, key) != seen + n_seen) continue;
+        seen[n_seen++] = key;
+        static const char* const kMatrices[16] = {"none", "0", "1", "2", "?", "S0", "S1", "S2", "?", "T0", "T1", "T2", "?", "?", "?", "?"};
+        rt::log("gx: indirect: TEV stage %u from indirect stage %u: format %u, bias %u, bump alpha %u, matrix %s, scale 2^%d, "
+                "wrap %u/%u, add %u, LOD unmodified %u",
+                st, ind & 3, (ind >> 2) & 3, (ind >> 4) & 7, (ind >> 7) & 3, kMatrices[mid], scale - 17, (ind >> 13) & 7,
+                (ind >> 16) & 7, (ind >> 20) & 1, (ind >> 19) & 1);
+    }
+}
 void build_lights(const uint32_t* xf, State& s);
 void build_xf_regs(const uint32_t* xf, State& s);
 void build_bp(const Registers& r, State& s);
@@ -1185,12 +1214,13 @@ void build_bp_derived(const Registers& r, State& s, uint32_t groups) {
         }
     }
     if (groups & kDerTev) std::memcpy(s.tev_regs, g_tev_regs, sizeof g_tev_regs), std::memcpy(s.konst, g_konst, sizeof g_konst);
-    // Indirect matrices: 11-bit signed S0.10 entries; the scale is 2^(scale - 17).
+    log_indirect(r);
+    // Indirect matrices: 11-bit signed S0.10 entries; the scale is 2^(scale - 17), scale in six bits.
     if (groups & kDerInd) {
         for (int i = 0; i < 3; ++i) {
             const uint32_t A = r.bp[0x06 + 3 * i], B = r.bp[0x07 + 3 * i], C = r.bp[0x08 + 3 * i];
             const auto s11 = [](uint32_t v) { return int32_t(v << 21) >> 21; };
-            const int scale = int(((A >> 22) & 3) | (((B >> 22) & 3) << 2) | (((C >> 22) & 1) << 4));
+            const int scale = ind_mtx_scale(A, B, C);
             s.indmtx[2 * i][0] = s11(A), s.indmtx[2 * i][1] = s11(B), s.indmtx[2 * i][2] = s11(C);
             s.indmtx[2 * i + 1][0] = s11(A >> 11), s.indmtx[2 * i + 1][1] = s11(B >> 11), s.indmtx[2 * i + 1][2] = s11(C >> 11);
             s.indmtx[2 * i][3] = 17 - scale;

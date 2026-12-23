@@ -4,6 +4,8 @@
 
 ### Graphics
 
+- The TEV fragment shaders' SPIR-V is valid: the four TEV registers had the state block's array type, whose ArrayStride SPIR-V allows only in blocks, so the Vulkan validation layers rejected the per-stage-count shader modules (VUID-StandaloneSpirv-None-10684) and a strict driver could refuse them. The render test now runs with 0 validation errors.
+- An indirect texture matrix's scale (GXSetIndTexMtx) is read in all six of its bits. The top bit was dropped, so a scale of 2^15 or more drew as about 2^-17 (no offset) and the largest scales wrapped; scales of 2^24 and up now leave no offset in the coordinate's 24 bits, as on the console. The first use of each indirect set-up is logged ("gx: indirect: ..."). `billyhatcher_render_test` checks it.
 - Each display list is copied as the game sends the call to it, and the GPU thread draws the copy, as the console's GPU reads it just after the call. The GPU thread can trail the game, and a list the game freed or rebuilt meanwhile was read as it was by then (cleared, it stopped the game with "unknown command"). `BILLY_GPU_COPY_LISTS=0` reads lists from memory as before.
 - Fog that thickens toward the screen's sides (range fog) follows the game's own table instead of a guessed curve, measured from the right place on the screen. The table's factors (256 and up) multiply the fog's distance; they divided it, which thinned the fog at the sides instead.
 - The 16-bit depth mode keeps 16 bits of depth, as the console does; dithering comes after fog.
