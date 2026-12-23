@@ -30,7 +30,8 @@ and two runs of a build show the same pictures (BILLY_SPEED lets it run faster t
 console where the computer can). A point with a `window` of n pictures (odd) dumps the n
 around its time; its reference is the middle one, and the run's closest picture to it is the
 one compared. A point's `ignore` boxes ([left, top, right, bottom], shares of the picture)
-are left out of its comparison.
+are left out of its comparison; `ignore_in` gives boxes for one of its pictures alone, by name
+({"menu_game": [boxes]}: the settings menu's Game page shows the run's own folders).
 
 Points with the same input, size, settings and env whose pictures don't overlap share one
 run of the game (BILLY_DUMP_AT: the windows of pictures it dumps), so a set of points along
@@ -201,10 +202,22 @@ def load_points(path):
                 raise ValueError(f"{path}: {p['name']}: the menu opens at the point's seconds and closes after its steps (no open or close)")
             if len(set(menu_shots(p))) != len(menu_shots(p)):
                 raise ValueError(f"{path}: {p['name']}: a shot's name twice")
-        for box in p.get("ignore", []):
+        ignore_in = p.get("ignore_in", {})
+        if not isinstance(ignore_in, dict):
+            raise ValueError(f"{path}: {p['name']}: ignore_in is {{picture name: [boxes]}}")
+        if "menu" in p:
+            for picture in ignore_in:
+                if picture + ".ppm" not in menu_shots(p):
+                    raise ValueError(f"{path}: {p['name']}: ignore_in names {picture}, not one of its shots")
+        for box in p.get("ignore", []) + [b for boxes in ignore_in.values() for b in boxes]:
             if len(box) != 4 or not all(0 <= float(v) <= 1 for v in box) or box[0] >= box[2] or box[1] >= box[3]:
                 raise ValueError(f"{path}: {p['name']}: an ignore box is [left, top, right, bottom], shares from 0 to 1")
     return points
+
+
+def ignore_for(point, picture):
+    """The boxes left out of one of a point's pictures (a file name): its `ignore` and its own `ignore_in`."""
+    return list(point.get("ignore", [])) + list(point.get("ignore_in", {}).get(Path(picture).stem, []))
 
 
 def menu_shots(point):
@@ -412,7 +425,7 @@ def check_point(game, disc, refs, out, point, update, timeout, captured=None):
     if len(groups) > 1 and (ref_folder / wanted[0]).exists():
         try:  # (the window's picture closest to the reference's first)
             reference = read_ppm(ref_folder / wanted[0])
-            scores = [compare(reference, read_ppm(folder / "dump" / g[0]), point.get("ignore"))[:2] for g in groups]
+            scores = [compare(reference, read_ppm(folder / "dump" / g[0]), ignore_for(point, wanted[0]))[:2] for g in groups]
             chosen = min(range(len(groups)), key=lambda i: (scores[i][1], scores[i][0]))
         except ValueError:
             chosen = len(groups) // 2  # (said below, picture by picture)
@@ -428,7 +441,7 @@ def check_point(game, disc, refs, out, point, update, timeout, captured=None):
             lines.append(f"{name}/{n}: no such picture in the window's closest frame")
             continue
         try:
-            o8, o48, largest, diff = compare(read_ppm(ref), read_ppm(folder / "dump" / by_reference[n]), point.get("ignore"))
+            o8, o48, largest, diff = compare(read_ppm(ref), read_ppm(folder / "dump" / by_reference[n]), ignore_for(point, n))
         except ValueError as e:
             passed = False
             lines.append(f"{name}/{n}: {e}")

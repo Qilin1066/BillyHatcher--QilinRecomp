@@ -122,10 +122,23 @@ class Points(unittest.TestCase):
                            [{"name": "a", "seconds": 1, "window": 3, "count": 2}],
                            [{"name": "a", "seconds": 1, "ignore": [[0.5, 0, 0.4, 1]]}],
                            [{"name": "a", "seconds": 1, "menu": "page:Game"}], [{"name": "a", "seconds": 1, "menu": "open@3;shot:x"}],
-                           [{"name": "a", "seconds": 1, "menu": "shot:x", "window": 3}], [{"name": "a", "seconds": 1, "menu": "shot:x;shot:x"}]):
+                           [{"name": "a", "seconds": 1, "menu": "shot:x", "window": 3}], [{"name": "a", "seconds": 1, "menu": "shot:x;shot:x"}],
+                           [{"name": "a", "seconds": 1, "menu": "shot:x", "ignore_in": {"menu_y": [[0, 0, 1, 1]]}}],
+                           [{"name": "a", "seconds": 1, "ignore_in": {"frame00001": [[0, 0.5, 1, 0.4]]}}],
+                           [{"name": "a", "seconds": 1, "ignore_in": [[0, 0, 1, 1]]}]):
                 f.write_text(json.dumps({"points": points}))
                 with self.assertRaises(ValueError):
                     frame_dump.load_points(f)
+
+    def test_ignore_in_one_picture(self):
+        p = {"name": "m", "seconds": 1, "menu": "shot:game;shot:display", "ignore": [[0, 0, 0.1, 0.1]], "ignore_in": {"menu_game": [[0, 0.5, 1, 0.6]]}}
+        self.assertEqual(frame_dump.ignore_for(p, "menu_game.ppm"), [[0, 0, 0.1, 0.1], [0, 0.5, 1, 0.6]])
+        self.assertEqual(frame_dump.ignore_for(p, "menu_display.ppm"), [[0, 0, 0.1, 0.1]])
+        self.assertEqual(frame_dump.ignore_for({"name": "n", "seconds": 1}, "frame00001.ppm"), [])
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "p.json"
+            f.write_text(json.dumps({"points": [p]}))
+            self.assertEqual(frame_dump.load_points(f)[0]["ignore_in"], p["ignore_in"])
 
     def test_ini_and_ports(self):
         p = {"name": "x", "seconds": 3, "settings": {"display": {"aspect": "16:9"}}, "input": ["A@1", "", "B@2"]}

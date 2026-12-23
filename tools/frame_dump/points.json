@@ -228,6 +228,7 @@
       "seconds": 178,
       "input": "Start@30,A@32,A@37*44/2.5,Start@38*32/3.3,Walk:0@165+6,Walk:90@172+5,A@178*4/1.5",
       "menu": "page:Display;shot:display;page:Controls;shot:controls;page:Game;expand;shot:game",
+      "ignore_in": {"menu_game": [[0, 0.445, 1, 0.47], [0, 0.565, 0.452, 0.592], [0, 0.925, 1, 0.95], [0, 0.963, 1, 0.99]]},
       "max_over8": 0.5,
       "max_over48": 0.05,
       "_note": "The settings menu over the elder's dialogue (BILLY_MENU, menu.hpp): its Display, Controls and Game pages as they open, the last with the cards' saves listed. It shares the 4:3 stage run; the game parks on the same frame every run."
