@@ -49,6 +49,8 @@ void record_draw_sync();
 void record_pixel_format(uint32_t from, uint32_t to);
 // BP 0x65: a palette load.
 void record_tlut_load(const Registers& r, uint32_t command);
+// BP 0x63: a TMEM preload (GXPreLoadEntireTexture), from BP 0x60-0x62 and this command.
+void record_tmem_preload(const Registers& r, uint32_t command);
 
 // Counters for the five-second stats line, since boot. The main thread
 // writes rendered, render_ns, gpu_wait_ns, gpu_textures, gpu_spares and

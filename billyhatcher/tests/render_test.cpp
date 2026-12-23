@@ -2965,6 +2965,126 @@ void gamma_dither_and_formats() {
     gx::recycle_frame(std::move(f));
 }
 
+// An RGB565_Z16 EFB keeps sixteen bits of depth: its draws compare and write depth from the shader
+// (PipelineKey::depth_out 1, gx.frag narrowing it) and a copy's clear keeps the top sixteen bits; an
+// RGB8 EFB's draws keep the GPU's own depth.
+void z16_depth() {
+    Stream st;
+    stream_begin(st);
+    stream_quad(st, 10, 10, 50, 50, -0.5f, 0xFFFFFFFFu);
+    st.bp(0x43, 2);
+    stream_quad(st, 10, 10, 50, 50, -0.5f, 0xFFFFFFFFu);
+    st.bp(0x4F, 0), st.bp(0x50, 0), st.bp(0x51, 0x123456);
+    st.bp(0x49, 0), st.bp(0x4A, 639u | (527u << 10));
+    st.bp(0x4B, kXfb >> 5), st.bp(0x4D, 640 / 16), st.bp(0x4E, 256);
+    st.bp(0x52, (1u << 14) | (1u << 11));  // to the frame buffer, clearing
+    st.bp(0x43, 0);
+    st.send();
+    std::unique_ptr<gx::Frame> f = gx::next_frame(0);
+    const bool two = f && f->draws.size() == 2;
+    check(two && f->draws[0].pipeline.depth_out == 0 && f->draws[1].pipeline.depth_out == 1,
+          "decode: a Z16 EFB's draw writes its depth from the shader; an RGB8 one's doesn't");
+    uint32_t z = 0;
+    if (f)
+        for (const gx::Copy& c : f->copies) z = c.clear_z;
+    check(z == 0x123400u, "decode: a Z16 EFB's clear keeps the top sixteen bits of its depth (" + std::to_string(z) + ")");
+    if (f) gx::recycle_frame(std::move(f));
+}
+
+// Fog's range adjustment: the centre in EFB pixels (BP 0xE8 less the scissor's offset, BP 0x59) and
+// the table's factors over 256, as gx.frag divides the distance by them.
+void fog_range_terms() {
+    Stream st;
+    stream_begin(st);
+    st.bp(0x59, ((342u + 100u) >> 1) | ((342u >> 1) << 10));
+    st.bp(0xE8, (342u + 320u) | (1u << 10));
+    st.bp(0xE9, 250u | (240u << 12)), st.bp(0xED, 200u | (180u << 12));
+    st.bp(0xF1, 2u << 21);  // linear fog
+    stream_quad(st, 10, 10, 50, 50, -0.5f, 0xFFFFFFFFu);
+    st.bp(0xF1, 0), st.bp(0xE8, 0);
+    st.end_frame();
+    st.send();
+    std::unique_ptr<gx::Frame> f = gx::next_frame(0);
+    if (!f || f->draws.empty()) {
+        check(false, "decode: a fogged draw");
+        if (f) gx::recycle_frame(std::move(f));
+        return;
+    }
+    const gx::State s = f->states[f->draws[0].state];
+    check(s.fog[0][2] == 220.0f && s.fog_range[0][0] == 250.0f / 256.0f && s.fog_range[0][1] == 240.0f / 256.0f &&
+              s.fog_range[2][0] == 200.0f / 256.0f && s.fog_range[2][1] == 180.0f / 256.0f,
+          "decode: the fog's range centre is in EFB pixels and its factors over 256 (centre " + std::to_string(s.fog[0][2]) + ")");
+    check((gx::shape_words(f->draws[0].shape)[gx::kShapeWords - 1] & 0x10u) != 0, "decode: a ranged fog's draw has the shape that adjusts it");
+    gx::recycle_frame(std::move(f));
+}
+
+// GXPreLoadEntireTexture (BP 0x60-0x63) and a map read from TMEM (TEXIMAGE1 bit 21): an I8 texture
+// copied whole to the even bank, an RGBA8 one split between the banks, each decoding as the same
+// bytes in memory would.
+void tmem_preload() {
+    constexpr uint32_t kI8 = 0x00990000u, kRgba = 0x00990100u;
+    for (uint32_t i = 0; i < 32; ++i) guest(kI8)[i] = uint8_t(i * 7 + 3);
+    for (uint32_t i = 0; i < 64; ++i) guest(kRgba)[i] = uint8_t(i * 13 + 1);
+    Stream st;
+    stream_begin(st);
+    st.bp(0x60, kI8 >> 5), st.bp(0x61, 0x2000u >> 5), st.bp(0x62, 0), st.bp(0x63, 1);
+    st.texture(0, 8, 4, 1);
+    st.bp(0x8C, (0x2000u >> 5) | (1u << 21));  // preloaded, at TMEM 0x2000
+    stream_quad(st, 10, 10, 50, 50, -0.5f, 0xFFFFFFFFu, true);
+    st.bp(0x60, kRgba >> 5), st.bp(0x61, 0x3000u >> 5), st.bp(0x62, 0x84000u >> 5), st.bp(0x63, 1u | (3u << 15));
+    st.texture(0, 4, 4, 6);
+    st.bp(0x8C, (0x3000u >> 5) | (1u << 21)), st.bp(0x90, 0x84000u >> 5);
+    stream_quad(st, 10, 10, 50, 50, -0.5f, 0xFFFFFFFFu, true);
+    st.bp(0x8C, 0), st.bp(0x90, 0);
+    st.end_frame();
+    st.send();
+    std::unique_ptr<gx::Frame> f = gx::next_frame(0);
+    if (!f) {
+        check(false, "decode: a frame with preloaded textures");
+        return;
+    }
+    std::vector<uint8_t> i8(8 * 4 * 4), rgba(4 * 4 * 4);
+    gx::decode_texture(1, guest(kI8), 8, 4, nullptr, 0, i8.data());
+    gx::decode_texture(6, guest(kRgba), 4, 4, nullptr, 0, rgba.data());
+    bool got_i8 = false, got_rgba = false;
+    for (const gx::Texture& t : f->textures) {
+        if (t.width == 8 && t.height == 4 && t.rgba == i8) got_i8 = true;
+        if (t.width == 4 && t.height == 4 && t.rgba == rgba) got_rgba = true;
+    }
+    check(got_i8, "decode: a texture preloaded into TMEM's even bank is drawn from there");
+    check(got_rgba, "decode: an RGBA8 texture preloaded across both banks is drawn as its bytes in memory");
+    gx::recycle_frame(std::move(f));
+}
+
+// GXSetCoPlanar (BP 0x00 bit 19): a decal's state carries the last triangle drawn before it (here a
+// quad's second triangle, under the identity), in its own position matrix's object space, with that
+// matrix's row plus one; a draw after it is cleared again has none.
+void zfreeze_reference() {
+    Stream st;
+    stream_begin(st);
+    stream_quad(st, 10, 20, 50, 60, -0.25f, 0xFFFFFFFFu);
+    st.bp(0x00, (1u << 4) | (1u << 19));
+    stream_quad(st, 15, 25, 30, 40, -0.75f, 0xFFFFFFFFu);
+    st.bp(0x00, 1u << 4);
+    stream_quad(st, 15, 25, 30, 40, -0.75f, 0xFFFFFFFFu);
+    st.end_frame();
+    st.send();
+    std::unique_ptr<gx::Frame> f = gx::next_frame(0);
+    if (!f || f->draws.size() != 3) {
+        check(false, "decode: a surface, a decal on it and a draw after make three draws (" + std::to_string(f ? f->draws.size() : 0) + ")");
+        if (f) gx::recycle_frame(std::move(f));
+        return;
+    }
+    const gx::State decal = f->states[f->draws[1].state], after = f->states[f->draws[2].state], before = f->states[f->draws[0].state];
+    const float want[3][3] = {{10, 20, -0.25f}, {50, 60, -0.25f}, {10, 60, -0.25f}};
+    bool corners = decal.zfreeze[0][3] == 1.0f;
+    for (int k = 0; k < 3; ++k)
+        for (int j = 0; j < 3; ++j) corners = corners && std::fabs(decal.zfreeze[k][j] - want[k][j]) < 1e-4f;
+    check(corners, "decode: a decal's state carries the reference triangle's corners and its matrix row");
+    check(before.zfreeze[0][3] == 0.0f && after.zfreeze[0][3] == 0.0f, "decode: draws without zfreeze carry no reference");
+    gx::recycle_frame(std::move(f));
+}
+
 int decode_test() {
     using namespace decode;
     const bool force_full = [] { const char* e = std::getenv("BILLY_FULL_VERTICES"); return e && *e && *e != '0'; }();
@@ -3191,6 +3311,10 @@ int decode_test() {
     lines_as_quads();
     quad_extents();
     gamma_dither_and_formats();
+    z16_depth();
+    fog_range_terms();
+    tmem_preload();
+    zfreeze_reference();
     check(force_full ? layouts_seen[gx::kLayoutFull] == layouts().size()
                      : layouts_seen[0] && layouts_seen[1] && layouts_seen[2] && layouts_seen[3] && layouts_seen[4],
           "decode: every vertex layout was met (full " + std::to_string(layouts_seen[0]) + ", small " + std::to_string(layouts_seen[1]) +

@@ -293,8 +293,8 @@ void on_bp(Cpu& c, uint32_t reg, uint32_t value) {
         else ++g_stats.texture_copies;
         gx::record_copy(regs(), value);
         break;
-    case 0x63:                                                      // TMEM preload
-        if (value & 0x7FFF) rt::fatal(reported(c), "GX preloads TMEM (BP 63 = %06X): not handled", value);
+    case 0x63:                                                      // TMEM preload (GXPreLoadEntireTexture)
+        if (value & 0x7FFF) gx::record_tmem_preload(regs(), value);
         break;
     case 0x65: gx::record_tlut_load(regs(), value); break;          // palette load
     default: break;
@@ -760,7 +760,12 @@ void decode(Cpu& c, const uint8_t* data, size_t size, size_t& used, bool in_disp
         }
         case kCall:  // CALL_DL: address, size
             if (left < 9) return stop();
-            if (in_display_list) rt::fatal(reported(c), "GX display list calls another display list");
+            if (in_display_list) {  // (the command processor doesn't nest display lists: the call is passed over, not the game stopped)
+                static bool said = false;
+                if (!said) said = true, rt::log("gpu: a display list calls another display list (at %08X): the call is passed over", unsigned(be32(p + 1)));
+                n = 9;
+                break;
+            }
             if (g_dff_recording) {
                 char line[96];
                 g_dl_call_at = g_dff->bytes.size();

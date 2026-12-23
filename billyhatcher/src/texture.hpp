@@ -15,7 +15,13 @@
 namespace billy::gx {
 
 // BP 0x65: copy `bytes` of palette from guest memory into TMEM.
+// `tmem_address` as the palette registers give it (BP 0x65 and 0x98's low ten bits, times 512): from
+// the start of TMEM's upper half, where the console keeps palettes.
 void load_tlut(uint32_t source, uint32_t tmem_address, uint32_t bytes);
+// BP 0x63 (GXPreLoadEntireTexture): `lines` of 32 bytes from guest memory into TMEM at `even` (bytes);
+// with `type` 3 (RGBA8) each 64 bytes split, the first 32 to the even bank and the rest to `odd`.
+// A texture map whose TEXIMAGE1 says preloaded (bit 21) is then read from TMEM (texture_for).
+void preload_tmem(uint32_t source, uint32_t even, uint32_t odd, uint32_t lines, unsigned type);
 
 // The texture texture map `map` names in the BP registers `bp`: its id,
 // decoded into `frame` if it's new or its memory changed. Width and height
@@ -87,7 +93,9 @@ bool z_peeks_wanted();
 // middle and low bytes, then 255), readable until the next call; null: none (the renderer is
 // going). Returns once no peek reads the one before.
 constexpr uint32_t kEfbZWidth = 640, kEfbZHeight = 528;
-void z_kept(const uint8_t* rgba);
+// `z16`: of an EFB in RGB565_Z16, which holds sixteen bits of depth: a peek reads those (the top
+// sixteen of the 24 kept), as the console answers for that format.
+void z_kept(const uint8_t* rgba, bool z16 = false);
 
 // ---- texture memory watched for writes (texture.cpp)
 //

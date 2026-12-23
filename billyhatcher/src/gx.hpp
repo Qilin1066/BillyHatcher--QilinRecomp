@@ -139,11 +139,15 @@ struct State {
     int32_t konst[4][4];     // the konstant colours
     int32_t indmtx[6][4];    // indirect matrices: two rows each, scale in .w
     int32_t misc[4][4];      // [0]: alpha refs, fog; [1]: fog colour; [2]: z texture
-    float fog[2][4];         // a, b magnitude, b shift; range: center, ... (see shader)
-    float fog_range[3][4];
+    float fog[2][4];         // [0]: a, c (the fog's own terms), the range adjustment's centre in EFB pixels
+    float fog_range[3][4];   // the range adjustment's ten factors (BP 0xE9-0xED over 256), four a vector
+    // GXSetCoPlanar's decals (BP 0x00 bit 19, zfreeze): the reference triangle's corners in the
+    // object space of the position matrix whose row plus one is [0].w (0: not frozen). gx.vert puts
+    // each vertex on that triangle's plane of depth, as the hardware's setup unit keeps it.
+    float zfreeze[3][4];
 };
 // Where state.glsl finds each member, in 16-byte vectors (its st_ functions).
-static_assert(sizeof(State) == 312 * 16 && offsetof(State, nrmmtx) == 64 * 16 && offsetof(State, postmtx) == 96 * 16 &&
+static_assert(sizeof(State) == 315 * 16 && offsetof(State, zfreeze) == 312 * 16 && offsetof(State, nrmmtx) == 64 * 16 && offsetof(State, postmtx) == 96 * 16 &&
               offsetof(State, lights) == 160 * 16 && offsetof(State, projection) == 200 * 16 && offsetof(State, pixel_center) == 204 * 16 &&
               offsetof(State, materials) == 205 * 16 && offsetof(State, xf) == 209 * 16 && offsetof(State, bp) == 217 * 16 &&
               offsetof(State, texdims) == 281 * 16 && offsetof(State, tev_regs) == 289 * 16 && offsetof(State, konst) == 293 * 16 &&
@@ -560,6 +564,7 @@ struct Frame {
     // before packet z_at (packets.size(): after the last), at the frame's last draw sync token, else
     // before its copy to the frame buffer, whose clear would lose it. -1: not kept.
     int32_t z_at = -1;
+    bool z16 = false;  // ... where the EFB held 16-bit depth (RGB565_Z16): a peek then reads 16 bits (texture.hpp's z_kept)
     // Empty again, keeping the vectors' capacity (recycle_frame). A new
     // member must be reset here too.
     void clear() {
@@ -571,6 +576,7 @@ struct Frame {
         foretold = confirming = false;
         serial = 0;
         z_at = -1;
+        z16 = false;
     }
 };
 // For a fatal error met while decoding (a texture, array or list outside memory): where the

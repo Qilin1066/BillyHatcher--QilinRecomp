@@ -273,6 +273,14 @@ ivec4 sample_tex(uint map, ivec2 uv) {
     // as well, Vulkan adds the two, and a texture of several levels was drawn at twice its bias.)
     return iround(255.0 * texture(samp[map], coords));
 }
+// The same with the level of detail from other coordinates (`lod`, in texels): an indirect stage's
+// "unmodified coordinates for LOD" (BP 0x10 + stage, bit 19) picks the level by the stage's own
+// coordinate, not the bumped one.
+ivec4 sample_tex_lod(uint map, ivec2 uv, vec2 lod) {
+    vec2 size = vec2(c_texdims(map).xy);
+    vec2 at = lod / size;
+    return iround(255.0 * textureGrad(samp[map], vec2(uv) / (size * 128.0), dFdx(at), dFdy(at)));
+}
 
 // A point's texture coordinate offset (renderer.cpp sets pc.flags bit 10 for points): with the
 // coordinate's SU_SSIZE bit 19 set (BP 0x30 + 2i), it grows across the point from none at its upper
@@ -284,12 +292,14 @@ vec2 point_offset(uint i) {
     return gl_PointCoord * kOffsets[bits(bp_dyn(0x22u), 19u, 3u)];
 }
 
-ivec2 tex_coord(uint i) {
+// Texture coordinate i in texels of its scale (BP 0x30 + 2i), and as the TEV's fixed point (7 bits of fraction).
+vec2 texel_coord(uint i) {
     vec3 t = tex[i];
     t.xy += point_offset(i);
     vec2 c = t.z == 0.0 ? t.xy : t.xy / t.z;
-    return ivec2(c * vec2(c_texdims(i).zw * 128));
+    return c * vec2(c_texdims(i).zw);
 }
+ivec2 tex_coord(uint i) { return ivec2(texel_coord(i) * 128.0); }
 
 ivec4 swizzle(uint s, ivec4 c) {
     uint lo = bp(0xF6u + s * 2u), hi = bp(0xF6u + s * 2u + 1u);
@@ -492,7 +502,10 @@ void tev_stage(uint stage, uint genmode, inout ivec3 tevcoord) {
     }
 
     if (texture_enabled) {
-        RawTexColor = sample_tex(bits(order, 0u, 3u), tevcoord.xy);
+        if (tevind != 0u && bits(tevind, 19u, 1u) != 0u)
+            RawTexColor = sample_tex_lod(bits(order, 0u, 3u), tevcoord.xy, texel_coord(bits(order, 3u, 3u)));
+        else
+            RawTexColor = sample_tex(bits(order, 0u, 3u), tevcoord.xy);
         TexColor = swizzle(bits(ac, 2u, 2u), RawTexColor);
     } else {
         TexColor = ivec4(255);
@@ -629,7 +642,10 @@ void main() {
         zCoord = (zop == 1u ? zCoord + zt : zt) & 0xFFFFFF;
     }
 #ifdef ZTEX_DEPTH
-    gl_FragDepth = float(zCoord) / 16777216.0;
+    // An RGB565_Z16 EFB keeps sixteen bits of depth (the recorder gives its draws this variant):
+    // what is compared and written is the top sixteen of the 24, so a copy or a peek of it reads
+    // those widened by eight zero bits.
+    gl_FragDepth = float(efb_rgb565() ? (zCoord & 0xFFFF00) : zCoord) / 16777216.0;
 #endif
 
     // Alpha test.
@@ -655,18 +671,9 @@ void main() {
 #endif
     if (TevResult.a == 1) TevResult.a = 0;  // passes the test, does nothing in blending
 
-    // The EFB with alpha has six bits a channel, dithered if the game asks. In
-    // true colour (pc.flags bit 8, the "true colour" setting) all eight bits
-    // are kept and nothing is dithered.
-    // An RGB565 EFB is dithered alike, by the steps of its five bits (twice the six's) for red and blue.
+    // How the EFB keeps its colour (dithered and narrowed below, after the fog).
     bool rgba6 = efb_rgba6() && (draw_flags() & 0x100u) == 0u;
     bool rgb565 = efb_rgb565() && (draw_flags() & 0x100u) == 0u;
-    if ((rgba6 || rgb565) && efb_dither()) {  // dither, 2x2 Bayer
-        ivec2 d = ivec2(gl_FragCoord.xy / vec2(pc.scale_x, pc.scale)) & 1;
-        int k = (d.x ^ d.y) * 2 + d.y;
-        if (rgba6) TevResult.rgb = (TevResult.rgb - (TevResult.rgb >> 6)) + k;
-        else TevResult.rgb = (TevResult.rgb - (TevResult.rgb >> ivec3(5, 6, 5))) + k * ivec3(2, 1, 2);
-    }
 
     // Fog.
     uint fogfn = fog_function();
@@ -677,11 +684,17 @@ void main() {
         else
             ze = c_fog().x * float(zCoord) / 16777216.0;
         if (fog_ranged()) {
-            float offset = (2.0 * ((gl_FragCoord.x / pc.scale_x) / c_fog().w)) - 1.0 - c_fog().z;
-            float floatindex = clamp(9.0 - abs(offset) * 9.0, 0.0, 9.0);
-            uint lo = uint(floatindex), hi = lo + 1u;
-            float k = mix(c_fog_range(lo >> 2u)[lo & 3u], c_fog_range(hi >> 2u)[hi & 3u], fract(floatindex));
-            ze *= sqrt(offset * offset + k * k) / k;
+            // The range adjustment (GXSetFogRangeAdj): BP 0xE9-0xED hold ten factors over 256, the
+            // cosine of the angle off the axis at 32, 64 ... 320 pixels across from the centre
+            // (BP 0xE8, in EFB pixels here: c_fog().z), as GXInitFogAdjTable makes them; the eye's
+            // depth over it is the distance. Between two the factor is interpolated (at the centre
+            // itself it is 1), past the last the last holds.
+            float u = abs(gl_FragCoord.x / pc.scale_x - c_fog().z) / 32.0;
+            uint i = min(uint(u), 9u);
+            float below = i == 0u ? 1.0 : c_fog_range((i - 1u) >> 2u)[(i - 1u) & 3u];
+            float above = c_fog_range(i >> 2u)[i & 3u];
+            float k = mix(below, above, clamp(u - float(i), 0.0, 1.0));
+            if (k > 0.0) ze /= k;
         }
         float fog = clamp(ze - c_fog().y, 0.0, 1.0);
         if (fogfn == 4u) fog = 1.0 - exp2(-8.0 * fog);
@@ -690,6 +703,18 @@ void main() {
         else if (fogfn == 7u) { fog = 1.0 - fog; fog = exp2(-8.0 * fog * fog); }
         int ifog = iround(fog * 256.0);
         TevResult.rgb = (TevResult.rgb * (256 - ifog) + c_misc(1).rgb * ifog) >> 8;
+    }
+
+    // The EFB with alpha has six bits a channel, dithered if the game asks. In true colour
+    // (pc.flags bit 8, the "true colour" setting) all eight bits are kept and nothing is dithered.
+    // An RGB565 EFB is dithered alike, by the steps of its five bits (twice the six's) for red and
+    // blue. After the fog, which the TEV's end adds to the colour: the pixel engine dithers what
+    // reaches it.
+    if ((rgba6 || rgb565) && efb_dither()) {  // dither, 2x2 Bayer
+        ivec2 d = ivec2(gl_FragCoord.xy / vec2(pc.scale_x, pc.scale)) & 1;
+        int k = (d.x ^ d.y) * 2 + d.y;
+        if (rgba6) TevResult.rgb = (TevResult.rgb - (TevResult.rgb >> 6)) + k;
+        else TevResult.rgb = (TevResult.rgb - (TevResult.rgb >> ivec3(5, 6, 5))) + k * ivec3(2, 1, 2);
     }
 
     // An RGB565 EFB keeps five, six and five bits (copy.frag widens them again), unless in true colour.

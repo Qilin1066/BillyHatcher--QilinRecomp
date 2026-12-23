@@ -121,6 +121,33 @@ void expand(inout vec4 position, inout vec3 o_tex[8]) {
         if (bits(bp_dyn(0x30u + 2u * i), enable, 1u) != 0u) o_tex[i].xy += grow * amount;
 }
 
+// A point of an object as vertex_main places it in clip space, under position matrix row `posidx`.
+vec4 clip_position(vec3 raw, uint posidx) {
+    vec4 rawpos = vec4(raw, 1.0);
+    vec4 pos = vec4(dot(st_posmtx(posidx), rawpos), dot(st_posmtx(posidx + 1u), rawpos), dot(st_posmtx(posidx + 2u), rawpos), 1.0);
+    vec4 o = vec4(dot(st_projection(0), pos), dot(st_projection(1), pos), dot(st_projection(2), pos), dot(st_projection(3), pos));
+    o.z = o.w * st_pixel_center().w - o.z * st_pixel_center().z;
+    o.xy *= sign(st_pixel_center().xy * vec2(1.0, -1.0));
+    o.xy = o.xy - o.w * st_pixel_center().xy;
+    return vec4(o.x, -o.y, o.z, o.w);
+}
+
+// GXSetCoPlanar (BP 0x00 bit 19, zfreeze): the draw's depth is the reference triangle's, the last
+// drawn before it was set (state.glsl's st_zfreeze: its corners, in the object space of position
+// matrix row `row`), as the setup unit keeps that triangle's plane of depth for the decals after
+// it. Each vertex takes the plane's depth where it lands on the screen; the rasteriser interpolates
+// depth linearly across the screen, so every pixel between gets the plane's own. A reference behind
+// the eye or seen edge on has no plane: the draw keeps its own depth.
+void freeze_depth(inout vec4 position, uint row) {
+    vec4 a = clip_position(st_zfreeze(0u).xyz, row), b = clip_position(st_zfreeze(1u).xyz, row), c = clip_position(st_zfreeze(2u).xyz, row);
+    if (!(a.w > 0.0 && b.w > 0.0 && c.w > 0.0 && position.w > 0.0)) return;
+    vec3 A = a.xyz / a.w, B = b.xyz / b.w, C = c.xyz / c.w;
+    vec3 n = cross(B - A, C - A);
+    if (!(abs(n.z) > 1e-20)) return;
+    vec2 p = position.xy / position.w;
+    position.z = (A.z - (n.x * (p.x - A.x) + n.y * (p.y - A.y)) / n.z) * position.w;
+}
+
 void vertex_main() {
     vec4 rawpos = vec4(a_pos, 1.0);
     uint posidx = mtx_index(0u);
@@ -238,6 +265,7 @@ void vertex_main() {
 
     vec4 position = vec4(o_pos.x, -o_pos.y, o_pos.z, o_pos.w);
     if ((pc.flags & (EXPAND_LINES | EXPAND_POINTS)) != 0u) expand(position, o_tex);
+    else if (st_zfreeze(0u).w != 0.0) freeze_depth(position, uint(st_zfreeze(0u).w) - 1u);
     colors_0 = o_colors_0;
     colors_1 = o_colors_1;
     tex = o_tex;

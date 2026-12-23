@@ -1033,7 +1033,7 @@ constexpr uint32_t derived_of(unsigned reg) {
     if ((reg >= 0x88 && reg <= 0x8B) || (reg >= 0xA8 && reg <= 0xAB) || (reg >= 0x30 && reg <= 0x3F)) return kDerTexdims;
     if (reg >= 0xE0 && reg <= 0xE7) return kDerTev;
     if (reg >= 0x06 && reg <= 0x0E) return kDerInd;
-    if (reg >= 0xE8 && reg <= 0xF2) return kDerFog;  // (and the viewport's width, XF 0x101A)
+    if ((reg >= 0xE8 && reg <= 0xF2) || reg == 0x59) return kDerFog;  // (0x59: the scissor's offset, which the range's centre is measured from)
     return reg == 0xF4 ? uint32_t{kDerZtex} : 0u;
 }
 void build_bp_derived(const Registers& r, State& s, uint32_t groups = ~0u);
@@ -1174,7 +1174,6 @@ void build_bp(const Registers& r, State& s) {
 }
 // What the shaders take from BP registers worked out (and the fog's part of the viewport).
 void build_bp_derived(const Registers& r, State& s, uint32_t groups) {
-    const uint32_t* xf = r.xf;
     if (groups & kDerTexdims) {
         for (unsigned m2 = 0; m2 < 8; ++m2) {
             const uint32_t image0 = r.bp[(m2 < 4 ? 0x88 : 0xA8) + m2 % 4];
@@ -1211,15 +1210,17 @@ void build_bp_derived(const Registers& r, State& s, uint32_t groups) {
         s.misc[0][0] = int32_t(b_mag);
         s.misc[0][1] = int32_t(b_shf);
         for (int k = 0; k < 3; ++k) s.misc[1][k] = int32_t((r.bp[0xF2] >> (16 - 8 * k)) & 255);
-        // Fog's range adjustment: the screen's centre in -1..1, and the K table (scaled by 4 / 256).
+        // Fog's range adjustment (GXSetFogRangeAdj): its centre in EFB pixels (BP 0xE8 and the
+        // scissor's offset, BP 0x59, both carry GX's 342 of offset, which cancels), and the table of
+        // ten factors over 256 (GXInitFogAdjTable's: 256 times the cosine of the angle off the axis at
+        // 32, 64 ... 320 pixels from the centre), as gx.frag reads them.
         const uint32_t range = r.bp[0xE8];
-        const float wd2 = 2.0f * as_float(xf[0x101A]);
-        s.fog[0][2] = ((float(int(range & 0x3FF)) - 342.0f) / wd2) * 2.0f - 1.0f;
-        s.fog[0][3] = wd2;
+        s.fog[0][2] = float(int(range & 0x3FF) - (int(r.bp[0x59] & 0x3FF) << 1));
+        s.fog[0][3] = 0.0f;
         for (int i = 0; i < 5; ++i) {
             const uint32_t k = r.bp[0xE9 + i];
-            s.fog_range[(2 * i) / 4][(2 * i) % 4] = float(k & 0xFFF) / 64.0f;
-            s.fog_range[(2 * i + 1) / 4][(2 * i + 1) % 4] = float((k >> 12) & 0xFFF) / 64.0f;
+            s.fog_range[(2 * i) / 4][(2 * i) % 4] = float(k & 0xFFF) / 256.0f;
+            s.fog_range[(2 * i + 1) / 4][(2 * i + 1) % 4] = float((k >> 12) & 0xFFF) / 256.0f;
         }
     }
     // Z texture bias.
@@ -1483,6 +1484,10 @@ static void make_look(const Registers& r) {
     // Z compared before texturing: the depth is written whatever the alpha test
     // then says. Only a test that can fail needs the pipeline that orders it so.
     else if (d.depth_test && d.depth_write && ((r.bp[0x43] >> 6) & 1) && !alpha_test_passes(r.bp[0xF3])) d.pipeline.depth_out = 2;
+    // An RGB565_Z16 EFB (the antialiased modes' format) holds sixteen bits of depth: the shader
+    // narrows what is compared and written to them (gx.frag's ZTEX_DEPTH variant). Only those draws
+    // write their depth from the shader; the common formats keep the GPU's own.
+    else if (d.depth_test && (r.bp[0x43] & 7) == 2) d.pipeline.depth_out = 1;
     g_look.depth_test = d.depth_test, g_look.depth_func = d.depth_func, g_look.depth_write = d.depth_write;
     g_look.pipeline = d.pipeline;
     // The viewport and scissor, again only when their nine registers change (a frame has a few).
@@ -1543,7 +1548,7 @@ void xf_changed(uint32_t address, uint32_t count) {
     if (overlaps(0x600, 0x680)) parts |= kPartLights;
     if (overlaps(0x1000, 0x1060)) parts |= kPartXfRegs;
     if (parts) g_dirty = true, g_parts |= parts;  // the rest of XF memory isn't in the state
-    if (parts & kPartXfRegs) g_look.valid = false, g_derived |= kDerFog;  // (the fog reads the viewport's width)
+    if (parts & kPartXfRegs) g_look.valid = false;
 }
 
 static void record_primitive_timed(const Registers& r, uint8_t opcode, const uint8_t* data, uint32_t count);
@@ -1603,6 +1608,7 @@ static void check_state_built(const Registers& r, const States& states, uint32_t
     State whole, kept;
     build_state(r, whole, kPartAll);
     states.resolve(states.size() - 1, kept);
+    std::memcpy(whole.zfreeze, kept.zfreeze, sizeof whole.zfreeze);  // (the primitive's, not the registers')
     if (std::memcmp(&whole, &kept, sizeof whole) != 0)
         rt::fatal(nullptr, "BILLY_CHECK_DECODE: a state built from the one before differs (parts %X)", parts);
 }
@@ -1629,6 +1635,77 @@ static uint32_t expand_lines_and_points(std::vector<Vertex, Unfilled<Vertex>>& v
         }
     }
     return quads;
+}
+
+// ---- GXSetCoPlanar's decals (BP 0x00 bit 19, zfreeze)
+//
+// While the bit is set the setup unit keeps the plane of depth of the last triangle it set up before
+// (the reference: a wall, a floor), and the triangles drawn meanwhile (decals: a shadow, a mark) take
+// their depth from that plane, so they never fight with it. The reference is noted for every
+// triangle primitive drawn with the bit clear: its last triangle's corners in view space (the
+// matrices may change before the decals come). A decal's state carries them in the object space of
+// its own position matrix (State::zfreeze), where gx.vert places them as it places the decal's
+// vertices: through the same projection, and moving with that matrix in pictures between frames.
+static struct {
+    bool valid = false;
+    float view[3][3];
+} g_reference;
+// A vertex of the frame's layout `small`: its position and position matrix row.
+static void vertex_at(const Frame& f, const Draw& d, uint8_t small, uint32_t i, float pos[3], uint32_t& row) {
+    const auto take = [&](const auto& v) { std::memcpy(pos, v.pos, 12), row = vertex_matrices(d, v)[0] & 0x3Fu; };
+    switch (small) {
+        case kLayoutSmall: take(f.small[i]); break;
+        case kLayoutTiny: take(f.tiny[i]); break;
+        case kLayoutGround: take(f.ground[i]); break;
+        case kLayoutLit: take(f.lit[i]); break;
+        default: take(f.vertices[i]); break;
+    }
+}
+// Position matrix row `row` applied to `p` (XF's rows of four).
+static void transform(const Registers& r, uint32_t row, const float p[3], float out[3]) {
+    for (uint32_t k = 0; k < 3; ++k) {
+        const uint32_t* m = r.xf + 4 * (row + k);
+        out[k] = as_float(m[0]) * p[0] + as_float(m[1]) * p[1] + as_float(m[2]) * p[2] + as_float(m[3]);
+    }
+}
+// Draw d's last triangle (its vertices, as drawn) is the reference from now on.
+static void note_reference(const Registers& r, const Frame& f, const Draw& d) {
+    if (d.index_count < 3) return;
+    uint32_t ix[3];
+    const uint32_t end = d.first_index + d.index_count;
+    for (uint32_t k = 0; k < 3; ++k) ix[k] = d.direct ? end - 3 + k : f.indices[end - 3 + k];
+    for (uint32_t k = 0; k < 3; ++k) {
+        float p[3];
+        uint32_t row;
+        vertex_at(f, d, d.pipeline.small_vertices, ix[k], p, row);
+        transform(r, row, p, g_reference.view[k]);
+    }
+    g_reference.valid = true;
+}
+// A decal's State::zfreeze: the reference's corners under position matrix row `row` (the inverse of
+// its 3x4 matrix applied to them), [0].w its row plus one. Zero (not frozen) without a reference or
+// with a matrix that has no inverse.
+static void frozen_corners(const Registers& r, uint32_t row, float out[3][4]) {
+    std::memset(out, 0, sizeof(float[3][4]));
+    if (!g_reference.valid) {
+        static bool said = false;
+        if (!said) said = true, rt::log("gx: decals drawn with GXSetCoPlanar and no triangle before them: drawn at their own depth");
+        return;
+    }
+    double a[3][4];
+    for (uint32_t k = 0; k < 3; ++k)
+        for (uint32_t j = 0; j < 4; ++j) a[k][j] = as_float(r.xf[4 * (row + k) + j]);
+    const double c00 = a[1][1] * a[2][2] - a[1][2] * a[2][1], c01 = a[1][2] * a[2][0] - a[1][0] * a[2][2], c02 = a[1][0] * a[2][1] - a[1][1] * a[2][0];
+    const double det = a[0][0] * c00 + a[0][1] * c01 + a[0][2] * c02;
+    if (!(std::fabs(det) > 1e-30)) return;
+    const double inv[3][3] = {{c00 / det, (a[0][2] * a[2][1] - a[0][1] * a[2][2]) / det, (a[0][1] * a[1][2] - a[0][2] * a[1][1]) / det},
+                              {c01 / det, (a[0][0] * a[2][2] - a[0][2] * a[2][0]) / det, (a[0][2] * a[1][0] - a[0][0] * a[1][2]) / det},
+                              {c02 / det, (a[0][1] * a[2][0] - a[0][0] * a[2][1]) / det, (a[0][0] * a[1][1] - a[0][1] * a[1][0]) / det}};
+    for (uint32_t k = 0; k < 3; ++k) {
+        const double q[3] = {g_reference.view[k][0] - a[0][3], g_reference.view[k][1] - a[1][3], g_reference.view[k][2] - a[2][3]};
+        for (uint32_t j = 0; j < 3; ++j) out[k][j] = float(inv[j][0] * q[0] + inv[j][1] * q[1] + inv[j][2] * q[2]);
+    }
+    out[0][3] = float(row + 1);
 }
 
 static void record_primitive_timed(const Registers& r, uint8_t opcode, const uint8_t* data, uint32_t count) {
@@ -1737,6 +1814,20 @@ static void record_primitive_timed(const Registers& r, uint8_t opcode, const uin
         expand = type == 7 ? kExpandPoints : kExpandLines;
         quads = expand_lines_and_points(f.vertices, first, count, type);
     }
+    // GXSetCoPlanar: a decal's state carries the reference triangle (State::zfreeze); a change of it
+    // is a new state, which no primitive before joins.
+    const bool frozen = type <= 4 && ((r.bp[0x00] >> 19) & 1);
+    float zf[3][4] = {};
+    if (frozen) {
+        float p[3];
+        uint32_t row;
+        Draw probe{};  // (the matrix rows a GroundVertex or LitVertex draw gives its vertices)
+        std::memcpy(probe.constants.matrices, plan.mtx_words, sizeof probe.constants.matrices);
+        vertex_at(f, probe, small, first, p, row);  // (the decal's first vertex: its position matrix)
+        frozen_corners(r, row, zf);
+    }
+    const bool zf_changed = std::memcmp(zf, g_built.zfreeze, sizeof zf) != 0;
+    if (zf_changed) g_dirty = true;
     auto& ix = f.indices;
     // Sized once, then written through a pointer.
     const auto grow = [&](size_t n) {
@@ -1799,16 +1890,18 @@ static void record_primitive_timed(const Registers& r, uint8_t opcode, const uin
         }
         triangles(type, first, count);
         d.index_count = uint32_t(ix.size()) - d.first_index;
+        if (type <= 4 && !frozen) note_reference(r, f, d);
         return;
     }
     if (g_dirty) {
         // From the frame's last state where there is one, redoing what changed.
         // (Into the state last built, then into the frame: only the blocks that differ are copied.)
         const uint32_t parts = f.states.empty() ? uint32_t(kPartAll) : g_parts;
-        if (parts == kPartAll) build_whole(r, g_built), f.states.push(g_built);
+        if (parts == kPartAll) build_whole(r, g_built), std::memcpy(g_built.zfreeze, zf, sizeof zf), f.states.push(g_built);
         else {
             uint32_t maybe;
-            const uint32_t known = build_changed(r, g_built, parts, maybe);
+            uint32_t known = build_changed(r, g_built, parts, maybe);
+            if (zf_changed) std::memcpy(g_built.zfreeze, zf, sizeof zf), known |= block_mask(offsetof(State, zfreeze), sizeof zf);
             f.states.push(g_built, maybe & ~known, known);
         }
         if (g_check_decode && parts != kPartAll) [[unlikely]] check_state_built(r, f.states, parts);
@@ -1887,6 +1980,7 @@ static void record_primitive_timed(const Registers& r, uint8_t opcode, const uin
     f.packets.push_back({Packet::kDraw, uint32_t(f.draws.size())});
     g_join = {type <= 4, uint32_t(f.draws.size()), has, small};
     f.draws.push_back(d);
+    if (type <= 4 && !frozen) note_reference(r, f, f.draws.back());
 }
 
 static void draw_done();
@@ -1972,6 +2066,12 @@ void record_tlut_load(const Registers& r, uint32_t command) {
     const uint32_t tmem = (command & 0x3FF) << 9, bytes = ((command >> 10) & 0x7FF) * 32;
     load_tlut(source, tmem, bytes);
     g_join.valid = false;  // the same registers, another palette
+}
+void record_tmem_preload(const Registers& r, uint32_t command) {
+    // BP 0x60 the source, 0x61 and 0x62 the even and odd banks' places (in 32-byte lines), the
+    // command the lines (bits 0-14) and how they are laid (15-16: 3, RGBA8's halves split).
+    preload_tmem(bp_address(r.bp[0x60]), (r.bp[0x61] & 0x7FFFu) << 5, (r.bp[0x62] & 0x7FFFu) << 5, command & 0x7FFFu, (command >> 15) & 3u);
+    g_join.valid = false;  // (the same registers may name what is now in TMEM)
 }
 
 
@@ -2068,6 +2168,7 @@ static void end_frame(Frame& f) {
     if (f.z_at < 0 && !f.confirming && z_peeks_wanted()) {  // (no draw sync: before the copy that ends it)
         const bool copy_last = !f.packets.empty() && f.packets.back().kind == Packet::kCopy && f.copies[f.packets.back().index].to_xfb;
         f.z_at = int32_t(f.packets.size()) - (copy_last ? 1 : 0);
+        f.z16 = (g_bp_now[0x43] & 7) == 2;
     }
     f.captured = g_capture_next;
     g_capture_next = false;
@@ -2317,6 +2418,7 @@ static Copy copy_state(const uint32_t* bp, uint32_t command) {
     c.clear_rgba[1] = uint8_t((gb >> 8) & 255), c.clear_rgba[2] = uint8_t(gb & 255);
     if (!alpha_target) c.clear_rgba[3] = 255;
     c.clear_z = bp[0x51] & 0xFFFFFF;
+    if (c.efb_rgb565) c.clear_z &= 0xFFFF00u;  // (a Z16 EFB keeps the top sixteen bits of the clear's depth, as of its draws')
     if (c.to_xfb) {
         // The frame buffer's height after vertical scaling (BP 0x4E: 256 / scale).
         // The hardware's count of lines: the first, then one each 256 / scale of the rest, whole.
@@ -2358,6 +2460,7 @@ static void record_copy_timed(const Registers& r, uint32_t command) {
 void record_draw_sync() {
     if (!z_peeks_wanted()) return;
     g_frame->z_at = int32_t(g_frame->packets.size());
+    g_frame->z16 = (g_bp_now[0x43] & 7) == 2;  // (the EFB's format then: a Z16 one's peeks read 16 bits)
     g_join.valid = false;  // (what is drawn after it is not joined to a draw before it)
 }
 

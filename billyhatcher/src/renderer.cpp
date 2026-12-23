@@ -220,6 +220,7 @@ struct Slot {
     size_t secondaries_used = 0;
     bool recorded = false;  // the frame was drawn as segments
     uint64_t z_frame = 0;  // ... and its frame (Impl::frames)
+    bool z16 = false;      // ... of an EFB with sixteen bits of depth (gx::Frame::z16)
     VkDescriptorPool descriptors = VK_NULL_HANDLE;
     std::vector<Spare> garbage;  // images this frame stopped using: spare once its fence has passed
 };
@@ -2781,7 +2782,7 @@ struct Renderer::Impl {
     // sample a console pixel at any scale or widening), then read back into a buffer of its own.
     // Nothing waits for it: the CPU reads it once the frame's fence has passed (publish_z).
     // Inside the EFB's rendering, as a copy.
-    void keep_z(VkCommandBuffer cmd, Slot& s) {
+    void keep_z(VkCommandBuffer cmd, Slot& s, bool z16) {
         vkCmdEndRendering(cmd);
         barrier(cmd);
         if (!z_image.image) z_image = Image::create(gpu, gx::kEfbZWidth, gx::kEfbZHeight, kColor, kCopied);
@@ -2795,7 +2796,7 @@ struct Renderer::Impl {
         while (taken(k)) ++k;  // (of one more than the slots, one is free)
         Buffer& b = z_buffers[k];
         if (!b.buffer) b = Buffer::host_visible(gpu, VkDeviceSize(gx::kEfbZWidth) * gx::kEfbZHeight * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
-        s.z_buffer = k, s.z_frame = frames;
+        s.z_buffer = k, s.z_frame = frames, s.z16 = z16;
         host::transition(cmd, z_image.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
         VkRenderingAttachmentInfo color{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
         color.imageView = z_image.view;
@@ -2852,7 +2853,7 @@ struct Renderer::Impl {
             Slot& a = *each;
             if (a.z_buffer < 0 || vkGetFenceStatus(gpu.device, a.fence) != VK_SUCCESS) continue;
             if (z_shown < 0 || a.z_frame >= z_shown_frame) {
-                gx::z_kept(static_cast<const uint8_t*>(z_buffers[a.z_buffer].mapped));
+                gx::z_kept(static_cast<const uint8_t*>(z_buffers[a.z_buffer].mapped), a.z16);
                 z_shown = a.z_buffer, z_shown_frame = a.z_frame;
             }
             a.z_buffer = -1;
@@ -3275,7 +3276,7 @@ struct Renderer::Impl {
             if (f.z_at == int32_t(pi)) {
                 close();
                 if (samples > 1) efb_resolve = probing || resolve_all ? kResolveAll : resolve_need[pi];
-                keep_z(cmd, s);
+                keep_z(cmd, s, f.z16);
                 forget();
                 open(-1);
             }
@@ -3431,7 +3432,7 @@ struct Renderer::Impl {
         close();
         if (probing) probe(probe_i);
         efb_resolve = 0;  // (the frame's end: nothing reads it)
-        if (f.z_at >= 0 && size_t(f.z_at) >= f.packets.size()) keep_z(cmd, s);
+        if (f.z_at >= 0 && size_t(f.z_at) >= f.packets.size()) keep_z(cmd, s, f.z16);
         vkCmdEndRendering(cmd);
         efb_secondary = false;
         if (timestamps) {

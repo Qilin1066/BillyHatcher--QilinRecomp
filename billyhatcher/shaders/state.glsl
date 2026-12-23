@@ -66,6 +66,7 @@ ivec4 st_indmtx(uint i) { return own_i(297u + i); }         // 6
 ivec4 st_misc(uint i) { return own_i(303u + i); }           // 4
 vec4 st_fog(uint i) { return own_f(307u + i); }             // 2
 vec4 st_fog_range(uint i) { return own_f(309u + i); }       // 3
+vec4 st_zfreeze(uint i) { return own_f(312u + i); }         // 3
 
 uint bp_dyn(uint i) { return own_u(217u + (i >> 2))[i & 3u]; }
 #ifndef BP_SPECIALIZED  // gx.frag reads the shape registers from specialisation constants
