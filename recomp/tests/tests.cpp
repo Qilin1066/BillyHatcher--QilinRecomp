@@ -2131,6 +2131,40 @@ void test_int_to_float() {
     // A label in the run entered from after the lfd (bne back to the nop before it): a way in from
     // outside the run, so nothing is taken from the stores.
     CHECK(words({kStwLo, kStwHi, 0x60000000u, kLfd, kFsub, 0x4082FFF4u, kBlr}) == kNone);
+    // The high word stored once before a loop (lis r0,0x4330; stw r0,8(r1); then each pass
+    // xoris r3; stw r3,12(r1); lfd; fsub; addi r3,r3,1; bdnz back): the constant, not a read.
+    auto loop = [&](std::initializer_list<uint32_t> before, std::initializer_list<uint32_t> inside = {}) {
+        std::vector<uint32_t> p(before);
+        p.insert(p.end(), {kXoris, kStwLo, kLfd, kFsub, 0x38630001u});
+        p.insert(p.end(), inside);
+        const uint32_t back = static_cast<uint32_t>(-4 * static_cast<int32_t>(5 + inside.size())) & 0xFFFCu;
+        p.insert(p.end(), {0x42000000u | back, kBlr});
+        LiftInput in;
+        in.start = 0x80003000;
+        uint32_t a = in.start;
+        for (uint32_t w : p) in.insns.emplace_back(a, ppc::decode(w)), a += 4;
+        in.is_function = [](uint32_t) { return true; };
+        const Lifted l = lift(in);
+        if (!l.ok) return std::string("not lifted");
+        // The high word the lfd's double is made with: "0x...", or "read" from memory.
+        const size_t at = l.code.find("f1 = fp::from_words(");
+        if (at == std::string::npos) return std::string("other");
+        const std::string high = l.code.substr(at + 20, l.code.find(", stk0);", at) - at - 20);
+        return high == "read32_stack(m, r1 + 8u)" ? std::string("read") : high;
+    };
+    CHECK(loop({kLis, kStwHi}) == "0x43300000u");
+    CHECK(loop({0x38000005u, kStwHi}) == "0x00000005u");                       // li r0,5: any constant
+    CHECK(loop({kLis, 0x38A00000u, 0x7C832378u, kStwHi}) == "0x43300000u");    // li r5,0 and mr r3,r4 between: r0 kept
+    CHECK(loop({kLis, 0x38000001u, kStwHi}) == "0x00000001u");                // li r0,1 after the lis: the value stored
+    CHECK(loop({kLis, 0x30000001u, kStwHi}) == "read");                 // addic r0,r0,1: not a constant known here
+    CHECK(loop({kLis, 0x2C050000u, 0x41820008u, kStwHi}) == "read");    // beq over the stw: a way around it
+    CHECK(loop({kLis, kStwHi}, {0x90810008u}) == "read");               // stw r4,8(r1) in the loop: another store
+    CHECK(loop({kLis, kStwHi}, {0xB081000Au}) == "read");               // sth r4,10(r1): into the word
+    CHECK(loop({kLis, kStwHi}, {0x90810010u}) == "0x43300000u");               // stw r4,16(r1): beside it
+    CHECK(loop({kLis, kStwHi}, {0x90850000u}) == "0x43300000u");               // stw r4,0(r5): no pointer into the frame
+    CHECK(loop({0x38A10008u, kLis, kStwHi}, {0x90850000u}) == "read");  // ... but addi r5,r1,8 made one
+    CHECK(loop({kLis, kStwHi}, {0x38210000u}) == "read");               // addi r1,r1,0 in the loop: r1 written
+    CHECK(loop({kLis, kStwHi}, {0x48000101u}) == "0x43300000u");               // bl in the loop: a callee can't reach 8(r1)
 }
 
 // The floating-point record forms (fp::record, fp::record_pair) and the compares' exception bits:

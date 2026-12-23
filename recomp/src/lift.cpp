@@ -969,7 +969,9 @@ private:
             }
             for (size_t& w : word)
                 if (w != k && !dominated(w, k)) w = k;  // (a way around it: the word is read)
-            if (word[0] == k && word[1] == k) continue;
+            uint32_t high = 0;
+            if (word[0] == k && private_frame && constant_word(k, slot, high)) high_const_[k] = high;
+            if (word[0] == k && word[1] == k && !high_const_.contains(k)) continue;
             int kept[2];
             for (unsigned w = 0; w < 2; ++w) {
                 if (word[w] != k && !kept_.contains(word[w])) kept_[word[w]] = kept_count_++;
@@ -985,7 +987,108 @@ private:
         if (it == forwards_.end()) return {};
         const int32_t slot = f_.insns[cur_].second.simm();
         auto word = [&](int kept, int32_t at) { return kept >= 0 ? std::format("stk{}", kept) : std::format("read32(m, {}{})", R(1), plus(at)); };
-        return std::format("fp::from_words({}, {})", word(it->second.first, slot), word(it->second.second, slot + 4));
+        const auto high = high_const_.find(cur_);
+        const std::string hi = high != high_const_.end() ? std::format("0x{:08X}u", high->second) : word(it->second.first, slot);
+        return std::format("fp::from_words({}, {})", hi, word(it->second.second, slot + 4));
+    }
+    // The high word of the slot lfd k reads, where it is a constant on every way to k (the
+    // int-to-float idiom's 0x43300000, stored once before a loop that converts each pass): the one
+    // store in the function that can reach slot..slot+3 is a stw of a register just set by li or
+    // lis in its own block; every way from the function's start to k passes it; r1 is written on
+    // no way from it to k. Only where the frame is private (no other register can point into it),
+    // and above the 8 bytes a callee writes (the back chain and the saved LR).
+    bool constant_word(size_t k, int32_t slot, uint32_t& value) {
+        if (slot < 8) return false;
+        const size_t n = f_.insns.size();
+        size_t store = n;
+        std::vector<size_t> r1_writes;
+        for (size_t i = 0; i < n; ++i) {
+            const Insn& in = f_.insns[i].second;
+            const ppc::Spec& s = ppc::spec(in.op);
+            int32_t at;
+            unsigned width;
+            if ((s.flags & ppc::kStore) && stack_store(in, at, width)) {
+                if (at + static_cast<int32_t>(width) <= slot || at >= slot + 4) continue;
+                if (in.op != Op::stw || at != slot || store != n) return false;
+                store = i;
+                continue;
+            }
+            if (s.flags & ppc::kStore) {
+                // stwu r1,-N(r1) makes the frame (its back chain below the slot); stmw through r1
+                // covers rS..r31; any other store through r1 (indexed, or with update) may be anywhere.
+                if (in.op == Op::stwu && in.ra() == 1 && in.rd() == 1) {
+                    r1_writes.push_back(i);
+                    continue;
+                }
+                if (in.op == Op::stmw && in.ra() == 1) {
+                    if (in.simm() + 4 * static_cast<int32_t>(32 - in.rd()) <= slot || in.simm() >= slot + 4) continue;
+                    return false;
+                }
+                bool through_r1 = in.ra() == 1;
+                for (const ppc::Opnd o : s.operands) through_r1 = through_r1 || (o == ppc::Opnd::rB && in.rb() == 1);
+                if (through_r1) return false;
+                continue;  // (through another register: not into a private frame)
+            }
+            if (!keeps_stack(in) && !(s.flags & ppc::kBranch)) {
+                // What else may write r1: anything keeps_stack refuses for it, counted as a write.
+                if ((s.operands[0] == ppc::Opnd::rD && in.rd() == 1) || (s.operands[0] == ppc::Opnd::rA && in.ra() == 1) ||
+                    ((s.flags & (ppc::kRaNonZero | ppc::kRaNotZeroOrRd)) && in.ra() == 1) || (in.op == Op::lmw && in.rd() <= 1) ||
+                    in.op == Op::lswi || in.op == Op::lswx)
+                    r1_writes.push_back(i);
+            }
+        }
+        if (store == n) return false;
+        // The value stored: the last write to its register before it, in its own block.
+        const unsigned rs = f_.insns[store].second.rd();
+        bool found = false;
+        for (size_t i = store; i-- > 0;) {
+            if (f_.insns[i + 1].first != f_.insns[i].first + 4 || entries_.contains(f_.insns[i + 1].first)) return false;
+            const Insn& in = f_.insns[i].second;
+            const ppc::Spec& s = ppc::spec(in.op);
+            if ((in.op == Op::addis || in.op == Op::addi) && in.ra() == 0 && in.rd() == rs) {
+                value = in.op == Op::addis ? static_cast<uint32_t>(in.simm()) << 16 : static_cast<uint32_t>(in.simm());
+                found = true;
+                break;
+            }
+            if (s.flags & ppc::kBranch) return false;
+            const std::string_view name = s.name;
+            if ((s.flags & (ppc::kFloat | ppc::kPaired)) && !(s.flags & ppc::kPrivileged) && !name.ends_with("u") && !name.ends_with("ux") &&
+                in.op != Op::mfspr)
+                continue;  // (no GPR written)
+            RegEffects e;
+            if (!simple_effects(in, e) || (e.writes & (1u << rs))) return false;
+        }
+        if (!found) return false;
+        // The function's ways: from its start, does any reach k without passing the store? And may
+        // a way from the store to k write r1?
+        if (succ_.empty()) {
+            succ_ = successors(f_);
+            pred_.assign(n, {});
+            for (size_t i = 0; i < n; ++i)
+                for (size_t t : succ_[i]) pred_[t].push_back(i);
+        }
+        size_t entry = n;
+        for (size_t i = 0; i < n; ++i)
+            if (f_.insns[i].first == f_.start) entry = i;
+        if (entry == n || entry == k) return false;
+        auto reach = [&](size_t from, const std::vector<std::vector<size_t>>& edges, size_t avoid) {
+            std::vector<bool> seen(n, false);
+            std::vector<size_t> todo{from};
+            seen[from] = true;
+            while (!todo.empty()) {
+                const size_t i = todo.back();
+                todo.pop_back();
+                if (i == avoid) continue;
+                for (size_t t : edges[i])
+                    if (!seen[t]) seen[t] = true, todo.push_back(t);
+            }
+            return seen;
+        };
+        if (entry != store && reach(entry, succ_, store)[k]) return false;
+        const std::vector<bool> after = reach(store, succ_, n), before = reach(k, pred_, n);
+        for (size_t i : r1_writes)
+            if (after[i] && before[i]) return false;
+        return true;
     }
 
 public:
@@ -2215,6 +2318,8 @@ private:
     std::map<size_t, unsigned> kept_;  // find_forwards: a stw (by index) whose value stkN keeps
     unsigned kept_count_ = 0;
     std::map<size_t, std::pair<int, int>> forwards_;  // an lfd (by index): its high and low words' stkN (-1: read)
+    std::map<size_t, uint32_t> high_const_;  // an lfd (by index) whose high word is this constant (constant_word)
+    std::vector<std::vector<size_t>> succ_, pred_;  // constant_word: the function's ways, made at its first use
 };
 
 }  // namespace
