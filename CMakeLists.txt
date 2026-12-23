@@ -306,6 +306,8 @@ if(BUILD_TESTING)
     target_link_libraries(qilin_dsp_test PRIVATE qilin_dsp_core qilin_warnings)
     set_source_files_properties("${dsp_synth}" PROPERTIES COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/w,-w>")
     add_test(NAME qilin_dsp_test COMMAND qilin_dsp_test)
+    # The DSP lifter's flag liveness, on small programs of its own.
+    add_test(NAME qilin_dsp_lift_test COMMAND qilin-dsp selftest)
 
     add_executable(qilin_guest_clock_test runtime/tests/guest_clock_test.cpp)
     target_include_directories(qilin_guest_clock_test PRIVATE runtime/src)
@@ -407,7 +409,9 @@ if(BUILD_TESTING)
     add_executable(qilin_seqtest recomp/tests/difftest/seqrun.cpp recomp/tests/difftest/ref.cpp "${seq_cases}")
     target_include_directories(qilin_seqtest PRIVATE recomp/tests/difftest)
     target_link_libraries(qilin_seqtest PRIVATE qilin_core qilin_rt qilin_warnings)
-    set_source_files_properties("${seq_cases}" PROPERTIES COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/w;/bigobj,-w>")
+    # (The trials run in every rounding direction: MSVC's /fp:precise may fold arithmetic as if in
+    # round to nearest, so the cases are compiled with the floating-point environment honoured.)
+    set_source_files_properties("${seq_cases}" PROPERTIES COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/w;/bigobj;/fp:strict,-w>")
     # Keep line numbers for generated cases without full GCC sanitizer debug data.
     if(QILIN_SANITIZE AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
         set_property(SOURCE "${seq_cases}" APPEND PROPERTY COMPILE_OPTIONS -g1)

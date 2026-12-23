@@ -4,6 +4,7 @@
 #include <limits>
 #include <algorithm>
 #include <bit>
+#include <cfenv>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -1008,7 +1009,8 @@ void test_lift() {
     CHECK(entry.code.contains("fn_800031C0(c); return;"));  // the tail call
     const Lifted sw = lifted(0x80003140);
     CHECK(sw.ok);
-    CHECK(sw.code.contains("switch (ctr) { case 0x80003160u: goto L_80003160; case 0x80003168u: goto L_80003168; case 0x80003178u: goto L_80003178;"));
+    // (Dense cases: the target's word from the lowest target, CTR's low two bits clear as bcctr has them.)
+    CHECK(sw.code.contains("switch (((ctr & ~3u) - 0x80003160u) >> 2) { case 0u: goto L_80003160; case 2u: goto L_80003168; case 6u: goto L_80003178;"));
     // A loop's back edge is a safe point when one is due: addi r3,r3,1; cmpwi r3,9; blt -8; stwu r1,-16(r1); blr.
     // Only the stack pointer is written back for it (the function has r1), and a forward branch has none.
     LiftInput loop;
@@ -2146,8 +2148,115 @@ void test_fp_record() {
     CHECK(fcmpo.ok && (fcmpo.code.contains("cr1 = fp::compare(c.fpscr, f1, f2, true);") || fcmpo.code.contains("cr1 = fp::compare_s(c.fpscr, f1, f2, true);")));
 }
 
+// FPSCR[RN] and [NI] as the guest writes them (write_fpscr): the host's rounding direction for
+// every operation and fctiw, IEEE gradual underflow with NI clear, what the record forms set
+// under them; and the lifter around the instructions that write or read the FPSCR.
+void test_fp_modes() {
+    namespace fp = ::qilin::rt::fp;
+    using R = fp::Rec;
+    rt::Cpu c;
+    // (Operands through volatiles: the compiler would fold arithmetic on constants rounding to nearest.)
+    const auto V = [](double d) {
+        volatile double x = d;
+        return static_cast<double>(x);
+    };
+    const auto VF = [](float f) {
+        volatile float x = f;
+        return static_cast<float>(x);
+    };
+    const double above = 1.0 + 0x1.8p-24;  // three quarters of a single's last place above 1
+    const auto low = [](double d) { return static_cast<int32_t>(static_cast<uint32_t>(fp::bits(d))); };
+    // Toward zero (NI kept).
+    CHECK(fp::write_fpscr(c, 5u, 7u) && c.fpscr == 5u && fp::t_mode == 5u && std::fegetround() == FE_TOWARDZERO);
+    CHECK(fp::single(V(above)) == 1.0 && fp::single(V(-above)) == -1.0);
+    CHECK(low(fp::to_int(V(2.5), false)) == 2 && low(fp::to_int(V(-2.7), false)) == -2 && low(fp::to_int(V(2.7), true)) == 2);
+    CHECK(fp::add_s(VF(1.0f), VF(0x1.8p-24f)) == 1.0f);  // (single mode's float arithmetic: the host's, in the same direction)
+    {   // An overflow toward zero is the largest double, and still OX.
+        uint32_t f = 0;
+        const double big = std::numeric_limits<double>::max();
+        const double r = fp::flush(fp::mul(V(big), V(2.0)));
+        CHECK(r == big && fp::record(f, R::kMul, false, V(big), 0.0, V(2.0), r) == 0x9u && f == 0x92024000u);
+        f = 0;  // ... and a single's (frsp of 2^130: the largest single)
+        const double s = fp::single(V(0x1p130));
+        CHECK(s == static_cast<double>(std::numeric_limits<float>::max()) && fp::record(f, R::kRound, true, 0.0, V(0x1p130), 0.0, s) == 0x9u);
+    }
+    // Toward +infinity.
+    CHECK(fp::write_fpscr(c, 2u, 3u) && fp::t_mode == 6u && std::fegetround() == FE_UPWARD);
+    CHECK(fp::single(V(above)) == 1.0 + 0x1p-23 && fp::single(V(-above)) == -1.0);
+    CHECK(fp::add(V(1.0), V(0x1p-60)) == 1.0 + 0x1p-52);
+    CHECK(low(fp::to_int(V(2.1), false)) == 3 && low(fp::to_int(V(-2.5), false)) == -2);
+    {   // Rounded up, past the exact sum: XX, FI and FR.
+        uint32_t f = 0;
+        CHECK(fp::record(f, R::kAdd, false, V(1.0), V(0x1p-60), 0.0, fp::flush(fp::add(V(1.0), V(0x1p-60)))) == 0x8u && f == 0x82064000u);
+    }
+    // Toward -infinity.
+    CHECK(fp::write_fpscr(c, 3u, 3u) && fp::t_mode == 7u && std::fegetround() == FE_DOWNWARD);
+    CHECK(fp::single(V(above)) == 1.0 && fp::single(V(-above)) == -(1.0 + 0x1p-23));
+    CHECK(low(fp::to_int(V(2.9), false)) == 2 && low(fp::to_int(V(-2.1), false)) == -3);
+    // Back to nearest: ties to even.
+    CHECK(fp::write_fpscr(c, 0u, 3u) && fp::t_mode == 4u && std::fegetround() == FE_TONEAREST);
+    CHECK(fp::single(V(above)) == 1.0 + 0x1p-23 && low(fp::to_int(V(2.5), false)) == 2 && low(fp::to_int(V(3.5), false)) == 4);
+    CHECK(low(fp::to_int(V(-0.4), false)) == 0 && (fp::bits(fp::to_int(V(-0.4), false)) & 0x100000000ull));  // (a negative zero's bit)
+    // NI set: subnormal results are signed zeros.
+    CHECK(fp::flush(V(0x1p-1030)) == 0.0 && fp::single(V(0x1p-130)) == 0.0 && std::signbit(fp::single(V(-0x1p-130))));
+    CHECK(fp::fbits(fp::add_s(VF(fp::ffrom(1u)), VF(0.0f))) == 0u);
+    {   // A product that comes out zero on the host as well (2^-1200): still UX, XX and FI.
+        uint32_t f = 0;
+        CHECK(fp::record(f, R::kMul, false, V(0x1p-600), 0.0, V(0x1p-600), fp::flush(fp::mul(V(0x1p-600), V(0x1p-600)))) == 0x8u && f == 0x8A022000u);
+    }
+    // NI clear (mtfsb0 29): IEEE gradual underflow.
+    CHECK(fp::write_fpscr(c, 0u, 0x4u) && fp::t_mode == 0u);
+    CHECK(fp::flush(V(0x1p-1030)) == 0x1p-1030 && fp::single(V(0x1p-130)) == 0x1p-130 && fp::single(V(-0x1p-140)) == -0x1p-140);
+    CHECK(fp::fbits(fp::add_s(VF(fp::ffrom(1u)), VF(0.0f))) == 1u && fp::fbits(fp::single_s(VF(fp::ffrom(0x80000003u)))) == 0x80000003u);
+    {   // A subnormal result that lost bits: UX as well as XX and FI; FPRF +denormal.
+        uint32_t f = 0;
+        const double a = (1.0 + 0x1p-52) * 0x1p-1000, r = fp::flush(fp::mul(V(a), V(0x1p-60)));
+        CHECK(r == 0x1p-1060 && fp::record(f, R::kMul, false, V(a), 0.0, V(0x1p-60), r) == 0x8u && f == 0x8A034000u);
+        f = 0;  // an exact one sets nothing
+        CHECK(fp::record(f, R::kMul, false, V(0x1p-1000), 0.0, V(0x1p-60), fp::flush(fp::mul(V(0x1p-1000), V(0x1p-60)))) == 0x0u && f == 0x14000u);
+    }
+    CHECK(fp::write_fpscr(c, 0x4u, 0x4u) && fp::t_mode == 4u);  // (mtfsb1 29: the SDK's settings again)
+    // An exception enable is still refused, and changes nothing.
+    c.fpscr = 4u;
+    CHECK(!fp::write_fpscr(c, 0x80u, 0xFFu) && c.fpscr == 4u && fp::t_mode == 4u);
+    // fcmpu and fcmpo's FPCC, where the function reads the FPSCR back.
+    {
+        uint32_t f = 0x00010000u;  // (C is left alone)
+        CHECK(fp::compare_fpcc(f, 1.0, 2.0, false) == 8u && f == 0x00018000u);
+        CHECK(fp::compare_fpcc(f, 2.0, 2.0, false) == 2u && f == 0x00012000u);
+        CHECK(fp::compare_fpcc(f, std::numeric_limits<double>::quiet_NaN(), 2.0, false) == 1u && f == 0x00011000u);
+    }
+    fp::set_mode(fp::kModeNi);
+
+    // The lifter. mtfsfi 7,1; fadds f1,f2,f3; mtfsfi 7,0; blr: double mode (no floats), the FPRs
+    // pinned around both writes, the trap only for an exception enable.
+    const auto lift_words = [](std::initializer_list<uint32_t> words) {
+        LiftInput li;
+        li.start = 0x80003000;
+        uint32_t a = li.start;
+        for (uint32_t w : words) li.insns.push_back({a, ppc::decode(w)}), a += 4;
+        return lift(li);
+    };
+    const Lifted rz = lift_words({0xFF80110Cu, 0xEC22182Au, 0xFF80010Cu, 0x4E800020u});
+    CHECK(rz.ok && !rz.code.contains("float f") && rz.code.contains("fp::single(fp::add(f2, f3))"));
+    CHECK(rz.code.contains("fp::pin(f1); fp::pin(f2); fp::pin(f3); fp::pin(p1); if (!fp::write_fpscr(c, 0x00000001u, 0x0000000Fu, false))"));
+    CHECK(rz.code.contains("unsupported FPSCR exception enable") && !rz.code.contains("rounding or exception mode"));
+    // mtfsfi 6,1 (FPSCR bits 24-27: the enables, not RN or NI): no pins.
+    const Lifted ve = lift_words({0xFF00110Cu, 0x4E800020u});
+    CHECK(ve.ok && !ve.code.contains("fp::pin"));
+    // fadd f1,f1,f2; fcmpu cr0,f1,f2; mffs f4; blr: the FPSCR is read back, so the fadd sets it as
+    // a record form does (without CR1) and the compare sets FPCC.
+    const Lifted live = lift_words({0xFC21102Au, 0xFC011000u, 0xFC80048Eu, 0x4E800020u});
+    CHECK(live.ok && live.code.contains("f1 = fp::flush(fp::add(f1, f2)); (void)fp::record(c.fpscr, fp::Rec::kAdd, false, o0, o1, o2, f1, false);"));
+    CHECK(live.code.contains("cr0 = fp::compare_fpcc(c.fpscr, f1, f2, false);"));
+    // Without the mffs, neither: arithmetic leaves the FPSCR alone.
+    const Lifted quiet = lift_words({0xFC21102Au, 0xFC011000u, 0x4E800020u});
+    CHECK(quiet.ok && !quiet.code.contains("fp::record") && !quiet.code.contains("compare_fpcc"));
+}
+
 int main() {
     test_fp_record();
+    test_fp_modes();
     test_int_to_float();
     test_psq_single_mode();
     test_sha256();

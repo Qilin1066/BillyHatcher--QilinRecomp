@@ -3,6 +3,7 @@
 //   qilin-dsp lift <main.dol> -o <out.cpp>          the microcodes this knows, from the player's DOL
 //   qilin-dsp lift --words <file> [--roots a,b,..] -o <out.cpp>
 //                                                    a program as hexadecimal words in text (tests)
+//   qilin-dsp selftest                               the lifter's own checks (no input)
 //
 // The output is one C++ function per microcode, written against
 // host/src/dsp_core.hpp: every instruction becomes a statement or two on the
@@ -380,6 +381,8 @@ struct Lifter {
             if (in.name == a) return 0x3F;
         if (in.name == "andf" || in.name == "andcf") return 0x40;
         if (is(in, {"lri", "lr", "lrr", "lrrd", "lrri", "lrrn", "mrr"}) && in.f['d'] == 0x13) return 0xFF;
+        // An RTI that always returns takes SR back from its stack: the flags before it are nobody's.
+        if (in.name == "rti" && !conditional(in)) return 0xFF;
         return 0;
     }
     // The status flags an instruction reads.
@@ -979,6 +982,60 @@ std::vector<uint16_t> parse_words(const std::string& path) {
     return words;
 }
 
+// qilin-dsp selftest: the lifter's flag liveness on small programs made here (no microcode
+// needed): where flags must be computed though no instruction in the straight line after tests
+// them, and where they needn't be.
+int selftest() {
+    int failures = 0;
+    const auto check = [&](bool ok, const char* what) {
+        if (ok) return;
+        std::fprintf(stderr, "qilin-dsp selftest: %s\n", what);
+        ++failures;
+    };
+    const auto lifted = [](Lifter& l, std::vector<uint16_t> words, std::vector<uint16_t> roots) {
+        l.words = std::move(words);
+        l.where = "selftest";
+        l.reach(std::move(roots));
+        return l.emit_function("run_selftest");
+    };
+    {   // cmpi ac0,#5; if Z; ret; j C,0007; halt; halt. Not taken, the IF goes on past the skipped
+        // return to the jump, which tests the carry: the compare's flags must have it.
+        Lifter l;
+        const std::string text = lifted(l, {0x0280, 0x0005, 0x0275, 0x02DF, 0x0297, 0x0007, 0x0021, 0x0021}, {0});
+        check((l.out_at(0) & 0x05) == 0x05, "the flags after a skipped return are not kept for the instruction after it");
+        check(text.find("(void)sub(r.sr, r.ac0") != std::string::npos, "the compare before a skipped return is lifted without its flags");
+    }
+    {   // cmpi ac0,#5; call 8000; j C,0006; halt: the ROM returns past the call, where the carry is tested.
+        Lifter l;
+        lifted(l, {0x0280, 0x0005, 0x02BF, 0x8000, 0x0297, 0x0006, 0x0021}, {0});
+        check((l.out_at(0) & 0x01) != 0, "the flags are not kept across a call into the ROM");
+    }
+    {   // cmpi ac0,#5; j 8000; and at 0004 (an entry point) j C,0006; halt: the ROM comes back to
+        // any entry point.
+        Lifter l;
+        lifted(l, {0x0280, 0x0005, 0x029F, 0x8000, 0x0297, 0x0006, 0x0021}, {0, 4});
+        check((l.out_at(0) & 0x01) != 0, "the flags are not kept across a jump into the ROM");
+    }
+    {   // cmpi ac0,#5; halt, and nothing tests a flag: lifted without them.
+        Lifter l;
+        const std::string text = lifted(l, {0x0280, 0x0005, 0x0021}, {0});
+        check(l.out_at(0) == 0 && text.find("sub(r.sr") == std::string::npos, "flags nobody tests are computed");
+    }
+    {   // cmpi ac0,#5; rti, with j C,0006 at an entry point: RTI takes SR from its stack, so the
+        // compare's flags are nobody's (as they would be before a ret if RTI kept them).
+        Lifter l;
+        lifted(l, {0x0280, 0x0005, 0x02FF, 0x0000, 0x0297, 0x0006, 0x0021}, {0, 4});
+        check(l.out_at(0) == 0, "the flags before an RTI are kept, though it takes SR back");
+        check((l.in_at(4) & 0x01) != 0, "the jump's own flags are not wanted");
+    }
+    if (failures) {
+        std::fprintf(stderr, "qilin-dsp selftest: %d check(s) failed\n", failures);
+        return 1;
+    }
+    std::printf("qilin-dsp selftest: all checks passed\n");
+    return 0;
+}
+
 }  // namespace
 
 int main(int raw_argc, char** raw_argv) {
@@ -997,9 +1054,11 @@ int main(int raw_argc, char** raw_argv) {
     std::string input, output;
     std::optional<std::string_view> roots_text;
     bool raw = false;
+    if (argc == 2 && std::string_view(argv[1]) == "selftest") return selftest();
     if (argc < 2 || std::string_view(argv[1]) != "lift") {
         std::fprintf(stderr, "usage: qilin-dsp lift <main.dol> -o <out.cpp>\n"
-                             "       qilin-dsp lift --words <file> [--roots a,b,...] -o <out.cpp>\n");
+                             "       qilin-dsp lift --words <file> [--roots a,b,...] -o <out.cpp>\n"
+                             "       qilin-dsp selftest\n");
         return 2;
     }
     for (int i = 2; i < argc; ++i) {

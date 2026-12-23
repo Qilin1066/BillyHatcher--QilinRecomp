@@ -57,6 +57,13 @@ const rt::CpuHooks kHooks{slow_read, slow_write, on_call, on_trap, on_replaced, 
 bool run_reference(ref::State& s, const Case& t) {
     const uint32_t callee = t.callee_count ? t.start + seqtest::kCalleeOffset : 0;
     std::vector<uint32_t> returns;
+    // Each function keeps the FPSCR as its lifted code does (ref::State::fpscr_live).
+    const auto keeps = [](const uint32_t* words, unsigned n) {
+        for (unsigned i = 0; i < n; ++i)
+            if (ref::reads_fpscr(words[i])) return true;
+        return false;
+    };
+    const bool main_keeps = keeps(t.words, t.count), callee_keeps = callee && keeps(t.callee_words, t.callee_count);
     uint32_t pc = t.start;
     for (unsigned steps = 0; steps < 100000; ++steps) {
         uint32_t word;
@@ -83,6 +90,7 @@ bool run_reference(ref::State& s, const Case& t) {
             returns.pop_back();
             continue;
         default:
+            s.fpscr_live = pc - t.start < 4 * t.count ? main_keeps : callee_keeps;
             if (!ref::step(s, in, pc)) {
                 std::println(stderr, "seqtest: the reference doesn't know {}", ppc::disasm(in, pc));
                 std::exit(1);
@@ -192,7 +200,7 @@ int main() {
             if (rng() % 4) c.msr |= rt::Cpu::kFloatingPointAvailable;
             c.hid0 = static_cast<uint32_t>(rng());
             c.hid2 = static_cast<uint32_t>(rng());
-            c.fpscr = c.cr & ~0xFBu;
+            c.fpscr = c.cr & ~0xF8u;  // (any rounding direction and NI; the exception enables off)
             c.l2cr = c.cr & ~1u;
             c.mmcr0 = c.cr & 0x80000000u;
             c.dec_value = c.cr;
@@ -238,7 +246,9 @@ int main() {
             s.mem = memory.base();
             s.lo = kWin, s.hi = kWin + kWinSize;  // (anything else is a generator bug: `fault`)
 
-            // Lifted (with the safe points taken every other trial).
+            // Lifted (with the safe points taken every other trial). Both runs start in the
+            // rounding direction and NI mode of the FPSCR drawn.
+            rt::fp::set_mode(c.fpscr);
             std::memcpy(win, init.data(), kWinSize);
             c.mem = memory.base();
             c.hooks = &kHooks;
@@ -253,6 +263,7 @@ int main() {
             std::memcpy(after.data(), win, kWinSize);
 
             // Reference.
+            rt::fp::set_mode(s.fpscr);
             std::memcpy(win, init.data(), kWinSize);
             std::vector<std::string> diffs;
             if (!run_reference(s, t)) diffs.push_back("the reference ran away");
@@ -300,6 +311,7 @@ int main() {
             }
         }
     }
+    rt::fp::set_mode(rt::fp::kModeNi);
     std::println("seqtest: {} programs, {} runs ({} trapped), {} safe points taken, {} failing programs", seqtest::kCaseCount, runs,
                  trapped_runs, g_polls, failures);
     return failures ? 1 : 0;

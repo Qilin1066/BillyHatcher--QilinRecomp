@@ -241,10 +241,10 @@ void test_jump_table() {
     const Lifted plain = lift(in);
     in.relocatable = true;
     const Lifted moved = lift(in);
-    const std::string cases = std::format(" case 0x{:08X}u: goto L_{:08X}; case 0x{:08X}u: goto L_{:08X}; case 0x{:08X}u: goto L_{:08X};",
-                                          text + 0x20, text + 0x20, text + 0x28, text + 0x28, text + 0x38, text + 0x38);
-    CHECK(moved.ok && moved.code.contains("switch (ctr - ::qilin::rt::g_rel_delta[0]) {" + cases));
-    CHECK(plain.ok && plain.code.contains("switch (ctr) {" + cases));  // (not marked relocatable: the table as lifted)
+    // (By the target's word from the lowest target, with CTR's low two bits clear.)
+    const std::string cases = std::format(" case 0u: goto L_{:08X}; case 2u: goto L_{:08X}; case 6u: goto L_{:08X};", text + 0x20, text + 0x28, text + 0x38);
+    CHECK(moved.ok && moved.code.contains(std::format("switch ((((ctr - ::qilin::rt::g_rel_delta[0]) & ~3u) - 0x{:08X}u) >> 2) {{", text + 0x20) + cases));
+    CHECK(plain.ok && plain.code.contains(std::format("switch (((ctr & ~3u) - 0x{:08X}u) >> 2) {{", text + 0x20) + cases));  // (not marked relocatable: the table as lifted)
     CHECK(moved.code.contains(std::format(" = 0u + {}u + ::qilin::rt::g_rel_delta[0];", (lifted_at + kData + 0x8000u) & 0xFFFF0000u)));
     if (failures) std::println(stderr, "{}", moved.code);
 }

@@ -10,6 +10,7 @@
 
 #include <atomic>
 #include <bit>
+#include <cfenv>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -23,6 +24,9 @@
 #endif
 #if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__) && !defined(__FMA__)
 #include <cpuid.h>      // fused(): is the FMA instruction there?
+#endif
+#if defined(__x86_64__) || defined(_M_X64)
+#include <emmintrin.h>  // fp::to_int: fctiw by the current rounding direction (cvtsd2si)
 #endif
 // Single mode's paired singles as vectors (ps::V, at the end): which implementation.
 #if defined(QILIN_PS_SCALAR)
@@ -487,10 +491,19 @@ QILIN_OUTLINE void lock_dma(Cpu& c, uint32_t pc, uint32_t value) {
 // Gekko's floating-point results (Broadway's are the same), bit for bit, as Dolphin's interpreter
 // records them from hardware tests (Source/Core/Core/PowerPC/Interpreter/
 // Interpreter_FPUtils.h, Common/FloatUtils.cpp; written here from those rules).
-// Lifted arithmetic uses the GameCube SDK's normal settings: round to nearest,
-// disabled FP exceptions, and non-IEEE denormal handling. FPSCR access keeps the
-// guest register; plain arithmetic leaves its exception flags alone, while the record
-// forms and unordered compares set them (merge_fpscr, below).
+// Lifted arithmetic uses the GameCube SDK's normal settings unless the game changes them:
+// round to nearest, disabled FP exceptions, and non-IEEE denormal handling (OSInit calls
+// PPCSetFpNonIEEEMode). FPSCR access keeps the guest register; plain arithmetic leaves its
+// exception flags alone, while the record forms and unordered compares set them (merge_fpscr,
+// below), and so does all arithmetic in a function that reads the FPSCR back (lift.cpp).
+//
+// The rounding direction (FPSCR[RN]) is the host's own, set when the guest writes the FPSCR:
+// every operation then rounds as Broadway does (directed rounding to a double and then to a
+// single is the single rounding of the exact value), and fctiw converts by it. FPSCR[NI] is
+// looked at only on the rare paths, where a result is subnormal: clear, the result is kept
+// (IEEE gradual underflow) instead of becoming a signed zero. Both are kept per host thread
+// (t_mode), each guest thread running on a host thread of its own; the round-to-nearest
+// fast paths are the same as before.
 namespace fp {
 
 constexpr uint64_t kSign = 0x8000000000000000ull, kExp = 0x7FF0000000000000ull, kFrac = 0x000FFFFFFFFFFFFFull;
@@ -499,10 +512,35 @@ constexpr uint64_t kQuiet = 0x0008000000000000ull, kDefaultNan = 0x7FF8000000000
 QILIN_INLINE uint64_t bits(double d) { return std::bit_cast<uint64_t>(d); }
 QILIN_INLINE double from_bits(uint64_t b) { return std::bit_cast<double>(b); }
 
+// FPSCR[RN] (bits 0-1: nearest, toward zero, toward +infinity, toward -infinity) and FPSCR[NI]
+// (bit 2) as this host thread runs them. The SDK's settings until the guest writes the FPSCR.
+constexpr unsigned kModeRn = 3u, kModeNi = 4u, kModeBits = 7u;
+inline thread_local unsigned t_mode = kModeNi;
+// The host's rounding direction for an RN.
+QILIN_COLD_OUTLINE void set_host_rounding(unsigned rn) {
+    static constexpr int kDirection[4] = {FE_TONEAREST, FE_TOWARDZERO, FE_UPWARD, FE_DOWNWARD};
+    std::fesetround(kDirection[rn & kModeRn]);
+}
+// RN and NI from an FPSCR value, for this host thread.
+QILIN_COLD_OUTLINE void set_mode(uint32_t fpscr) {
+    const unsigned mode = fpscr & kModeBits;
+    if ((mode ^ t_mode) & kModeRn) set_host_rounding(mode);
+    t_mode = mode;
+}
+// Keeps the compiler from moving floating-point arithmetic across a change of the rounding
+// direction (lifted code isn't built to honour the floating-point environment): the lifter
+// passes the function's FPRs through this around an FPSCR write that may change RN.
+QILIN_INLINE void pin(double& d) {
+    volatile double v = d;
+    d = v;
+}
+
+// mtfsf, mtfsfi, mtfsb0 and mtfsb1. False (nothing changes) for an exception enable, which
+// lifted code doesn't do (an enabled exception changes what the instruction writes).
 inline bool write_fpscr(Cpu& cpu, uint32_t value, uint32_t mask, bool sticky = false) {
     constexpr uint32_t kInvalidCauses = 0x01F80700u;
     constexpr uint32_t kExceptionCauses = kInvalidCauses | 0x1E000000u;
-    constexpr uint32_t kUnsupportedControls = 0x000000FBu; // exception enables and rounding direction
+    constexpr uint32_t kUnsupportedControls = 0x000000F8u;  // VE, OE, UE, ZE, XE
     constexpr uint32_t kReservedAndSummaries = 0x60000800u;
     uint32_t next = (cpu.fpscr & ~mask) | (value & mask);
     if (next & kUnsupportedControls) return false;
@@ -510,6 +548,7 @@ inline bool write_fpscr(Cpu& cpu, uint32_t value, uint32_t mask, bool sticky = f
     next &= ~kReservedAndSummaries;
     if (next & kInvalidCauses) next |= 0x20000000u;
     cpu.fpscr = next;
+    if ((next & kModeBits) != t_mode) [[unlikely]] set_mode(next);
     return true;
 }
 // mcrfs: FPSCR field `field` (0-7) for a CR field. The exception bits it copied are cleared (FX
@@ -531,13 +570,20 @@ QILIN_INLINE double quiet(double d) { return from_bits(bits(d) | kQuiet); }
 inline double nan2(double a, double b) { return is_nan(a) ? quiet(a) : is_nan(b) ? quiet(b) : from_bits(kDefaultNan); }
 inline double nan3(double a, double b, double c) { return is_nan(a) || is_nan(b) ? nan2(a, b) : is_nan(c) ? quiet(c) : from_bits(kDefaultNan); }
 
-// FPSCR[NI]: a subnormal double result is a signed zero (d * 0.0: a zero of d's sign).
-QILIN_INLINE double flush(double d) { return std::fabs(d) < 0x1p-1022 ? d * 0.0 : d; }
+// FPSCR[NI]: a subnormal double result is a signed zero (d * 0.0: a zero of d's sign). With NI
+// clear it stays (the rare path: a subnormal result; a zero is itself either way).
+QILIN_RARE double flush_tiny(double d) { return (t_mode & kModeNi) ? d * 0.0 : d; }
+QILIN_INLINE double flush(double d) { return std::fabs(d) < 0x1p-1022 && d != 0.0 ? flush_tiny(d) : d; }
 
 // Rounding to single precision under NI: anything below the smallest normal
-// single before rounding becomes a signed zero.
+// single before rounding becomes a signed zero. With NI clear, the host's
+// rounding to a subnormal single (gradual underflow, by the rounding direction).
+QILIN_RARE double single_tiny(double v) {
+    if (t_mode & kModeNi) return v * 0.0;  // (a zero of v's sign)
+    return static_cast<double>(static_cast<float>(v));
+}
 QILIN_INLINE double single(double v) {
-    if (std::fabs(v) < 0x1p-126) return v * 0.0;  // (a zero of v's sign)
+    if (std::fabs(v) < 0x1p-126) [[unlikely]] return v == 0.0 ? v : single_tiny(v);
     return static_cast<double>(static_cast<float>(v));
 }
 
@@ -661,10 +707,25 @@ QILIN_COLD_OUTLINE double to_int_any(double b, bool truncate) {
 }
 // fctiwz (truncate, the compiler's float-to-int: a thousand places in a game) of a value that
 // truncates into range is the host's truncating conversion, one instruction, where std::trunc
-// is a library call; anything else (fctiw, NaNs, out of range) the whole rule.
+// is a library call. fctiw of a value inside the int range is the host's conversion by the
+// current rounding direction (FPSCR[RN], the host's own: cvtsd2si on x86, which std::nearbyint
+// is a library call for without SSE4.1; FRINTI on ARM64). Anything else (NaNs, out of range)
+// the whole rule.
+QILIN_INLINE uint32_t round_to_int(double b) {  // b inside the int range
+#if defined(__x86_64__) || defined(_M_X64)
+    return static_cast<uint32_t>(_mm_cvtsd_si32(_mm_set_sd(b)));
+#else
+    return static_cast<uint32_t>(static_cast<int32_t>(std::nearbyint(b)));
+#endif
+}
 QILIN_INLINE double to_int(double b, bool truncate) {
-    if (truncate && b > -2147483649.0 && b < 2147483648.0) [[likely]] {
-        const uint32_t v = static_cast<uint32_t>(static_cast<int32_t>(b));
+    if (truncate) {
+        if (b > -2147483649.0 && b < 2147483648.0) [[likely]] {
+            const uint32_t v = static_cast<uint32_t>(static_cast<int32_t>(b));
+            return from_bits(0xFFF8000000000000ull | v | (v == 0 && std::signbit(b) ? 0x100000000ull : 0));
+        }
+    } else if (b >= -2147483648.0 && b <= 2147483647.0) [[likely]] {  // (rounds into range whichever the direction)
+        const uint32_t v = round_to_int(b);
         return from_bits(0xFFF8000000000000ull | v | (v == 0 && std::signbit(b) ? 0x100000000ull : 0));
     }
     return to_int_any(b, truncate);
@@ -987,10 +1048,12 @@ QILIN_INLINE uint32_t compare_s(float a, float b) {
 // ---- the FPSCR's exception bits where an instruction sets them
 //
 // Lifted arithmetic leaves the FPSCR alone (above): tracking it would cost every operation.
-// Two places set it all the same, as Broadway does with every exception disabled (the only
+// Three places set it all the same, as Broadway does with every exception disabled (the only
 // mode lifted code runs in), out of line and for nothing on the common path: a compare with a
-// NaN operand, and the record forms (fadd. and the rest, ps_add. and the rest), which copy FX,
-// FEX, VX and OX to CR1 and so must know what the instruction itself raised.
+// NaN operand; the record forms (fadd. and the rest, ps_add. and the rest), which copy FX,
+// FEX, VX and OX to CR1 and so must know what the instruction itself raised; and, in a function
+// that reads the FPSCR back (mffs, mcrfs, a record form), every instruction that sets it, so
+// what it reads is what the instructions before it left (lift.cpp).
 constexpr uint32_t kFpscrFX = 0x80000000u, kFpscrFEX = 0x40000000u, kFpscrVX = 0x20000000u, kFpscrOX = 0x10000000u;
 constexpr uint32_t kFpscrUX = 0x08000000u, kFpscrZX = 0x04000000u, kFpscrXX = 0x02000000u, kFpscrVXSNAN = 0x01000000u;
 constexpr uint32_t kFpscrVXISI = 0x00800000u, kFpscrVXIDI = 0x00400000u, kFpscrVXZDZ = 0x00200000u, kFpscrVXIMZ = 0x00100000u;
@@ -1034,6 +1097,13 @@ QILIN_INLINE uint32_t compare(uint32_t& fpscr, double a, double b, bool ordered)
 QILIN_INLINE uint32_t compare_s(uint32_t& fpscr, float a, float b, bool ordered) {
     if (a != a || b != b) [[unlikely]] return compare_unordered(fpscr, to_d(a), to_d(b), ordered);  // (to_d keeps a signalling NaN)
     return a < b ? 8u : a > b ? 4u : 2u;
+}
+// A compare also writes its result to FPSCR[FPCC] (FPRF but its C bit). Kept only where the
+// function reads the FPSCR back (mffs, mcrfs, a record form: lift.cpp), where the store costs nothing.
+QILIN_INLINE uint32_t compare_fpcc(uint32_t& fpscr, double a, double b, bool ordered) {
+    const uint32_t r = compare(fpscr, a, b, ordered);
+    fpscr = (fpscr & ~0x0000F000u) | (r << 12);
+    return r;
 }
 
 // The record forms. What an instruction computed, for working out what it raised:
@@ -1081,6 +1151,36 @@ inline double rounding_excess(Rec op, double a, double b, double cc, double r) {
     default: return 0.0;
     }
 }
+// Near the bottom of the range the transformations' own error terms would underflow (a product
+// that lost bits below the smallest subnormal looked exact, and one that came out zero looked
+// like a zero): a tiny result's excess is worked out with the operands scaled up by 2^600
+// (exactly: a power of two; with frA below 2^400, nothing overflows), where it can't.
+inline double rounding_excess_any(Rec op, double a, double b, double cc, double r) {
+    if (std::fabs(r) < 0x1p-900 && std::fabs(a) < 0x1p400) {
+        constexpr double k = 0x1p600;
+        switch (op) {
+        case Rec::kMul: return rounding_excess(op, a * k, b, cc, r * k);
+        case Rec::kDiv: return rounding_excess(op, a * k, b, cc, r * k);
+        case Rec::kMadd: case Rec::kMsub:
+            if (std::fabs(a * cc) < 0x1p-300 && std::fabs(b) < 0x1p-300) return rounding_excess(op, a * k, b * k, cc, r * k);
+            break;
+        default: break;  // (a sum this small is exact: its operands are multiples of the smallest subnormal)
+        }
+    }
+    return rounding_excess(op, a, b, cc, r);
+}
+// The same under any rounding direction: the transformations above are error-free only when
+// rounding to nearest, so under another one they run with the host's rounding set to nearest
+// for the while (operands and result through volatiles: the compiler can't move the arithmetic
+// across the changes of direction).
+inline double excess_nearest(Rec op, double a, double b, double cc, double r) {
+    if (!(t_mode & kModeRn)) return rounding_excess_any(op, a, b, cc, r);
+    volatile double va = a, vb = b, vc = cc, vr = r;
+    set_host_rounding(0);
+    volatile double vx = rounding_excess_any(op, va, vb, vc, vr);
+    set_host_rounding(t_mode);
+    return vx;
+}
 
 // What one instruction raised (exception bits, FR and FI), from its operands (zero where it
 // has none) and its result as written: `negated` for fnmadd and fnmsub, whose result is the
@@ -1109,9 +1209,13 @@ QILIN_COLD_OUTLINE uint32_t raised(Rec op, bool is_single, double a, double b, d
     case Rec::kRound: {
         if (is_nan(b)) return is_snan(b) ? kFpscrVXSNAN : 0u;
         if (std::isinf(b)) return 0;
-        if (std::isinf(r)) return kFpscrOX | kInexact;
+        // (Toward zero, or away from b's sign, an overflow is the largest single, not infinity:
+        // anything from 2^128 up overflows whichever the direction.)
+        if (std::isinf(r) || std::fabs(b) >= 0x1p128) return kFpscrOX | kInexact;
         if (r == 0.0 && b != 0.0) return kFpscrUX | kInexact;  // NI: below the smallest normal, zero
-        return r == b ? 0u : kInexact | (std::fabs(r) > std::fabs(b) ? kFpscrFR : 0u);
+        if (r == b) return 0u;
+        // NI clear: a subnormal single that lost bits underflowed too.
+        return kInexact | (std::fabs(r) > std::fabs(b) ? kFpscrFR : 0u) | (std::fabs(r) < 0x1p-126 ? kFpscrUX : 0u);
     }
     default: break;
     }
@@ -1148,12 +1252,21 @@ QILIN_COLD_OUTLINE uint32_t raised(Rec op, bool is_single, double a, double b, d
     // instruction's own (NI's flush; single precision).
     const double raw = op == Rec::kAdd ? a + b : op == Rec::kSub ? a - b : op == Rec::kMul ? a * cv : op == Rec::kDiv ? a / b
                      : fused(a, cv, op == Rec::kMsub ? -b : b);
-    if (std::isinf(raw) || std::isinf(r)) return kFpscrOX | kInexact;
-    const double x = rounding_excess(op, a, b, cv, raw);
+    // An overflow: infinity, or (toward zero, or away from the result's sign) the largest finite
+    // value. A single's from 2^128 up whichever the direction; a double's where the exact result
+    // is 2^1024 or more, an excess over the largest double of its last place (2^971) or more.
+    if (std::isinf(raw) || std::isinf(r) || (is_single && std::fabs(raw) >= 0x1p128)) return kFpscrOX | kInexact;
+    const double x = excess_nearest(op, a, b, cv, raw);
+    if (!is_single && std::fabs(raw) == std::numeric_limits<double>::max() &&
+        (is_nan(x) || (std::fabs(x) >= 0x1p971 && std::signbit(x) == std::signbit(raw))))
+        return kFpscrOX | kInexact;
     if (r == 0.0 && (raw != 0.0 || x != 0.0)) return kFpscrUX | kInexact;  // a tiny result made zero
-    if (r != raw) return kInexact | (std::fabs(r) > std::fabs(raw) ? kFpscrFR : 0u);
-    if (x != 0.0) return kInexact | (std::signbit(x) != std::signbit(r) ? kFpscrFR : 0u);
-    return 0;
+    uint32_t e = 0;
+    if (r != raw) e = kInexact | (std::fabs(r) > std::fabs(raw) ? kFpscrFR : 0u);
+    else if (x != 0.0) e = kInexact | (std::signbit(x) != std::signbit(r) ? kFpscrFR : 0u);
+    // NI clear: a subnormal result that lost bits underflowed too (with UE clear, tiny and inexact).
+    if (e && std::fabs(r) < (is_single ? 0x1p-126 : 0x1p-1022)) e |= kFpscrUX;
+    return e;
 }
 
 // A record form of a scalar instruction: the FPSCR (the Cpu's) as it leaves it, and CR1.

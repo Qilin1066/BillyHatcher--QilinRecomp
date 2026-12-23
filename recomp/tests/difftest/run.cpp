@@ -145,7 +145,7 @@ int main() {
                 c.hid0 = (c.hid0 & ~0x4000u) | ((trial & 1) ? 0x4000u : 0u);
                 c.hid2 = (c.hid2 & ~0x10000000u) | ((trial & 2) ? 0x10000000u : 0u);
             }
-            c.fpscr = c.cr & ~0xFBu;
+            c.fpscr = c.cr & ~0xF8u;  // (any rounding direction and NI; the exception enables off)
             c.l2cr = c.cr & ~1u;
             c.mmcr0 = c.cr & 0x80000000u;
             c.dec_value = c.cr;
@@ -213,7 +213,8 @@ int main() {
             s.reserve_addr = c.reserved;
             s.mem = memory.base();
 
-            // Lifted.
+            // Lifted. (Both runs start in the rounding direction and NI mode of the FPSCR drawn.)
+            rt::fp::set_mode(c.fpscr);
             std::memcpy(win, init.data(), kWinSize);
             c.mem = memory.base();
             c.hooks = &kHooks;
@@ -229,6 +230,7 @@ int main() {
             std::memcpy(after.data(), win, kWinSize);
 
             // Reference.
+            rt::fp::set_mode(s.fpscr);
             std::memcpy(win, init.data(), kWinSize);
             bool ref_call = false;
             uint32_t ref_called = 0;
@@ -299,6 +301,7 @@ int main() {
             }
         }
     }
+    rt::fp::set_mode(rt::fp::kModeNi);
     std::println("difftest: {} cases, {} runs, {} failing cases", difftest::kCaseCount, runs, failures);
     return failures ? 1 : 0;
 }

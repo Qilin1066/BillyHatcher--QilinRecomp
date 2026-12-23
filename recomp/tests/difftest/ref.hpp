@@ -15,6 +15,9 @@
 
 namespace qilin::ref {
 
+// Whether an instruction reads the FPSCR back, so that its function keeps it (State::fpscr_live).
+bool reads_fpscr(uint32_t word);
+
 struct State {
     uint32_t gpr[32] = {};
     uint32_t cr = 0, xer = 0, lr = 0, ctr = 0;
@@ -29,6 +32,10 @@ struct State {
     uint32_t reserve_addr = 0;
     uint8_t* mem = nullptr;  // guest address a is mem[a]
     bool trapped = false;
+    // The function being run reads the FPSCR back (an mffs, an mcrfs or a floating-point record
+    // form), as the lifter decides it: there its plain arithmetic sets the FPSCR too (CR1 left
+    // alone) and its compares FPCC; elsewhere the lifted code leaves them for speed.
+    bool fpscr_live = false;
     // Running real code (game.cpp): memory is [lo, hi) and [0, low) only. An
     // access outside them sets `fault` (the load reads 0, the store is
     // dropped), and each store marks its 4 KB page in `dirty` (one byte per

@@ -144,8 +144,8 @@ bool step_paired(State& s, const ppc::Insn& in) {
     }
     case Op::ps_res: set(fp::estimate_reciprocal(v0(B)), fp::estimate_reciprocal(v1(B))); return true;
     case Op::ps_rsqrte: set(fp::single(fp::estimate_rsqrt(v0(B))), fp::single(fp::estimate_rsqrt(v1(B)))); return true;
-    case Op::ps_cmpu0: case Op::ps_cmpo0: set_crf(s, bits(w, 6, 8), fp::compare(s.fpscr, v0(A), v0(B), in.op == Op::ps_cmpo0)); return true;
-    case Op::ps_cmpu1: case Op::ps_cmpo1: set_crf(s, bits(w, 6, 8), fp::compare(s.fpscr, v1(A), v1(B), in.op == Op::ps_cmpo1)); return true;
+    case Op::ps_cmpu0: case Op::ps_cmpo0: set_crf(s, bits(w, 6, 8), s.fpscr_live ? fp::compare_fpcc(s.fpscr, v0(A), v0(B), in.op == Op::ps_cmpo0) : fp::compare(s.fpscr, v0(A), v0(B), in.op == Op::ps_cmpo0)); return true;
+    case Op::ps_cmpu1: case Op::ps_cmpo1: set_crf(s, bits(w, 6, 8), s.fpscr_live ? fp::compare_fpcc(s.fpscr, v1(A), v1(B), in.op == Op::ps_cmpo1) : fp::compare(s.fpscr, v1(A), v1(B), in.op == Op::ps_cmpo1)); return true;
     default: return false;
     }
 }
@@ -190,7 +190,7 @@ bool step_float(State& s, const ppc::Insn& in) {
     case Op::fabs: s.ps0[D] = s.ps0[B] & 0x7FFFFFFFFFFFFFFFull; return true;
     case Op::fnabs: s.ps0[D] = s.ps0[B] | 0x8000000000000000ull; return true;
     case Op::fsel: s.ps0[D] = (a >= -0.0) ? s.ps0[C] : s.ps0[B]; return true;
-    case Op::fcmpu: case Op::fcmpo: set_crf(s, bits(w, 6, 8), fp::compare(s.fpscr, a, b, in.op == Op::fcmpo)); return true;
+    case Op::fcmpu: case Op::fcmpo: set_crf(s, bits(w, 6, 8), s.fpscr_live ? fp::compare_fpcc(s.fpscr, a, b, in.op == Op::fcmpo) : fp::compare(s.fpscr, a, b, in.op == Op::fcmpo)); return true;
     case Op::lfs: case Op::lfsx: case Op::lfsu: case Op::lfsux: {
         const bool x = in.op == Op::lfsx || in.op == Op::lfsux, u = in.op == Op::lfsu || in.op == Op::lfsux;
         const uint32_t ea = (u ? r[A] : base) + (x ? r[B] : simm);
@@ -225,10 +225,31 @@ bool step_float(State& s, const ppc::Insn& in) {
     }
 }
 
+// The instructions whose lifted form sets the FPSCR in a function that keeps it (lift.cpp's
+// Emitter::sets_fpscr).
+static bool sets_fpscr(Op op) {
+    switch (op) {
+    case Op::fadd: case Op::fsub: case Op::fmul: case Op::fdiv: case Op::fadds: case Op::fsubs: case Op::fmuls: case Op::fdivs:
+    case Op::fmadd: case Op::fmsub: case Op::fnmadd: case Op::fnmsub: case Op::fmadds: case Op::fmsubs: case Op::fnmadds:
+    case Op::fnmsubs: case Op::frsp: case Op::fres: case Op::frsqrte: case Op::fctiw: case Op::fctiwz:
+    case Op::ps_add: case Op::ps_sub: case Op::ps_div: case Op::ps_mul: case Op::ps_muls0: case Op::ps_muls1: case Op::ps_madd:
+    case Op::ps_msub: case Op::ps_nmadd: case Op::ps_nmsub: case Op::ps_madds0: case Op::ps_madds1: case Op::ps_sum0:
+    case Op::ps_sum1: case Op::ps_res: case Op::ps_rsqrte:
+        return true;
+    default: return false;
+    }
+}
+
+bool reads_fpscr(uint32_t word) {
+    const ppc::Insn in = ppc::decode(word);
+    return in.op == Op::mffs || in.op == Op::mcrfs ||
+           ((ppc::spec(in.op).flags & (ppc::kFloat | ppc::kRc)) == (ppc::kFloat | ppc::kRc) && in.rc());
+}
+
 // A floating-point or paired-single record form (the FPSCR's own instructions are above): the
 // instruction as without its record bit, then the FPSCR for what it computed, from the
 // operands as they were (rt::fp's record helpers), and CR1 from the FPSCR's top four bits.
-bool step_record(State& s, const ppc::Insn& in) {
+bool step_record(State& s, const ppc::Insn& in, bool cr1_too = true) {
     namespace fp = ::qilin::rt::fp;
     using R = fp::Rec;
     const uint32_t w = in.word;
@@ -286,7 +307,7 @@ bool step_record(State& s, const ppc::Insn& in) {
     case Op::ps_rsqrte: cr1 = two(R::kRsqrte, 0.0, b0, 0.0, 0.0, b1, 0.0); break;
     default: cr1 = s.fpscr >> 28; break;  // the moves, sign changes and selects change nothing
     }
-    set_crf(s, 1, cr1);
+    if (cr1_too) set_crf(s, 1, cr1);
     return true;
 }
 
@@ -555,13 +576,14 @@ bool step(State& s, const ppc::Insn& in, uint32_t pc) {
             }
         }
         if (in.op != Op::mffs) {
-            if (next & 0xFBu) {
+            if (next & 0xF8u) {  // an exception enable (RN and NI are lifted)
                 s.trapped = true;
                 return true;
             }
             next &= 0x9FFFF7FFu;
             if (next & 0x01F80700u) next |= 0x20000000u;
             s.fpscr = next;
+            ::qilin::rt::fp::set_mode(next);  // (the host's rounding direction and NI, as the lifted code's)
         }
         if (bits(w, 31, 31)) set_crf(s, 1, s.fpscr >> 28);
         return true;
@@ -634,6 +656,7 @@ bool step(State& s, const ppc::Insn& in, uint32_t pc) {
     default: break;
     }
     if ((ppc::spec(in.op).flags & (ppc::kFloat | ppc::kRc)) == (ppc::kFloat | ppc::kRc) && Rc) return step_record(s, in);
+    if (s.fpscr_live && sets_fpscr(in.op)) return step_record(s, in, false);
     return step_float(s, in);
 }
 

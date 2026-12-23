@@ -304,6 +304,11 @@ SingleInfo analyse_single(const LiftInput& f) {
         const auto& [a, in] = f.insns[k];
         // A floating-point record form works out its FPSCR from doubles (fp::record): double mode.
         if ((ppc::spec(in.op).flags & (ppc::kFloat | ppc::kRc)) == (ppc::kFloat | ppc::kRc) && in.rc()) return info;
+        // So does one that reads the FPSCR back (its arithmetic keeps it: Emitter::fpscr_live_), or
+        // writes it (a new rounding direction: its FPRs pass through fp::pin, doubles).
+        if (in.op == Op::mcrfs || in.op == Op::mffs || in.op == Op::mtfsf || in.op == Op::mtfsfi || in.op == Op::mtfsb0 ||
+            in.op == Op::mtfsb1)
+            return info;
         if (double_store(in.op)) {
             if (f.single_leaf_only) return info;
             // (reads the register as it stands, single or not: no use, no definition)
@@ -568,7 +573,14 @@ public:
                      bool vectors = false)
         : f_(f), single_(single), resume_(resume && resume->resumes ? resume : nullptr), twin_(twin), vec_(single && vectors),
           name_((f.name.empty() ? fn_name(f.start) : f.name) + (twin ? "_d" : "")) {
-        for (const auto& [a, in] : f.insns) present_.insert(a);
+        for (const auto& [a, in] : f.insns) {
+            present_.insert(a);
+            // The function reads the FPSCR back: mffs and mcrfs, and the record forms (CR1 copies
+            // its sticky OX and VX).
+            if (in.op == Op::mffs || in.op == Op::mcrfs ||
+                ((ppc::spec(in.op).flags & (ppc::kFloat | ppc::kRc)) == (ppc::kFloat | ppc::kRc) && in.rc()))
+                fpscr_live_ = true;
+        }
         for (const JumpTable& t : f.jtabs) tables_[t.at] = &t;
     }
 
@@ -975,6 +987,11 @@ public:
                 callee = static_cast<uint32_t>(std::stoul(std::string(ph.substr(colon + 1, 8)), nullptr, 16));
             if (ph == "SP") {
                 r += sp;
+            } else if (ph == "PIN") {  // (double mode: analyse_single sees to that)
+                if (!single_) {
+                    for (unsigned n : fprs_) r += std::format("fp::pin(f{}); ", n);
+                    for (unsigned n : ps1s_) r += std::format("fp::pin(p{}); ", n);
+                }
             } else if (ph.starts_with("GQ")) {
                 const size_t eq = ph.find('=');
                 const unsigned n = static_cast<unsigned>(std::stoul(std::string(ph.substr(2, eq - 2))));
@@ -1353,11 +1370,16 @@ private:
     // mode only, analyse_single sees to that): the instruction as without the record bit, on
     // copies of its operands taken first (frD may be one of them), then fp::record with what
     // it computed, for the FPSCR and CR1.
-    bool float_record(uint32_t pc, const Insn& in, std::string& out) {
+    // `cr1`: false for an instruction without the record bit in a function that reads the FPSCR
+    // back (fpscr_live_): the FPSCR as the instruction leaves it, and nothing else.
+    bool float_record(uint32_t pc, const Insn& in, std::string& out, bool cr1 = true) {
         Insn plain = in;
         plain.word &= ~1u;
         std::string body;
-        if (!insn(pc, plain, body)) return false;
+        in_record_ = true;
+        const bool lifted = insn(pc, plain, body);
+        in_record_ = false;
+        if (!lifted) return false;
         while (!body.empty() && (body.back() == '\n' || body.back() == ' ')) body.pop_back();
         while (!body.empty() && body.front() == ' ') body.erase(body.begin());
         const unsigned d = in.rd(), a = in.ra(), b = in.rb(), cc = in.rc_reg();
@@ -1415,7 +1437,7 @@ private:
         default: break;  // the moves, sign changes and selects: kMove
         }
         if (std::string_view(h0.rec) == "kMove" && std::string_view(h1.rec) == "kMove") {
-            out = std::format("    {} {} = c.fpscr >> 28;\n", body, CR(1));
+            out = cr1 ? std::format("    {} {} = c.fpscr >> 28;\n", body, CR(1)) : std::format("    {}\n", body);
             return true;
         }
         // The operands, as they were.
@@ -1424,9 +1446,25 @@ private:
         const std::string call = paired
             ? std::format("fp::record_pair(c.fpscr, fp::Rec::{}, o0, o1, o2, {}, fp::Rec::{}, o3, o4, o5, {}, {})", h0.rec, F(d), h1.rec, P(d), negated)
             : std::format("fp::record(c.fpscr, fp::Rec::{}, {}, o0, o1, o2, {}, {})", h0.rec, is_single, F(d), negated);
-        out = std::format("    {{ {} {} {} = {}; }}\n", saves, body, CR(1), call);
+        out = cr1 ? std::format("    {{ {} {} {} = {}; }}\n", saves, body, CR(1), call) : std::format("    {{ {} {} (void){}; }}\n", saves, body, call);
         return true;
     }
+    // The instructions whose FPSCR effects fp::record works out (the arithmetic, rounding,
+    // estimates and conversions; not the moves, selects, merges, loads and stores, which have none).
+    static bool sets_fpscr(Op op) {
+        switch (op) {
+        case Op::fadd: case Op::fsub: case Op::fmul: case Op::fdiv: case Op::fadds: case Op::fsubs: case Op::fmuls: case Op::fdivs:
+        case Op::fmadd: case Op::fmsub: case Op::fnmadd: case Op::fnmsub: case Op::fmadds: case Op::fmsubs: case Op::fnmadds:
+        case Op::fnmsubs: case Op::frsp: case Op::fres: case Op::frsqrte: case Op::fctiw: case Op::fctiwz:
+        case Op::ps_add: case Op::ps_sub: case Op::ps_div: case Op::ps_mul: case Op::ps_muls0: case Op::ps_muls1: case Op::ps_madd:
+        case Op::ps_msub: case Op::ps_nmadd: case Op::ps_nmsub: case Op::ps_madds0: case Op::ps_madds1: case Op::ps_sum0:
+        case Op::ps_sum1: case Op::ps_res: case Op::ps_rsqrte:
+            return true;
+        default: return false;
+        }
+    }
+    // A double-mode compare: with FPSCR[FPCC] where the function reads the FPSCR back.
+    const char* compare_fn() const { return fpscr_live_ ? "compare_fpcc" : "compare"; }
 
     std::string trap(uint32_t pc, const char* why) {
         return std::format("{} c.hooks->trap(c, {}, \"{}\");", sync_out(), hex(pc), why);
@@ -1449,6 +1487,7 @@ private:
         if ((ppc::spec(in.op).flags & (ppc::kFloat | ppc::kRc)) == (ppc::kFloat | ppc::kRc) && in.rc() && in.op != Op::mffs &&
             in.op != Op::mtfsf && in.op != Op::mtfsfi && in.op != Op::mtfsb0 && in.op != Op::mtfsb1)
             return float_record(pc, in, out);
+        if (fpscr_live_ && !in_record_ && sets_fpscr(in.op)) return float_record(pc, in, out, false);
         const unsigned d = in.rd(), a = in.ra(), b = in.rb();
         const bool record_form = (ppc::spec(in.op).flags & ppc::kRc) && in.rc();
         auto line = [&](std::string s) { out = "    " + s + "\n"; };
@@ -1850,9 +1889,16 @@ private:
         }
         case Op::bcctr: {
             if (auto it = tables_.find(pc); it != tables_.end()) {
-                std::string s = f_.relocatable ? std::format("switch ({} - ::qilin::rt::g_rel_delta[0]) {{", CTR())
-                                               : std::format("switch ({}) {{", CTR());
-                for (uint32_t t : it->second->targets) s += std::format(" case {}: goto L_{:08X};", hex(t), t);
+                // By the target's word from the lowest one: dense cases, a jump table a quarter of
+                // the size of one indexed by address (whose cases are four bytes apart at best). The
+                // branch goes to CTR with its low two bits clear, as bcctr does; below the lowest
+                // target the difference wraps round to the default.
+                uint32_t base = 0xFFFFFFFFu;
+                for (uint32_t t : it->second->targets) base = std::min(base, t);
+                const std::string target = f_.relocatable ? std::format("(({} - ::qilin::rt::g_rel_delta[0]) & ~3u)", CTR())
+                                                          : std::format("({} & ~3u)", CTR());
+                std::string s = std::format("switch (({} - {}) >> 2) {{", target, hex(base));
+                for (uint32_t t : it->second->targets) s += std::format(" case {}u: goto L_{:08X};", (t - base) / 4, t);
                 s += std::format(" default: {} }}", trap(pc, "switch to an address outside its table"));
                 line(s);
                 return true;
@@ -1891,7 +1937,10 @@ private:
                 }
                 body = std::format("if (!fp::write_fpscr(c, {}, {}, {})) {{ {} }}",
                                    value, hex(mask), in.op == Op::mtfsb1,
-                                   trap(pc, "unsupported FPSCR rounding or exception mode"));
+                                   trap(pc, "unsupported FPSCR exception enable"));
+                // A write that may change the rounding direction (or NI): the function's FPRs go
+                // through fp::pin on both sides of it, so no arithmetic moves across (@PIN@: expand()).
+                if (mask & 7u) body = "@PIN@" + body + " @PIN@";
             }
             if (record_form) body += std::format(" {} = c.fpscr >> 28;", CR(1));
             line(std::format("if (!(c.msr & Cpu::kFloatingPointAvailable)) {{ {} }} else {{ {} }}",
@@ -1928,7 +1977,7 @@ private:
         case Op::fnabs: line(std::format("{} = fp::from_bits(fp::bits({}) | fp::kSign);", F(d), F(b))); return true;
         case Op::fsel: line(std::format("{} = {} >= -0.0 ? {} : {};", F(d), F(a), F(in.rc_reg()), F(b))); return true;
         case Op::fcmpu: case Op::fcmpo:
-            line(std::format("{} = fp::compare(c.fpscr, {}, {}, {});", CR(in.crfd()), F(a), F(b), ordered(in.op)));
+            line(std::format("{} = fp::{}(c.fpscr, {}, {}, {});", CR(in.crfd()), compare_fn(), F(a), F(b), ordered(in.op)));
             return true;
         // FP loads and stores: lfs fills both halves (the manual's bit conversion), lfd only ps0.
         case Op::lfs: return fill(out, d, std::format("fp::load_single(read32(m, {}))", ea_d()));
@@ -2021,10 +2070,10 @@ private:
         case Op::ps_rsqrte:
             return pair(out, d, std::format("fp::single(fp::estimate_rsqrt({}))", F(b)), std::format("fp::single(fp::estimate_rsqrt({}))", P(b)));
         case Op::ps_cmpu0: case Op::ps_cmpo0:
-            line(std::format("{} = fp::compare(c.fpscr, {}, {}, {});", CR(in.crfd()), F(a), F(b), ordered(in.op)));
+            line(std::format("{} = fp::{}(c.fpscr, {}, {}, {});", CR(in.crfd()), compare_fn(), F(a), F(b), ordered(in.op)));
             return true;
         case Op::ps_cmpu1: case Op::ps_cmpo1:
-            line(std::format("{} = fp::compare(c.fpscr, {}, {}, {});", CR(in.crfd()), P(a), P(b), ordered(in.op)));
+            line(std::format("{} = fp::{}(c.fpscr, {}, {}, {});", CR(in.crfd()), compare_fn(), P(a), P(b), ordered(in.op)));
             return true;
         default:
             error_ = std::format("{} isn't handled by the lifter", ppc::spec(in.op).name);
@@ -2037,6 +2086,12 @@ private:
     const SingleInfo* resume_;  // the double version of a single-mode function with resume points; else null
     bool twin_;
     bool vec_;  // vector mode (single mode's FPRs as ps::V)
+    // A function that reads the FPSCR back: its arithmetic sets the FPSCR as Broadway's does (the
+    // exception bits, FR, FI, FPRF: fp::record, CR1 left alone) and its compares FPCC. Elsewhere
+    // nothing could see them before an instruction that sets them again, or one that doesn't
+    // look (lifted arithmetic leaves them alone for speed: cpu.hpp, fp).
+    bool fpscr_live_ = false;
+    bool in_record_ = false;  // float_record's own lifting of the plain instruction
     std::string name_;
     size_t cur_ = 0;  // the instruction being emitted (an index into f_.insns)
     std::set<uint32_t> present_, labels_, callees_;
