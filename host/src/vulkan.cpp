@@ -246,7 +246,10 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
         for (uint32_t i = 0; i < qn && family < 0; ++i) {
             if (!(qs[i].queueFlags & VK_QUEUE_GRAPHICS_BIT)) continue;
             VkBool32 present = VK_TRUE;
-            if (surface) vkGetPhysicalDeviceSurfaceSupportKHR(pd, i, surface, &present);
+            // (A failed question leaves the answer unknown: taken as "presents" from its first value,
+            // a device that couldn't show the window was chosen, and the game stopped at its
+            // swapchain instead of using the GPU that can.)
+            if (surface && vkGetPhysicalDeviceSurfaceSupportKHR(pd, i, surface, &present) != VK_SUCCESS) present = VK_FALSE;
             if (present) family = static_cast<int>(i);
         }
         if (family < 0) {

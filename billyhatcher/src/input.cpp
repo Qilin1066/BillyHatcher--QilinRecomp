@@ -3,10 +3,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <utility>
 #include <iterator>
+#include <mutex>
 #include <string_view>
 
 #include "input_map.hpp"
@@ -23,6 +25,16 @@ namespace {
 // 15, which the SDK doesn't use, is "connected"), then the six analogue bytes.
 std::atomic<uint64_t> g_pads[kGcPorts];
 std::atomic<bool> g_motor[kGcPorts];
+// The presses between two reads (input.hpp): the buttons last written, those pressed since the
+// last read and when the first of them was, and the triggers' farthest with their clicks.
+struct Presses {
+    std::mutex lock;
+    uint16_t held = 0, pressed = 0;
+    uint8_t l = 0, r = 0;
+    std::chrono::steady_clock::time_point since{};
+};
+Presses g_presses[kGcPorts];
+constexpr auto kPressKept = std::chrono::milliseconds(100);
 
 uint64_t pack(const GcPad& p) {
     return uint64_t((p.buttons & 0x7FFFu) | (p.connected ? 0x8000u : 0u)) | uint64_t(uint8_t(p.stick_x)) << 16 |
@@ -63,15 +75,15 @@ float pad_amount(uint32_t bit, const host::PadState& pad, float lx, float ly, fl
     }
 }
 
-// A stick's two axes for the console, from how far each direction is pressed.
-void gc_stick(float right, float up, int8_t& x, int8_t& y) {
+// A stick's two axes for the console, from how far each direction is pressed, out to `full`.
+void gc_stick(float right, float up, int8_t& x, int8_t& y, int full) {
     const float m = std::sqrt(right * right + up * up);
     if (m <= 0.0f) {
         x = y = 0;
         return;
     }
     // (Two keys held make a diagonal of length 1.4: the corner, at the edge's distance.)
-    const float reach = float(kGcStickDead) + std::min(m, 1.0f) * float(kGcStickFull - kGcStickDead);
+    const float reach = float(kGcStickDead) + std::min(m, 1.0f) * float(full - kGcStickDead);
     x = int8_t(std::clamp(std::lround(right / m * reach), -128L, 127L));
     y = int8_t(std::clamp(std::lround(up / m * reach), -128L, 127L));
 }
@@ -85,8 +97,37 @@ GcPad gc_pad(int port) {
 void gc_rumble(int port, bool on) {
     if (port >= 0 && port < kGcPorts) g_motor[port].store(on, std::memory_order_relaxed);
 }
+GcPad consume_gc_pad(int port) {
+    if (port < 0 || port >= kGcPorts) return GcPad{};
+    Presses& in = g_presses[port];
+    const std::lock_guard lock(in.lock);
+    GcPad pad = gc_pad(port);
+    const uint16_t pressed = std::exchange(in.pressed, uint16_t{0});
+    const uint8_t l = std::exchange(in.l, uint8_t{0}), r = std::exchange(in.r, uint8_t{0});
+    if (!pad.connected || !pressed || std::chrono::steady_clock::now() - in.since > kPressKept) return pad;
+    // A trigger clicked and let go between the reads: its click, and how far it went.
+    if ((pressed & kGcL) && !(pad.buttons & kGcL)) pad.l = std::max(pad.l, l);
+    if ((pressed & kGcR) && !(pad.buttons & kGcR)) pad.r = std::max(pad.r, r);
+    pad.buttons = uint16_t(pad.buttons | pressed);
+    return pad;
+}
 void set_gc_pad(int port, const GcPad& pad) {
-    if (port >= 0 && port < kGcPorts) g_pads[port].store(pack(pad), std::memory_order_relaxed);
+    if (port < 0 || port >= kGcPorts) return;
+    Presses& in = g_presses[port];
+    const std::lock_guard lock(in.lock);
+    if (pad.connected) {
+        const uint16_t buttons = uint16_t(pad.buttons & 0x7FFFu), fresh = uint16_t(buttons & ~in.held);
+        const auto now = std::chrono::steady_clock::now();
+        if (in.pressed && now - in.since > kPressKept) in.pressed = 0, in.l = in.r = 0;  // (no read came for them)
+        if (fresh && !in.pressed) in.since = now;
+        in.held = buttons;
+        in.pressed = uint16_t(in.pressed | fresh);
+        if (fresh & kGcL) in.l = std::max(in.l, pad.l);
+        if (fresh & kGcR) in.r = std::max(in.r, pad.r);
+    } else {
+        in.held = in.pressed = 0, in.l = in.r = 0;
+    }
+    g_pads[port].store(pack(pad), std::memory_order_relaxed);
 }
 bool gc_rumble_wanted(int port) { return port >= 0 && port < kGcPorts && g_motor[port].load(std::memory_order_relaxed); }
 
@@ -116,13 +157,16 @@ GcPad map_gc_pad(const BoundControls& bound, const host::PadState& pad, const Ke
                                                          : keys.key_down && in.key >= 0 && keys.key_down(in.key);
             if (on) out.buttons |= b.bit;
         }
-    gc_stick(amount(kCtlStickRight) - amount(kCtlStickLeft), amount(kCtlStickUp) - amount(kCtlStickDown), out.stick_x, out.stick_y);
-    gc_stick(amount(kCtlCRight) - amount(kCtlCLeft), amount(kCtlCUp) - amount(kCtlCDown), out.c_x, out.c_y);
+    gc_stick(amount(kCtlStickRight) - amount(kCtlStickLeft), amount(kCtlStickUp) - amount(kCtlStickDown), out.stick_x, out.stick_y,
+             kGcStickFull);
+    gc_stick(amount(kCtlCRight) - amount(kCtlCLeft), amount(kCtlCUp) - amount(kCtlCDown), out.c_x, out.c_y, kGcCStickFull);
     const float press = float(std::clamp(trigger_threshold, 5u, 95u)) / 100.0f;
     const auto trigger = [&](Control c, uint8_t held, uint16_t bit, uint8_t& value) {
         const float t = amount(c);
         value = t < 0.02f ? uint8_t(0) : uint8_t(std::lround(float(kGcTriggerDead) + t * float(kGcTriggerFull - kGcTriggerDead)));
-        if (t > ((clicks & held) ? press - 0.05f : press) || t >= 1.0f) clicks |= held, out.buttons |= bit;
+        // (Let go five points below the press, or at half a low one: a threshold of 5% let go only
+        // at 0, so a trigger resting a point in, as worn ones do, kept its click held for good.)
+        if (t > ((clicks & held) ? host::axis_release(press, 1.0f) : press) || t >= 1.0f) clicks |= held, out.buttons |= bit;
         else clicks &= uint8_t(~held);
     };
     trigger(kCtlL, 1, kGcL, out.l);

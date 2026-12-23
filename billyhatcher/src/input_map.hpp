@@ -7,7 +7,9 @@
 // reports it, before the SDK's PADClamp: a stick at rest reads 0, and past the
 // player's dead zone it starts where the SDK's own dead zone (15) ends and
 // reaches 100 at the edge, a little past the SDK's limit (72 + 15), so a worn
-// stick still reaches full lock. A trigger runs from the SDK's dead zone (30)
+// stick still reaches full lock. The C-stick likewise to 85, past its own
+// smaller limit (59 + 15): taken to 100 as well, it was at the camera's full
+// speed from two thirds of its travel, the rest of the way doing nothing. A trigger runs from the SDK's dead zone (30)
 // to 220, with its click (the L or R button) past the settings' threshold.
 // A key or a button on an analogue control is the whole way.
 #pragma once
@@ -23,7 +25,7 @@
 
 namespace billy {
 
-inline constexpr int kGcStickFull = 100, kGcStickDead = 15, kGcTriggerDead = 30, kGcTriggerFull = 220;
+inline constexpr int kGcStickFull = 100, kGcCStickFull = 85, kGcStickDead = 15, kGcTriggerDead = 30, kGcTriggerFull = 220;
 
 // A binding with its key looked up (the display's key code; -1: no such key).
 struct BoundInput {

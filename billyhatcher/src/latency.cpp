@@ -7,10 +7,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <mutex>
 #include <random>
 #include <string>
 #include <string_view>
+#include <system_error>
+#include <utility>
 #include <vector>
 
 #include "qilin/path.hpp"
@@ -100,13 +103,17 @@ void finish_locked() {
             static_cast<unsigned long long>(p.frame), ms(p.read, p.handed), ms(p.handed, p.drawn), ms(p.drawn, p.presented), ms(p.at, p.presented));
     g_done.push_back(p);
     if (g_done.size() % 20 == 0) {
+        // The median and the 95th percentile beside the average: one press held up by a load or
+        // a hitch moved the average and the range alone, and hid what a press usually takes.
         const auto stat = [&](const char* what, auto get) {
-            double sum = 0, lo = 1e30, hi = 0;
-            for (const Press& q : g_done) {
-                const double v = get(q);
-                sum += v, lo = std::min(lo, v), hi = std::max(hi, v);
-            }
-            rt::log("latency:   %-10s %6.2f ms on average (%.2f to %.2f)", what, sum / double(g_done.size()), lo, hi);
+            std::vector<double> v;
+            v.reserve(g_done.size());
+            double sum = 0;
+            for (const Press& q : g_done) sum += v.emplace_back(get(q));
+            std::sort(v.begin(), v.end());
+            const auto at = [&](size_t per_cent) { return v[std::min(v.size() - 1, (v.size() * per_cent + 99) / 100 - 1)]; };
+            rt::log("latency:   %-10s %6.2f ms on average, median %.2f, 95%% within %.2f (%.2f to %.2f)", what, sum / double(v.size()),
+                    at(50), at(95), v.front(), v.back());
         };
         rt::log("latency: over %zu presses", g_done.size());
         stat("sampled", [&](const Press& q) { return ms(q.at, q.sampled); });
@@ -147,7 +154,7 @@ void sample(GcPad& pad, double game_seconds) {
     // After a gap in the looks (the main loop held up: a load, the menu), the next press is made
     // from now on: its time lay in the gap, when nothing was looked at, and counted the gap as latency.
     if (g_last_look && now - g_last_look > 100'000'000 && g_next < now) g_next = now;
-    g_last_look = now;
+    const uint64_t last_look = std::exchange(g_last_look, now);
     if (!g_press.at && !g_following.load(std::memory_order_relaxed) && now >= g_next) {
         // A moment the input changed, anywhere in the time since the last look: as a thumb's would.
         g_press = {};
@@ -156,12 +163,17 @@ void sample(GcPad& pad, double game_seconds) {
                     : g_down_next       ? uint16_t{kGcDown}
                                         : uint16_t{kGcUp};
         g_down_next = !g_down_next;
-        g_press.at = g_next;
+        // (Since the last look: a press due while the one before was still followed, a slow one
+        // taking over a second to show, had its time back then, and counted the wait for the press
+        // before it as this one's latency. It is then a moment since the last look, as any other.)
+        g_press.at = g_next > last_look || now <= last_look
+                         ? g_next
+                         : last_look + std::uniform_int_distribution<uint64_t>(1, now - last_look)(g_random);
         g_press.sampled = now;
         ++g_count;
         g_held.store(g_press.bit, std::memory_order_relaxed);
         g_release = now + 200'000'000;
-        g_next += 1'000'000'000 + std::uniform_int_distribution<uint64_t>(0, 50'000'000)(g_random);
+        g_next = g_press.at + 1'000'000'000 + std::uniform_int_distribution<uint64_t>(0, 50'000'000)(g_random);
         g_following.store(true, std::memory_order_relaxed);
     }
     apply(pad, g_held.load(std::memory_order_relaxed));
@@ -257,14 +269,24 @@ void hash_picture(const std::vector<uint8_t>& rgba, double game_seconds, const c
         w.folder = qilin::native_path(std::string_view(s).substr(0, a));
         w.from = *from;
         w.to = *to;
+        // (A folder not there yet is made: each picture's write failed and was logged, none saved.)
+        std::error_code ec;
+        std::filesystem::create_directories(w.folder, ec);
+        if (ec) rt::log("BILLY_HASH_DUMP: can't make %s: %s", qilin::utf8_path(w.folder).c_str(), ec.message().c_str());
         return w;
     }();
-    if (game_seconds >= dump.from && game_seconds <= dump.to) {
+    static unsigned dump_failures = 0;
+    if (game_seconds >= dump.from && game_seconds <= dump.to && dump_failures < 3) {
         char name[32];
         std::snprintf(name, sizeof name, "%016llX.rgba", static_cast<unsigned long long>(h));
         const auto path = dump.folder / name;
-        if (!rt::write_file_atomically(path, {reinterpret_cast<const char*>(rgba.data()), rgba.size()}))
-            rt::log("BILLY_HASH_DUMP: can't write %s", qilin::utf8_path(path).c_str());
+        // (Three failures in a row and it stops: a full or read-only folder wrote a line for every picture.)
+        if (rt::write_file_atomically(path, {reinterpret_cast<const char*>(rgba.data()), rgba.size()})) {
+            dump_failures = 0;
+        } else {
+            ++dump_failures;
+            rt::log("BILLY_HASH_DUMP: can't write %s%s", qilin::utf8_path(path).c_str(), dump_failures == 3 ? " (not tried again)" : "");
+        }
     }
 }
 }  // namespace billy::latency

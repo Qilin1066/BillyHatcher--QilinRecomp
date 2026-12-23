@@ -34,18 +34,23 @@ int main() {
           "the buttons and the stick touched reach the first port (the stick as a controller's reads)");
     touch::set_input(kGcB, 0, 0, -100, 75);
     p = sample();
-    check(p.buttons == kGcB && p.c_x == -80 && p.c_y == 60 && p.stick_x == 0, "a camera drag is the C-stick, with a button held");
+    check(p.buttons == kGcB && p.c_x == -68 && p.c_y == 51 && p.stick_x == 0,
+          "a camera drag is the C-stick (to 85 at the edge, as a controller's), with a button held");
     touch::set_input(kGcL | kGcR | kGcZ, 0, 0, 0, 0);
     p = sample();
     check(p.buttons == (kGcL | kGcR | kGcZ) && p.l == 255 && p.r == 255, "L and R touched are pressed all the way, with their click");
     touch::set_input(0, 500, -500, -500, 500);
     p = sample();
-    check(p.stick_x == 71 && p.stick_y == -71 && p.c_x == -71 && p.c_y == 71, "both sticks at most full tilt, a diagonal no further than straight");
+    check(p.stick_x == 71 && p.stick_y == -71 && p.c_x == -60 && p.c_y == 60, "both sticks at most full tilt, a diagonal no further than straight");
     touch::set_input(0, 10, 0, 3, 0);
     p = sample();
     check(p.stick_x == 19 && p.stick_y == 0 && p.c_x == 0,
           "a slight push goes past the SDK's dead zone (15), as a controller's does; a finger at rest on the centre is the centre");
 
+    touch::set_input(0, 3, -2, 1, 4);
+    check(!touch::manual_held(), "a finger resting on a stick's centre isn't held: the game reads the centre");
+    touch::set_input(0, 30, 0, 0, 0);
+    check(touch::manual_held(), "pushed, it is");
     touch::set_input(kGcA, 20, 0, 0, -10);
     p = sample({true, kGcX, -70, 5, 30, 0, 0, 128});
     check(p.buttons == (kGcA | kGcX) && p.stick_x == -70 && p.stick_y == 5 && p.c_x == 30 && p.c_y == 0 && p.r == 128,

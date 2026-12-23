@@ -57,7 +57,9 @@ public:
     // in the order each first had a button pressed (a controller nobody
     // touches never joins; one unplugged leaves its place reserved, so the
     // other players do not change places; plugged in again, it has its place
-    // back); "none": no controller.
+    // back, unless a controller new to the game joined meanwhile, which takes
+    // the place, as a player picking up another one wants: the one back then
+    // joins anew); "none": no controller.
     struct Controller { std::string key, name; uint32_t id; };
     std::vector<Controller> controllers() const;
     void set_player_controllers(const std::array<std::string, kPlayerPlaces>& identities);

@@ -1127,7 +1127,18 @@ bool Display::poll() {
         b |= held;
         if (!pad.pressed && held) {
             pad.pressed = true;
-            if (std::find(d.joined.begin(), d.joined.end(), pad.key) == d.joined.end()) d.joined.push_back(pad.key);
+            if (std::find(d.joined.begin(), d.joined.end(), pad.key) == d.joined.end()) {
+                // A controller new to the game takes the place of one that joined and has gone (its
+                // battery flat, its cable out) rather than the next place: player 1 picking up another
+                // controller was given port 2, which the game doesn't read alone, and player 1 had
+                // none. The one that went, back, joins anew. Places chosen by name are kept.
+                const auto gone = std::find_if(d.joined.begin(), d.joined.end(), [&](const std::string& key) {
+                    return std::find(d.selected.begin(), d.selected.end(), key) == d.selected.end() &&
+                           std::none_of(d.pads.begin(), d.pads.end(), [&](const Impl::Pad& other) { return other.key == key; });
+                });
+                if (gone != d.joined.end()) *gone = pad.key;
+                else d.joined.push_back(pad.key);
+            }
             say("controllers: \"%s\" works (buttons 0x%x)", SDL_GetGamepadName(p) ? SDL_GetGamepadName(p) : "the controller", held);
         }
     }
@@ -1409,6 +1420,18 @@ static std::vector<uint8_t> read_image(const Gpu& gpu, VkCommandBuffer cmd, VkFe
     region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     region.imageExtent = {image.width, image.height, 1};
     vkCmdCopyImageToBuffer(cmd, image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, out.buffer, 1, &region);
+    // The copy made visible to the CPU's reads: a fence covers only the device's own accesses, so
+    // without this the host could read the buffer before the copy's writes reached it (stale or
+    // torn screenshots where the GPU's caches aren't the host's: tilers, Android, the Pi).
+    VkMemoryBarrier2 to_host{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+    to_host.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+    to_host.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    to_host.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+    to_host.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+    VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    dep.memoryBarrierCount = 1;
+    dep.pMemoryBarriers = &to_host;
+    vkCmdPipelineBarrier2(cmd, &dep);
     check(vkEndCommandBuffer(cmd), "vkEndCommandBuffer");
     VkCommandBufferSubmitInfo cbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
     cbi.commandBuffer = cmd;

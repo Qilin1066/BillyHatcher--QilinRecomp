@@ -1,10 +1,12 @@
 // The controller ports (billyhatcher/src/input.cpp): a player's bindings applied to
 // a controller and the keyboard give the GameCube controller expected, the
 // ports hold what is put in them, and scripts read and play back.
+#include <chrono>
 #include <cstdio>
 #include <limits>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "input.hpp"
@@ -98,7 +100,11 @@ int main() {
         check(diag.stick_x == 71 && diag.stick_y == -71, "a diagonal at the edge keeps its direction");
         p = rest;
         p.rx = -1.0f;
-        check(map(one, p).c_x == -billy::kGcStickFull && map(one, p).stick_x == 0, "the right stick is the C-stick");
+        check(map(one, p).c_x == -billy::kGcCStickFull && map(one, p).stick_x == 0,
+              "the right stick is the C-stick, to its own full lock (past the SDK's 59 + 15, not the main stick's 100)");
+        p.rx = -0.5f;
+        check(map(one, p).c_x < -(15 + 59) / 2 && map(one, p).c_x > -(15 + 59),
+              "half way, the C-stick is short of the SDK's limit: the camera's speed still follows it");
     }
     {
         // Triggers: analogue, with the click past the threshold and its release 5 points lower.
@@ -120,6 +126,15 @@ int main() {
         g = map(one, p, &clicks);
         check(g.r == billy::kGcTriggerFull && g.l == billy::kGcTriggerFull && (g.buttons & billy::kGcL) && (g.buttons & billy::kGcR),
               "both all the way: full, with their clicks");
+        // The lowest threshold, 5%: let go at half of it, not at 0, so a worn trigger resting a point in lets go.
+        uint8_t low = 0;
+        p.rt = 1.0f, p.lt = 0.0f;
+        check((billy::map_gc_pad(one, p, keys, d.stick_deadzone, 5, low).buttons & billy::kGcR) != 0, "a 5% threshold: clicked");
+        p.rt = 0.03f;
+        check((billy::map_gc_pad(one, p, keys, d.stick_deadzone, 5, low).buttons & billy::kGcR) != 0, "held above half the threshold");
+        p.rt = 0.01f;
+        check(!(billy::map_gc_pad(one, p, keys, d.stick_deadzone, 5, low).buttons & billy::kGcR) && low == 0,
+              "a trigger resting a point in lets go of its click");
     }
     {
         // The keyboard: all or nothing.
@@ -172,6 +187,41 @@ int main() {
         check(billy::gc_rumble_wanted(2) && !billy::gc_rumble_wanted(0) && !billy::gc_rumble_wanted(7), "rumble is per port");
         billy::gc_rumble(2, false);
         check(!billy::gc_rumble_wanted(2), "and stops");
+
+        // Presses between two reads (consume_gc_pad, PADRead's): a quick tap seen by the main thread
+        // and let go before the game's next read still reaches that read, once.
+        GcPad q{};
+        q.connected = true;
+        billy::set_gc_pad(1, q);
+        check(billy::consume_gc_pad(1).buttons == 0, "nothing pressed: nothing read");
+        q.buttons = billy::kGcA | billy::kGcR, q.r = 200;
+        billy::set_gc_pad(1, q);
+        q.buttons = 0, q.r = 0;
+        billy::set_gc_pad(1, q);
+        const GcPad tap = billy::consume_gc_pad(1);
+        check(tap.buttons == (billy::kGcA | billy::kGcR) && tap.r == 200 && billy::gc_pad(1).buttons == 0,
+              "a tap let go between two reads reaches the next read, a trigger's click with how far it went");
+        check(billy::consume_gc_pad(1).buttons == 0, "and that read alone");
+        q.buttons = billy::kGcB;
+        billy::set_gc_pad(1, q);
+        billy::set_gc_pad(1, q);
+        check(billy::consume_gc_pad(1).buttons == billy::kGcB && billy::consume_gc_pad(1).buttons == billy::kGcB,
+              "a button held reads held at every read");
+        q.buttons = billy::kGcX;
+        billy::set_gc_pad(1, q);
+        q.connected = false, q.buttons = 0;
+        billy::set_gc_pad(1, q);
+        q.connected = true;
+        billy::set_gc_pad(1, q);
+        check(billy::consume_gc_pad(1).buttons == 0, "a press before the controller went isn't kept for after it");
+        q.buttons = billy::kGcY;
+        billy::set_gc_pad(1, q);
+        q.buttons = 0;
+        billy::set_gc_pad(1, q);
+        std::this_thread::sleep_for(std::chrono::milliseconds(120));
+        billy::set_gc_pad(1, q);
+        check(billy::consume_gc_pad(1).buttons == 0, "a press no read took within 100 ms (the game parked) is dropped, not given late");
+        check(billy::consume_gc_pad(-1).buttons == 0 && !billy::consume_gc_pad(4).connected, "ports there aren't read as empty");
     }
     {
         // Scripts.

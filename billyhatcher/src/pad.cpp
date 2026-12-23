@@ -13,6 +13,11 @@
 // as not ready; a disabled port reads as "no controller", which is what makes
 // the game reset it again, so a controller plugged in later is found on the
 // game's next try. One that goes away is disabled by the read that misses it.
+// A reset also reads the triggers' rest position, their origin, which PADRead
+// takes off what it reads, as the SDK does with a controller's.
+//
+// PADRead takes each port's pad with the presses since the last read
+// (input.hpp's consume_gc_pad), so a quick tap between two reads isn't lost.
 #include <vector>
 #include <algorithm>
 #include <cstring>
@@ -48,15 +53,30 @@ constexpr uint32_t bit(uint32_t port) { return 0x80000000u >> port; }  // PAD_CH
 
 uint32_t g_enabled = 0, g_resetting = 0;
 uint64_t g_reset_free = 0;  // when the reset in flight ends: the next one starts then
+// The triggers' origin, as a reset (and PADRecalibrate) reads it from the controller: where each
+// rests, which PADRead takes off what it reads (the SDK's ClampU8 against Origin), so a trigger
+// that rests a little in, as worn ones do, reads 0 at rest rather than a slight pull for good. One
+// held in further than a light touch as the port resets isn't taken for its rest (a controller
+// would take it, and read short of full until recalibrated).
+constexpr uint8_t kOriginMost = 64;
+uint8_t g_origin[kPorts][2] = {};
 
-// The SDK's type cache for SIGetTypeAsync (si.c's Type, TypeTime and TypeCallback).
+// The SDK's type cache for SIGetType and SIGetTypeAsync (si.c's Type, TypeTime and TypeCallback).
 constexpr uint32_t kTypeBusy = 0x80;  // SI_ERROR_BUSY: a type command is in flight
 struct TypeCache {
-    uint32_t type = kTypeNoResponse;  // what the last command found (SIInit's at boot: nothing)
-    uint64_t time = 0;                // when it was last asked
-    uint32_t callbacks[4] = {};       // waiting for the command in flight
+    uint32_t type = kTypeNoResponse;  // what the last command found (SIInit's at boot)
+    uint64_t time = 0;                // when it was last asked, or its command answered
+    uint64_t due = 0;                 // the command in flight: when its answer comes
+    uint32_t serial = 0;              // the last command sent
+    uint32_t answered = kTypeNoResponse;  // what the last command answered found
+    struct Waiting {
+        uint32_t fn = 0, serial = 0;  // a callback, and the command it waits for
+    } callbacks[4];
 };
 TypeCache g_types[kPorts];
+// What a type command finds: the answer of a port's device (si.h's SI_GC_CONTROLLER), or
+// SI_ERROR_NO_RESPONSE alone, as GetTypeCallback leaves the type with the transfer's error.
+uint32_t device_type(uint32_t port) { return gc_pad(static_cast<int>(port)).connected ? kTypeController : kTypeNoResponse; }
 
 // A reset asks the port what is there and, of a controller, its origin: two
 // short transfers, about a millisecond together (an estimate, not measured).
@@ -78,11 +98,17 @@ void reset(uint32_t mask) {
         g_reset_free = std::max(g_reset_free, now) + reset_ticks();
         run_after(g_reset_free - now, [port](Cpu&) {
             g_resetting &= ~bit(port);
-            if (gc_pad(static_cast<int>(port)).connected) {
+            // The SDK's reset asks the type (SIGetTypeAsync) before it enables polling: its answer is
+            // the cache's, a controller's or no response alike. (An empty port kept the type of a
+            // controller pulled out since, for whoever asked next.)
+            const uint32_t found = device_type(port);
+            if (TypeCache& t = g_types[port]; t.type != kTypeBusy) t.type = found, t.time = time_base();
+            if (found == kTypeController) {
                 if (devices_log()) rt::log("pad: port %u has a controller", port);
                 g_enabled |= bit(port);
-                // The SDK's reset asks the type (SIGetTypeAsync) before it enables polling.
-                if (g_types[port].type != kTypeBusy) g_types[port] = {kTypeController, time_base(), {}};
+                const GcPad rest = gc_pad(static_cast<int>(port));
+                g_origin[port][0] = rest.l < kOriginMost ? rest.l : 0;
+                g_origin[port][1] = rest.r < kOriginMost ? rest.r : 0;
             }
         });
     }
@@ -92,9 +118,11 @@ void reset(uint32_t mask) {
 // (802C4994) holds 0x300 and nothing writes it, as Billy Hatcher links no PADSetAnalogMode, and
 // its mode-3 arm (801E2BC0) keeps the C stick and both triggers at eight bits and the pressure of
 // A and B, which a standard controller lacks, at 0.
-void write_status(uint32_t s, const GcPad& p) {
+void write_status(uint32_t s, uint32_t port, const GcPad& p) {
     const int8_t cx = p.c_x, cy = p.c_y;
-    const uint8_t l = p.l, r = p.r;
+    const uint8_t* origin = g_origin[port];
+    const auto from_origin = [](uint8_t v, uint8_t o) { return v <= o ? uint8_t{0} : uint8_t(v - o); };
+    const uint8_t l = from_origin(p.l, origin[0]), r = from_origin(p.r, origin[1]);
     rt::poke16(s, p.buttons & kButtons);
     rt::poke8(s + 2, static_cast<uint8_t>(p.stick_x));
     rt::poke8(s + 3, static_cast<uint8_t>(p.stick_y));
@@ -127,7 +155,7 @@ void PADReset(Cpu& c) {  // (mask) -> TRUE
     reset(c.r[3]);
     c.r[3] = 1;
 }
-void PADRecalibrate(Cpu& c) {  // (mask) -> TRUE: a reset that also takes the sticks' rest position anew
+void PADRecalibrate(Cpu& c) {  // (mask) -> TRUE: a reset that also takes the rest position anew (the triggers' origin, above)
     reset(c.r[3]);
     c.r[3] = 1;
 }
@@ -141,7 +169,7 @@ void PADRead(Cpu& c) {  // (PADStatus[4]) -> the ports whose controllers can rum
             write_error(s, kErrNotReady);
         } else if (!(g_enabled & bit(port))) {
             write_error(s, kErrNoController);
-        } else if (GcPad p = gc_pad(static_cast<int>(port)); !p.connected) {
+        } else if (GcPad p = consume_gc_pad(static_cast<int>(port)); !p.connected) {
             disable(port);
             write_error(s, kErrNoController);
         } else {
@@ -149,7 +177,7 @@ void PADRead(Cpu& c) {  // (PADStatus[4]) -> the ports whose controllers can rum
             if (port == 0) android_touch::apply(p);  // the touch controller
 #endif
             if (port == 0) latency::pad_read(p);
-            write_status(s, p);
+            write_status(s, port, p);
             motor |= bit(port);
         }
     }
@@ -180,44 +208,99 @@ void PADControlAllMotors(Cpu& c) {  // (const u32 commands[4]), as four PADContr
 void PADSetSpec(Cpu&) {}
 
 // ---- SI
-void SIInit(Cpu&) {}
-void SIProbe(Cpu& c) {  // (port) -> its device's type
-    const uint32_t port = port_of(c, "SIProbe");
-    c.r[3] = gc_pad(static_cast<int>(port)).connected ? kTypeController : kTypeNoResponse;
+// The type commands (si.c's SIGetType, GetTypeCallback and SIGetTypeAsync), shared by every way
+// the game asks: SIGetType, SIProbe (the SDK's SIDecodeType over SIGetType, which leaves the
+// answers here as they are) and SIGetTypeAsync. A command is answered 65 microseconds after it
+// goes out, by an interrupt; until then the port's type is BUSY. A command due whose interrupt
+// hasn't come yet (the game asking in a loop between safe points) is answered at the next
+// question, as the hardware's interrupt would have been by then: its callbacks still wait for
+// the interrupt. Each command has a serial, and its interrupt calls the callbacks that wait for
+// it (a question after the early answer may have sent the next command already).
+void answer_type(uint32_t port) {
+    TypeCache& t = g_types[port];
+    if (t.type != kTypeBusy) return;
+    t.type = t.answered = device_type(port);
+    t.time = t.due;  // (GetTypeCallback's TypeTime: when the answer came)
 }
-// SIGetType(port) answers as SIProbe. SIGetTypeAsync(port, callback(port, type)) follows the
-// game's SDK (SIGetTypeAsync 8023C310 over SIGetType 8023C118) and keeps its type cache: a
-// polled port (one PAD enabled) whose type is known, or another port asked within 50 ms of
-// its last type command if that found a device, answers from the cache and calls the
-// callback at once; otherwise a type command goes out (the answer is BUSY, or the old type
-// within 75 ms) and the callback waits for its result, once however often it is registered.
-// Billy Hatcher's GBA library asks this way: no Game Boy Advance is ever fitted, so it
-// sees a controller or nothing and leaves the port alone.
-void SIGetTypeAsync(Cpu& c) {
-    const uint32_t port = port_of(c, "SIGetTypeAsync"), callback = c.r[4];
+void settle_type(uint32_t port) {
+    if (const TypeCache& t = g_types[port]; t.type == kTypeBusy && time_base() >= t.due) answer_type(port);
+}
+void send_type_command(uint32_t port, uint64_t now) {
+    TypeCache& t = g_types[port];
+    t.due = now + ticks_from_us(65);  // SITransfer's delay as the SDK asks it
+    const uint32_t serial = ++t.serial;
+    run_after(t.due - now, [port, serial](Cpu& cc) {
+        TypeCache& done = g_types[port];
+        if (done.serial == serial) answer_type(port);  // (else answered early, and the next one sent)
+        for (TypeCache::Waiting& w : done.callbacks)
+            if (w.fn && w.serial == serial) guest_callback(cc, std::exchange(w.fn, 0), port, done.answered);
+    });
+}
+// SIGetType (8023C118) on the cache: a polled port (one PAD enabled) whose type is known, or
+// another port asked within 50 ms of a command that found a device, answers from the cache;
+// otherwise a type command goes out (unless one is in flight), and the answer is BUSY, or the
+// old type within 75 ms of the last question.
+uint32_t get_type(uint32_t port) {
+    settle_type(port);
     TypeCache& t = g_types[port];
     const bool polled = g_enabled & bit(port);
     const uint64_t now = time_base(), since = now - t.time;
-    uint32_t answer = t.type;
-    if (t.type == kTypeBusy || (polled && t.type != kTypeNoResponse)) {
-        if (polled) t.time = now;
-    } else if (polled || since > ticks_from_us(50000) || t.type == kTypeNoResponse) {
-        if (polled || since > ticks_from_us(75000)) answer = kTypeBusy;
-        t.type = kTypeBusy;
-        t.time = now;
-        run_after(ticks_from_us(65), [port](Cpu& cc) {  // SITransfer's delay as the SDK asks it
-            TypeCache& done = g_types[port];
-            done.type = gc_pad(static_cast<int>(port)).connected ? kTypeController : kTypeNoResponse;
-            for (uint32_t& fn : done.callbacks)
-                if (const uint32_t each = std::exchange(fn, 0)) guest_callback(cc, each, port, done.type);
-        });
+    if (polled && t.type != kTypeNoResponse) {
+        if (t.type != kTypeBusy) t.time = now;
+        return t.type;
     }
+    if (!polled && since <= ticks_from_us(50000) && t.type != kTypeNoResponse) return t.type;
+    const uint32_t answer = !polled && since <= ticks_from_us(75000) ? t.type : kTypeBusy;
+    const bool in_flight = t.type == kTypeBusy;
+    t.type = kTypeBusy;
+    t.time = now;
+    if (!in_flight) send_type_command(port, now);  // (SITransfer refuses a second one for the port)
+    return answer;
+}
+// The game's own questions (PAD's resets are native and never come here): its GBA library
+// looking for a Game Boy Advance, said once a port. None is ever fitted.
+void note_probe(uint32_t port, const char* who) {
+    static bool said[kPorts] = {};
+    if (std::exchange(said[port], true)) return;
+    rt::log("si: %s(%u): the game asks what is in the port (its Game Boy Advance link looks for one): %s, no Game Boy Advance",
+            who, port, device_type(port) == kTypeController ? "a controller" : "nothing");
+}
+
+// SIInit asks every port's type (si.c), so the cache starts with what is plugged in, as if
+// those first commands were answered at once (65 microseconds, before anything can ask).
+void SIInit(Cpu&) {
+    const uint64_t now = time_base();
+    for (uint32_t port = 0; port < kPorts; ++port)
+        if (TypeCache& t = g_types[port]; t.type != kTypeBusy) t.type = device_type(port), t.time = now;
+}
+void SIGetType(Cpu& c) {  // (port) -> its type, or BUSY while a command finds it
+    const uint32_t port = port_of(c, "SIGetType");
+    note_probe(port, "SIGetType");
+    c.r[3] = get_type(port);
+}
+void SIProbe(Cpu& c) {  // (port) -> SIDecodeType(SIGetType(port)): the same for a controller, nothing, or BUSY
+    const uint32_t port = port_of(c, "SIProbe");
+    note_probe(port, "SIProbe");
+    c.r[3] = get_type(port);
+}
+// SIGetTypeAsync(port, callback(port, type)) (8023C310 over SIGetType): with a type known, the
+// callback at once; while a command is in flight it waits for its result, once however often
+// it is registered. Billy Hatcher's GBA library asks this way: it sees a controller or nothing
+// and leaves the port alone.
+void SIGetTypeAsync(Cpu& c) {
+    const uint32_t port = port_of(c, "SIGetTypeAsync"), callback = c.r[4];
+    note_probe(port, "SIGetTypeAsync");
+    const uint32_t answer = get_type(port);
+    TypeCache& t = g_types[port];
+    const auto waiting = [&](uint32_t fn) {
+        return std::find_if(std::begin(t.callbacks), std::end(t.callbacks), [fn](const TypeCache::Waiting& w) { return w.fn == fn; });
+    };
     if (t.type != kTypeBusy) {
         if (callback) guest_callback(c, callback, port, t.type);
-    } else if (std::find(std::begin(t.callbacks), std::end(t.callbacks), callback) == std::end(t.callbacks)) {
-        uint32_t* const free = std::find(std::begin(t.callbacks), std::end(t.callbacks), 0u);
+    } else if (callback && waiting(callback) == std::end(t.callbacks)) {
+        TypeCache::Waiting* const free = waiting(0);
         if (free == std::end(t.callbacks)) rt::fatal(&c, "SIGetTypeAsync(%u): a fifth callback waits for the type", port);
-        *free = callback;
+        *free = {callback, t.serial};
     }
     c.r[3] = answer;
 }
@@ -237,7 +320,7 @@ const build::Native kReplacements[] = {
     {"SIInit", SIInit},
     {"SISetSamplingRate", SISetSamplingRate},
     {"SIRefreshSamplingRate", SIRefreshSamplingRate},
-    {"SIGetType", SIProbe},
+    {"SIGetType", SIGetType},
     {"SIGetTypeAsync", SIGetTypeAsync},
     {"SIProbe", SIProbe},
 };

@@ -19,6 +19,7 @@ bool rumble[4] = {};
 }
 namespace billy {
 GcPad gc_pad(int port) { return pads[port]; }
+GcPad consume_gc_pad(int port) { return pads[port]; }
 void gc_rumble(int port, bool on) { rumble[port] = on; }
 }
 
@@ -46,6 +47,10 @@ int main() {
     const auto read = [&] { std::memset(rt::guest_ptr(status), 0xAA, 48); return call("PADRead", status); };
 
     pads[0] = {true, 0xFFFF, -128, 127, -37, 90, 0x7B, 0xFF};
+    call("SIInit");
+    check(call("SIGetTypeAsync", 0, 0x80200000u) == 0x09000000u && callbacks.size() == 1 && callbacks[0].a1 == 0x09000000u,
+          "SIInit asks every port's type: the controller in port 1 is known from the start");
+    callbacks.clear();
     check(read() == 0 && err(0) == -1 && err(3) == -1, "before PADInit every port reads as no controller");
     call("PADSetSpec", 5);
     check(call("PADInit") == 1, "PADInit succeeds");
@@ -106,7 +111,8 @@ int main() {
 
     // The serial interface's type queries (Billy Hatcher's GBA library asks them): a controller or nothing.
     check(call("SIProbe", 0) == 0x09000000u && call("SIProbe", 2) == 0x00000008u, "SIProbe: a standard controller, or no response");
-    check(call("SIGetType", 1) == 0x09000000u && call("SIGetType", 3) == 0x00000008u, "SIGetType answers as SIProbe");
+    check(call("SIGetType", 1) == 0x09000000u && call("SIGetType", 3) == 0x00000008u,
+          "SIGetType answers as SIProbe: an empty port asked within 75 ms of its reset says no response again");
     // SIGetTypeAsync as the game's SDK (8023C310 over SIGetType 8023C118): from the type cache at once, or after a type command.
     advance(cpu, ms(100));
     callbacks.clear();
@@ -142,5 +148,44 @@ int main() {
     pads[3].connected = false;
     callbacks.clear();
     check(call("SIGetTypeAsync", 1, 0) == 0x09000000u && (advance(cpu, ms(1)), callbacks.empty()), "without a callback it only answers");
+
+    // SIGetType and SIProbe go through the same cache and commands as SIGetTypeAsync (SIProbe is the
+    // SDK's SIDecodeType over SIGetType): an empty port not asked for a while is BUSY, then answered.
+    advance(cpu, ms(100));
+    callbacks.clear();
+    check(call("SIProbe", 2) == 0x80u && call("SIGetType", 2) == 0x80u, "SIProbe on a port not asked for 75 ms: BUSY while its command goes out");
+    check(call("SIGetTypeAsync", 2, 0x80200100u) == 0x80u && callbacks.empty(), "SIGetTypeAsync waits for that same command");
+    now += ms(1);  // (the command's interrupt not delivered yet: the game asking in a loop)
+    check(call("SIProbe", 2) == 0x00000008u && callbacks.empty(),
+          "a command due is answered at the next question even before its interrupt: polling never hangs");
+    advance(cpu, 0);
+    check(callbacks.size() == 1 && callbacks[0].a0 == 2 && callbacks[0].a1 == 0x00000008u, "and the waiting callback hears it from the interrupt, once");
+    callbacks.clear();
+    advance(cpu, ms(1));
+    check(callbacks.empty(), "a command's interrupt answers only its own callbacks");
+
+    // A port reset with nothing in it: the cache says no response (not the controller pulled out before).
+    pads[1].connected = false;
+    check((read(), err(1)) == -1, "port 2's controller pulled out");
+    call("PADReset", 0x40000000u);
+    advance(cpu, ms(2));
+    callbacks.clear();
+    check(call("SIGetTypeAsync", 1, 0x80200140u) == 0x00000008u && callbacks.empty() && (advance(cpu, ms(1)), callbacks.size()) == 1 &&
+              callbacks[0].a1 == 0x00000008u,
+          "its reset found nothing: no response, the callback after a fresh command");
+
+    // The triggers' origin: where each rests as its port resets (or recalibrates) is taken off what is read.
+    pads[2] = {true, 0, 0, 0, 0, 0, 40, 10};
+    call("PADRecalibrate", 0x20000000u);
+    advance(cpu, ms(2));
+    pads[2].r = 200;
+    check((read(), err(2)) == 0 && *rt::guest_ptr(status + 24 + 6) == 0 && *rt::guest_ptr(status + 24 + 7) == 190,
+          "a trigger resting a little in reads 0 at rest, and the rest of its travel from there");
+    pads[2].l = 30;
+    check((read(), *rt::guest_ptr(status + 24 + 6)) == 0, "below its rest, still 0");
+    pads[2] = {true, 0, 0, 0, 0, 0, 220, 0};
+    call("PADReset", 0x20000000u);
+    advance(cpu, ms(2));
+    check((read(), *rt::guest_ptr(status + 24 + 6)) == 220, "a trigger held in as its port resets isn't taken for its rest");
     return failures ? 1 : 0;
 }

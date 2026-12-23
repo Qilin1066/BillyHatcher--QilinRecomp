@@ -16,6 +16,9 @@ int main() {
     check(!axis_pressed(15500, 50, false), "jitter cannot press it again");
     check(axis_pressed(32768, 95, false), "negative stick endpoint (negated INT16_MIN)");
     check(!axis_pressed(0, 5, true), "centre always releases");
+    check(!axis_pressed(327, 5, true) && axis_pressed(1000, 5, true),
+          "the lowest threshold lets go at half of it: an axis resting a point off centre (drift) lets go");
+    check(axis_release(16383, 32767) == 16383 - 1638 && std::fabs(axis_release(0.05f, 1.0f) - 0.025f) < 1e-6f, "five points below, or half a low press");
     const auto stick = [](float x, float y, unsigned zone) {
         stick_deadzone(x, y, zone);
         return std::pair<float, float>(x, y);
