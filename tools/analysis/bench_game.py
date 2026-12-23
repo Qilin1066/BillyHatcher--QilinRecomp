@@ -85,6 +85,12 @@ def main():
     args = ap.parse_args()
     if not 0 <= args.start < args.stop:
         ap.error("--from is before --to")
+    # (On Windows a path without a folder, as "base/billyhatcher.exe", isn't looked up from the
+    # current folder by CreateProcess: the run stopped with a traceback, "file not found".)
+    args.exe = [os.path.abspath(exe) for exe in args.exe]
+    for path in [args.disc] + args.exe:
+        if not os.path.isfile(path):
+            ap.error(f"{path} isn't a file")
     results = {exe: [] for exe in args.exe}
     for i in range(args.repeats):
         for exe in args.exe:
