@@ -30,9 +30,11 @@ dump = Path(os.environ["BILLY_DUMP"])
 w, h = (int(v) for v in os.environ.get("BILLY_DUMP_SIZE", "64x48").split("x"))
 level = int(os.environ.get("FAKE_LEVEL", "100"))
 spot = int(os.environ.get("FAKE_SPOT", "0"))
+# FAKE_PEAK=k: the pictures grow darker away from the k-th (a window's moment, a run late or early).
+peak = int(os.environ.get("FAKE_PEAK", "-1"))
 lines = ["file,vi_retrace,game_seconds,phase"]
 for n in range(int(os.environ.get("BILLY_DUMP_COUNT", "1"))):
-    px = bytearray([level]) * (w * h * 3)
+    px = bytearray([max(0, level - 30 * abs(n - peak)) if peak >= 0 else level]) * (w * h * 3)
     for i in range(spot):
         px[3 * i] = 255
     name = "frame%05d.ppm" % (n + 1)
@@ -73,6 +75,18 @@ class Pictures(unittest.TestCase):
         self.assertEqual(diff[15], 255)
         with self.assertRaises(ValueError):
             frame_dump.compare((w, h, base), (w, h - 1, base[: w * (h - 1) * 3]))
+        # The ignored box (the top-left 2x2 of the 10x10) leaves out the 100-off pixel's row part:
+        # pixel 5 is outside it, pixel 0 inside; shares are of the 96 pixels kept.
+        o8, o48, _, (_, _, diff) = frame_dump.compare((w, h, base), (w, h, bytes(changed)), [[0, 0, 0.2, 0.2]])
+        self.assertAlmostEqual(o8, 100.0 / 96)
+        self.assertAlmostEqual(o48, 100.0 / 96)
+        self.assertEqual(diff[0], 64)
+        if frame_dump.numpy is not None:  # (the same without numpy)
+            saved, frame_dump.numpy = frame_dump.numpy, None
+            try:
+                self.assertAlmostEqual(frame_dump.compare((w, h, base), (w, h, bytes(changed)), [[0, 0, 0.2, 0.2]])[0], 100.0 / 96)
+            finally:
+                frame_dump.numpy = saved
 
 
 class Points(unittest.TestCase):
@@ -81,13 +95,17 @@ class Points(unittest.TestCase):
         self.assertTrue(points)
         for p in points:
             env = frame_dump.environment(p, Path("dump"), Path("save"))
-            self.assertEqual(env["BILLY_DUMP_FROM"], str(p["seconds"]))
+            window = p.get("window", 1)
+            self.assertAlmostEqual(float(env["BILLY_DUMP_FROM"]), max(0.0, p["seconds"] - (window // 2) / 60.0))
+            self.assertEqual(env["BILLY_DUMP_COUNT"], str(window if window > 1 else p.get("count", 1)))
 
     def test_bad_points(self):
         with tempfile.TemporaryDirectory() as d:
             f = Path(d) / "p.json"
             for points in ([{"name": "a"}], [{"name": "a", "seconds": 1}, {"name": "a", "seconds": 2}], [{"name": "a b", "seconds": 1}],
-                           [{"name": "a", "seconds": -1}]):
+                           [{"name": "a", "seconds": -1}], [{"name": "a", "seconds": 1, "window": 4}],
+                           [{"name": "a", "seconds": 1, "window": 3, "count": 2}],
+                           [{"name": "a", "seconds": 1, "ignore": [[0.5, 0, 0.4, 1]]}]):
                 f.write_text(json.dumps({"points": points}))
                 with self.assertRaises(ValueError):
                     frame_dump.load_points(f)
@@ -134,6 +152,36 @@ class Runs(unittest.TestCase):
             self.assertEqual(code, 1, text)
             self.assertIn("FAIL", text)
             self.assertTrue((out / "one" / "frame00001_diff.ppm").exists())
+
+    def test_window_takes_the_closest_and_missing_pictures_fail(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            game, disc, refs, out = d / "game.py", d / "disc.iso", d / "refs", d / "out"
+            game.write_text(FAKE_GAME)
+            disc.write_bytes(b"")
+            points = d / "points.json"
+            points.write_text(json.dumps({"points": [{"name": "w", "seconds": 5, "window": 5, "size": "16x12"}]}))
+            common = ["--game", game, "--disc", disc, "--refs", refs, "--points", points, "--out", out, "--timeout", 60]
+            os.environ["FAKE_PEAK"] = "2"  # the reference: the middle picture of five
+            try:
+                code, text = self.run_tool(*common, "--update")
+                self.assertEqual(code, 0, text)
+                self.assertEqual(sorted(f.name for f in (refs / "w").iterdir()), ["frame00001.ppm"])
+                os.environ["FAKE_PEAK"] = "0"  # a run two pictures early: its first is the reference's moment
+                code, text = self.run_tool(*common)
+                self.assertEqual(code, 0, text)
+                self.assertIn("picture 1 of the window's 5", text)
+            finally:
+                del os.environ["FAKE_PEAK"]
+            # A reference the run has no picture for (an old count) fails, and --update removes it.
+            write = frame_dump.write_ppm
+            write(refs / "w" / "frame00002.ppm", 16, 12, bytes(16 * 12 * 3))
+            code, text = self.run_tool(*common)
+            self.assertEqual(code, 1, text)
+            self.assertIn("has no picture in this run", text)
+            code, text = self.run_tool(*common, "--update")
+            self.assertEqual(code, 0, text)
+            self.assertFalse((refs / "w" / "frame00002.ppm").exists())
 
     def test_ctest_skips_without_a_disc(self):
         saved = {k: os.environ.pop(k) for k in ("QILIN_DISC_IMAGE", "BILLY_DISC", "BILLY_DUMP_REFS") if k in os.environ}

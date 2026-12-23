@@ -1,50 +1,145 @@
 {
-  "_comment": "Points for tools/frame_dump/frame_dump.py. Each runs the game with --offscreen from a fresh data folder to `seconds` of game time (the game's frames over 60), driven by `input` (BILLY_INPUT's script; a list for more ports: input_map.hpp has the syntax), with billy.ini's `settings` (the rest at their defaults) and any `env`, and dumps `count` pictures (default 1), `every` pictures apart (default 1), at `size` (BILLY_DUMP_SIZE; default 1280x960) and with `burst` pictures between frames each (BILLY_DUMP_BURST, with a frame rate above the game's). `max_over8` and `max_over48` are the largest shares (percent) of pixels more than 8 or 48 of 255 off the reference. The times and scripts are a start: once the game has run to each and the picture is the one wanted, record the references with --update.",
+  "_comment": "Points for tools/frame_dump/frame_dump.py. Each runs the game with --offscreen from a fresh data folder to `seconds` of game time (the game's frames over 60), driven by `input` (BILLY_INPUT's script; a list for more ports: input_map.hpp has the syntax), with billy.ini's `settings` (the rest at their defaults) and any `env`, and dumps `count` pictures (default 1), `every` pictures apart (default 1), at `size` (BILLY_DUMP_SIZE; default 1280x960) and with `burst` pictures between frames each (BILLY_DUMP_BURST, with a frame rate above the game's); with a `window` of n (odd), the n pictures around the point, of which the closest to the reference is compared (the game's animations are a few retraces ahead or behind from run to run). `max_over8` and `max_over48` are the largest shares (percent) of pixels more than 8 or 48 of 255 off the reference. The stage points go from a fresh card through the menus (a new file, the first slot, a new game) and the opening movie into Forest Village's first mission; record the references with --update and look at them before trusting them.",
   "points": [
     {
       "name": "boot",
       "seconds": 12,
       "max_over8": 0.5,
-      "max_over48": 0.05
+      "max_over48": 0.05,
+      "window": 31
     },
     {
       "name": "title",
       "seconds": 28,
       "max_over8": 0.5,
-      "max_over48": 0.05
+      "max_over48": 0.05,
+      "window": 31
     },
     {
       "name": "title_wide",
       "seconds": 28,
       "size": "1706x960",
-      "settings": {"display": {"aspect": "auto", "hud": "edges"}},
+      "settings": {
+        "display": {
+          "aspect": "auto",
+          "hud": "edges"
+        }
+      },
       "max_over8": 0.5,
-      "max_over48": 0.05
+      "max_over48": 0.05,
+      "window": 31
     },
     {
       "name": "menu",
       "seconds": 36,
       "input": "Start@30,A@32",
       "max_over8": 0.5,
-      "max_over48": 0.05
+      "max_over48": 0.05,
+      "window": 31
     },
     {
       "name": "menu_wide",
       "seconds": 36,
       "input": "Start@30,A@32",
       "size": "1706x960",
-      "settings": {"display": {"aspect": "auto"}},
+      "settings": {
+        "display": {
+          "aspect": "auto"
+        }
+      },
       "max_over8": 0.5,
-      "max_over48": 0.05
+      "max_over48": 0.05,
+      "window": 31
     },
     {
       "name": "title_between",
       "seconds": 28,
       "burst": 4,
-      "settings": {"display": {"frame_rate": "display"}},
-      "env": {"BILLY_PRESENT_HZ": "120"},
+      "settings": {
+        "display": {
+          "frame_rate": "display"
+        }
+      },
+      "env": {
+        "BILLY_PRESENT_HZ": "120"
+      },
       "max_over8": 1.0,
-      "max_over48": 0.1
+      "max_over48": 0.1,
+      "window": 41
+    },
+    {
+      "name": "movie_wide",
+      "seconds": 100,
+      "window": 31,
+      "input": "Start@30,A@32,A@37*44/2.5,Start@38*32/3.3",
+      "size": "1706x960",
+      "settings": {
+        "display": {
+          "aspect": "auto"
+        }
+      },
+      "max_over8": 5.0,
+      "max_over48": 1.0,
+      "_note": "The opening movie follows its own clock: a run's picture is the movie a frame or two apart. Loose: this point checks the movie's 4:3 framing on a wide picture, not its frame."
+    },
+    {
+      "name": "stage1",
+      "seconds": 160,
+      "window": 31,
+      "input": "Start@30,A@32,A@37*44/2.5,Start@38*32/3.3",
+      "max_over8": 1.5,
+      "max_over48": 0.6,
+      "_note": "Forest Village's fireflies are placed at random (about 1% of pixels differ between two runs of the same build): the tolerances allow for them."
+    },
+    {
+      "name": "stage1_wide",
+      "seconds": 160,
+      "window": 31,
+      "input": "Start@30,A@32,A@37*44/2.5,Start@38*32/3.3",
+      "size": "1706x960",
+      "settings": {
+        "display": {
+          "aspect": "auto",
+          "hud": "edges"
+        }
+      },
+      "max_over8": 1.5,
+      "max_over48": 0.6,
+      "_note": "Forest Village's fireflies are placed at random (about 1% of pixels differ between two runs of the same build): the tolerances allow for them."
+    },
+    {
+      "name": "stage1_pause_wide",
+      "seconds": 160,
+      "window": 31,
+      "input": "Start@30,A@32,A@37*44/2.5,Start@38*32/3.3,Start@157",
+      "size": "1706x960",
+      "settings": {
+        "display": {
+          "aspect": "auto",
+          "hud": "edges"
+        }
+      },
+      "max_over8": 1.5,
+      "max_over48": 0.6,
+      "_note": "Forest Village's fireflies are placed at random (about 1% of pixels differ between two runs of the same build): the tolerances allow for them."
+    },
+    {
+      "name": "stage1_between",
+      "seconds": 160,
+      "window": 41,
+      "input": "Start@30,A@32,A@37*44/2.5,Start@38*32/3.3",
+      "burst": 4,
+      "settings": {
+        "display": {
+          "frame_rate": "display"
+        }
+      },
+      "env": {
+        "BILLY_PRESENT_HZ": "120"
+      },
+      "max_over8": 1.5,
+      "max_over48": 0.6,
+      "_note": "Forest Village's fireflies are placed at random (about 1% of pixels differ between two runs of the same build): the tolerances allow for them."
     }
   ]
 }

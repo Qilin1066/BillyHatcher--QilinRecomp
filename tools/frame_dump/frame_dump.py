@@ -18,8 +18,16 @@ Each picture is compared with the one of the same name in <refs>/<point>/: a poi
 when the share of pixels more than 8 of 255 off in any channel is within its `max_over8`
 and the share more than 48 off within `max_over48` (percent). A difference picture is
 written beside the pictures in --out for each that differs at all. With --update the
-pictures become the references (the folder is made); without, a point with no reference
-is said and counts as failed.
+pictures become the references (the folder is made, and references of pictures the point
+no longer dumps are removed); without, a point with no reference, or a reference with no
+picture in the run (the game left early), is said and counts as failed.
+
+The game's clock is the host's, so its animations stand a few retraces ahead or behind at
+the same time from one run to the next (by how long its loads took). A point with a
+`window` of n pictures (odd) dumps the n around its time; its reference is the middle one,
+and the run's closest picture to it is the one compared. A point's `ignore` boxes ([left,
+top, right, bottom], shares of the picture) are left out of its comparison: a stage's
+running clock, which no two runs show alike.
 
 The references are pictures of the game: they stay outside the repository, in the folder
 --refs names (or BILLY_DUMP_REFS for --ctest). Nothing here is run by CI: it needs the disc.
@@ -88,31 +96,59 @@ def write_ppm(path, width, height, pixels):
     Path(path).write_bytes(b"P6\n%d %d\n255\n" % (width, height) + bytes(pixels))
 
 
-def compare(a, b):
-    """The two pictures' differences: (share over 8, share over 48, largest, difference picture)."""
+def ignored_pixels(width, height, ignore):
+    """The pixels (y, x0, x1 rows) inside a point's `ignore` boxes: [left, top, right, bottom] as
+    shares of the picture (0 to 1), such as a stage's running clock, which no two runs agree on."""
+    rows = {}
+    for box in ignore or ():
+        x0, y0, x1, y1 = (max(0.0, min(1.0, float(v))) for v in box)
+        for y in range(int(y0 * height), int(round(y1 * height))):
+            rows.setdefault(y, []).append((int(x0 * width), int(round(x1 * width))))
+    return rows
+
+
+def compare(a, b, ignore=None):
+    """The two pictures' differences: (share over 8, share over 48, largest, difference picture),
+    leaving out the `ignore` boxes (shares of the picture; ignored_pixels)."""
     (wa, ha, pa), (wb, hb, pb) = a, b
     if (wa, ha) != (wb, hb):
         raise ValueError(f"the pictures are {wa}x{ha} and {wb}x{hb}")
+    rows = ignored_pixels(wa, ha, ignore)
     count = wa * ha
     if numpy is not None:
         x = numpy.frombuffer(pa, dtype=numpy.uint8).reshape(count, 3).astype(numpy.int16)
         y = numpy.frombuffer(pb, dtype=numpy.uint8).reshape(count, 3).astype(numpy.int16)
         d = numpy.abs(x - y).max(axis=1)
+        if rows:
+            grid = d.reshape(ha, wa)
+            for row, spans in rows.items():
+                for x0, x1 in spans:
+                    grid[row, x0:x1] = -1
+        kept = int((d >= 0).sum())
         over8, over48, largest = int((d > 8).sum()), int((d > 48).sum()), int(d.max()) if count else 0
-        shown = numpy.minimum(d.astype(numpy.int32) * 4, 255).astype(numpy.uint8)
+        shown = numpy.where(d < 0, 64, numpy.minimum(d.astype(numpy.int32) * 4, 255)).astype(numpy.uint8)
         diff = numpy.repeat(shown, 3).tobytes()
     else:
         over8 = over48 = largest = 0
         diff = bytearray(count * 3)
+        skipped = set()
+        for row, spans in rows.items():
+            for x0, x1 in spans:
+                skipped.update(row * wa + x for x in range(x0, x1))
+        kept = count - len(skipped)
         for i in range(count):
             k = 3 * i
+            if i in skipped:
+                diff[k] = diff[k + 1] = diff[k + 2] = 64
+                continue
             d = max(abs(pa[k] - pb[k]), abs(pa[k + 1] - pb[k + 1]), abs(pa[k + 2] - pb[k + 2]))
             if d:
                 largest = max(largest, d)
                 over8 += d > 8
                 over48 += d > 48
                 diff[k] = diff[k + 1] = diff[k + 2] = min(255, 4 * d)
-    return 100.0 * over8 / count, 100.0 * over48 / count, largest, (wa, ha, diff)
+    kept = max(kept, 1)
+    return 100.0 * over8 / kept, 100.0 * over48 / kept, largest, (wa, ha, diff)
 
 
 # ---- points
@@ -130,7 +166,20 @@ def load_points(path):
         names.add(p["name"])
         if not 0 <= float(p["seconds"]) < 3600:
             raise ValueError(f"{path}: {p['name']}: seconds is from 0 to 3600")
+        window = p.get("window", 1)
+        if not isinstance(window, int) or window < 1 or window % 2 == 0 or window > 61:
+            raise ValueError(f"{path}: {p['name']}: window is an odd number of pictures from 1 to 61")
+        if window > 1 and (p.get("count", 1) != 1 or p.get("every", 1) != 1):
+            raise ValueError(f"{path}: {p['name']}: a window is of one picture's neighbours (no count or every)")
+        for box in p.get("ignore", []):
+            if len(box) != 4 or not all(0 <= float(v) <= 1 for v in box) or box[0] >= box[2] or box[1] >= box[3]:
+                raise ValueError(f"{path}: {p['name']}: an ignore box is [left, top, right, bottom], shares from 0 to 1")
     return points
+
+
+def window_of(point):
+    """How many consecutive pictures stand for the point's one (its `window`, 1 without)."""
+    return int(point.get("window", 1))
 
 
 def settings_ini(point):
@@ -148,12 +197,17 @@ def environment(point, dump, save):
     for key in list(env):
         if key.startswith("BILLY_") and key not in ("BILLY_DUMP_REFS",):
             del env[key]
+    # A window: the pictures from half of it before the point's time to half after (the game's
+    # animations are a few retraces ahead or behind from one run to the next, by how long its
+    # loads took: the same moment's picture is one of its neighbours, not the one at that time).
+    window = window_of(point)
+    start = point["seconds"] if window == 1 else max(0.0, float(point["seconds"]) - (window // 2) / 60.0)
     env.update({
         "BILLY_SAVE_DIR": str(save),
         "BILLY_DUMP": str(dump),
-        "BILLY_DUMP_FROM": str(point["seconds"]),
+        "BILLY_DUMP_FROM": str(start),
         "BILLY_DUMP_EVERY": str(point.get("every", 1)),
-        "BILLY_DUMP_COUNT": str(point.get("count", 1)),
+        "BILLY_DUMP_COUNT": str(window if window > 1 else point.get("count", 1)),
     })
     if "size" in point:
         env["BILLY_DUMP_SIZE"] = point["size"]
@@ -206,20 +260,50 @@ def check_point(game, disc, refs, out, point, update, timeout):
         return False, [f"{name}: {error}"], False
     lines, passed = [], True
     ref_folder = refs / name
+    window = window_of(point)
+    # A window's pictures (each with its burst, if any) all stand for its one: the reference is
+    # the middle one, and the run's closest to it is compared, its burst with the reference's.
+    groups = group_window(names) if window > 1 else [names]
+    if window > 1 and len(groups) < window:
+        return False, [f"{name}: {len(groups)} of the window's {window} pictures were dumped"], False
+    as_reference = (lambda n: "frame00001" + n[len("frame00000"):]) if window > 1 else (lambda n: n)
+    wanted = [as_reference(n) for n in groups[len(groups) // 2]]
     if update:
         ref_folder.mkdir(parents=True, exist_ok=True)
-        for n in names:
-            shutil.copyfile(folder / "dump" / n, ref_folder / n)
-        return True, [f"{name}: {len(names)} reference picture(s) written to {ref_folder}"], True
+        # (References of pictures this run no longer dumps would be missed by every later check.)
+        for old in ref_folder.glob("*.ppm"):
+            if old.name not in wanted:
+                old.unlink()
+        for n in groups[len(groups) // 2]:
+            shutil.copyfile(folder / "dump" / n, ref_folder / as_reference(n))
+        return True, [f"{name}: {len(wanted)} reference picture(s) written to {ref_folder}"], True
     over8_most, over48_most = float(point.get("max_over8", 0.5)), float(point.get("max_over48", 0.05))
-    for n in names:
+    # A reference that this run dumped no picture for: the game left early, or the point changed.
+    for ref in sorted(ref_folder.glob("*.ppm")) if ref_folder.is_dir() else []:
+        if ref.name not in wanted:
+            passed = False
+            lines.append(f"{name}/{ref.name}: the reference has no picture in this run")
+    chosen = 0
+    if len(groups) > 1 and (ref_folder / wanted[0]).exists():
+        try:  # (the window's picture closest to the reference's first)
+            reference = read_ppm(ref_folder / wanted[0])
+            scores = [compare(reference, read_ppm(folder / "dump" / g[0]), point.get("ignore"))[:2] for g in groups]
+            chosen = min(range(len(groups)), key=lambda i: (scores[i][1], scores[i][0]))
+        except ValueError:
+            chosen = len(groups) // 2  # (said below, picture by picture)
+    by_reference = {as_reference(n): n for n in groups[chosen]}
+    for n in wanted:
         ref = ref_folder / n
         if not ref.exists():
             passed = False
             lines.append(f"{name}/{n}: no reference (record them with --update)")
             continue
+        if n not in by_reference:
+            passed = False
+            lines.append(f"{name}/{n}: no such picture in the window's closest frame")
+            continue
         try:
-            o8, o48, largest, diff = compare(read_ppm(ref), read_ppm(folder / "dump" / n))
+            o8, o48, largest, diff = compare(read_ppm(ref), read_ppm(folder / "dump" / by_reference[n]), point.get("ignore"))
         except ValueError as e:
             passed = False
             lines.append(f"{name}/{n}: {e}")
@@ -228,9 +312,18 @@ def check_point(game, disc, refs, out, point, update, timeout):
         passed = passed and ok
         if largest:
             write_ppm(folder / (Path(n).stem + "_diff.ppm"), *diff)
+        which = f" (picture {chosen + 1} of the window's {len(groups)})" if len(groups) > 1 else ""
         lines.append(f"{name}/{n}: {'ok  ' if ok else 'FAIL'} {o8:.3f}% over 8 (at most {over8_most}), {o48:.3f}% over 48 "
-                     f"(at most {over48_most}), largest {largest}")
+                     f"(at most {over48_most}), largest {largest}{which}")
     return passed, lines, True
+
+
+def group_window(names):
+    """A window's dumped pictures by frame, in order: each frame's own picture first, then its burst."""
+    groups = {}
+    for n in names:
+        groups.setdefault(n[:len("frame00000")], []).append(n)
+    return [sorted(g, key=lambda n: (n != k + ".ppm", n)) for k, g in sorted(groups.items())]
 
 
 def main(argv=None):
