@@ -1311,16 +1311,23 @@ void det_crossed(int64_t ns) {
 // standing still and the game's thread not waiting on the host, the next safe point moves the clock
 // on to the next deadline, as an idle wait would (said: such a run may not repeat exactly).
 std::atomic<bool> g_det_kick{false};
+std::atomic<int64_t> g_det_after_kick{-1};  // the clock just after the last kick's move
 void det_watch() {
     rt::set_thread_role("the deterministic clock's watchdog");
-    constexpr auto kDetStuck = std::chrono::milliseconds(250);
+    // A spin found, it is looked at again sooner while nothing but the kicks moves the clock: a
+    // loop waiting out a load (a second of the game's time, 60 retraces) took 60 quarter seconds.
+    constexpr auto kDetStuck = std::chrono::milliseconds(250), kDetStillSpinning = std::chrono::milliseconds(50);
     int64_t last = -1;
+    auto wait = kDetStuck;
     for (;;) {
-        std::this_thread::sleep_for(kDetStuck);
+        std::this_thread::sleep_for(wait);
         const int64_t now = g_det_ns.load(std::memory_order_relaxed);
-        if (now == last && g_det_host_waits.load(std::memory_order_relaxed) == 0 && !game_parked()) {
+        const bool still = now == g_det_after_kick.load(std::memory_order_relaxed);
+        wait = kDetStuck;
+        if ((now == last || still) && g_det_host_waits.load(std::memory_order_relaxed) == 0 && !game_parked()) {
             g_det_kick.store(true, std::memory_order_relaxed);
             rt::g_poll_due.store(true, std::memory_order_relaxed);
+            if (still) wait = kDetStillSpinning;
         }
         last = now;
     }
@@ -1432,6 +1439,7 @@ uint64_t poll_clock_count() { return g_clock_sets.load(std::memory_order_relaxed
 void poll_point(Cpu& c) {
     rt::g_poll_due.store(false, std::memory_order_relaxed);
     g_poll_points.fetch_add(1, std::memory_order_relaxed);
+    bool kicked = false;
     if (g_det_kick.exchange(false, std::memory_order_relaxed)) {  // (det_watch: a loop spinning on nothing)
         const uint64_t now = time_base(), next = next_timer_deadline();
         if (next != UINT64_MAX && next > now) {
@@ -1440,11 +1448,14 @@ void poll_point(Cpu& c) {
                 rt::log("deterministic run: the game's thread (in a function called from %08X) ran 250 ms without reading its clock: "
                         "on to the next deadline (where a loop waits on an interrupt; a long computation may then not repeat exactly)", c.lr);
             idle_sleep((next - now) * 2000 / 81, true);
+            kicked = true;
         }
     }
     if (g_enabled && !g_in_interrupt) deliver_interrupts(c);
     else poll_timers();
     next_timer_deadline();  // published: the clock's next wait
+    // (After the interrupts it let in: their handlers' reads are the kick's too, not the loop's.)
+    if (kicked) g_det_after_kick.store(g_det_ns.load(std::memory_order_relaxed), std::memory_order_relaxed);
 }
 
 namespace {

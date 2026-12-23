@@ -11,7 +11,7 @@
       "max_over8": 0.5,
       "max_over48": 0.05,
       "window": 3,
-      "input": "Start@30,A@32,A@37*44/2.5,Start@38*32/3.3"
+      "input": "Start@30,A@32,A@37*44/2.5,Start@38*32/3.3,Walk:0@165+6,Walk:90@172+5,A@178*4/1.5"
     },
     {
       "name": "title",
@@ -19,7 +19,7 @@
       "max_over8": 0.5,
       "max_over48": 0.05,
       "window": 3,
-      "input": "Start@30,A@32,A@37*44/2.5,Start@38*32/3.3"
+      "input": "Start@30,A@32,A@37*44/2.5,Start@38*32/3.3,Walk:0@165+6,Walk:90@172+5,A@178*4/1.5"
     },
     {
       "name": "title_wide",
@@ -34,12 +34,12 @@
       "max_over8": 0.5,
       "max_over48": 0.05,
       "window": 3,
-      "input": "Start@30,A@32,A@37*44/2.5,Start@38*32/3.3"
+      "input": "Start@30,A@32,A@37*44/2.5,Start@38*32/3.3,Walk:0@165+6,Walk:90@172+5,A@178*4/1.5"
     },
     {
       "name": "menu",
       "seconds": 36,
-      "input": "Start@30,A@32,A@37*44/2.5,Start@38*32/3.3",
+      "input": "Start@30,A@32,A@37*44/2.5,Start@38*32/3.3,Walk:0@165+6,Walk:90@172+5,A@178*4/1.5",
       "max_over8": 0.5,
       "max_over48": 0.05,
       "window": 3
@@ -47,7 +47,7 @@
     {
       "name": "menu_wide",
       "seconds": 36,
-      "input": "Start@30,A@32,A@37*44/2.5,Start@38*32/3.3",
+      "input": "Start@30,A@32,A@37*44/2.5,Start@38*32/3.3,Walk:0@165+6,Walk:90@172+5,A@178*4/1.5",
       "size": "1706x960",
       "settings": {
         "display": {
@@ -74,13 +74,13 @@
       "max_over8": 1.0,
       "max_over48": 0.1,
       "window": 3,
-      "input": "Start@30,A@32,A@37*44/2.5,Start@38*32/3.3"
+      "input": "Start@30,A@32,A@37*44/2.5,Start@38*32/3.3,Walk:0@165+6,Walk:90@172+5,A@178*4/1.5"
     },
     {
       "name": "movie_wide",
       "seconds": 100,
       "window": 31,
-      "input": "Start@30,A@32,A@37*44/2.5,Start@38*32/3.3",
+      "input": "Start@30,A@32,A@37*44/2.5,Start@38*32/3.3,Walk:0@165+6,Walk:90@172+5,A@178*4/1.5",
       "size": "1706x960",
       "settings": {
         "display": {
@@ -104,7 +104,7 @@
       "name": "stage1",
       "seconds": 160,
       "window": 3,
-      "input": "Start@30,A@32,A@37*44/2.5,Start@38*32/3.3",
+      "input": "Start@30,A@32,A@37*44/2.5,Start@38*32/3.3,Walk:0@165+6,Walk:90@172+5,A@178*4/1.5",
       "max_over8": 0.5,
       "max_over48": 0.05
     },
@@ -112,7 +112,7 @@
       "name": "stage1_wide",
       "seconds": 160,
       "window": 3,
-      "input": "Start@30,A@32,A@37*44/2.5,Start@38*32/3.3",
+      "input": "Start@30,A@32,A@37*44/2.5,Start@38*32/3.3,Walk:0@165+6,Walk:90@172+5,A@178*4/1.5",
       "size": "1706x960",
       "settings": {
         "display": {
@@ -142,7 +142,7 @@
       "name": "stage1_between",
       "seconds": 160,
       "window": 3,
-      "input": "Start@30,A@32,A@37*44/2.5,Start@38*32/3.3",
+      "input": "Start@30,A@32,A@37*44/2.5,Start@38*32/3.3,Walk:0@165+6,Walk:90@172+5,A@178*4/1.5",
       "burst": 4,
       "settings": {
         "display": {
@@ -159,7 +159,7 @@
       "name": "stage1_ultrawide",
       "seconds": 160,
       "window": 3,
-      "input": "Start@30,A@32,A@37*44/2.5,Start@38*32/3.3",
+      "input": "Start@30,A@32,A@37*44/2.5,Start@38*32/3.3,Walk:0@165+6,Walk:90@172+5,A@178*4/1.5",
       "size": "2240x960",
       "settings": {
         "display": {
@@ -206,6 +206,30 @@
       "max_over8": 1.0,
       "max_over48": 0.1,
       "_note": "Pictures between frames while Billy and the camera move."
+    },
+    {
+      "name": "battle_mode",
+      "seconds": 51,
+      "window": 3,
+      "input": [
+        "Start@30,A@32,A@37*4/2.5,Right@50,A@51.5,A@54",
+        "A@55"
+      ],
+      "max_over8": 0.5,
+      "max_over48": 0.05,
+      "_note": "The mode select with Battle chosen (its description: up to 4 players)."
+    },
+    {
+      "name": "battle_select",
+      "seconds": 60,
+      "window": 3,
+      "input": [
+        "Start@30,A@32,A@37*4/2.5,Right@50,A@51.5,A@54",
+        "A@55"
+      ],
+      "max_over8": 0.5,
+      "max_over48": 0.05,
+      "_note": "Battle's character select with a second player joined on port 2 (BILLY_INPUT2)."
     }
   ]
 }
