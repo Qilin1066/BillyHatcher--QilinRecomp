@@ -27,10 +27,12 @@ import java.nio.file.StandardCopyOption;
 
 public final class LauncherActivity extends Activity {
     private static final int IMPORT = 1, EXPORT_LOG = 2;
-    private Button play, choose, log;
+    private Button play, choose, log, stop;
     // A disc image being copied in, by this process (the copy's thread outlives the activity when
     // the player goes back and opens the app again meanwhile).
     private static final java.util.concurrent.atomic.AtomicBoolean importing = new java.util.concurrent.atomic.AtomicBoolean();
+    // The player's Cancel for that copy: it stops at its next block and its partial file is removed.
+    private static final java.util.concurrent.atomic.AtomicBoolean stopImport = new java.util.concurrent.atomic.AtomicBoolean();
     private TextView status;
     // A copy, build or self-test runs on its own thread and can outlast this screen (Android
     // re-creates it for a change it doesn't take in place, or the player leaves and comes back):
@@ -101,6 +103,14 @@ public final class LauncherActivity extends Activity {
         choose.setOnClickListener(v -> {
             Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE);
             startActivityForResult(i, IMPORT);
+        });
+        // A copy of a large image from a slow drive takes minutes: it can be stopped, and nothing changes.
+        stop = new Button(this); stop.setText("Cancel copy"); stop.setAllCaps(false); view.addView(stop);
+        stop.setOnClickListener(v -> {
+            if (!importing.get()) return;
+            stopImport.set(true);
+            stop.setEnabled(false);
+            progress("Stopping the copy…");
         });
         play = new Button(this); play.setText("Play"); play.setAllCaps(false); view.addView(play);
         play.setOnClickListener(v -> {
@@ -184,6 +194,8 @@ public final class LauncherActivity extends Activity {
         if (busy) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         choose.setEnabled(!busy); log.setEnabled(!busy);
+        stop.setVisibility(busy && importing.get() ? android.view.View.VISIBLE : android.view.View.GONE);
+        stop.setEnabled(busy && importing.get() && !stopImport.get());
         if (busy) { play.setEnabled(false); status.setText(busyStatus); return; }
         boolean supported = hasVulkan13();
         boolean imported = discFile(this).isFile();
@@ -203,7 +215,7 @@ public final class LauncherActivity extends Activity {
                 DeviceBuild.build(app, LauncherActivity::progress);
                 finished(null, null);
             } catch (Exception e) {
-                finished("Could not build the game", said(e));
+                finished("Could not build the game", ImportCopy.buildProblem(e));
             }
         }, "device-build").start();
     }
@@ -232,6 +244,7 @@ public final class LauncherActivity extends Activity {
             return;
         }
         Uri uri = data.getData();
+        if (request == IMPORT) stopImport.set(false);
         start(request == IMPORT ? "Copying disc image…" : "Exporting log…");
         Context app = getApplicationContext();
         File log = logFile();
@@ -242,28 +255,12 @@ public final class LauncherActivity extends Activity {
                     // The whole image is copied before the old one goes: it must fit beside it.
                     // Said before the copy rather than after filling the phone (and ending in "ENOSPC").
                     long size = selectedSize(app, uri), free = temporary.getParentFile().getUsableSpace();
-                    if (size > 0 && free > 0 && size > free)
-                        throw new java.io.IOException("This phone has " + (free >> 20) + " MB free, and the game image needs "
-                            + (size >> 20) + " MB. Free some space, then choose it again.");
+                    String space = ImportCopy.spaceProblem(size, free);
+                    if (space != null) throw new java.io.IOException(space);
                     try (InputStream in = app.getContentResolver().openInputStream(uri);
                          FileOutputStream out = new FileOutputStream(temporary)) {
                         if (in == null) throw new java.io.IOException("Cannot open the selected file.");
-                        byte[] buffer = new byte[1024 * 1024]; int n; long copied = 0, shown = -1;
-                        while ((n = in.read(buffer)) != -1) {
-                            out.write(buffer, 0, n); copied += n;
-                            long mb = copied / (1024 * 1024);
-                            if (mb / 8 != shown) {
-                                shown = mb / 8;
-                                progress(size > 0 ? "Preparing your game… " + mb + " of " + (size >> 20) + " MB copied"
-                                                  : "Preparing your game… " + mb + " MB copied");
-                            }
-                        }
-                        // A provider that ends the stream early (a cloud drive losing its connection
-                        // reads as a short file, not an error) gave a cut-short image, which was kept
-                        // and failed later as a damaged disc.
-                        if (size > 0 && copied != size)
-                            throw new java.io.IOException("The copy stopped after " + (copied >> 20) + " of " + (size >> 20)
-                                + " MB. If the image is on a cloud drive, download it to the phone first, then choose it again.");
+                        ImportCopy.copy(in, out, size, stopImport, copied -> progress(ImportCopy.progressText(copied, size)));
                         // On the storage before it replaces the old image: a phone switched off just after
                         // the move kept neither whole.
                         out.getFD().sync();
@@ -272,10 +269,14 @@ public final class LauncherActivity extends Activity {
                         progress("Checking your game image…");
                         DeviceBuild.checkDisc(app, temporary);
                     }
+                    // Cancel pressed during the check: the old image stays, as for one during the copy.
+                    if (stopImport.get()) throw new ImportCopy.Cancelled();
                     Files.move(temporary.toPath(), discFile(app).toPath(), StandardCopyOption.REPLACE_EXISTING);
                 } else {
                     try (InputStream in = new FileInputStream(log);
-                         OutputStream out = app.getContentResolver().openOutputStream(uri)) {
+                         // "wt": some providers open "w" without truncating, so a shorter log over a
+                         // longer file kept the old one's tail.
+                         OutputStream out = app.getContentResolver().openOutputStream(uri, "wt")) {
                         if (out == null) throw new java.io.IOException("Cannot write the log.");
                         byte[] buffer = new byte[65536]; int n;
                         while ((n = in.read(buffer)) != -1) out.write(buffer, 0, n);
@@ -286,7 +287,9 @@ public final class LauncherActivity extends Activity {
             } catch (Exception e) {
                 if (request == IMPORT) temporary.delete();
                 if (request == IMPORT) importing.set(false);
-                finished(request == IMPORT ? "Could not use this game image" : "Could not save the log", said(e));
+                if (e instanceof ImportCopy.Cancelled) finished("Copy stopped", e.getMessage());
+                else finished(request == IMPORT ? "Could not use this game image" : "Could not save the log",
+                              request == IMPORT ? ImportCopy.explain(e) : said(e));
             }
         }, "disc-copy").start();
     }

@@ -14,8 +14,12 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run([a.javac,'-encoding','UTF-8','-d',tmp,
                     str(root/'tools/player-kit/android/app/src/main/java/io/github/qilin1066/billy/TouchLayout.java'),
                     str(root/'tools/player-kit/android/app/src/main/java/io/github/qilin1066/billy/DiscCheck.java'),
+                    str(root/'tools/player-kit/android/app/src/main/java/io/github/qilin1066/billy/ImportCopy.java'),
                     str(root/'tools/tests/android/TouchLayoutTest.java'),
-                    str(root/'tools/tests/android/DiscCheckTest.java')],check=True)
+                    str(root/'tools/tests/android/DiscCheckTest.java'),
+                    str(root/'tools/tests/android/ImportCopyTest.java')],check=True)
     subprocess.run([a.java,'-cp',tmp,'io.github.qilin1066.billy.TouchLayoutTest'],check=True)
     # (And the other launcher logic with no Android classes: the disc check's message.)
     subprocess.run([a.java,'-cp',tmp,'io.github.qilin1066.billy.DiscCheckTest'],check=True)
+    # (The disc image's copy into the app: Cancel, short streams, a full storage.)
+    subprocess.run([a.java,'-cp',tmp,'io.github.qilin1066.billy.ImportCopyTest'],check=True)

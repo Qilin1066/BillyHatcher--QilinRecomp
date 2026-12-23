@@ -104,6 +104,11 @@ Result<File> File::open(const std::filesystem::path& path) {
                                       FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
     if (handle == INVALID_HANDLE_VALUE) return fail(file.name_ + ": cannot open: " + last_error());
     file.handle_ = reinterpret_cast<intptr_t>(handle);
+    // A pipe or a device named as the disc (\\.\pipe\..., \\.\COM1): its reads wait for a writer
+    // or a line, for ever, as a FIFO's open did on Linux. Refused, as there.
+    if (const DWORD type = GetFileType(handle); type != FILE_TYPE_DISK)
+        return fail(file.name_ + (type == FILE_TYPE_UNKNOWN && GetLastError() != NO_ERROR ? ": cannot tell what it is: " + last_error()
+                                                                                           : ": a pipe or a device, not a disc image file"));
     LARGE_INTEGER size;
     if (!GetFileSizeEx(handle, &size)) return fail(file.name_ + ": cannot tell its size: " + last_error());
     file.size_ = static_cast<uint64_t>(size.QuadPart);

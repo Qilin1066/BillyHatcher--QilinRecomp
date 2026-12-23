@@ -53,10 +53,15 @@ fi
 disc=$(cd "$(dirname "$disc")" && pwd)/$(basename "$disc")
 
 exe="$build/billyhatcher"
-# The checkout's commit (none outside a Git checkout): a game built from an older one, after a
-# `git pull` by hand, is built again before it starts, not started as it was.
+# The checkout's commit and its uncommitted changes (none outside a Git checkout): a game built
+# from an older one, after a `git pull` by hand or an edit of the source, is built again before it
+# starts, not started as it was. (The commit alone missed an edit not yet committed.)
 revision_file="$build/built-revision.txt"
-revision() { git -C "$root" rev-parse HEAD 2>/dev/null || true; }
+revision() {
+    head=$(git -C "$root" rev-parse HEAD 2>/dev/null) || return 0
+    changes=$(git -C "$root" diff --no-ext-diff HEAD 2>/dev/null | git hash-object --stdin 2>/dev/null) || changes=""
+    echo "$head $changes"
+}
 if [ "$mode" = play ] && [ -x "$exe" ] && [ -f "$disc_file" ] && [ "$(cat "$disc_file")" = "$disc" ] &&
    [ "$(cat "$revision_file" 2>/dev/null || true)" = "$(revision)" ]; then
     exec "$exe" "$disc"

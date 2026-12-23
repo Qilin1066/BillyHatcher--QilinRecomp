@@ -95,6 +95,7 @@ private:
     void* job_ = nullptr;
 #else
     explicit Process(int pid) : pid_(pid) {}
+    void release();  // lets the child go: a build tool is ended, anything else reaped when it ends
     int pid_ = -1;
     bool done_ = false;
     unsigned long code_ = 0;

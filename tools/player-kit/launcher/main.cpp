@@ -228,9 +228,12 @@ struct StopOnSignal {
     std::atomic<bool> done{false};
     std::thread watcher;
     explicit StopOnSignal(std::atomic<bool>& flag) : cancel(flag) {
+        // SIGPIPE too: RecompLauncher closed while the setup ran, so the next progress line has no
+        // reader. Its default ended the launcher at once, leaving (on macOS, without a parent-death
+        // signal) the compilers running; now it stops the setup as a stop signal does.
         for (const int sig : {SIGINT, SIGTERM
 #if !defined(_WIN32)
-                              , SIGHUP
+                              , SIGHUP, SIGPIPE
 #endif
              })
             std::signal(sig, note_stop_signal);

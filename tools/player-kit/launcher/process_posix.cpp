@@ -6,6 +6,9 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/resource.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#endif
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -19,6 +22,8 @@
 #include <cstring>
 #include <mutex>
 #include <set>
+#include <string_view>
+#include <thread>
 
 extern char** environ;
 
@@ -49,6 +54,73 @@ std::atomic<unsigned> g_stops{0};
 #if !defined(__linux__)
 std::mutex g_fork_mutex;  // pipe + its flags + fork, one worker at a time (start())
 #endif
+
+// A launcher started with SIGCHLD ignored (a parent's setting survives exec) has its children
+// reaped by the system as they end: every waitpid() then failed with ECHILD and each tool's
+// exit read as 255, so every build "failed". Put back to the default once, before the first child.
+void default_child_signal() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        struct sigaction now {};
+        if (sigaction(SIGCHLD, nullptr, &now) == 0 && now.sa_handler == SIG_IGN) {
+            struct sigaction reset {};
+            reset.sa_handler = SIG_DFL;
+            sigemptyset(&reset.sa_mask);
+            sigaction(SIGCHLD, &reset, nullptr);
+        }
+    });
+}
+
+// The highest descriptor a child may have inherited, found before fork (getrlimit after it is
+// not async-signal-safe), capped so the loop in the child stays short.
+int highest_descriptor() {
+    struct rlimit limit {};
+    if (getrlimit(RLIMIT_NOFILE, &limit) != 0 || limit.rlim_cur == RLIM_INFINITY || limit.rlim_cur > 65536) return 65536;
+    return static_cast<int>(limit.rlim_cur);
+}
+
+// In the child, before exec: every descriptor from 3 up closes on exec. One the launcher (or a
+// library of its: SDL, the GPU driver, a file dialog) opened without close-on-exec reached every
+// compiler and the game, holding sockets, device nodes and files open for as long as they ran.
+void close_inherited(int highest) {
+#if defined(__linux__) && defined(SYS_close_range)
+    // CLOSE_RANGE_CLOEXEC (Linux 5.11): one call. Older kernels refuse it; the loop does it then.
+    if (syscall(SYS_close_range, 3u, ~0u, 1u << 2) == 0) return;
+#endif
+    for (int fd = 3; fd < highest; ++fd) {
+        const int flags = fcntl(fd, F_GETFD);
+        if (flags >= 0 && !(flags & FD_CLOEXEC)) fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
+    }
+}
+
+// Waits for `pid` to end without reaping it (a zombie's id can't be reused), takes it off the
+// build tools' list, then reaps it. Reaped first, as before, a stop_build_tools() in between
+// sent SIGKILL to whatever process group had been given the freed id. 0: still running (only
+// when not `block`).
+pid_t wait_child(pid_t pid, int& status, bool block) {
+    pid_t reaped;
+#if defined(__linux__)
+    siginfo_t info{};
+    int r;
+    do r = waitid(P_PID, static_cast<id_t>(pid), &info, WEXITED | WNOWAIT | (block ? 0 : WNOHANG));
+    while (r < 0 && errno == EINTR);
+    if (r == 0 && info.si_pid == 0) return 0;
+    {
+        const std::lock_guard lock(g_mutex);
+        g_tools.erase(pid);
+    }
+    do reaped = waitpid(pid, &status, (r == 0 || block) ? 0 : WNOHANG);
+    while (reaped < 0 && errno == EINTR);
+#else
+    // (macOS's waitid() is unreliable with WNOHANG: reaped, then taken off the list.)
+    do reaped = waitpid(pid, &status, block ? 0 : WNOHANG);
+    while (reaped < 0 && errno == EINTR);
+    if (reaped == 0) return 0;
+    const std::lock_guard lock(g_mutex);
+    g_tools.erase(pid);
+#endif
+    return reaped;
+}
 
 }  // namespace
 
@@ -88,7 +160,15 @@ std::expected<Process, std::string> Process::start(const Command& command) {
             if (entry.size() > name.size() && entry.starts_with(name) && entry[name.size()] == '=') replaced = true;
         if (!replaced) env_text.emplace_back(entry);
     }
-    for (const auto& [name, value] : command.environment) env_text.push_back(name + "=" + value);
+    // A variable given twice takes its last value, as on Windows (whose block keeps one entry a
+    // name): both were passed here, and the C library's getenv() found the first.
+    for (size_t i = 0; i < command.environment.size(); ++i) {
+        const std::string& name = command.environment[i].first;
+        bool later = false;
+        for (size_t k = i + 1; k < command.environment.size(); ++k)
+            if (command.environment[k].first == name) later = true;
+        if (!later) env_text.push_back(name + "=" + command.environment[i].second);
+    }
     std::vector<char*> envp;
     for (std::string& e : env_text) envp.push_back(e.data());
     envp.push_back(nullptr);
@@ -124,6 +204,15 @@ std::expected<Process, std::string> Process::start(const Command& command) {
         }
     }
     const std::string cwd = command.cwd.string();
+    default_child_signal();
+    const int highest = highest_descriptor();
+    // The child starts with no signal blocked and SIGPIPE and SIGCHLD at their defaults: a blocked
+    // set and ignored signals survive exec. The forking thread may have signals blocked (SDL's
+    // threads block the terminal's), so a stop's SIGTERM never reached the compiler; a launcher
+    // started from a program that ignores SIGPIPE passed that on, so a tool writing into a closed
+    // pipe went on instead of ending.
+    sigset_t no_signals;
+    sigemptyset(&no_signals);
     // A pipe that closes on exec: the child writes errno into it if exec fails.
     // It must be close-on-exec from the start: the build's workers start
     // compilers at once, and one forked between another's pipe() and its
@@ -165,6 +254,10 @@ std::expected<Process, std::string> Process::start(const Command& command) {
 #endif
         }
         if (command.low_priority) setpriority(PRIO_PROCESS, 0, 10);
+        signal(SIGPIPE, SIG_DFL);
+        signal(SIGCHLD, SIG_DFL);
+        pthread_sigmask(SIG_SETMASK, &no_signals, nullptr);
+        close_inherited(highest);
         dup2(in, 0);
         dup2(out, 1);
         dup2(err, 2);
@@ -211,19 +304,23 @@ std::expected<Process, std::string> Process::start(const Command& command) {
     return p;
 }
 
-Process::Process(Process&& other) noexcept : pid_(other.pid_), done_(other.done_), code_(other.code_) { other.pid_ = -1; }
+Process::Process(Process&& other) noexcept
+    : pid_(std::exchange(other.pid_, -1)), done_(std::exchange(other.done_, false)), code_(std::exchange(other.code_, 0)) {}
 
 Process& Process::operator=(Process&& other) noexcept {
     if (this != &other) {
-        pid_ = other.pid_;
-        done_ = other.done_;
-        code_ = other.code_;
-        other.pid_ = -1;
+        // The child this held is let go as the destructor lets it go. Overwritten, as before, it
+        // was forgotten without being reaped (a zombie until the launcher ended), and a build tool
+        // went on running with nothing left to wait for it or stop it.
+        release();
+        pid_ = std::exchange(other.pid_, -1);
+        done_ = std::exchange(other.done_, false);
+        code_ = std::exchange(other.code_, 0);
     }
     return *this;
 }
 
-Process::~Process() = default;  // a process still running is left to run (the game, after a relaunch)
+Process::~Process() { release(); }
 
 namespace {
 
@@ -233,23 +330,40 @@ unsigned long exit_code(int status) {
     return 255;
 }
 
-void forget_tool(int pid) {
-    const std::lock_guard lock(g_mutex);
-    g_tools.erase(pid);
-}
-
 }  // namespace
+
+// A build tool still running ends with its handle, as on Windows, where closing its job object
+// ends it. Anything else (the game, after a relaunch; a program the system opens a file with)
+// is left to run, and reaped by a thread of its own when it ends instead of staying a zombie.
+void Process::release() {
+    const pid_t pid = std::exchange(pid_, -1);
+    if (pid < 0 || done_) return;
+    bool tool = false;
+    {
+        const std::lock_guard lock(g_mutex);
+        tool = g_tools.contains(pid);
+    }
+    if (tool) {
+        kill(-pid, SIGKILL);
+        int status = 0;
+        (void)wait_child(pid, status, true);
+        return;
+    }
+    std::thread([pid] {
+        int status = 0;
+        pid_t r;
+        do r = waitpid(pid, &status, 0);
+        while (r < 0 && errno == EINTR);
+    }).detach();
+}
 
 bool Process::running() {
     if (pid_ < 0 || done_) return false;
     int status = 0;
-    pid_t r;
-    do r = waitpid(pid_, &status, WNOHANG);
-    while (r < 0 && errno == EINTR);  // a signal isn't its end (as wait() has it)
+    const pid_t r = wait_child(pid_, status, false);  // a signal isn't its end (as wait() has it)
     if (r == 0) return true;
     done_ = true;
     code_ = r == pid_ ? exit_code(status) : 255;
-    forget_tool(pid_);
     return false;
 }
 
@@ -257,12 +371,9 @@ unsigned long Process::wait() {
     if (pid_ < 0) return 255;
     if (!done_) {
         int status = 0;
-        pid_t r;
-        do r = waitpid(pid_, &status, 0);
-        while (r < 0 && errno == EINTR);
+        const pid_t r = wait_child(pid_, status, true);
         done_ = true;
         code_ = r == pid_ ? exit_code(status) : 255;
-        forget_tool(pid_);
     }
     return code_;
 }

@@ -5,6 +5,7 @@
 #include <map>
 #include <mutex>
 #include <cmath>
+#include <cstdint>
 #include <set>
 #include <string>
 #include <system_error>
@@ -273,6 +274,27 @@ std::expected<fs::path, std::string> install_update(const Kit& kit, const Releas
         return installed && *installed >= release.version;
     };
     if (already_installed()) return std::unexpected("This release is already installed, or a newer one is. Nothing was changed.");
+    // Room beside this folder for the download and what it unpacks to (about three times the
+    // download), said before it starts: a full drive came out as a failed download or tar's
+    // "exit code 1" minutes in. ($QILIN_FREE_SPACE_MB in its place: the tests.) A drive that
+    // can't say is taken as having room.
+    if (release.asset_size > 0) {
+        const auto size = static_cast<std::uint64_t>(release.asset_size);
+        const std::uint64_t need = size > (UINT64_MAX >> 3) ? UINT64_MAX : size * 4 + (64ull << 20);
+        std::uint64_t available = UINT64_MAX;
+        if (const std::string set = environment("QILIN_FREE_SPACE_MB"); !set.empty() && set.find_first_not_of("0123456789") == std::string::npos &&
+                                                                        set.size() < 13) {
+            available = std::stoull(set) << 20;
+        } else {
+            std::error_code space_error;
+            const fs::space_info room = fs::space(long_path(kit.top.parent_path()), space_error);
+            if (!space_error && room.available != static_cast<std::uintmax_t>(-1)) available = room.available;
+        }
+        if (available < need)
+            return std::unexpected("The update needs about " + std::to_string((need >> 20) + ((need & 0xFFFFF) != 0)) + " MB free beside " +
+                                   show(kit.top.filename()) + ", and the drive has " + std::to_string(available >> 20) +
+                                   " MB. Make room, then update again. Nothing was changed.");
+    }
     const auto reserved = staging_folder(kit);
     if (!reserved) return std::unexpected("Can't make a folder beside this one for the download (" + reserved.error() + ").");
     const auto& staging = *reserved;

@@ -667,6 +667,10 @@ void test_malformed(const fs::path& dir, const Bytes& good, const Node& root, co
         const fs::path fresh = dir / "partial extraction";
         const auto extracted = disc ? extract(*disc, fresh) : Result<void>{};
         CHECK(!extracted && extracted.error().contains("main.dol") && !fs::exists(fresh));
+        // Nor the parents it made for a folder given deeper (only those: dir itself stays).
+        const fs::path nested = dir / "new parent" / "deeper" / "partial extraction";
+        const auto in_nested = disc ? extract(*disc, nested) : Result<void>{};
+        CHECK(!in_nested && !fs::exists(dir / "new parent") && fs::is_directory(dir));
         // A main.dol already there is kept when the new copy fails.
         const fs::path kept = dir / "kept main.dol";
         write(kept, Bytes(5, 7));
@@ -811,6 +815,20 @@ int main() {
                 if (!disc) std::println(stderr, "cannot open padded.gcz: {}", disc.error());
                 CHECK(disc && disc->format() == Format::gcz);
                 if (disc) check_same(*disc, *iso, image);
+            }
+            // An image that can't be read any more (cut short since it was opened, as a failing
+            // drive or a copy still being written gives) says why, the system's reason too.
+            {
+                write(dir / "shrinks.gcz", packed[0].second);
+                const auto disc = Disc::open(dir / "shrinks.gcz");
+                CHECK(disc.has_value());
+                std::error_code cut;  // (Windows may refuse to shorten a file that is open)
+                if (disc) fs::resize_file(dir / "shrinks.gcz", 0x60, cut);  // (its header and tables only)
+                if (disc && !cut) {
+                    Bytes last(0x100);
+                    const auto r = disc->read(image.size() - 0x100, last);
+                    CHECK(!r && r.error().contains("shrinks.gcz") && r.error().contains("past the end of the file"));
+                }
             }
             // A Wii disc in one is refused, as a Wii ISO is.
             write(dir / "wii.rvz", t::write_wia(t::wii_sample(), {true, t::kZstd, 0x8000}));

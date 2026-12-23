@@ -102,6 +102,7 @@ Result<void> write_dol(const Disc& disc, const fs::path& file) {
 namespace {
 struct Made {
     bool folder = false, sys = false, files = false;  // what this call created
+    fs::path outermost;  // the outermost folder create_directories made for `folder` (itself, or a parent)
 };
 Result<void> extract_into(const Disc& disc, const fs::path& folder, Made& made);
 }  // namespace
@@ -129,7 +130,11 @@ Result<void> extract(const Disc& disc, const fs::path& given) {
         std::error_code ignored;
         if (made.sys) fs::remove_all(folder / "sys", ignored);
         if (made.files) fs::remove_all(folder / "files", ignored);
-        if (made.folder) fs::remove(folder, ignored);
+        // And the parents it made for it ("extract disc.iso new/games/billy"): left behind, empty.
+        if (made.folder)
+            for (fs::path at = folder; !at.empty(); at = at.parent_path()) {
+                if (!fs::remove(at, ignored) || at == made.outermost || at == at.parent_path()) break;
+            }
     }
     return done;
 }
@@ -146,6 +151,11 @@ Result<void> extract_into(const Disc& disc, const fs::path& folder, Made& made) 
             return fail(show(disc.path()) + ": two entries are named " + e.path + " without regard to case: not extracted");
     }
 
+    for (fs::path at = folder; !at.empty() && at != at.parent_path(); at = at.parent_path()) {
+        std::error_code missing;
+        if (fs::exists(at, missing) || missing) break;
+        made.outermost = at;
+    }
     made.folder = fs::create_directories(folder, ec);
     if (ec) return fail(show(folder) + ": cannot create: " + ec.message());
     const auto create = [&](const fs::path& path) -> Result<void> {

@@ -94,6 +94,18 @@ struct CisoSource final : Source {
     uint64_t extent() const override { return uint64_t{stored.size()} * block_size; }
 };
 
+// Why the image file's last read on this thread failed (compressed_disc.hpp's read callback says
+// only that it did): the system's reason, for the message. Taken (and cleared) by the one asking.
+std::string& last_read_error() {
+    thread_local std::string reason;
+    return reason;
+}
+std::string take_read_error() {
+    std::string reason = std::move(last_read_error());
+    last_read_error().clear();
+    return reason.empty() ? std::string() : " (" + reason + ")";
+}
+
 // .gcz, .wia, .rvz: decompressed a chunk at a time (compressed_disc.hpp keeps
 // a few recent ones). Past the disc's size the image gives, zeros.
 struct CompressedSource final : Source {
@@ -104,7 +116,10 @@ struct CompressedSource final : Source {
     Result<void> read(uint64_t offset, std::span<uint8_t> out) const override {
         if (offset < image.disc_size()) {
             const size_t n = static_cast<size_t>(std::min<uint64_t>(out.size(), image.disc_size() - offset));
-            if (auto r = image.read_disc(offset, out.first(n)); !r) return fail(name + ": " + r.error());
+            // An unreadable image (a failing drive, a file cut short since it was opened) says why,
+            // not only "can't read 65536 bytes at 0x...".
+            last_read_error().clear();
+            if (auto r = image.read_disc(offset, out.first(n)); !r) return fail(name + ": " + r.error() + take_read_error());
             out = out.subspan(n);
         }
         zero(out);
@@ -429,9 +444,15 @@ Result<Disc> Opener::image(const fs::path& path) {
         // GCZ, WIA, RVZ: read through compressed_disc.hpp, from any thread.
         const std::string kind(compressed::name(*compressed_format));
         auto file = std::make_shared<const File>(std::move(*opened));
-        auto image = compressed::Image::open([file](uint64_t offset, std::span<uint8_t> out) { return file->read_at(offset, out).has_value(); },
-                                             length);
-        if (!image) return bad((kind == "RVZ" ? "an " : "a ") + kind + " image that can't be read: " + image.error());
+        last_read_error().clear();
+        auto image = compressed::Image::open(
+            [file](uint64_t offset, std::span<uint8_t> out) {
+                auto r = file->read_at(offset, out);
+                if (!r) last_read_error() = std::move(r.error());
+                return r.has_value();
+            },
+            length);
+        if (!image) return bad((kind == "RVZ" ? "an " : "a ") + kind + " image that can't be read: " + image.error() + take_read_error());
         if (image->disc_type() == compressed::DiscType::wii)
             return bad((kind == "RVZ" ? "an " : "a ") + kind + " image of a Wii disc: only GameCube discs are read here");
         limit = image->disc_size();

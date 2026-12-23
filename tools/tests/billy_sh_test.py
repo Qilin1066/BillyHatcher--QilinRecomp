@@ -155,6 +155,28 @@ class BillySh(unittest.TestCase):
         self.assertIn("build billyhatcher", self.logged())
         self.assertRegex(self.logged(), r"(?m)^game .*/my disc\.iso$")
 
+    @unittest.skipIf(shutil.which("git") is None, "no git")
+    def test_an_uncommitted_edit_is_built_before_it_starts(self):
+        git = ["git", "-C", str(self.root), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+        subprocess.run(git + ["init", "-q"], check=True)
+        (self.root / "source.cpp").write_text("int a;\n", newline="\n")
+        subprocess.run(git + ["add", "billy.sh", "source.cpp"], check=True)
+        subprocess.run(git + ["commit", "-q", "-m", "one"], check=True)
+        self.assertEqual(self.run_billy("--disc", str(self.disc)).returncode, 0)
+        self.log.unlink()
+        self.assertEqual(self.run_billy().returncode, 0)
+        self.assertNotIn("build billyhatcher", self.logged())
+        # An edit, not committed: built before it starts (the commit is the same).
+        (self.root / "source.cpp").write_text("int b;\n", newline="\n")
+        self.log.unlink()
+        r = self.run_billy()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("build billyhatcher", self.logged())
+        # And then started at once again, until the next edit.
+        self.log.unlink()
+        self.assertEqual(self.run_billy().returncode, 0)
+        self.assertNotIn("build billyhatcher", self.logged())
+
     def test_remembered_disc_that_moved(self):
         self.assertEqual(self.run_billy("--disc", str(self.disc)).returncode, 0)
         self.disc.rename(self.tmp / "elsewhere.iso")

@@ -24,7 +24,12 @@
 #include <shellapi.h>
 #include <winioctl.h>
 #else
+#include <cerrno>
 #include <cstdlib>
+#include <fcntl.h>
+#include <pthread.h>
+#include <signal.h>
+#include <unistd.h>
 #endif
 
 #include <algorithm>
@@ -107,6 +112,96 @@ void set_env(const char* name, const char* value) {
 #endif
 
 // A copy that can run (the stand-in as each of the kit's programs).
+#if !defined(_WIN32)
+// The POSIX children's start: what they inherit and how a dropped handle ends them.
+void test_posix_children(const fs::path& top) {
+    fs::create_directories(top);
+    const auto shell = [&](std::string script, fs::path out, bool build_tool = true) {
+        Command c = tool("/bin/sh", {"-c", std::move(script)}, top, std::move(out));
+        c.build_tool = build_tool;
+        return c;
+    };
+    // A descriptor the launcher opened without close-on-exec stays out of the child. (Descriptor 9,
+    // if it is free: every shell takes a one-digit number in a redirection.)
+    if (fcntl(9, F_GETFD) == -1) {
+        const int opened = open("/dev/null", O_RDONLY);
+        CHECK(opened >= 0);
+        const int leak = opened >= 0 ? dup2(opened, 9) : -1;
+        if (opened >= 0 && opened != 9) close(opened);
+        CHECK(leak == 9);
+        const auto said = top / "fd.log";
+        const auto code = run(shell("if (: <&9) 2>/dev/null; then echo leaked; else echo closed; fi", said));
+        CHECK(code && *code == 0);
+        CHECK(read_file(said).value_or("") == "closed\n");
+        if (leak == 9) close(9);
+    }
+    // SIGPIPE ignored and SIGTERM blocked in the launcher: the child has both back (a shell
+    // can't undo an ignored signal it starts with, so it would say "survived").
+    {
+        struct sigaction ignore {}, before {};
+        ignore.sa_handler = SIG_IGN;
+        sigemptyset(&ignore.sa_mask);
+        sigaction(SIGPIPE, &ignore, &before);
+        const auto code = run(shell("kill -PIPE $$; echo survived", top / "pipe.log"));
+        CHECK(code && *code == 128 + SIGPIPE);
+        sigaction(SIGPIPE, &before, nullptr);
+    }
+    {
+        sigset_t term, old;
+        sigemptyset(&term);
+        sigaddset(&term, SIGTERM);
+        pthread_sigmask(SIG_BLOCK, &term, &old);
+        const auto code = run(shell("kill -TERM $$; echo survived", top / "term.log"));
+        pthread_sigmask(SIG_SETMASK, &old, nullptr);
+        CHECK(code && *code == 128 + SIGTERM);
+    }
+    // A variable given twice: the last value, as on Windows.
+    {
+        Command c = shell("printf %s \"$QILIN_TWICE\"", top / "twice.log");
+        c.environment = {{"QILIN_TWICE", "first"}, {"QILIN_TWICE", "last"}};
+        const auto code = run(c);
+        CHECK(code && *code == 0 && read_file(top / "twice.log").value_or("") == "last");
+    }
+    // A handle replaced while its child runs: a build tool ends (and is reaped), anything else
+    // runs on and is reaped when it ends.
+    const auto started_pid = [&](const fs::path& file) {
+        for (int i = 0; i < 200; ++i) {
+            const auto text = read_file(file);
+            if (text && !text->empty() && text->back() == '\n') return static_cast<pid_t>(std::atoi(text->c_str()));
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        return pid_t{-1};
+    };
+    const auto gone = [](pid_t pid) {
+        for (int i = 0; i < 200; ++i) {
+            if (kill(pid, 0) != 0 && errno == ESRCH) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        return false;
+    };
+    for (const bool build_tool : {true, false}) {
+        const auto pid_file = top / (build_tool ? "tool.pid" : "other.pid");
+        auto first = Process::start(shell("echo $$ > \"" + pid_file.string() + "\"; exec sleep 30", top / "first.log", build_tool));
+        CHECK(first.has_value());
+        if (!first) continue;
+        const pid_t pid = started_pid(pid_file);
+        CHECK(pid > 0);
+        auto second = Process::start(shell("exit 3", top / "second.log", build_tool));
+        CHECK(second.has_value());
+        if (!second || pid <= 0) continue;
+        *first = std::move(*second);
+        CHECK(first->wait() == 3);
+        if (build_tool) {
+            CHECK(kill(pid, 0) != 0 && errno == ESRCH);  // ended and reaped at once
+        } else {
+            CHECK(kill(pid, 0) == 0);  // still running
+            kill(pid, SIGKILL);
+            CHECK(gone(pid));  // reaped by its own thread, not left a zombie
+        }
+    }
+}
+#endif
+
 void copy_program(const fs::path& from, const fs::path& to) {
     fs::copy_file(from, to);
     std::error_code ec;
@@ -457,6 +552,9 @@ int main(int argc, char** argv) {
         CHECK(!run(child));
         CHECK(read_file(output) == "previous stdout");
     }
+#endif
+#if !defined(_WIN32)
+    test_posix_children(top / "posix-children");
 #endif
 #if !defined(_WIN32) && !defined(__APPLE__)
     {
@@ -1577,6 +1675,16 @@ int main(int argc, char** argv) {
         const std::atomic<bool> stopped{true};
         const auto cancelled = install_update(kit, release, download, stopped);
         CHECK(!cancelled && cancelled.error().find("stopped") != std::string::npos);
+        // A drive without room for the download and its unpacking: said before the download.
+        release.version = Version{999, 0, 0};
+        release.asset_size = 100.0 * (1 << 20);
+        release.asset_url = "https://invalid.invalid/fixture.zip";
+        set_env("QILIN_FREE_SPACE_MB", "100");
+        const auto no_room = install_update(kit, release, download, cancel);
+        set_env("QILIN_FREE_SPACE_MB", nullptr);
+        CHECK(!no_room && no_room.error().find("MB free beside") != std::string::npos &&
+              no_room.error().find("Nothing was changed") != std::string::npos);
+        CHECK(download.received == 0);
     }
 
     // The real recompiler's identify (the contract every project's qilin
