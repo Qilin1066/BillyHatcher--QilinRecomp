@@ -36,6 +36,13 @@ void set_follows_world(bool (*source)(const gx::Frame&, const gx::Draw&));
 // game's 2D). Such draws are measured and squeezed as flat ones, and are no scene.
 void set_screen_space(bool (*source)(const gx::Draw&));
 
+// BILLY_HUD_LOG=<seconds>[:<frames>] (development): the frames recorded from that time of the
+// game (1 without a count, 8 at most) logged to stderr draw by draw, as place() measures them:
+// each draw's view and extent in EFB pixels, flat or not, and what was made of it (left alone
+// as filling its view or as an effect's work area, or squeezed about an anchor). `seconds` is
+// the game's clock, which only the game side can read: its source is given here.
+void set_log_clock(double (*seconds)());
+
 // A finished frame, before it goes to the renderer: shown wide or not, and
 // its draws placed for that. Returns the widening it is shown at.
 float place(gx::Frame& frame);
@@ -54,9 +61,16 @@ bool inset_of(float left, float right, float top, float bottom, float x0, float 
               float& dx, float& dy);
 
 // The rule itself, in EFB pixels: where a part spanning [x0, x1] in a view
-// spanning [left, right] is squeezed about; false if it's left as it is (it
-// fills the view's width, or the HUD is stretched and it marks nothing in the scene).
+// spanning [left, right] is squeezed about; false if it's left as it is (the
+// HUD is stretched and it marks nothing in the scene). One that fills its view
+// (fills_view) isn't asked about.
 bool anchor_of(Place p, float left, float right, float x0, float x1, bool follows_world, float& anchor);
+
+// Whether a part spanning [x0, x1] and [y0, y1] fills its view, which leaves it as the game drew
+// it (stretched with the picture): nine tenths of the width or more, and reaching both sides (to
+// within a pixel) or half the height (a fade, a letterbox bar, a backdrop). A part as wide but
+// short of the sides and the height is a panel (a dialogue box): the HUD's, kept about the middle.
+bool fills_view(float left, float right, float top, float bottom, float x0, float x1, float y0, float y1);
 
 // A perspective projection whose x scale is `p00` and y scale `p11`, drawn in a
 // viewport `width` by `height`: whether it is a camera the perspective setter

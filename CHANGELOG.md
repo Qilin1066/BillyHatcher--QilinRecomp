@@ -57,6 +57,7 @@
 - Fixed a possible hang when the game checks for a Game Boy Advance link.
 - The settings menu's explanations wrap at the window's edge instead of running off it in a small window.
 - The memory card list keeps the Export and Delete buttons, the block count and the save time in full in a narrow window; the delete question fits the screen and a controller's back button answers it with "Keep it".
+- On a 21:9 or wider picture the dialogue box (with its button icon) keeps its shape about the middle with its text, instead of stretching to the screen's edges.
 
 ### Sound
 

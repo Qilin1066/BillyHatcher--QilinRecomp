@@ -217,7 +217,7 @@ void test_hud() {
             g.quad(488, 20, 588, 60);     // 1: top right
             g.quad(254, 200, 354, 240);   // 2: the middle
             g.quad(0, 0, 640, 480);       // 3: a fade
-            g.quad(16, 300, 624, 330);    // 4: a bar 95% of the width
+            g.quad(0, 300, 640, 330);     // 4: a bar across the width (a short one stopping short of the sides is a panel)
             g.quad(170, 100, 220, 120);   // 5, 6: two pieces of a line; the first alone would go left,
             g.quad(222, 100, 282, 120);   //       together their centre (226) is in the middle third
             g.quad(150, 400, 200, 420);   // 7: a piece like the first, on a line of its own
@@ -236,6 +236,25 @@ void test_hud() {
               {{0, 320, "a part at the left"}, {1, 320, "a part at the right"}, {2, 320, "a part in the middle"},
                {3, kLeave, "a full-screen fade"}, {5, 320, "a piece of a line"}, {8, 320, "a draw of two quads"}, {9, kLeave, "a 3D draw"}},
               10);
+        // A dialogue box (wide, short of the sides) and its button icon inside it, at the right:
+        // both about the middle, at their proportions (as a backdrop, the box was stretched across
+        // the picture and the icon went to its edge, out of the box).
+        scene("a dialogue box, edges", hud::Place::edges, aspect,
+              [](Gx& g) {
+                  g.quad(24, 380, 616, 460);   // 0: the box
+                  g.quad(580, 430, 604, 452);  // 1: its icon
+                  g.quad(560, 20, 620, 60);    // 2: a part at the right, outside it
+              },
+              {{0, 320, "the box"}, {1, 320, "the icon in it"}, {2, 640, "a part outside it"}}, 3);
+        // Billy's own, as the game draws it (BILLY_HUD_LOG): the box and its B icon one draw, 10 and
+        // 4.9 pixels in from the sides; its text another; a full-screen backdrop behind them.
+        scene("Billy's dialogue box, edges", hud::Place::edges, aspect,
+              [](Gx& g) {
+                  g.quad(0, 0, 640, 480);              // 0: the backdrop
+                  g.quad(10.14f, 304, 635.09f, 448);   // 1: the box (and its icon)
+                  g.quad(48, 336, 318, 382);           // 2: the text
+              },
+              {{0, kLeave, "the backdrop"}, {1, 320, "the box"}, {2, 320, "the text"}}, 3);
         scene("one view, stretched", hud::Place::stretched, aspect, one_view,
               {{0, kLeave, "a part at the left"}, {1, kLeave, "a part at the right"}, {2, kLeave, "a part in the middle"}, {5, kLeave, "a line"}},
               10);
@@ -381,9 +400,14 @@ void test_hud() {
     check(hud::anchor_of(hud::Place::edges, 0, 640, 420, 520, false, a) && a == 640, "centre 470: the right edge");
     check(hud::anchor_of(hud::Place::edges, 0, 640, 80, 306, false, a) && a == 320, "centre 193 but reaching the middle: the middle");
     check(hud::anchor_of(hud::Place::edges, 0, 640, 334, 560, false, a) && a == 320, "... and from the right");
-    check(!hud::anchor_of(hud::Place::edges, 0, 640, 32, 608, false, a), "576 of 640 wide (90%) fills the view");
-    check(hud::anchor_of(hud::Place::edges, 0, 640, 33, 607, false, a), "574 of 640 doesn't");
-    check(!hud::anchor_of(hud::Place::edges, 0, 640, -200, 800, false, a), "wider than the view fills it");
+    check(hud::fills_view(0, 640, 0, 480, 0, 640, 0, 480), "a full-screen fade fills the view");
+    check(hud::fills_view(0, 640, 0, 480, 0.5f, 639.5f, 300, 330), "a bar to within a pixel of each side fills it");
+    check(!hud::fills_view(0, 640, 0, 480, 10.14f, 635.09f, 304, 448), "Billy's dialogue box (10 and 4.9 pixels in, 30% high) is a panel");
+    check(hud::fills_view(0, 640, 0, 480, 32, 608, 0, 480), "576 of 640 wide (90%) and the full height: a backdrop");
+    check(!hud::fills_view(0, 640, 0, 480, 33, 607, 0, 480), "574 of 640 doesn't");
+    check(!hud::fills_view(0, 640, 0, 480, 24, 616, 380, 460), "a dialogue box 24 pixels in and a sixth of the height is a panel");
+    check(hud::fills_view(0, 640, 0, 480, -200, 800, 10, 20), "wider than the view fills it");
+    check(hud::anchor_of(hud::Place::edges, 0, 640, 24, 616, false, a) && a == 320, "a panel: about the middle");
     check(!hud::anchor_of(hud::Place::stretched, 0, 640, 100, 200, false, a), "stretched: nothing is placed");
 }
 
