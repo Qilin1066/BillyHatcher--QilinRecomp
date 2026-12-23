@@ -11,8 +11,12 @@ sampled, "map <start> <end> <offset> <path>" lines the executable mappings
 On Linux addresses are mapped to symbols with `nm -C` (libraries: their
 dynamic symbols). On Windows they are mapped with DbgHelp (SymFromAddr), from
 the executable's PDB: build with -DQILIN_PROFILE_SYMBOLS=ON for one (system
-DLLs: their exports). A thread Windows has no name for is named by the
-function it started in ("start@<address>" in the file).
+DLLs: their exports). Without a PDB the lifted guest functions are still named,
+from the executable's own table of them (guest address, host function) and its
+.pdata function extents; the runtime's own functions are then "[the executable,
+no symbol]" (a release build folds identical functions together, so a tiny
+lifted function can stand for runtime code the same as it). A thread Windows has no name for is named by the function it
+started in ("start@<address>" in the file).
 
 Lifted guest functions are reported by name; a summary groups them as "lifted
 guest code", and each thread gets its own total and top functions."""
@@ -83,6 +87,59 @@ def nm_resolver():
     return name_of
 
 
+def lifted_functions(path):
+    """A Windows executable's lifted functions without its PDB: [(start, end, guest address)] by RVA.
+
+    The lifted code's table of functions is a run of 16-byte entries {guest address, 0, host
+    function's address}, the guest addresses rising; each host function's extent (and that of
+    the parts the compiler split off it) comes from .pdata. Empty where nothing is found."""
+    import struct
+    data = open(path, 'rb').read()
+    if data[:2] != b'MZ':
+        return []
+    pe = struct.unpack_from('<I', data, 0x3C)[0]
+    sections, optional = struct.unpack_from('<H', data, pe + 6)[0], struct.unpack_from('<H', data, pe + 20)[0]
+    image_base = struct.unpack_from('<Q', data, pe + 24 + 24)[0]
+    table = {}
+    for i in range(sections):
+        h = pe + 24 + optional + 40 * i
+        table[data[h:h + 8].rstrip(b'\0')] = struct.unpack_from('<IIII', data, h + 8)  # size, rva, raw size, raw offset
+    if b'.pdata' not in table or b'.rdata' not in table:
+        return []
+    size, _, _, raw = table[b'.rdata']
+    best, run, last = [], [], 0
+    for at in range(raw, raw + size - 16, 8):
+        guest, zero, host = struct.unpack_from('<IIQ', data, at)
+        ok = 0x80000000 <= guest < 0x81800000 and zero == 0 and image_base < host < image_base + (1 << 31)
+        if ok and run and guest > last and at == run[-1][0] + 16:
+            run.append((at, guest, host - image_base))
+        elif ok and not (run and at < run[-1][0] + 16):
+            if len(run) > len(best):
+                best = run
+            run = [(at, guest, host - image_base)]
+        elif not ok and run and at >= run[-1][0] + 16:
+            if len(run) > len(best):
+                best = run
+            run = []
+        if ok:
+            last = guest
+    if len(run) > len(best):
+        best = run
+    if len(best) < 16:
+        return []
+    starts = sorted((rva, guest) for _, guest, rva in best)
+    size, _, _, raw = table[b'.pdata']
+    extents = sorted(struct.unpack_from('<II', data, o) for o in range(raw, raw + size - 11, 12) if struct.unpack_from('<I', data, o)[0])
+    rvas = [r for r, _ in starts]
+    out = []
+    for begin, end in extents:
+        i = bisect.bisect_right(rvas, begin) - 1
+        # A function's own extent, or a part split off it that lies before the next one's start.
+        if i >= 0 and (begin == rvas[i] or (i + 1 < len(rvas) and begin < rvas[i + 1] and begin - rvas[i] < 0x20000)):
+            out.append((begin, end, starts[i][1]))
+    return out
+
+
 def dbghelp_resolver():
     # Each module the run had is loaded at its address in the run, so the samples' addresses
     # are looked up as they are.
@@ -110,9 +167,12 @@ def dbghelp_resolver():
     starts = sorted((lo, hi, path) for lo, hi, _, path in modules)
     for lo, hi, _, path in modules:
         dbghelp.SymLoadModuleExW(process, None, path, None, lo, hi - lo, None, 0)
+    lifted, lifted_starts = [], []
     if not os.path.exists(os.path.splitext(exe)[0] + '.pdb'):
-        print(f'(no {os.path.splitext(os.path.basename(exe))[0]}.pdb beside the executable: its functions are named from exports only;'
-              ' build with -DQILIN_PROFILE_SYMBOLS=ON)', file=sys.stderr)
+        lifted = lifted_functions(exe)
+        lifted_starts = [b for b, _, _ in lifted]
+        print(f'(no {os.path.splitext(os.path.basename(exe))[0]}.pdb beside the executable: {len(lifted)} lifted functions named from its own table,'
+              ' the rest from exports only; build with -DQILIN_PROFILE_SYMBOLS=ON for all)', file=sys.stderr)
     buffer = ctypes.create_string_buffer(ctypes.sizeof(SymbolInfo) + 2 * 2048)
     info = ctypes.cast(buffer, ctypes.POINTER(SymbolInfo)).contents
     cache = {}
@@ -128,6 +188,10 @@ def dbghelp_resolver():
         name = None
         if module and dbghelp.SymFromAddrW(process, a, ctypes.byref(displacement), buffer):
             name = ctypes.wstring_at(ctypes.addressof(info) + SymbolInfo.Name.offset, info.NameLen)
+        if lifted and module and os.path.exists(module) and os.path.samefile(module, exe):
+            i = bisect.bisect_right(lifted_starts, a - base) - 1
+            if i >= 0 and a - base < lifted[i][1]:
+                name = f'qilin::gen::fn_{lifted[i][2]:08X}'
         if module is None:
             name = '[outside every module: generated code]'
         elif not (os.path.exists(module) and os.path.samefile(module, exe)):
