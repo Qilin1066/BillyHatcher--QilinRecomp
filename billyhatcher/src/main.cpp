@@ -734,6 +734,7 @@ int main(int argc, char** argv) {
             billy::hud_insets(settings, across, down);
             billy::hud::set_insets(across, down);
         }
+        billy::hud::set_log_clock([] { return billy::frame_count() / 60.0; });  // (BILLY_HUD_LOG's)
         if (billy::enhance::frame_rate_supported()) billy::enhance::set_frame_rate(settings.frame_rate, 0);
         else rt::log("frame rate: the game's own (pictures between frames aren't in this build)");
         if (scale_override) scale = static_cast<unsigned>(std::clamp(*scale_override, 1, 8));
@@ -898,6 +899,7 @@ int main(int argc, char** argv) {
             leave_after_windows = count != 0;
         }
     }
+    bool leave_once_scripted = false;                       // the windows dumped: leave once a scripted menu is done
     size_t dump_window = 0;                                 // the window being dumped
     uint64_t window_shown = 0, window_dumped = 0, dumped = 0;  // pictures shown and dumped in it, and dumped in all
     const uint32_t dump_w = dump_size.w, dump_h = dump_size.h;  // the offscreen target's size (above)
@@ -1583,9 +1585,12 @@ int main(int argc, char** argv) {
             }
             if (dump_windows[dump_window].count && ++window_dumped >= dump_windows[dump_window].count) {
                 ++dump_window, window_shown = window_dumped = 0;
-                if (dump_window == dump_windows.size() && leave_after_windows) leave("BILLY_DUMP_COUNT: the pictures asked for are dumped");
+                if (dump_window == dump_windows.size() && leave_after_windows) leave_once_scripted = true;
             }
         }
+        // (A scripted menu still to come or showing: its pictures are asked for too, so the run waits for it.)
+        if (leave_once_scripted && (!menu || !menu->scripted() || menu->script_finished()))
+            leave("BILLY_DUMP_COUNT: the pictures asked for are dumped");
     }
 }
 

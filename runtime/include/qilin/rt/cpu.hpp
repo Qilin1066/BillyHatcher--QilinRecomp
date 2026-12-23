@@ -138,6 +138,13 @@ QILIN_INLINE bool poll_due() {
     return g_poll_due.load(std::memory_order_relaxed);
 #endif
 }
+// A host that counts back edges (Billy Hatcher's deterministic runs) keeps g_poll_due set, so
+// every one reaches hooks->poll, and says in g_poll_work what g_poll_due otherwise means: work is
+// due at the next. Native paths that leave a loop's safe points out (native_memory.hpp) ask this.
+inline std::atomic<bool> g_poll_counted{false}, g_poll_work{false};
+inline bool poll_work_due() {
+    return g_poll_counted.load(std::memory_order_relaxed) ? g_poll_work.load(std::memory_order_relaxed) : poll_due();
+}
 
 // State visible to guest startup code. The host still uses fixed memory mappings
 // and coherent memory; these fields do not schedule interrupts or cache DMA.

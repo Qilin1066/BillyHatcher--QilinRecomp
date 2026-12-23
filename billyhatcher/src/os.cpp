@@ -1017,6 +1017,7 @@ bool g_parked = false;  // under g_pause_lock
 namespace {
 std::atomic<bool>& g_det = g_deterministic;
 std::atomic<int64_t> g_det_ns{0};
+std::atomic<bool>& g_det_due = rt::g_poll_work;  // poll_point's work due at the next back edge (det_crossed, wake_idle)
 thread_local bool tl_guest = false;
 // What one reading of the clock by the game's thread costs it. Small against a frame (the game
 // reads it some hundreds of times in one), large enough that a loop timing itself by the clock
@@ -1082,6 +1083,15 @@ void ask_pause(bool& reason, bool on) {
 }  // namespace
 
 void request_pause(bool on) { ask_pause(g_menu_pause, on); }
+namespace {
+std::atomic<uint32_t> g_pause_at{UINT32_MAX};
+}  // namespace
+void request_pause_at(uint32_t frames) { g_pause_at.store(frames, std::memory_order_relaxed); }
+bool take_pause_at(uint32_t frames) {
+    uint32_t at = g_pause_at.load(std::memory_order_relaxed);
+    if (at == UINT32_MAX || frames < at) return false;
+    return g_pause_at.compare_exchange_strong(at, UINT32_MAX, std::memory_order_relaxed);
+}
 void request_background_pause(bool on) { ask_pause(g_background_pause, on); }
 
 bool game_parked() {
@@ -1186,6 +1196,7 @@ static void idle_sleep_for(uint64_t ns, bool on_time) {
 }
 void wake_idle() {
     rt::g_poll_due.store(true, std::memory_order_relaxed);  // (a guest thread busy in a loop sees it at its next back edge)
+    g_det_due.store(true, std::memory_order_relaxed);
     g_idle_woken.store(true, std::memory_order_release);
     if (const HANDLE e = idle_event()) SetEvent(e);
 }
@@ -1223,6 +1234,7 @@ static void idle_sleep_for(uint64_t ns, bool on_time) {
 }
 void wake_idle() {
     rt::g_poll_due.store(true, std::memory_order_relaxed);  // (a guest thread busy in a loop sees it at its next back edge)
+    g_det_due.store(true, std::memory_order_relaxed);
     {
         std::lock_guard l(g_idle_lock);
         g_idle_woken.store(true, std::memory_order_relaxed);
@@ -1302,32 +1314,64 @@ void publish_deadline(uint64_t t, uint64_t now) {
 }
 // Deterministic runs have no poll clock: the game's own reading of its clock past the next
 // deadline raises the flag, at the same instruction every run.
+//
+// In a deterministic run every lifted back edge comes to poll_point (the flag stays set), which
+// counts them and does its work only when this says (g_det_due) or a loop is found spinning.
 void det_crossed(int64_t ns) {
     const uint64_t due = g_due_at.load(std::memory_order_relaxed);
-    if (due != UINT64_MAX && kDetEpoch + static_cast<uint64_t>(ns) * 81u / 2000u >= due) rt::g_poll_due.store(true, std::memory_order_relaxed);
+    if (due != UINT64_MAX && kDetEpoch + static_cast<uint64_t>(ns) * 81u / 2000u >= due) g_det_due.store(true, std::memory_order_relaxed);
 }
 // A loop that never reads the clock and was never found to be one that waits (recomp's idle
-// loops) would spin for ever with nothing due: after kDetStuck of host time with the guest's clock
-// standing still and the game's thread not waiting on the host, the next safe point moves the clock
-// on to the next deadline, as an idle wait would (said: such a run may not repeat exactly).
+// loops) would spin for ever with nothing due. The game's own back edges find it: kDetSpinEdges
+// of them with the guest's clock standing still and the game's thread not waiting on the host,
+// and the safe point moves the clock on to the next deadline, as an idle wait would; while only
+// those moves move it (a loop waiting out a load, a second of the game's time and 60 retraces),
+// every kDetStillEdges. Counted, not timed, the move comes at the same instruction every run.
+// (Timed on the host, 250 ms and then 50 ms apart, a load's wait stood the run still for 14 to 17
+// seconds, and where the move came depended on the host's speed.)
 std::atomic<bool> g_det_kick{false};
 std::atomic<int64_t> g_det_after_kick{-1};  // the clock just after the last kick's move
+constexpr uint32_t kDetEdgeLook = 4096;                   // back edges between looks at the clock
+constexpr uint32_t kDetSpinLooks = 1024, kDetStillLooks = 64;  // 4 M back edges, then 256 K
+// The guest's threads run one at a time (threads.cpp): these are only ever the running one's.
+uint32_t g_det_edges = 0, g_det_still = 0;
+int64_t g_det_seen = -1;
+// A back edge in a deterministic run: true when poll_point's work is due (an interrupt's time
+// came, or the loop spins and the clock is to move on: g_det_kick).
+bool det_back_edge() {
+    if (g_det_due.load(std::memory_order_relaxed)) {
+        g_det_due.store(false, std::memory_order_relaxed);
+        return true;
+    }
+    if (++g_det_edges < kDetEdgeLook) [[likely]] return false;
+    g_det_edges = 0;
+    const int64_t now = g_det_ns.load(std::memory_order_relaxed);
+    if (now != g_det_seen) {
+        g_det_seen = now;
+        g_det_still = 0;
+        return false;
+    }
+    const bool still_spinning = now == g_det_after_kick.load(std::memory_order_relaxed);
+    if (++g_det_still < (still_spinning ? kDetStillLooks : kDetSpinLooks)) return false;
+    g_det_still = 0;
+    if (g_det_host_waits.load(std::memory_order_relaxed) != 0) return false;
+    g_det_kick.store(true, std::memory_order_relaxed);
+    return true;
+}
+// The last resort, on the host's clock, for a wait that makes no back edges at all: the clock
+// standing still for two seconds with the game's thread not waiting on the host.
 void det_watch() {
     rt::set_thread_role("the deterministic clock's watchdog");
-    // A spin found, it is looked at again sooner while nothing but the kicks moves the clock: a
-    // loop waiting out a load (a second of the game's time, 60 retraces) took 60 quarter seconds.
-    constexpr auto kDetStuck = std::chrono::milliseconds(250), kDetStillSpinning = std::chrono::milliseconds(50);
+    constexpr auto kDetStuck = std::chrono::seconds(2);
     int64_t last = -1;
-    auto wait = kDetStuck;
     for (;;) {
-        std::this_thread::sleep_for(wait);
+        std::this_thread::sleep_for(kDetStuck);
         const int64_t now = g_det_ns.load(std::memory_order_relaxed);
-        const bool still = now == g_det_after_kick.load(std::memory_order_relaxed);
-        wait = kDetStuck;
-        if ((now == last || still) && g_det_host_waits.load(std::memory_order_relaxed) == 0 && !game_parked()) {
+        if (now == last && g_det_host_waits.load(std::memory_order_relaxed) == 0 && !game_parked()) {
+            static unsigned said = 0;
+            if (said++ < 3) rt::log("deterministic run: the clock stood still for 2 s of the host's time with no back edge spinning: moved on (this run may not repeat exactly)");
             g_det_kick.store(true, std::memory_order_relaxed);
-            rt::g_poll_due.store(true, std::memory_order_relaxed);
-            if (still) wait = kDetStillSpinning;
+            g_det_due.store(true, std::memory_order_relaxed);
         }
         last = now;
     }
@@ -1437,16 +1481,22 @@ uint64_t poll_point_count() { return g_poll_points.load(std::memory_order_relaxe
 uint64_t poll_clock_count() { return g_clock_sets.load(std::memory_order_relaxed); }
 
 void poll_point(Cpu& c) {
-    rt::g_poll_due.store(false, std::memory_order_relaxed);
+    if (g_det.load(std::memory_order_relaxed)) {
+        if (!det_back_edge()) return;  // (the flag stays set: every back edge is counted)
+    } else {
+        rt::g_poll_due.store(false, std::memory_order_relaxed);
+    }
     g_poll_points.fetch_add(1, std::memory_order_relaxed);
     bool kicked = false;
-    if (g_det_kick.exchange(false, std::memory_order_relaxed)) {  // (det_watch: a loop spinning on nothing)
+    if (g_det_kick.exchange(false, std::memory_order_relaxed)) {  // (det_back_edge: a loop spinning on nothing)
         const uint64_t now = time_base(), next = next_timer_deadline();
         if (next != UINT64_MAX && next > now) {
-            static unsigned said = 0;
+            static unsigned said = 0, spins = 0;
+            if (g_det_after_kick.load(std::memory_order_relaxed) != g_det_ns.load(std::memory_order_relaxed)) ++spins;
             if (said++ < 5)
-                rt::log("deterministic run: the game's thread (in a function called from %08X) ran 250 ms without reading its clock: "
-                        "on to the next deadline (where a loop waits on an interrupt; a long computation may then not repeat exactly)", c.lr);
+                rt::log("deterministic run: the game's thread (in a function called from %08X) spun with its clock standing still "
+                        "(%u back edges): on to the next deadline, as an interrupt's wait would (spin %u)",
+                        c.lr, kDetEdgeLook * kDetSpinLooks, spins);
             idle_sleep((next - now) * 2000 / 81, true);
             kicked = true;
         }
@@ -1544,7 +1594,9 @@ void start_poll_clock() {
         }).detach();
         return;
     }
-    if (g_det.load(std::memory_order_relaxed)) {  // (its flag comes from the game's own readings: det_crossed)
+    if (g_det.load(std::memory_order_relaxed)) {  // (the game's own readings say what's due: det_crossed, det_back_edge)
+        rt::g_poll_counted.store(true, std::memory_order_relaxed);
+        rt::g_poll_due.store(true, std::memory_order_relaxed);
         std::thread(det_watch).detach();
         return;
     }

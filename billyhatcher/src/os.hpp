@@ -127,6 +127,11 @@ inline std::atomic<bool> g_reset_button{false};
 // stops while it's parked, so its clock, alarms and audio go on from where
 // they were.
 void request_pause(bool on);
+// The same, asked ahead for the first retrace once the game has set `frames` frame buffers
+// (frame_count): taken on the game's own thread (vi.cpp, take_pause_at), so a deterministic run
+// parks on the same frame every run, whatever the host's timing (a scripted menu's open@).
+void request_pause_at(uint32_t frames);
+bool take_pause_at(uint32_t frames);  // the guest's retrace: true (once) when that pause is due
 // The same for the app in the background (iPadOS: main.cpp), a reason of its
 // own: the game stays parked until neither asks.
 void request_background_pause(bool on);

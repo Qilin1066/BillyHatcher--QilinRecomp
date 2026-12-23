@@ -19,7 +19,7 @@ inline bool cached_ram(uint32_t address, uint32_t size) {
 }
 
 inline bool can_access_pair(uint32_t a, uint32_t b, uint32_t size) {
-    return size <= kMaxBytes && cached_ram(a, size) && cached_ram(b, size) && !poll_due();
+    return size <= kMaxBytes && cached_ram(a, size) && cached_ram(b, size) && !poll_work_due();
 }
 
 inline uint32_t cached_remaining(uint32_t address) {
@@ -49,7 +49,7 @@ inline bool try_native_memcpy_2007(Cpu& c) {
 inline bool try_native_fill_mem(Cpu& c) {
     const uint32_t dst = c.r[3], size = c.r[5];
     if (size < 32 || size > native_memory_detail::kMaxBytes ||
-        !native_memory_detail::cached_ram(dst, size) || poll_due()) return false;
+        !native_memory_detail::cached_ram(dst, size) || poll_work_due()) return false;
 
     const uint32_t value = c.r[4] & 0xFFu;
     const uint32_t end = dst + size;
@@ -70,7 +70,7 @@ inline bool try_native_fill_mem(Cpu& c) {
 inline bool try_native_strlen(Cpu& c) {
     const uint32_t address = c.r[3];
     const uint32_t size = std::min(native_memory_detail::cached_remaining(address), native_memory_detail::kMaxBytes);
-    if (size == 0 || poll_due()) return false;
+    if (size == 0 || poll_work_due()) return false;
 
     const uint8_t* const start = c.mem + address;
     const auto* end = static_cast<const uint8_t*>(std::memchr(start, 0, size));

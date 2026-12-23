@@ -260,7 +260,17 @@ void Menu::run_script() {
             return;
         }
         const double at = std::atof(step.arg.c_str());
-        if (frame_count() / 60.0 >= at) toggle();
+        // A deterministic run: the game parks itself on that frame (its own retrace), so the picture
+        // behind the menu is the same every run. (Asked from here when this loop saw the time come, it
+        // parked a frame or two later or sooner by the host's timing, and the shots differed.)
+        if (deterministic() && !pause_armed_) {
+            request_pause_at(static_cast<uint32_t>(std::clamp(std::ceil(at * 60.0), 0.0, double(UINT32_MAX - 1))));
+            pause_armed_ = true;
+        }
+        if (frame_count() / 60.0 >= at) {
+            pause_armed_ = false;
+            toggle();
+        }
         return;  // (the next step once it is open: opening waits for the game to park)
     }
     if (!open_) return;  // the rest are the open menu's

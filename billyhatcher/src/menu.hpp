@@ -94,6 +94,9 @@ public:
     //   close              close it, as Close does
     // Whether a script runs (offscreen menus only start with one).
     bool scripted() const { return !script_.empty(); }
+    // Whether a script has run all its steps and the menu is closed again (a run that has dumped
+    // all it was asked for waits for this: main.cpp).
+    bool script_finished() const { return script_at_ >= script_.size() && !open_ && !opening_; }
     // The name of a picture the script wants saved, once this pass's picture is presented ("": none).
     std::string take_shot() { return std::exchange(shot_, std::string{}); }
 
@@ -167,6 +170,7 @@ private:
     };
     std::vector<ScriptStep> script_;
     size_t script_at_ = 0;
+    bool pause_armed_ = false;  // the open step's pause asked ahead (deterministic runs: run_script)
     unsigned script_wait_ = 0;
     std::string press_;          // a button's label to press in this pass's drawing
     std::string page_;           // a page to turn to in it

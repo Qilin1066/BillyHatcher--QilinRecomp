@@ -179,6 +179,7 @@ void poll_retrace() {
         if (g_retrace_pending) return;
         g_retrace_pending = true;
         post_interrupt([](Cpu& c) {
+            if (take_pause_at(g_frames)) request_pause(true);  // (a scripted menu's, asked ahead: os.hpp)
             park_if_requested();  // the settings menu's pause: here, between frames
             // Acknowledged first, as the SDK's handler clears the display interrupt before its
             // callbacks: a retrace that comes while they run is posted again, not dropped.
