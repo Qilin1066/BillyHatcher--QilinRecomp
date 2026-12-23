@@ -256,7 +256,19 @@ std::vector<SaveBackup> save_backups(const fs::path& folder) {
                     label = formatted;
             }
             const std::string kind = *target.lexically_relative(folder).begin() == "card-a" ? "Card A: " : "Card B: ";
-            out.push_back({it->path(), kind + qilin::utf8_path(target.stem()) + " / " + label});
+            // The card file's name as the game gives it, not as the host's file name escapes it (%20 and
+            // the like, card.cpp's host_name); and whether that save is still on the card: a deleted
+            // one's copies looked like any other's, and a player looking for it couldn't tell.
+            std::string shown = qilin::utf8_path(target.stem());
+            for (size_t at = 0; (at = shown.find('%', at)) != std::string::npos; ++at) {
+                unsigned value = 0;
+                if (at + 2 < shown.size() && std::from_chars(shown.data() + at + 1, shown.data() + at + 3, value, 16).ptr == shown.data() + at + 3 &&
+                    value >= 0x20 && value < 0x7F)
+                    shown.replace(at, 3, 1, static_cast<char>(value));
+            }
+            std::error_code there_ec;
+            const bool there = fs::exists(target, there_ec);
+            out.push_back({it->path(), kind + shown + " / " + label + (there || there_ec ? "" : " (no longer on the card)")});
         }
     }
     std::sort(out.begin(), out.end(), [](const SaveBackup& a, const SaveBackup& b) {
@@ -284,6 +296,10 @@ std::vector<SaveBackup> save_backups(const fs::path& folder) {
 bool request_save_restore(const fs::path& folder, const fs::path& backup, std::string& error) {
     fs::path relative, target;
     if (!backup_paths(folder, backup, relative, target, error)) return false;
+    // A card B save with no card B in (taken out from the menu: card-b.removed) made a new card B at
+    // the restart, holding that one save, and the card taken out could then no longer go back in.
+    if (std::error_code ec; !fs::is_directory(target.parent_path(), ec))
+        return fail(error, "that save's card isn't in: put it in (Memory cards) and restore again");
     const std::u8string line = relative.generic_u8string();  // (UTF-8 whatever the code page: apply_save_restore reads it so)
     if (line.size() >= kRestoreRequestBytes || line.find_first_of(u8"\r\n") != line.npos)
         return fail(error, "the backup path cannot fit on one restore request line");

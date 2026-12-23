@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace billy {
 
@@ -35,5 +36,40 @@ std::filesystem::path card_folder(uint32_t slot);
 // std::filesystem::space's unless a test sets its own (nullptr: the system's again).
 using DiskSpaceQuery = std::optional<uint64_t> (*)(const std::filesystem::path& folder);
 void set_disk_space_query(DiskSpaceQuery query);
+
+// ---- the memory card manager in the settings menu (menu.cpp). Only while the game is parked (the
+// menu open: its thread is stopped), and refused while a card is in a call (card_busy): what it
+// changes on a card the game has mounted is in the card's directory at once, as if the card had
+// been taken out and put back.
+struct CardSave {
+    std::filesystem::path file;  // its .gci in the card's folder
+    std::string game;            // the game and maker codes: GEZE8P
+    std::string name;            // the card file's name, as the game gives it (a byte past ASCII as '?')
+    std::string comment;         // its comment's first line, where it has one
+    uint32_t blocks = 0;
+    uint32_t time = 0;           // when last written: seconds since 2000-01-01 on the console's calendar
+    bool this_game = false;      // Billy Hatcher's (any region's)
+};
+// The saves on the card in a slot, by name; `problems` (if given) gets a line for each file in
+// its folder the card doesn't read, and why.
+std::vector<CardSave> card_saves(uint32_t slot, std::vector<std::string>* problems = nullptr);
+// A card's saves' blocks in use, and the files it can still take.
+uint32_t card_blocks_used(uint32_t slot);
+// Where the menu offers to export saves to: <user folder>/exported-saves.
+std::filesystem::path card_export_folder();
+// A copy of the save `file` as a .gci in `folder` (made if missing), under a name no file there
+// has; `written` is the copy. False, and why in `error`, if it couldn't be.
+bool card_export(const std::filesystem::path& file, const std::filesystem::path& folder, std::filesystem::path& written,
+                 std::string& error);
+// A save in a .gci, or another card manager's .gcs or .sav, put on the card in `slot` as a .gci
+// (the source is left as it is). A save of the same name for the same game already there is
+// refused, or with `replace` kept in the save history and replaced. `said`: what was done, for the
+// player; false and why in `error` if nothing was.
+bool card_import(uint32_t slot, const std::filesystem::path& from, bool replace, std::string& said, std::string& error);
+// The save `file` off the card in `slot`, kept first in the save history (save_history.hpp).
+bool card_delete(uint32_t slot, const std::filesystem::path& file, std::string& error);
+// Slot B's card in or out: out, its folder is renamed card-b.removed (nothing in it is lost), and
+// back in is that folder renamed back (or a new, empty card).
+bool set_card_inserted(uint32_t slot, bool in, std::string& error);
 
 }  // namespace billy

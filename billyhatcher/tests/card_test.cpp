@@ -4,6 +4,7 @@
 // meanwhile). The card's file system as the SDK presents it (results, free
 // blocks, permissions), the time calls take, the order asynchronous calls
 // finish in, safe writes and the save history.
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdlib>
@@ -152,6 +153,7 @@ int main() {
           "a 3-block file is refused for lack of space (INSSPACE), and nothing is written");
     disk_bytes = 8191;
     check(free_bytes() == 0, "a full disk: no blocks free");
+    check(billy::take_card_problem().find("disk") != std::string::npos, "and the player is told it is the disk that fills the card");
     billy::set_disk_space_query([](const fs::path&) -> std::optional<uint64_t> { return std::nullopt; });
     check(free_bytes() == 248 * 8192, "a disk that can't be asked: the card's own count");
     billy::set_disk_space_query(nullptr);
@@ -533,6 +535,96 @@ int main() {
               "its callback comes at the card's time with READY, and the card is free again");
         callbacks.clear();
         check(remove(0, name2) == 0 && !fs::exists(reset_save), "(and it goes)");
+    }
+
+    // ---- other card managers' saves dropped into the folder: a .gcs (a 0x110-byte header) and a
+    // MaxDrive .sav (a 0x80-byte header, its entry's two-byte fields swapped) are made .gci files as the
+    // card is mounted, the originals kept; one whose size doesn't add up is left as it is, and said.
+    {
+        const auto gci_of = [](const char* save_name, char fill) {
+            std::string file(64 + 8192, fill);
+            std::memset(file.data(), 0, 64);
+            std::memcpy(file.data(), "GEZE8P", 6);
+            file[0x06] = '\xFF', file[0x07] = 2;  // (a 16-bit banner: where a .sav's swap shows)
+            std::memcpy(file.data() + 8, save_name, std::strlen(save_name));
+            file[0x2C] = 0, file[0x2D] = 0, file[0x2E] = 0x12, file[0x2F] = 0x34;  // icon address 0x1234
+            file[0x34] = 4, file[0x39] = 1;
+            std::memset(file.data() + 0x3C, 0xFF, 4);
+            return file;
+        };
+        const fs::path card = folder / "card-a";
+        const std::string gcs_save = gci_of("FromGcs", '\x31'), sav_save = gci_of("FromSav", '\x32');
+        std::string sav_entry = sav_save.substr(0, 64);
+        std::swap(sav_entry[0x06], sav_entry[0x07]);
+        for (size_t at = 0x2C; at < 64; at += 2) std::swap(sav_entry[at], sav_entry[at + 1]);
+        std::ofstream(card / "dropped.gcs", std::ios::binary) << std::string(0x110, 'G') << gcs_save;
+        std::ofstream(card / "dropped.SAV", std::ios::binary) << "DATELGC_SAVE" << std::string(0x80 - 12, '\0') << sav_entry << sav_save.substr(64);
+        std::ofstream(card / "short.gcs", std::ios::binary) << std::string(0x110, 'G') << gcs_save.substr(0, 64 + 4096);
+        call("CARDUnmount", 0);
+        (void)billy::take_card_problem();
+        set(name2, "FromGcs");
+        check(mount(0) == 0 && call("CARDOpen", 0, name2, info2) == 0 && read(info2, buffer2, 0x200, 0) == 0 && *rt::guest_ptr(buffer2) == 0x31,
+              "a .gcs dropped into the folder is on the card at the next mount");
+        check(bytes(card / "GEZE8P-FromGcs.gci") == gcs_save && fs::exists(card / "dropped.gcs.imported") && !fs::exists(card / "dropped.gcs"),
+              "as the .gci it holds, the original kept under another name");
+        set(name2, "FromSav");
+        check(call("CARDOpen", 0, name2, info2) == 0 && read(info2, buffer2, 0x200, 0) == 0 && *rt::guest_ptr(buffer2) == 0x32 &&
+                  bytes(card / "GEZE8P-FromSav.gci") == sav_save && fs::exists(card / "dropped.SAV.imported"),
+              "a .sav's entry is put back in the card's byte order");
+        const std::string told = billy::take_card_problem();
+        check(fs::exists(card / "short.gcs") && told.find("short.gcs") != std::string::npos && told.find("Imported dropped.gcs") != std::string::npos,
+              "one cut short is left as it is, and the player is told of both");
+        call("CARDUnmount", 0);
+        check(mount(0) == 0 && billy::take_card_problem().empty(), "and told once, not at every mount");
+
+        // ---- the settings menu's card manager: the saves listed, exported, imported back, deleted
+        const std::vector<billy::CardSave> saves = billy::card_saves(0);
+        const auto listed = std::find_if(saves.begin(), saves.end(), [](const billy::CardSave& s) { return s.name == "FromGcs"; });
+        check(listed != saves.end() && listed->blocks == 1 && listed->this_game && listed->game == "GEZE8P",
+              "the manager lists a save with its blocks and game");
+        fs::path exported;
+        std::string said;
+        check(billy::card_export(card / "GEZE8P-FromGcs.gci", folder / "exports", exported, error) && bytes(exported) == gcs_save,
+              "a save is exported as its .gci");
+        fs::path again;
+        check(billy::card_export(card / "GEZE8P-FromGcs.gci", folder / "exports", again, error) && again != exported && bytes(exported) == gcs_save,
+              "a second export takes a name of its own, not the first's");
+        set(name2, "FromGcs");
+        check(!billy::card_import(0, exported, false, said, error) && error.find("already") != std::string::npos,
+              "importing a save of a name the card has is refused");
+        std::string newer = gcs_save;
+        newer[64] = '\x41';
+        std::ofstream(exported, std::ios::binary | std::ios::trunc) << newer;
+        check(billy::card_import(0, exported, true, said, error) && bytes(card / "GEZE8P-FromGcs.gci") == newer &&
+                  call("CARDOpen", 0, name2, info2) == 0,
+              "with replace it is written over, the card mounted seeing the change at once");
+        bool kept_copy = false;
+        for (const auto& b : billy::save_backups(folder)) kept_copy = kept_copy || bytes(b.file) == gcs_save;
+        check(kept_copy, "and the save it replaced is in the history");
+        check(billy::card_delete(0, card / "GEZE8P-FromSav.gci", error) && !fs::exists(card / "GEZE8P-FromSav.gci"), "a save is deleted");
+        set(name2, "FromSav");
+        kept_copy = false;
+        for (const auto& b : billy::save_backups(folder)) kept_copy = kept_copy || (bytes(b.file) == sav_save && b.label.find("no longer on the card") != std::string::npos);
+        check(call("CARDOpen", 0, name2, info2) == -4 && kept_copy, "gone from the mounted card, kept in the history, which says so");
+        check(!billy::card_import(0, folder / "exports" / "nothing.txt", false, said, error), "only .gci, .gcs and .sav are imported");
+
+        // ---- card B out and in from the menu: its folder kept aside meanwhile
+        fs::create_directories(folder / "card-b");
+        std::ofstream(folder / "card-b" / "GEZE8P-OnB.gci", std::ios::binary) << gci_of("OnB", '\x33');
+        std::ofstream(folder / "card-b" / "GEZE8P-Gone.gci", std::ios::binary) << gci_of("Gone", '\x34');
+        check(billy::card_delete(1, folder / "card-b" / "GEZE8P-Gone.gci", error), "a save on card B is deleted");
+        fs::path b_backup;
+        for (const auto& b : billy::save_backups(folder))
+            if (b.label.starts_with("Card B: GEZE8P-Gone")) b_backup = b.file;
+        check(billy::set_card_inserted(1, false, error) && !billy::card_present(1) && fs::exists(folder / "card-b.removed" / "GEZE8P-OnB.gci"),
+              "card B taken out: its folder is set aside");
+        check(!b_backup.empty() && !billy::request_save_restore(folder, b_backup, error) && error.find("isn't in") != std::string::npos &&
+                  !fs::exists(folder / "card-b"),
+              "a card B save isn't restored onto a new, empty card B while it is out");
+        check(billy::set_card_inserted(1, true, error) && billy::card_present(1) && billy::card_saves(1).size() == 1, "and back in with its save");
+        check(billy::request_save_restore(folder, b_backup, error), "then it can be restored");
+        check(!billy::set_card_inserted(0, false, error), "slot A always holds a card");
+        fs::remove(folder / "restore-save.txt");
     }
 
     fs::remove_all(folder);

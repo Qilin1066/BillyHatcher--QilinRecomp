@@ -17,6 +17,7 @@
 #include <string>
 #include <vector>
 
+#include "card.hpp"
 #include "enhance.hpp"
 #include "os.hpp"
 #include "save_history.hpp"
@@ -207,7 +208,7 @@ void Menu::notify(const std::string& text, uint64_t ms) {
     banner_until_ = SDL_GetTicks() + ms;
 }
 
-void Menu::save() {
+bool Menu::save() {
     s_.fullscreen = display_.fullscreen();
 #if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)
     // The window's size as it is now, for the next start (full screen, maximised and minimised aren't its own).
@@ -224,7 +225,9 @@ void Menu::save() {
         // On screen too: a full disk, or the file held by a sync client or a virus scanner, and the player thought the
         // changes kept (as Toy Commander's).
         notify("The settings couldn't be saved to " + where + ": they last until the game closes. Change one again to retry.");
+        return false;
     }
+    return true;
 }
 
 bool Menu::handle(const void* event) {
@@ -335,6 +338,7 @@ void Menu::toggle() {
         return;
     }
     history_loaded_ = false;
+    cards_loaded_ = false;  // (the game may have saved, or a file been dropped in, since)
     opening_ = true;
     request_pause(true);  // the game parks at its next retrace; tick() opens then
 }
@@ -1201,6 +1205,178 @@ void Menu::display_page() {
     ImGui::TextDisabled("files added, edited or removed while the game runs).");
 }
 
+void Menu::restart_game() {
+    // A save the game had under way as the menu opened (its thread parked mid-save) is written
+    // whole first: the restart went without it, and that save was lost.
+    if (const unsigned made = card_finish_now()) qilin::rt::log("restart: %u memory card change%s under way made first", made, made == 1 ? "" : "s");
+    restart_program();
+}
+
+namespace {
+// A card file's time (seconds since 2000-01-01 on the console's calendar) as the menu shows it.
+std::string card_time_text(uint32_t seconds) {
+    int64_t y = 0;
+    unsigned m = 0, d = 0;
+    civil_from_days(days_from_civil(2000, 1, 1) + seconds / 86400, y, m, d);
+    const uint32_t in_day = seconds % 86400;
+    char text[40];
+    std::snprintf(text, sizeof text, "%04lld-%02u-%02u %02u:%02u", static_cast<long long>(y), m, d, unsigned(in_day / 3600), unsigned(in_day / 60 % 60));
+    return text;
+}
+// A path typed or pasted in: without the quotes a file manager's "copy as path" puts round it.
+std::filesystem::path typed_path(const char* text) {
+    std::string t = text;
+    while (!t.empty() && (t.back() == ' ' || t.back() == '\t')) t.pop_back();
+    t.erase(0, t.find_first_not_of(" \t"));
+    if (t.size() >= 2 && t.front() == '"' && t.back() == '"') t = t.substr(1, t.size() - 2);
+    return qilin::native_path(t);
+}
+}  // namespace
+
+// The memory cards (card.hpp's manager: the game is parked while the menu is open): each slot's
+// saves with their size, time and game; a save exported as a .gci, imported (a .gci, .gcs or .sav),
+// or deleted (kept in the save history first); card B put in or taken out.
+void Menu::cards_section() {
+    ImGui::SeparatorText("Memory cards");
+    if (!cards_loaded_) {
+        for (uint32_t slot = 0; slot < 2; ++slot) {
+            card_problems_[slot].clear();
+            card_saves_[slot] = card_saves(slot, &card_problems_[slot]);
+        }
+        if (!export_folder_[0]) std::snprintf(export_folder_, sizeof export_folder_, "%s", qilin::utf8_path(card_export_folder()).c_str());
+        cards_loaded_ = true;
+    }
+    const auto changed = [&] { cards_loaded_ = false, history_loaded_ = false; };
+    const bool busy = card_busy();
+    if (busy) ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.3f, 1.0f), "The game is using the memory card: close the menu a moment to let it finish, then come back.");
+    ImGui::BeginDisabled(busy);
+    for (uint32_t slot = 0; slot < 2; ++slot) {
+        ImGui::PushID(int(slot));
+        const char letter = char('A' + slot);
+        if (!card_present(slot)) {
+            ImGui::AlignTextToFramePadding();
+            ImGui::Text("Card %c: not in%s.", letter, slot == 0 ? " (its folder is missing)" : "");
+            ImGui::SameLine();
+            if (slot == 1 && ImGui::SmallButton("Put card B in")) {
+                std::string error;
+                card_note_ = set_card_inserted(slot, true, error) ? "Card B is in (the game sees it the next time it looks at the slot)." : "Card B: " + error;
+                changed();
+            }
+            ImGui::PopID();
+            continue;
+        }
+        const auto& saves = card_saves_[slot];
+        uint32_t used = 0;
+        for (const CardSave& entry : saves) used += entry.blocks;
+        const bool open = ImGui::TreeNode("card", "Card %c: %u save%s, %u of 251 blocks free", letter, unsigned(saves.size()), saves.size() == 1 ? "" : "s",
+                                          used < kCardBlocks ? kCardBlocks - used : 0u);
+        if (slot == 1) {
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Take card B out")) {
+                std::string error;
+                card_note_ = set_card_inserted(slot, false, error)
+                                 ? "Card B is out: its folder is now " + qilin::utf8_path(card_folder(slot)) + ".removed, kept as it is until it goes back in."
+                                 : "Card B: " + error;
+                changed();
+            }
+        }
+        if (open) {
+            ImGui::TextDisabled("%s", qilin::utf8_path(card_folder(slot)).c_str());
+            if (saves.empty()) ImGui::TextDisabled("No saves.");
+            if (!saves.empty() && ImGui::BeginTable("saves", 5, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
+                ImGui::TableSetupColumn("Save", ImGuiTableColumnFlags_WidthStretch, 0.38f);
+                ImGui::TableSetupColumn("Blocks", ImGuiTableColumnFlags_WidthStretch, 0.08f);
+                ImGui::TableSetupColumn("Last saved", ImGuiTableColumnFlags_WidthStretch, 0.18f);
+                ImGui::TableSetupColumn("Game", ImGuiTableColumnFlags_WidthStretch, 0.16f);
+                ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthStretch, 0.20f);
+                ImGui::TableHeadersRow();
+                for (size_t i = 0; i < saves.size(); ++i) {
+                    const CardSave& entry = saves[i];
+                    ImGui::PushID(int(i));
+                    ImGui::TableNextRow();
+                    ImGui::TableNextColumn();
+                    ImGui::TextUnformatted(entry.name.empty() ? "(no name)" : entry.name.c_str());
+                    if (!entry.comment.empty()) ImGui::TextDisabled("%s", entry.comment.c_str());
+                    ImGui::TableNextColumn();
+                    ImGui::Text("%u", entry.blocks);
+                    ImGui::TableNextColumn();
+                    ImGui::TextUnformatted(card_time_text(entry.time).c_str());
+                    ImGui::TableNextColumn();
+                    if (entry.this_game) ImGui::TextUnformatted("This game");
+                    else ImGui::TextDisabled("%s", entry.game.c_str());
+                    ImGui::TableNextColumn();
+                    if (ImGui::SmallButton("Export")) {
+                        std::filesystem::path written;
+                        std::string error;
+                        card_note_ = card_export(entry.file, typed_path(export_folder_), written, error) ? "Exported to " + qilin::utf8_path(written) + "."
+                                                                                                         : "Not exported: " + error;
+                    }
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("Delete")) ImGui::OpenPopup("Delete this save?");
+                    if (ImGui::BeginPopupModal("Delete this save?", nullptr,
+                                               ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoMove)) {
+                        ImGui::Text("Delete %s (%s) from card %c?", entry.name.c_str(), entry.this_game ? "this game's" : entry.game.c_str(), letter);
+                        ImGui::TextUnformatted("A copy is kept in the previous saves (Save recovery, below), to restore it from.");
+                        if (ImGui::Button("Keep it") || ImGui::IsKeyPressed(ImGuiKey_Escape, false)) ImGui::CloseCurrentPopup();
+                        ImGui::SetItemDefaultFocus();
+                        ImGui::SameLine();
+                        if (ImGui::Button("Delete")) {
+                            std::string error;
+                            if (card_delete(slot, entry.file, error)) {
+                                card_note_ = "Deleted " + entry.name + " from card " + letter + ".";
+                                if (entry.this_game) card_restart_offered_ = true;
+                            } else {
+                                card_note_ = "Not deleted: " + error;
+                            }
+                            changed();
+                            ImGui::CloseCurrentPopup();
+                        }
+                        ImGui::EndPopup();
+                    }
+                    ImGui::PopID();
+                }
+                ImGui::EndTable();
+            }
+            for (const std::string& problem : card_problems_[slot]) ImGui::TextDisabled("Not read: %s", problem.c_str());
+            ImGui::TreePop();
+        }
+        ImGui::PopID();
+    }
+    ImGui::InputText("Export to (a folder)", export_folder_, sizeof export_folder_);
+    ImGui::InputText("Import from (a .gci, .gcs or .sav file)", import_path_, sizeof import_path_);
+    ImGui::Checkbox("Replace this game's save of the same name (kept in the previous saves first)", &import_replace_);
+    for (uint32_t slot = 0; slot < 2; ++slot) {
+        if (!card_present(slot)) continue;
+        if (slot) ImGui::SameLine();
+        char label[32];
+        std::snprintf(label, sizeof label, "Import onto card %c", char('A' + slot));
+        ImGui::BeginDisabled(!import_path_[0]);
+        if (ImGui::Button(label)) {
+            std::string said, error;
+            if (card_import(slot, typed_path(import_path_), import_replace_, said, error)) {
+                card_note_ = said;
+                card_restart_offered_ = true;
+            } else {
+                card_note_ = "Not imported: " + error;
+            }
+            changed();
+        }
+        ImGui::EndDisabled();
+    }
+    ImGui::EndDisabled();
+    if (!card_note_.empty()) ImGui::TextWrapped("%s", card_note_.c_str());
+    if (card_restart_offered_) {
+        // (The game reads its save at its start; until then it plays on with the one it read, and its
+        // next save writes that over the change made here: the one written over is in the history.)
+        ImGui::TextWrapped("The game reads its save when it starts: restart it to play the changed save, before the game saves again.");
+        if (ImGui::Button("Restart the game")) {
+            if (save()) restart_game();
+        }
+    }
+    ImGui::TextDisabled("Each save is a .gci file in its card's folder, as emulators and card managers keep them. A .gcs or .sav\n"
+                        "put in the folder is made a .gci the next time the game looks at the card (the original kept).");
+}
+
 void Menu::game_page() {
     ImGui::SeparatorText("Sound and language");
     int volume = int(s_.volume);
@@ -1251,6 +1427,8 @@ void Menu::game_page() {
     else
         ImGui::TextDisabled("The picture is always progressive scan (480p); the game doesn't ask.");
 
+    cards_section();
+
     ImGui::SeparatorText("Save recovery");
     ImGui::TextWrapped("The five latest previous copies of each save are kept. Restore restarts the game; the current save is backed up first.");
     if (ImGui::TreeNode("Previous saves")) {
@@ -1261,9 +1439,9 @@ void Menu::game_page() {
             ImGui::PushID(int(i));
             ImGui::TextWrapped("%s", backups[i].label.c_str());
             if (ImGui::Button("Restore and restart")) {
-                s_.fullscreen = display_.fullscreen();
-                if (!save_settings(folder_, s_)) restore_note_ = "Settings could not be saved; restore was not queued.";
-                else if (request_save_restore(folder_, backups[i].file, restore_note_)) restart_program();
+                // (Saved as closing the menu saves them, the window's size too: only its full screen was.)
+                if (!save()) restore_note_ = "Settings could not be saved; restore was not queued.";
+                else if (request_save_restore(folder_, backups[i].file, restore_note_)) restart_game();
             }
             ImGui::PopID();
         }

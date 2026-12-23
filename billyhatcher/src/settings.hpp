@@ -43,7 +43,16 @@ struct Binding {
     enum Kind { kPad, kKey, kMouse } kind = kPad;
     uint32_t pad = 0;  // kPad: a qilin::host::PadButton bit (a button, a trigger or a stick's direction)
     std::string key;   // kKey: the key's name, as SDL names keys ("X", "Space", "Left")
-    bool operator==(const Binding& o) const { return kind == o.kind && pad == o.pad && key == o.key; }
+    // A key by its name in any case, as SDL reads key names: a key written key:space in the file is
+    // the menu's Space, and pressing it in the menu moves it rather than binding it twice.
+    bool operator==(const Binding& o) const {
+        if (kind != o.kind || pad != o.pad || key.size() != o.key.size()) return false;
+        for (size_t i = 0; i < key.size(); ++i) {
+            const auto fold = [](char ch) { return ch >= 'A' && ch <= 'Z' ? static_cast<char>(ch - 'A' + 'a') : ch; };
+            if (fold(key[i]) != fold(o.key[i])) return false;
+        }
+        return true;
+    }
 };
 // As the file writes it ("pad:A", "key:Space", "mouse"), and as the menu
 // shows it ("Pad A", "Space", "Mouse").

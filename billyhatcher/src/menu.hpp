@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "qilin/host/display.hpp"
+#include "card.hpp"
 #include "settings.hpp"
 #include "save_history.hpp"
 
@@ -83,11 +84,14 @@ private:
     bool handle(const void* sdl_event);
     void toggle();
     void close();
-    void save();
+    bool save();  // false (and said) if billy.ini couldn't be written
     void draw_menu();
     void controls_page();
     void display_page();
     void game_page();
+    void cards_section();
+    // The game started again (the settings saved, a card change under way made first): a restore, an import.
+    void restart_game();
     void draw_hint();
     void draw_starting();
     void draw_frame_times();
@@ -120,6 +124,15 @@ private:
     std::string restore_note_;   // why a save couldn't be restored (the Game page's own)
     bool history_loaded_ = false;
     std::vector<SaveBackup> save_history_;
+    // The Game page's memory cards: each slot's saves and the files its folder has that it doesn't read.
+    bool cards_loaded_ = false;
+    std::vector<CardSave> card_saves_[2];
+    std::vector<std::string> card_problems_[2];
+    std::string card_note_;          // what the last export, import or delete did, or why it couldn't
+    bool card_restart_offered_ = false;  // this game's save changed: Restart is offered, as the game reads it at its start
+    char export_folder_[1024] = {};
+    char import_path_[1024] = {};
+    bool import_replace_ = false;
     std::vector<std::string> sound_devices_;
     bool sound_devices_loaded_ = false;
     unsigned running_scale_ = 1;
