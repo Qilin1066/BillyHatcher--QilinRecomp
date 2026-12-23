@@ -5,7 +5,7 @@
 ### Graphics
 
 - Each display list is copied as the game sends the call to it, and the GPU thread draws the copy, as the console's GPU reads it just after the call. The GPU thread can trail the game, and a list the game freed or rebuilt meanwhile was read as it was by then (cleared, it stopped the game with "unknown command"). `BILLY_GPU_COPY_LISTS=0` reads lists from memory as before.
-- Fog that thins toward the screen's sides (range fog) follows the game's own table instead of a guessed curve, measured from the right place on the screen.
+- Fog that thickens toward the screen's sides (range fog) follows the game's own table instead of a guessed curve, measured from the right place on the screen. The table's factors (256 and up) multiply the fog's distance; they divided it, which thinned the fog at the sides instead.
 - The 16-bit depth mode keeps 16 bits of depth, as the console does; dithering comes after fog.
 - Textures preloaded into texture memory, palettes kept high in texture memory, decals drawn flat on the surface under them (co-planar drawing) and the indirect-texture LOD option are now handled; several things that stopped the game (a preload, an unknown texture format, a display list calling another, palettes past the end of texture memory) now draw on and are logged.
 - Indirect-texture effects that use the smaller offset formats or bump alpha use the console's bits, so distortion and bump effects no longer come out too strong or banded.

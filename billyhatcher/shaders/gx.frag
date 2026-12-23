@@ -684,17 +684,17 @@ void main() {
         else
             ze = c_fog().x * float(zCoord) / 16777216.0;
         if (fog_ranged()) {
-            // The range adjustment (GXSetFogRangeAdj): BP 0xE9-0xED hold ten factors over 256, the
-            // cosine of the angle off the axis at 32, 64 ... 320 pixels across from the centre
-            // (BP 0xE8, in EFB pixels here: c_fog().z), as GXInitFogAdjTable makes them; the eye's
-            // depth over it is the distance. Between two the factor is interpolated (at the centre
-            // itself it is 1), past the last the last holds.
+            // The range adjustment (GXSetFogRangeAdj): BP 0xE9-0xED hold ten factors over 256 at
+            // 32, 64 ... 320 pixels across from the centre (BP 0xE8, in EFB pixels here: c_fog().z).
+            // GXInitFogAdjTable makes each 256 * sqrt(1 + (x / z)^2), one over the cosine of the angle
+            // off the axis, so the eye's depth times it is the distance. Between two the factor is
+            // interpolated (at the centre itself it is 1), past the last the last holds.
             float u = abs(gl_FragCoord.x / pc.scale_x - c_fog().z) / 32.0;
             uint i = min(uint(u), 9u);
             float below = i == 0u ? 1.0 : c_fog_range((i - 1u) >> 2u)[(i - 1u) & 3u];
             float above = c_fog_range(i >> 2u)[i & 3u];
             float k = mix(below, above, clamp(u - float(i), 0.0, 1.0));
-            if (k > 0.0) ze /= k;
+            ze *= k;
         }
         float fog = clamp(ze - c_fog().y, 0.0, 1.0);
         if (fogfn == 4u) fog = 1.0 - exp2(-8.0 * fog);

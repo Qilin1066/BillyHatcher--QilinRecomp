@@ -1213,8 +1213,9 @@ void build_bp_derived(const Registers& r, State& s, uint32_t groups) {
         for (int k = 0; k < 3; ++k) s.misc[1][k] = int32_t((r.bp[0xF2] >> (16 - 8 * k)) & 255);
         // Fog's range adjustment (GXSetFogRangeAdj): its centre in EFB pixels (BP 0xE8 and the
         // scissor's offset, BP 0x59, both carry GX's 342 of offset, which cancels), and the table of
-        // ten factors over 256 (GXInitFogAdjTable's: 256 times the cosine of the angle off the axis at
-        // 32, 64 ... 320 pixels from the centre), as gx.frag reads them.
+        // ten factors over 256 (GXInitFogAdjTable's: 256 times one over the cosine of the angle off the
+        // axis at 32, 64 ... 320 pixels from the centre, 256 and up), which gx.frag multiplies the eye's
+        // depth by.
         const uint32_t range = r.bp[0xE8];
         s.fog[0][2] = float(int(range & 0x3FF) - (int(r.bp[0x59] & 0x3FF) << 1));
         s.fog[0][3] = 0.0f;
@@ -1222,6 +1223,16 @@ void build_bp_derived(const Registers& r, State& s, uint32_t groups) {
             const uint32_t k = r.bp[0xE9 + i];
             s.fog_range[(2 * i) / 4][(2 * i) % 4] = float(k & 0xFFF) / 256.0f;
             s.fog_range[(2 * i + 1) / 4][(2 * i + 1) % 4] = float((k >> 12) & 0xFFF) / 256.0f;
+        }
+        if (range & (1u << 10)) {
+            static bool said = false;
+            if (!said) {
+                said = true;
+                rt::log("gx: range fog on: centre %d, factors %u %u %u %u %u %u %u %u %u %u (256 = 1)", int(s.fog[0][2]),
+                        r.bp[0xE9] & 0xFFF, (r.bp[0xE9] >> 12) & 0xFFF, r.bp[0xEA] & 0xFFF, (r.bp[0xEA] >> 12) & 0xFFF,
+                        r.bp[0xEB] & 0xFFF, (r.bp[0xEB] >> 12) & 0xFFF, r.bp[0xEC] & 0xFFF, (r.bp[0xEC] >> 12) & 0xFFF,
+                        r.bp[0xED] & 0xFFF, (r.bp[0xED] >> 12) & 0xFFF);
+            }
         }
     }
     // Z texture bias.

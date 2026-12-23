@@ -434,6 +434,47 @@ void sanity(Target& t, Gx& g) {
     check(near(at(px, 320, 264), 200, 40, 90), "a quad's colour reaches the frame buffer (" + rgb(at(px, 320, 264)) + ")");
 }
 
+// Range fog (GXSetFogRangeAdj, GXInitFogAdjTable): the eye's depth is multiplied by the table's
+// factor for the pixel's distance from the centre column; entry i (4.8 fixed point, 256 = 1, the
+// SDK's 256 * sqrt(1 + (x / z)^2)) is the factor 32 * (i + 1) pixels out. A black quad under white
+// linear fog, orthographic (ze = A * z), drawn without and then with the adjustment.
+void range_fog(Target& t, Gx& g) {
+    const auto fog_bits = [](float v) { return f2u(v) >> 12; };
+    const float c = 0.25f;
+    g.BP(0xEE, fog_bits(1.0f));                         // A = 1
+    g.BP(0xF1, fog_bits(c) | (1u << 20) | (2u << 21));  // C, orthographic, linear
+    g.BP(0xF2, 0xFFFFFF);                               // white
+    uint32_t entry[10];
+    for (uint32_t i = 0; i < 10; ++i) entry[i] = 256 + 13 * (i + 1);  // 1.05 at 32 pixels ... 1.51 at 320
+    for (uint32_t k = 0; k < 5; ++k) g.BP(0xE9 + k, entry[2 * k] | (entry[2 * k + 1] << 12));
+    g.BP(0xE8, 320u + 342u);  // centre 320, off
+    quad(g, 0, 0, 640, 528, -0.5f, 0, 0, 0);
+    const auto off = t.finish(g);
+    g.BP(0xE8, (320u + 342u) | (1u << 10));  // on
+    quad(g, 0, 0, 640, 528, -0.5f, 0, 0, 0);
+    const auto on = t.finish(g);
+    g.BP(0xE8, 0), g.BP(0xF1, 0);
+    const int base = at(off, 320, 264)[0];
+    check(base > 20 && base < 200 && near(at(off, 0, 264), base, base, base, 1),
+          "fog without range adjustment is the same across the screen (" + rgb(at(off, 320, 264)) + " and " + rgb(at(off, 0, 264)) + ")");
+    const float ze = float(base) / 256.0f + c;
+    const auto want = [&](float factor) { return int(std::lround(std::clamp(ze * factor - c, 0.0f, 1.0f) * 256.0f)); };
+    const float edge = (float(entry[8]) + (float(entry[9]) - float(entry[8])) * (319.5f / 32.0f - 9.0f)) / 256.0f;
+    struct Where {
+        int x, want;
+        const char* name;
+    } wheres[] = {
+        {320, want(1.0f), "at the centre column: unchanged"},
+        {480, want(float(entry[4]) / 256.0f), "160 pixels right: entry 4's factor"},
+        {159, want(float(entry[4]) / 256.0f), "160 pixels left: the same"},
+        {0, want(edge), "at the left edge: the last entries' factor"},
+    };
+    for (const Where& w : wheres) {
+        const uint8_t* p = at(on, w.x, 264);
+        check(std::abs(p[0] - w.want) <= 3, std::string("range fog ") + w.name + " (" + rgb(p) + ", want " + std::to_string(w.want) + ")");
+    }
+}
+
 // The scale changed between two frames (Renderer::request_scale): the next frame is drawn at
 // the new size, over the picture the EFB held; and back.
 // The phase of each picture presented between two frames (interp::phase), as main.cpp's loop
@@ -2992,7 +3033,7 @@ void z16_depth() {
 }
 
 // Fog's range adjustment: the centre in EFB pixels (BP 0xE8 less the scissor's offset, BP 0x59) and
-// the table's factors over 256, as gx.frag divides the distance by them.
+// the table's factors over 256, as gx.frag multiplies the eye's depth by them.
 void fog_range_terms() {
     Stream st;
     stream_begin(st);
@@ -3865,6 +3906,7 @@ int main(int argc, char** argv) {
         depth_copy(t, g);
         copy_memory_rewritten(t, g);
         rg8_gb8(t, g);
+        range_fog(t, g);
         t.finish(g, false);  // everything this renderer's textures are in, drawn by it
         Stream st;
         joined_primitives(t, st);
