@@ -208,8 +208,11 @@ void frame_size(const gx::Frame& f, float& width, float& height) {
         if (c.to_xfb && c.src[2] > 0 && c.src[3] > 0) width = float(c.src[2]), height = float(c.src[3]);
 }
 
-// Whether the frame holds a scene: perspective drawing whose viewports, each two fifths of the
-// frame both ways or more, reach across nine tenths of its width.
+// Whether the frame holds a scene: perspective drawing whose views (each viewport as its scissor
+// box lets it be drawn), each two fifths of the frame both ways or more, reach across nine tenths
+// of its width. (By the viewport alone, a model drawn through a full-screen viewport but clipped
+// by its scissor to a menu's panel, a preview in a window, made the whole menu a scene: shown
+// wide, its 2D placed as a HUD and the model stretched.)
 bool has_scene(const gx::Frame& f) {
     float width, height;
     frame_size(f, width, height);
@@ -217,13 +220,13 @@ bool has_scene(const gx::Frame& f) {
     thread_local gx::State s;
     uint32_t s_at = ~0u;
     for (const gx::Draw& d : f.draws) {
-        const float vw = std::fabs(d.viewport[2]), vh = std::fabs(d.viewport[3]);
-        if (vw < 0.4f * width || vh < 0.4f * height) continue;
-        const float x0 = std::min(d.viewport[0], d.viewport[0] + d.viewport[2]);
-        if (x0 >= lo && x0 + vw <= hi) continue;  // (inside what's found: no need to look at its state)
+        const Box v = cut(viewport_of(d), d);
+        const float vw = v.x1 - v.x0, vh = v.y1 - v.y0;
+        if (!(vw >= 0.4f * width) || !(vh >= 0.4f * height)) continue;
+        if (v.x0 >= lo && v.x1 <= hi) continue;  // (inside what's found: no need to look at its state)
         if (d.state != s_at) f.states.resolve(d.state, s), s_at = d.state;
         if (flat(s, d)) continue;
-        lo = std::min(lo, x0), hi = std::max(hi, x0 + vw);
+        lo = std::min(lo, v.x0), hi = std::max(hi, v.x1);
         if (hi - lo >= 0.9f * width) return true;
     }
     return false;
@@ -272,6 +275,21 @@ void squeeze(gx::Frame& f, float w, Place p, float across, float down) {
             ports.push_back(b);
     }
 
+    // The texture copies (an effect reading back its work area), by their packets: looked at for
+    // the flat draws before each (once each, not the frame's every packet for every flat draw).
+    struct Read {
+        uint32_t packet;
+        float x0, y0, x1, y1;
+    };
+    thread_local std::vector<Read> reads;
+    reads.clear();
+    for (uint32_t pj = 0; pj < f.packets.size(); ++pj) {
+        if (f.packets[pj].kind != gx::Packet::kCopy) continue;
+        const gx::Copy& c = f.copies[f.packets[pj].index];
+        if (!c.to_xfb && !c.from_depth)
+            reads.push_back({pj, float(c.src[0]), float(c.src[1]), float(c.src[0] + c.src[2]), float(c.src[1] + c.src[3])});
+    }
+
     thread_local std::vector<Flat> flats;
     flats.clear();
     thread_local gx::State s;  // the draw's state (the frame keeps them as blocks)
@@ -287,7 +305,7 @@ void squeeze(gx::Frame& f, float w, Place p, float across, float down) {
         else if (d.pipeline.small_vertices == gx::kLayoutTiny) extent(f, d, s, f.tiny.data(), lo, hi);
         else if (d.pipeline.small_vertices) extent(f, d, s, f.small.data(), lo, hi);
         else extent(f, d, s, f.vertices.data(), lo, hi);
-        if (!std::isfinite(lo[0]) || !std::isfinite(hi[0])) continue;
+        if (!std::isfinite(lo[0]) || !std::isfinite(hi[0]) || !std::isfinite(lo[1]) || !std::isfinite(hi[1])) continue;
         Flat fl{};
         fl.draw = f.packets[pi].index;
         fl.sign = s.pixel_center[0] < 0 ? -1.0f : 1.0f;
@@ -319,14 +337,8 @@ void squeeze(gx::Frame& f, float w, Place p, float across, float down) {
         if (!(fl.right > fl.left)) continue;
         if (std::min(fl.x1, fl.right) - std::max(fl.x0, fl.left) >= kFills * (fl.right - fl.left)) continue;
         // Read back by a texture copy later in the frame: something's work area.
-        bool copied = false;
-        for (uint32_t pj = pi + 1; pj < f.packets.size() && !copied; ++pj) {
-            if (f.packets[pj].kind != gx::Packet::kCopy) continue;
-            const gx::Copy& c = f.copies[f.packets[pj].index];
-            copied = !c.to_xfb && !c.from_depth && float(c.src[0]) < fl.x1 && float(c.src[0] + c.src[2]) > fl.x0 &&
-                     float(c.src[1]) < fl.y1 && float(c.src[1] + c.src[3]) > fl.y0;
-        }
-        if (copied) continue;
+        const auto later = std::upper_bound(reads.begin(), reads.end(), pi, [](uint32_t at, const Read& r) { return at < r.packet; });
+        if (std::any_of(later, reads.end(), [&](const Read& r) { return r.x0 < fl.x1 && r.x1 > fl.x0 && r.y0 < fl.y1 && r.y1 > fl.y0; })) continue;
         const auto follows = g_follows.load(std::memory_order_relaxed);
         fl.follows = follows && follows(f, d);
         flats.push_back(fl);
@@ -341,16 +353,32 @@ void squeeze(gx::Frame& f, float w, Place p, float across, float down) {
         while (part[i] != i) i = part[i] = part[part[i]];
         return i;
     };
-    for (uint32_t i = 0; i < flats.size(); ++i)
-        for (uint32_t j = i + 1; j < flats.size(); ++j) {
-            const Flat& a = flats[i];
-            const Flat& b = flats[j];
-            if (a.left != b.left || a.right != b.right || a.follows || b.follows) continue;
+    // Each draw against those after it in its view by their tops, only as far as they start above
+    // its bottom (nothing below it shares any of its height): a screen of text, a draw a glyph,
+    // compared every draw with every other, thousands of times thousands, on the recording thread.
+    thread_local std::vector<uint32_t> order;
+    order.resize(flats.size());
+    std::iota(order.begin(), order.end(), 0u);
+    std::sort(order.begin(), order.end(), [&](uint32_t i, uint32_t j) {
+        const Flat& a = flats[i];
+        const Flat& b = flats[j];
+        if (a.left != b.left) return a.left < b.left;
+        if (a.right != b.right) return a.right < b.right;
+        return a.y0 != b.y0 ? a.y0 < b.y0 : i < j;
+    });
+    for (uint32_t oi = 0; oi < order.size(); ++oi) {
+        const Flat& a = flats[order[oi]];
+        if (a.follows) continue;
+        for (uint32_t oj = oi + 1; oj < order.size(); ++oj) {
+            const Flat& b = flats[order[oj]];
+            if (a.left != b.left || a.right != b.right || !(b.y0 < a.y1)) break;
+            if (b.follows) continue;
             const float shared = std::min(a.y1, b.y1) - std::max(a.y0, b.y0);
             if (shared < 0.5f * std::min(a.y1 - a.y0, b.y1 - b.y0) || !(shared > 0)) continue;
             if (std::max(a.x0, b.x0) - std::min(a.x1, b.x1) > kLineGap * (a.right - a.left)) continue;
-            part[root(i)] = root(j);
+            part[root(order[oi])] = root(order[oj]);
         }
+    }
     thread_local std::vector<float> x0, x1, y0, y1;
     x0.assign(flats.size(), 1e30f), x1.assign(flats.size(), -1e30f);
     y0.assign(flats.size(), 1e30f), y1.assign(flats.size(), -1e30f);

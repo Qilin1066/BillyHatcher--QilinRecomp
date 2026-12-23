@@ -429,7 +429,12 @@ void Menu::tick() {
         if (!peek_) draw_menu();
         ImGui::Render();
         drawn_ = true;
-        display_.set_picture(picture_of(s_));  // shown at once, under the menu
+        // Shown at once, under the menu; with Unlimited in effect, without vsync as the main loop
+        // presents it (with the setting's own the swapchain was made again as the menu opened and
+        // again as it closed: a hitch each time).
+        host::Picture picture = picture_of(s_);
+        if (interp::unlimited() && s_.frame_rate == FrameRate::unlimited) picture.vsync = false;
+        display_.set_picture(picture);
         if (close_asked_ || quit_) {
             close_asked_ = false;
             if (quit_) save();
@@ -586,7 +591,7 @@ void Menu::draw_frame_times() {
         if (hz > 0) {
             const host::RetraceRate r = host::retrace_rate(uint32_t(std::lround(hz * 1000.0)), 1000, s_.vsync, s_.variable_refresh);
             // (With pictures between frames the refreshes between show those, not the frame again.)
-            const bool between = interp::between_frames() && (interp::unlimited() || interp::custom() || hz > 60.5);
+            const bool between = interp::between_frames() && (interp::unlimited() || interp::custom() || hz > interp::game_hz() * 1.01);
             if (between) ImGui::Text("display %.0f Hz: pictures between the game's frames", hz);
             else if (r.locked && r.every >= 2) ImGui::Text("display %.0f Hz: each frame shown %u times", hz, r.every);
             else if (!r.locked && s_.vsync && !s_.variable_refresh) ImGui::Text("display %.1f Hz: not a multiple of 59.94 (uneven)", hz);
@@ -1005,7 +1010,8 @@ void Menu::display_page() {
     ImGui::TextDisabled(!display_.fsr_available()                    ? "(this graphics device has no compute shaders)"
                         : s_.scaling == host::Scaling::integer ? "(not at whole multiples)"
                                                                : "(where the picture is shown larger than it's drawn)");
-    if (s_.fsr) {
+    // (FSR 3's sharpening is this one too: with FSR 3 on and FSR 1 off it couldn't be set here.)
+    if (s_.fsr || s_.fsr3 != Fsr3::off) {
         int sharp = int(s_.sharpness);
         if (ImGui::SliderInt("FSR sharpness", &sharp, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp)) s_.sharpness = unsigned(sharp);
     }
@@ -1052,7 +1058,13 @@ void Menu::display_page() {
         }
         ImGui::EndDisabled();
         // The game computes 59.94 frames a second whatever is chosen; more are pictures drawn between them.
+        // (The display's rate on a display no faster than the game: nothing is put between, as main.cpp has
+        // it, and the interpolation delay does nothing; said, rather than promising pictures between.)
+        const double display_hz = g_display_hz.load(std::memory_order_relaxed);
+        const bool display_slow = display_hz > 0 && display_hz <= interp::game_hz() * 1.01;
         ImGui::TextDisabled("%s", !can ? kNeedsFrameRate
+                                  : s_.frame_rate == FrameRate::display && display_slow
+                                      ? "(this display refreshes no faster than the game draws: each of its frames as it comes, nothing between)"
                                   : s_.frame_rate == FrameRate::display
                                       ? "(pictures drawn between the game's 60 frames, one for each refresh of a faster display; one frame, 17 ms, later)"
                                   : s_.frame_rate == FrameRate::unlimited
@@ -1123,7 +1135,7 @@ void Menu::display_page() {
         // Pictures between frames turn FSR 3 off: as main.cpp has it, at a display above 60 Hz, unlimited or a number.
         const bool between = enhance::frame_rate_supported() &&
                              (s_.frame_rate == FrameRate::unlimited || s_.frame_rate == FrameRate::custom ||
-                              (s_.frame_rate == FrameRate::display && g_display_hz.load(std::memory_order_relaxed) > 60.5));
+                              (s_.frame_rate == FrameRate::display && g_display_hz.load(std::memory_order_relaxed) > interp::game_hz() * 1.01));
         if (ImGui::BeginCombo("AMD FSR 3", kFsr3[unsigned(s_.fsr3)])) {
             for (unsigned m = 0; m < 5; ++m) {
                 const unsigned need = fsr3_min_scale(Fsr3(m));
@@ -1263,7 +1275,7 @@ void Menu::game_page() {
     ImGui::TextWrapped("Billy Hatcher and the Giant Egg QilinRecomp %s: a static recompilation, the game's own code compiled for this computer.",
                        BILLY_VERSION);
     ImGui::TextWrapped("Graphics: Vulkan. Window, sound and input: SDL3 (zlib). Menu: Dear ImGui (MIT). SMAA (MIT, Jimenez et al.). "
-                       "AMD FidelityFX FSR 1 (MIT).");
+                       "AMD FidelityFX FSR 1 and FidelityFX Super Resolution 3 (MIT).");
     ImGui::TextWrapped("Settings file: %s", qilin::utf8_path(settings_file(folder_)).c_str());
     ImGui::TextWrapped("Saves, captures and the pipeline cache: %s", qilin::utf8_path(folder_).c_str());
 }

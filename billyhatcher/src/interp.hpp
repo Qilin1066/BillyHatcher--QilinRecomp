@@ -93,6 +93,22 @@ bool unlimited();
 // load, a stall): held at the furthest, 2 - delay (exactly 1, the newest
 // frame's own picture, with the whole delay), never going back.
 double phase(uint64_t arrived_ns, uint64_t now_ns);
+// The game's tick, as its frames come (main thread): the rate retraces are made at for the
+// display (set_retrace_hz: the console's 59.94, or the display's own where they are locked to
+// it), or a PAL console's 50 once the frames are seen to come at that (vi.cpp runs a PAL game at
+// its own 50 whatever the display). phase() goes by it: at a fixed 59.94 a PAL game's pictures
+// reached its newest frame at five sixths of each tick and stood still for the rest.
+void set_retrace_hz(double hz);
+double tick_ns();
+inline double game_hz() { return 1e9 / tick_ns(); }
+// A frame has come at `now_ns` (as the main loop takes it from the recorder, before drawing it):
+// the time phase() is to go by for it. On the game's cadence (within a quarter tick of where the
+// one before says) it is that cadence's, following the frames' own times slowly: a frame recorded
+// or drawn a few milliseconds late or early (the recorder's thread, a pipeline compile, the
+// GPU) no longer moves every picture until the next by as much, which was seen as judder. Off
+// it (the first, after a stall, two at once) it is `now_ns`. restart_cadence: none before.
+uint64_t frame_arrived(uint64_t now_ns);
+void restart_cadence();
 
 // Whether state `state` of `f` draws the 3D scene (FSR 3's, renderer.cpp): a perspective
 // projection (the HUD and menus are orthographic).
@@ -266,5 +282,8 @@ private:
 // The maths, for the tests: `out` = `a` towards `b` by t, as rotation, scale
 // and translation apart (three rows of four).
 void blend_matrix(const float a[12], const float b[12], float t, float out[12]);
+// A cut between two frames' views that their projections show (interp.cpp: the field of view or
+// the depth range jumping in a tick), for the tests.
+bool projection_jump(const gx::View& a, const gx::View& b);
 
 }  // namespace billy::interp

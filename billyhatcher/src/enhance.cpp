@@ -111,6 +111,7 @@ Shown g_ring[kRing];
 void frame_shown(uint64_t serial, float widening) {
     Shown& s = g_ring[serial % kRing];
     s.serial.store(~0ull, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);  // (the slot marked as being written before its shape changes)
     s.widening.store(widening, std::memory_order_relaxed);
     s.serial.store(serial, std::memory_order_release);
 }
@@ -233,7 +234,12 @@ void set_aspect(float aspect, Hud hud) {
 void frame_taken(uint64_t serial) {
     const Shown& s = g_ring[serial % kRing];
     if (s.serial.load(std::memory_order_acquire) != serial) return;  // (not placed: the shape before stands)
-    g_shown.store(s.widening.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    const float widening = s.widening.load(std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_acquire);
+    // (Its serial again: the recorder may have begun the slot's next frame, 16 on, in between, and
+    // the shape read was that one's.)
+    if (s.serial.load(std::memory_order_relaxed) != serial) return;
+    g_shown.store(widening, std::memory_order_relaxed);
 }
 
 float shown_aspect() { return kOriginal * g_shown.load(std::memory_order_relaxed); }

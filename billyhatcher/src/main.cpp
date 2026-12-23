@@ -193,6 +193,7 @@ void match_retrace_to_display(qilin::host::Display& display) {
     const qilin::host::RetraceRate r = qilin::host::retrace_rate(n, d, display.picture().vsync, display.picture().variable_refresh);
     g_display_locked = r.locked;
     billy::g_display_hz.store(display_hz, std::memory_order_relaxed);
+    billy::interp::set_retrace_hz(r.hz());  // (the pictures between frames go by the game's tick)
     const uint64_t key = uint64_t(r.num) << 32 | r.den;
     if (key == chosen) return;
     chosen = key;
@@ -254,6 +255,10 @@ static void start_watchdog() {
 
 // Pictures presented (the game's frames, and those between them), for the readout.
 static std::atomic<uint64_t> g_pictures_shown{0};
+// Whether the main loop is drawing pictures between frames (its `between`: the setting, and a
+// display faster than the game). The readout and the log went by the setting alone, and on a
+// 60 Hz display spoke of pairing that wasn't being done, with the last pair's numbers.
+static bool g_between_shown = false;
 static void picture_presented() {
     if (g_pictures_shown.fetch_add(1, std::memory_order_relaxed) == 0) qilin::rt::log("first game picture presented");
 }
@@ -334,7 +339,7 @@ static void report_timing(qilin::host::Display* display, billy::Menu* menu, qili
     const uint64_t shown_now = g_pictures_shown.load(std::memory_order_relaxed);
     const unsigned shown_fps = unsigned(shown_now - shown_last);
     shown_last = shown_now;
-    const bool between = renderer && billy::interp::between_frames();
+    const bool between = renderer && g_between_shown;
     const billy::interp::Blender::Counts pairs = between ? renderer->pairing() : billy::interp::Blender::Counts{};
     double present_wait = 0.0;
     if (display) {
@@ -643,6 +648,22 @@ int main(int argc, char** argv) {
     // SRAM's language and sound mode; progressive scan always on an NTSC build (its flag on, a component
     // cable in: vi.cpp takes the yes), the saved 50 or 60 Hz on a PAL one.
     billy::set_console(settings.language, settings.sound != 0, true, settings.eu_rgb60);
+    // --offscreen's picture, which BILLY_DUMP saves: 1280x960, or BILLY_DUMP_SIZE=<w>x<h> (a wide
+    // one, 1706x960, has the frames dumped at the shape the settings' auto aspect then takes, for
+    // the wider picture's checks).
+    struct DumpSize {
+        uint32_t w = 1280, h = 960;
+    };
+    const DumpSize dump_size = [&] {
+        DumpSize size;
+        const char* text = offscreen ? std::getenv("BILLY_DUMP_SIZE") : nullptr;
+        if (!text || !*text) return size;
+        unsigned w = 0, h = 0;
+        char tail = 0;
+        if (std::sscanf(text, "%ux%u%c", &w, &h, &tail) == 2 && w >= 160 && h >= 120 && w <= 7680 && h <= 4320) return DumpSize{w, h};
+        rt::log("BILLY_DUMP_SIZE=%s isn't a size from 160x120 to 7680x4320 (such as 1706x960): 1280x960 is used", text);
+        return size;
+    }();
     // The picture's shape (enhance.hpp: the cameras' aspect widened); 4:3 by default.
     float aspect = 4.0f / 3.0f;
     std::unique_ptr<qilin::host::Display> display;
@@ -665,7 +686,7 @@ int main(int argc, char** argv) {
         qilin::host::Display::Options o;
         o.title = "Billy Hatcher and the Giant Egg";
         o.headless = offscreen;
-        if (offscreen) o.width = 1280, o.height = 960;  // what BILLY_DUMP saves: the picture as shown (4:3, the game's frame filling it), 960 lines
+        if (offscreen) o.width = dump_size.w, o.height = dump_size.h;  // what BILLY_DUMP saves: the picture as shown (1280x960 unless BILLY_DUMP_SIZE)
         else if (settings.window_w && settings.window_h) o.width = settings.window_w, o.height = settings.window_h;  // as last left
         o.fullscreen = settings.fullscreen;
         o.monitor = settings.monitor;
@@ -786,6 +807,9 @@ int main(int argc, char** argv) {
     }
 
     const auto dump = offscreen ? rt::environment_path("BILLY_DUMP") : std::filesystem::path{};
+    // (Said: set with a window or --headless, nothing was dumped and nothing said why.)
+    if (!offscreen && !rt::environment_path("BILLY_DUMP").empty())
+        rt::log("BILLY_DUMP is only for --offscreen runs (the pictures are read back from its target): nothing is dumped");
     std::ofstream dump_index;
     if (!dump.empty()) {
         // (The error_code form: the throwing one ended the program with an uncaught exception, no
@@ -796,13 +820,17 @@ int main(int argc, char** argv) {
             rt::fatal(nullptr, "BILLY_DUMP: can't make the folder %s: %s", qilin::utf8_path(dump).c_str(), dump_ec.message().c_str());
         dump_index.open(dump / "frames.csv", std::ios::trunc);
         if (!dump_index) rt::fatal(nullptr, "BILLY_DUMP: can't write %s", qilin::utf8_path(dump / "frames.csv").c_str());
-        dump_index << "file,vi_retrace\n";
+        dump_index << "file,vi_retrace,game_seconds,phase\n";
     }
     const uint64_t every = std::max<uint64_t>(1, rt::env_integer<uint64_t>("BILLY_DUMP_EVERY").value_or(60));
     // Convert game seconds to frame indices without overflowing uint32_t.
     const double dump_seconds = rt::env_finite_real("BILLY_DUMP_FROM").value_or(0.0);
     const uint32_t dump_from = static_cast<uint32_t>(std::clamp(dump_seconds * 60.0, 0.0, double(UINT32_MAX)));
-    const uint32_t dump_w = 1280, dump_h = 960;  // the offscreen target's size (above)
+    const uint32_t dump_w = dump_size.w, dump_h = dump_size.h;  // the offscreen target's size (above)
+    // BILLY_DUMP_COUNT=n: leave once n pictures are dumped (a check's run that would otherwise go on
+    // until it is stopped from outside, the card's write perhaps cut short).
+    const uint64_t dump_count = dump.empty() ? 0 : rt::env_integer<uint64_t>("BILLY_DUMP_COUNT").value_or(0);
+    uint64_t dumped = 0;
     const uint32_t dump_burst = [] {  // BILLY_DUMP_BURST=n: see the dump, at the end of the loop
         return static_cast<uint32_t>(std::clamp(rt::env_integer<int>("BILLY_DUMP_BURST").value_or(1), 1, 16));
     }();
@@ -840,6 +868,7 @@ int main(int argc, char** argv) {
     std::unordered_map<uint32_t, uint64_t> xfb_frame;  // the frame that last copied to each XFB (BILLY_LATENCY)
     uint32_t newest_xfb = 0;                           // the frame buffer the newest frame copied to
     std::unique_ptr<billy::gx::Frame> waiting_frame;    // taken while waiting to present, drawn next pass
+    uint64_t waiting_since = 0;                        // when it was taken (its arrival, for the pictures between)
     bool newest_foretold = false;                      // the newest frame's copy is foretold, its real one not yet come
     bool vi_pending = false;                           // a retrace waiting for that real copy, until confirm_by
     uint32_t pending_xfb = 0, pending_w = 0, pending_h = 0;
@@ -986,7 +1015,9 @@ int main(int argc, char** argv) {
                 }
                 display->rumble_off();
                 display->present_again();
-                if (!settings.vsync) SDL_Delay(8);  // without vsync the menu needn't spin
+                // Without vsync the menu needn't spin: the display's own (Unlimited turns it off whatever
+                // the setting says, and the menu was drawn as fast as the GPU could).
+                if (!display->picture().vsync) SDL_Delay(8);
                 continue;
             }
         }
@@ -998,9 +1029,13 @@ int main(int argc, char** argv) {
         if (display && billy::enhance::aspect_supported()) {  // the picture's shape and the HUD's place, as they are now
             int ww = 0, wh = 0;
             if (auto* w = static_cast<SDL_Window*>(display->sdl_window())) SDL_GetWindowSizeInPixels(w, &ww, &wh);
+            else ww = int(dump_size.w), wh = int(dump_size.h);  // (offscreen: its target's shape, as at the start)
             aspect = billy::aspect_ratio(settings, wh > 0 ? float(ww) / float(wh) : 4.0f / 3.0f);
             billy::enhance::set_aspect(aspect, settings.hud);
         }
+        // The EFB's columns follow the picture's shape from the next frame (looked at once a second,
+        // a new shape chosen in the menu was drawn blurred, or too narrow for it, for up to a second).
+        if (renderer) renderer->request_widening(billy::enhance::widening());
         {
             float across = 0, down = 0;
             billy::hud_insets(settings, across, down);
@@ -1055,10 +1090,10 @@ int main(int argc, char** argv) {
             const float stick_press = float(std::clamp(settings.stick_threshold, 5u, 95u)) / 100.0f;
             const float stick_held = std::max(0.0f, (stick_press - stick_zone) / (1.0f - stick_zone));
             const float trigger_held = float(std::clamp(settings.trigger_threshold, 5u, 95u)) / 100.0f;
-            const auto stick_moved = [&](int8_t x, int8_t y) {
+            const auto stick_moved = [&](int8_t x, int8_t y, int full) {
                 const float r = std::hypot(float(x), float(y));
                 if (r <= 0.0f) return false;
-                const float travel = (r - float(billy::kGcStickDead)) / float(billy::kGcStickFull - billy::kGcStickDead);
+                const float travel = (r - float(billy::kGcStickDead)) / float(full - billy::kGcStickDead);
                 return std::max(std::fabs(float(x)), std::fabs(float(y))) / r * travel > stick_held;  // (its longer axis)
             };
             const auto trigger_moved = [&](uint8_t v) {
@@ -1069,7 +1104,7 @@ int main(int argc, char** argv) {
                 pads[p] = billy::map_gc_pad(bound[p], pad, keys, settings.stick_deadzone, settings.trigger_threshold, trigger_clicks[p]);
                 pads[p].connected = p == 0 || pad.connected || bound[p].has_keys || scripted[p];
                 any = any || pads[p].buttons;
-                analog = analog || stick_moved(pads[p].stick_x, pads[p].stick_y) || stick_moved(pads[p].c_x, pads[p].c_y) ||
+                analog = analog || stick_moved(pads[p].stick_x, pads[p].stick_y, billy::kGcStickFull) || stick_moved(pads[p].c_x, pads[p].c_y, billy::kGcCStickFull) ||
                          trigger_moved(pads[p].l) || trigger_moved(pads[p].r);
             }
 #if defined(QILIN_ANDROID)
@@ -1152,19 +1187,30 @@ int main(int argc, char** argv) {
         const double display_hz = present_hz_override > 0 ? present_hz_override : billy::g_display_hz.load(std::memory_order_relaxed);
         const bool custom_rate = settings.frame_rate == billy::FrameRate::custom;
         const double present_hz = custom_rate ? double(settings.frame_rate_hz) : display_hz;
-        if (billy::enhance::frame_rate_supported()) billy::enhance::set_frame_rate(settings.frame_rate, present_hz);
+        // The rate pictures are really presented at, which their phases step by: a number of the
+        // player's own above the display's, with vsync, is presented once a refresh (below). Told
+        // the number itself, the phases stepped by its fractions of a tick at the display's rate
+        // (240 on a 144 Hz display: quarter ticks, a step held for one refresh and two by turns).
+        const bool vsync_now = display && display->sdl_window() && display->picture().vsync;
+        const double paced_hz = custom_rate && vsync_now && display_hz > 0 && present_hz > display_hz + 0.5 ? display_hz : present_hz;
+        if (billy::enhance::frame_rate_supported()) billy::enhance::set_frame_rate(settings.frame_rate, paced_hz);
         billy::interp::set_delay(settings.interpolation_delay / 100.0);
         // (At the display's rate on a display no faster than the game there is nothing to put
         // between: the frames as they come, with no tick of latency added.)
-        const bool between = billy::interp::between_frames() && (billy::interp::unlimited() || billy::interp::custom() || present_hz > 60.5);
+        // (Above the game's own rate by more than 1%: a PAL game's 50 on a 60 Hz display has pictures
+        // between its frames too, rather than every fifth frame shown twice.)
+        const bool between = billy::interp::between_frames() &&
+                             (billy::interp::unlimited() || billy::interp::custom() || present_hz > billy::interp::game_hz() * 1.01);
         if (between != was_between) {
             // (The frames held before are no history for the pictures to come, nor are their times.)
             renderer->discard_held();
             arrived_ns = next_present_ns = 0;
+            billy::interp::restart_cadence();
             vi_pending = false;
             rt::log(between ? "frame rate: pictures between the game's frames (%s)" : "frame rate: the game's own%s",
                     !between ? "" : billy::interp::unlimited() ? "unlimited, no vsync" : billy::interp::custom() ? "a number of the player's own" : "the display's refresh rate");
             was_between = between;
+            g_between_shown = between;
         }
         {
             // AMD FSR 3 (renderer.hpp): at the game's own frame rate and a render resolution high
@@ -1195,6 +1241,12 @@ int main(int argc, char** argv) {
                     return input_due > now && input_due - now < 4'000'000 ? (input_due - now) / 1000 : 4000;
                 }() : 0, vi_ahead)) {
                 if (!f->confirming) ++taken;  // (BILLY_LATENCY numbers the passes' frames)
+                // When it came: taken now, or while the last pass waited to present. Before it is
+                // drawn (the time drawing takes, a pipeline's compile, moved every picture until the
+                // next frame), and held to the game's cadence (interp.hpp's frame_arrived). Every
+                // frame's, so the game's rate is known before pictures between frames start.
+                const uint64_t came = f->confirming ? 0 : billy::interp::frame_arrived(waiting_since ? waiting_since : clock_ns());
+                waiting_since = 0;
                 main_doing("drawing a frame of the game (the GPU, or compiling a pipeline new to this run)");
                 billy::enhance::frame_taken(f->serial);  // (its shape: 4:3, or wide with a scene in it)
                 for (const auto& c : f->copies)
@@ -1203,7 +1255,7 @@ int main(int argc, char** argv) {
                     billy::gx::Frame* kept = f.get();
                     renderer->render_held(std::move(f));
                     billy::latency::frame_drawn(taken);
-                    arrived_ns = clock_ns(), frame_came = true;
+                    if (came) arrived_ns = came, frame_came = true;
                     if (kept->captured) rt::log("BILLY_DFF: no picture of the captured frame while pictures between frames are on (frame_rate)");
                     continue;
                 }
@@ -1252,7 +1304,6 @@ int main(int argc, char** argv) {
                 match_retrace_to_display(*display);
                 // And the render resolution follows the settings and, on auto, the window (looked at
                 // once a second, so a window being dragged to a new size settles first).
-                renderer->request_widening(billy::enhance::widening());  // (the EFB's columns follow the picture's shape)
                 if (!scale_override) {
                     int ww = 0, wh = 0;
                     if (auto* w = static_cast<SDL_Window*>(display->sdl_window())) SDL_GetWindowSizeInPixels(w, &ww, &wh);
@@ -1294,6 +1345,7 @@ int main(int argc, char** argv) {
         // VI shows black or before a frame is held: then, and with the game's own rate, the path
         // below, which shows each frame as VI shows it and nothing else.
         const billy::gx::Frame* newest = between ? renderer->held() : nullptr;
+        bool presented_now = false;  // (a picture presented this pass: BILLY_DUMP)
         if (newest) renderer->take_real_copy();  // (a wrong foretold copy's real one, once it has come)
         // A frame buffer the CPU wrote (the crash screen), copies having stopped: VI's, from memory.
         const bool cpu_xfb = vi_xfb && renderer->cpu_wrote_xfb(vi_xfb);
@@ -1317,14 +1369,22 @@ int main(int argc, char** argv) {
                 // Until the present: a frame that comes meanwhile is drawn at once (the pass again,
                 // the present still at its time), and the input is looked at before the retrace.
                 if (input_due > now && input_due < next_present_ns) {
-                    if ((waiting_frame = billy::gx::next_frame_us((input_due - now) / 1000))) continue;
+                    if ((waiting_frame = billy::gx::next_frame_us((input_due - now) / 1000))) {
+                        waiting_since = clock_ns();
+                        continue;
+                    }
                     sample_late();
                     now = clock_ns();
                 }
                 if (now + kPresentSlackNs < next_present_ns &&
-                    (waiting_frame = billy::gx::next_frame_us((next_present_ns - kPresentSlackNs - now) / 1000)))
+                    (waiting_frame = billy::gx::next_frame_us((next_present_ns - kPresentSlackNs - now) / 1000))) {
+                    waiting_since = clock_ns();
                     continue;
-                if ((waiting_frame = present_wait_until(next_present_ns))) continue;
+                }
+                if ((waiting_frame = present_wait_until(next_present_ns))) {
+                    waiting_since = clock_ns();
+                    continue;
+                }
                 seen = next_present_ns;
                 next_present_ns += period;
                 uint64_t vblank = 0, refresh = 0;  // (with vsync, a clocked present is seen at the vblank after it)
@@ -1352,7 +1412,7 @@ int main(int argc, char** argv) {
                 if (billy::latency::checking()) billy::latency::check_picture(px, dump_w, dump_h);
                 if (billy::latency::hashing()) billy::latency::hash_picture(px, billy::frame_count() / 60.0, "shown");
             }
-            picture_presented();
+            picture_presented(), presented_now = true;
             if (frame_came) steer_to_vblank();
             if (menu) menu->frame_shown();  // (F9: a capture takes it)
         } else {
@@ -1371,7 +1431,7 @@ int main(int argc, char** argv) {
                 if (const qilin::host::Image* m = renderer->take_made(xfb)) {
                     renderer->set_shown(m);
                     if (display->present_image(m->image, m->view, m->width, m->height, billy::enhance::shown_aspect(), h))
-                        picture_presented();
+                        picture_presented(), presented_now = true;
                 }
                 renderer->set_shown(x);
                 if (!display->present_image(x->image, x->view, x->width, x->height, billy::enhance::shown_aspect(), h)) continue;
@@ -1381,25 +1441,32 @@ int main(int argc, char** argv) {
                     if (billy::latency::checking()) billy::latency::check_picture(px, dump_w, dump_h);
                     if (billy::latency::hashing()) billy::latency::hash_picture(px, billy::frame_count() / 60.0, "shown");
                 }
-                picture_presented();
+                picture_presented(), presented_now = true;
                 steer_to_vblank();
                 if (menu) menu->frame_shown();  // (F9: a capture takes it)
             } else {
                 uint64_t s2 = sequence - 1;
                 if (billy::take_frame(&s2, 0, rgba, w, h)) {
                     renderer->set_shown(nullptr);
-                    if (!display->present(w, h, rgba.data(), billy::enhance::shown_aspect(), h)) continue;
-                    picture_presented();
+                    // What the CPU drew into the frame buffer (the game's own error and crash screens):
+                    // flat, the console's 4:3. At the last frame's shape it was stretched across a wide one.
+                    if (!display->present(w, h, rgba.data(), 4.0f / 3.0f, h)) continue;
+                    picture_presented(), presented_now = true;
                     if (menu) menu->frame_shown();
                 }
             }
         }
-        if (!dump.empty() && ++shown % every == 0 && billy::frame_count() >= dump_from) {
+        // Counted from BILLY_DUMP_FROM, and only passes that presented a picture: the dumps land at the
+        // same point of the game however many pictures came before (pictures between frames on or
+        // off, a slower start), and a pass that showed nothing new isn't dumped as a picture of its own.
+        if (!dump.empty() && presented_now && billy::frame_count() >= dump_from && ++shown % every == 0) {
             const auto write = [&](const char* name, const std::vector<uint8_t>& px, double phase) {
                 const auto path = dump / name;
                 if (!rt::write_ppm(path, px, dump_w, dump_h, dump_w, dump_h))
                     rt::fatal(nullptr, "cannot write capture frame %s", qilin::utf8_path(path).c_str());
-                dump_index << name << ',' << sequence << '\n';
+                char line[64];
+                std::snprintf(line, sizeof line, ",%.3f,%.3f", billy::frame_count() / 60.0, phase);
+                dump_index << name << ',' << sequence << line << '\n';
                 dump_index.flush();
                 if (!dump_index) rt::fatal(nullptr, "capture frame index write failed");
                 rt::log("dumped %s at %.1f s of game time (phase %.3f)", name, billy::frame_count() / 60.0, phase);
@@ -1430,6 +1497,7 @@ int main(int argc, char** argv) {
                     write(name, display->read_back(), phase);
                 }
             }
+            if (dump_count && ++dumped >= dump_count) leave("BILLY_DUMP_COUNT: the pictures asked for are dumped");
         }
     }
 }

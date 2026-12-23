@@ -265,6 +265,27 @@ constexpr float kCutTurn = 0.9848078f;   // the quaternions' dot at a turn of 20
 constexpr float kCutStep = 1.0f / 256.0f;
 constexpr float kJump = 1.0f / 128.0f;
 
+namespace {
+// A cut the camera's place and turn don't show: its field of view (either way) more than a
+// quarter wider or narrower in a tick, or its depth range more than twice or half as deep (a cut
+// to another shot from the same place, a zoom cut; another area's far plane). A boost or a
+// camera's own zoom moves them a few percent a tick. Blended across such a cut, the pictures
+// between grew or shrank the whole scene through a tick.
+constexpr float kCutZoom = 1.25f, kCutDepth = 2.0f;
+}  // namespace
+
+bool projection_jump(const gx::View& a, const gx::View& b) {
+    if (!a.has_projection || !b.has_projection) return false;
+    const auto apart = [](float x, float y, float most) {
+        const float r = x != 0 && y != 0 ? std::fabs(y / x) : 1.0f;
+        return std::isfinite(r) && (r > most || r * most < 1.0f);
+    };
+    const auto depth = [](const float* p) { return p[4] != 0 ? std::fabs(p[5] / p[4]) : 0.0f; };
+    const float da = depth(a.projection), db = depth(b.projection);
+    return apart(a.projection[0], b.projection[0], kCutZoom) || apart(a.projection[2], b.projection[2], kCutZoom) ||
+           (da > 0 && db > 0 && apart(da, db, kCutDepth));
+}
+
 bool Blender::pair(const gx::Frame& prev, const gx::Frame& cur) {
     ++pairs_;
     counts_ = {};
@@ -327,7 +348,7 @@ bool Blender::pair(const gx::Frame& prev, const gx::Frame& cur) {
         const float dot = std::fabs(pa.q[0] * pb.q[0] + pa.q[1] * pb.q[1] + pa.q[2] * pb.q[2] + pa.q[3] * pb.q[3]);
         const bool rigid = pa.rigid && pb.rigid && std::fabs(pa.s[0] - 1) < 1e-2f && std::fabs(pb.s[0] - 1) < 1e-2f && pa.s[2] > 0 && pb.s[2] > 0;
         const bool cut = !rigid || dot < kCutTurn || (step > kCutStep * far_z && last_step_[v] >= 0 && step > 6.0f * last_step_[v]) ||
-                         (last_step_[v] < 0 && far_z > 0 && step > kCutStep * far_z);
+                         (last_step_[v] < 0 && far_z > 0 && step > kCutStep * far_z) || projection_jump(a, b);
         if (g_probe) {
             g_probe->far_sum += far_z, g_probe->far_max = std::max(g_probe->far_max, far_z), g_probe->step_max = std::max(g_probe->step_max, step);
             ++g_probe->view_step[far_z > 0 ? Probe::bucket(step / far_z) : 0];
@@ -999,7 +1020,68 @@ std::atomic<uint8_t> g_rate{uint8_t(FrameRate::original)};
 std::atomic<double> g_display_hz{0.0};
 std::atomic<double> g_delay{1.0};  // set_delay
 constexpr double kTickNs = 1e9 * 1.001 / 60.0;  // the game's tick: NTSC's 59.94 a second
+constexpr double kPalTickNs = 1e9 / 50.0;       // a PAL console's, showing PAL
+std::atomic<double> g_retrace_tick{kTickNs};    // set_retrace_hz's
+std::atomic<double> g_tick{kTickNs};            // the tick in use (tick_ns)
+
+// The frames' cadence (main thread): the arrivals of the last frames that came a tick apart, and
+// the time the newest is timed from.
+struct Cadence {
+    static constexpr unsigned kRun = 16;
+    uint64_t times[kRun] = {};
+    unsigned run = 0;    // arrivals in a row a tick apart, the newest at times[(run - 1) % kRun]
+    uint64_t raw = 0;    // the newest frame's own arrival
+    double timed = 0;    // and the time it is timed from (0: none)
+};
+Cadence g_cadence;
+
+// The tick the last kRun arrivals say (their span over the gaps: a frame's few milliseconds early
+// or late doesn't count, as it would gap by gap): the retraces' own, or PAL's 50 where they are
+// nearer that (within 4%).
+void learn_tick() {
+    const Cadence& c = g_cadence;
+    if (c.run < Cadence::kRun) return;
+    const double span = double(c.times[(c.run - 1) % Cadence::kRun] - c.times[c.run % Cadence::kRun]) / (Cadence::kRun - 1);
+    const double nominal = g_retrace_tick.load(std::memory_order_relaxed);
+    const auto off = [&](double tick) { return std::fabs(span - tick) / tick; };
+    g_tick.store(off(kPalTickNs) < 0.04 && off(kPalTickNs) < off(nominal) ? kPalTickNs : nominal, std::memory_order_relaxed);
+}
 }  // namespace
+
+void set_retrace_hz(double hz) {
+    const double tick = hz > 1.0 && hz < 1000.0 ? 1e9 / hz : kTickNs;
+    if (g_retrace_tick.exchange(tick, std::memory_order_relaxed) == tick) return;
+    if (g_tick.load(std::memory_order_relaxed) != kPalTickNs) g_tick.store(tick, std::memory_order_relaxed);
+    learn_tick();
+}
+double tick_ns() { return g_tick.load(std::memory_order_relaxed); }
+
+void restart_cadence() {
+    g_cadence.raw = 0;
+    g_cadence.timed = 0;
+    g_cadence.run = 0;
+}
+
+uint64_t frame_arrived(uint64_t now_ns) {
+    Cadence& c = g_cadence;
+    // A run of gaps of a game's own (40 to 125 frames a second); two frames taken at once, or a
+    // stall, start it again.
+    const double gap = c.raw && now_ns > c.raw ? double(now_ns - c.raw) : 0.0;
+    if (!(gap > 8e6 && gap < 25e6)) c.run = 0;
+    c.times[c.run % Cadence::kRun] = now_ns, ++c.run;
+    if (c.run >= Cadence::kRun) learn_tick();
+    c.raw = now_ns;
+    const double tick = tick_ns(), now = double(now_ns);
+    if (c.timed > 0) {
+        const double due = c.timed + tick, early = now - due;
+        if (std::fabs(early) < tick / 4) {
+            c.timed = due + early / 16;  // (the cadence follows the frames' clock over a quarter second or so)
+            return uint64_t(c.timed);
+        }
+    }
+    c.timed = now;
+    return now_ns;
+}
 
 // Offered wherever the tagged loader is in (mtxtag.cpp: the camera's view, 93-99% of a stage
 // frame's loads paired at 120 Hz, the title and the stage's opening scenes looked at).
@@ -1016,7 +1098,8 @@ bool unlimited() { return supported() && FrameRate(g_rate.load(std::memory_order
 bool custom() { return supported() && FrameRate(g_rate.load(std::memory_order_relaxed)) == FrameRate::custom; }
 void set_delay(double delay) { g_delay.store(std::clamp(delay, 0.0, 1.0), std::memory_order_relaxed); }
 double phase(uint64_t arrived_ns, uint64_t now_ns) {
-    double p = now_ns > arrived_ns ? double(now_ns - arrived_ns) / kTickNs : 0.0;
+    const double tick = tick_ns();
+    double p = now_ns > arrived_ns ? double(now_ns - arrived_ns) / tick : 0.0;
     const double delay = g_delay.load(std::memory_order_relaxed);
     // The next frame is late: the picture stays where the last one went, the furthest it is carried
     // on (the newest itself with the whole delay). Going back to the newest frame's own picture here
@@ -1025,7 +1108,7 @@ double phase(uint64_t arrived_ns, uint64_t now_ns) {
     p += 1.0 - delay;
     if (const FrameRate r = FrameRate(g_rate.load(std::memory_order_relaxed)); r == FrameRate::display || r == FrameRate::custom) {
         // Presents at n times the game's rate (within half a percent): n even steps.
-        const double per_tick = g_display_hz.load(std::memory_order_relaxed) * kTickNs / 1e9, n = std::round(per_tick);
+        const double per_tick = g_display_hz.load(std::memory_order_relaxed) * tick / 1e9, n = std::round(per_tick);
         if (n >= 1 && std::fabs(per_tick - n) < 0.005 * n) p = std::ceil(p * n - 0.5) / n;
     }
     return std::clamp(p, 1.0 / 64.0, 2.0 - delay);

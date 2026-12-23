@@ -205,9 +205,73 @@ void late_phase() {
     billy::interp::set_frame_rate(billy::FrameRate::original, 0);
 }
 
+// A cut the camera's place doesn't show: the field of view or the depth range jumping in a tick.
+void projection_cuts() {
+    gx::Frame prev, cur;
+    add_view(prev), add_view(cur);
+    add_model(prev, 0, 0), add_model(cur, 0, 0.01f);
+    interp::Blender b;
+    check(b.pair(prev, cur) && b.counts().cuts == 0, "a camera standing still, its projection the same: blended");
+    const gx::View still = cur.views[0];
+    gx::View zoom = still, boost = still, deeper = still, wider = still;
+    zoom.projection[0] *= 1.5f, zoom.projection[2] *= 1.5f;      // a third narrower
+    wider.projection[0] /= 1.4f, wider.projection[2] /= 1.4f;    // two fifths wider
+    boost.projection[0] *= 1.05f, boost.projection[2] *= 1.05f;  // a boost's few percent
+    deeper.projection[5] *= 3.0f;                                // the far plane three times as far
+    check(interp::projection_jump(still, zoom) && interp::projection_jump(still, wider), "a zoom cut either way is a cut");
+    check(!interp::projection_jump(still, boost), "a camera's own few percent a tick is not");
+    check(interp::projection_jump(still, deeper), "another area's far plane is a cut");
+    gx::View none = zoom;
+    none.has_projection = false;
+    check(!interp::projection_jump(still, none), "without a projection nothing is said");
+    cur.views[0] = zoom;
+    check(!b.pair(prev, cur) && b.counts().cuts == 1, "paired across a zoom cut: the view isn't blended");
+    cur.views[0] = boost;
+    check(b.pair(prev, cur) && b.counts().cuts == 0, "and across a boost's widening, it is");
+}
+
+// The game's tick from its frames' arrivals, and the times the pictures are timed from.
+void cadence() {
+    namespace ip = billy::interp;
+    ip::set_retrace_hz(60000.0 / 1001.0);
+    ip::restart_cadence();
+    const uint64_t base = 1'000'000'000;
+    for (uint64_t i = 0; i < 20; ++i) ip::frame_arrived(base + i * 20'000'000);
+    check(std::fabs(ip::tick_ns() - 2e7) < 1.0 && std::fabs(ip::game_hz() - 50.0) < 1e-6, "frames 20 ms apart: a PAL game's 50 a second");
+    ip::set_frame_rate(billy::FrameRate::unlimited, 0);
+    ip::set_delay(1.0);
+    check(std::fabs(ip::phase(0, 10'000'000) - 0.5) < 1e-6, "half a PAL tick on is half way (at 59.94 it was three fifths)");
+    ip::set_frame_rate(billy::FrameRate::display, 100.0);
+    check(std::fabs(ip::phase(0, 6'000'000) - 0.5) < 1e-6, "a 100 Hz display steps a PAL game's ticks in halves");
+    // Frames 59.94 a second, each a couple of milliseconds early or late by turns: the tick is the
+    // game's again, and the times the pictures go by keep to its cadence.
+    const double tick = 1e9 * 1.001 / 60.0;
+    ip::restart_cadence();
+    for (int i = 0; i < 20; ++i) ip::frame_arrived(base + uint64_t(double(i) * tick));
+    check(std::fabs(ip::tick_ns() - tick) < 1.0, "frames at 59.94 again: NTSC's tick");
+    ip::restart_cadence();
+    double worst = 0;
+    for (int i = 0; i < 60; ++i) {
+        const double ideal = double(base) + double(i) * tick, jitter = i % 2 ? 2e6 : -2e6;
+        const uint64_t timed = ip::frame_arrived(uint64_t(ideal + jitter));
+        if (i >= 40) worst = std::max(worst, std::fabs(double(timed) - ideal));
+    }
+    check(std::fabs(ip::tick_ns() - tick) < 1.0, "jittered frames at 59.94: the tick is NTSC's, not PAL's");
+    check(worst < 0.4e6, "the times keep to the cadence within 0.4 ms where the frames are 2 ms off");
+    // A stall: the frame after it is timed from when it came.
+    const uint64_t late = base + uint64_t(80 * tick);
+    check(ip::frame_arrived(late) == late, "after a stall a frame is timed from its arrival");
+    ip::set_retrace_hz(60.0);
+    check(std::fabs(ip::tick_ns() - 1e9 / 60.0) < 1.0, "the retraces locked to a 60 Hz display: their tick");
+    ip::set_retrace_hz(60000.0 / 1001.0);
+    ip::set_frame_rate(billy::FrameRate::original, 0);
+}
+
 int main() {
     qilin::set_running_build(qilin::pinned_build());
     late_phase();  // (the places of GEZE8P, the build these tests are written for: builds.cpp)
+    projection_cuts();
+    cadence();
     texture_materials();
     changed_texgen();
     many_models();

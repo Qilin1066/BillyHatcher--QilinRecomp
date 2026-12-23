@@ -240,6 +240,21 @@ void test_hud() {
               {{0, kLeave, "a part at the left"}, {1, kLeave, "a part at the right"}, {2, kLeave, "a part in the middle"}, {5, kLeave, "a line"}},
               10);
 
+        // Two lines whose pieces are drawn by turns (a text's glyphs, line after line by column):
+        // each line's pieces still go together, about the middle their line reaches (each first
+        // piece alone is in the left third and would go to the left edge).
+        const auto by_turns = [](Gx& g) {
+            g.quad(170, 100, 220, 120);  // 0: the first line's first piece
+            g.quad(170, 300, 220, 320);  // 1: the second line's
+            g.quad(222, 100, 282, 120);  // 2: the first line's second piece
+            g.quad(222, 300, 282, 320);  // 3: the second line's
+            g.quad(20, 200, 60, 220);    // 4: a part of its own between them, at the left
+        };
+        scene("lines drawn by turns, edges", hud::Place::edges, aspect, by_turns,
+              {{0, 320, "the first line's first piece"}, {1, 320, "the second line's first piece"}, {2, 320, "the first line's second piece"},
+               {3, 320, "the second line's second piece"}, {4, 0, "a part between the lines"}},
+              5);
+
         // Two views, one above the other, each the screen's width: the 2D box is
         // still the whole screen, cut by a scissor.
         const auto two_views = [](Gx& g) {
@@ -532,6 +547,33 @@ void test_frames() {
         check(f && close(x_scale(*f, 0), 1.3f / (4.0f / 3.0f * w), 1e-6f), "... and its projection isn't narrowed");
         if (f) gx::recycle_frame(std::move(f));
         hud::set_screen_space(nullptr);
+    }
+    {
+        // A menu's model through a full-screen viewport, clipped by its scissor to a panel (a
+        // preview in a window): no scene, so the menu is shown 4:3 and the model narrowed back.
+        Gx g;
+        g_told.clear();
+        g.setup(), g.quad(20, 20, 120, 60);
+        g.view(0, 0, 640, 480), g.scissor(400, 200, 200, 150);
+        g.perspective(4.0f / 3.0f * w), g.quad(-0.2f, -0.2f, 0.2f, 0.2f, true, -1);  // 1
+        auto f = g.end();
+        check(f && f->draws.size() == 2, "the menu with a clipped model records 2 draws");
+        if (f && f->draws.size() == 2) {
+            check(!g_told.empty() && g_told.back().second == 1.0f, "a model clipped to a panel is no scene: the frame is shown 4:3");
+            check(close(x_scale(*f, 1), 1.3f / (4.0f / 3.0f), 1e-5f), "... and its camera is narrowed back");
+        }
+        if (f) gx::recycle_frame(std::move(f));
+    }
+    {
+        // Split screen, one view above the other, each clipped to its half: together a scene.
+        Gx g;
+        g_told.clear();
+        g.setup();
+        g.view(0, 0, 640, 480), g.scissor(0, 0, 640, 239), g.perspective(4.0f / 3.0f * w), g.quad(-0.2f, -0.2f, 0.2f, 0.2f, true, -1);
+        g.scissor(0, 241, 640, 239), g.quad(-0.2f, -0.2f, 0.2f, 0.2f, true, -1);
+        auto f = g.end();
+        check(f && !g_told.empty() && g_told.back().second == w, "two players' halves, one above the other, make a scene");
+        if (f) gx::recycle_frame(std::move(f));
     }
     {
         // Two views side by side, half the frame each: together a scene.

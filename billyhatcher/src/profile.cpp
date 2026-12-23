@@ -47,6 +47,7 @@
 #include <cstring>
 #include <fstream>
 #include <locale>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -303,7 +304,10 @@ void sampler(std::filesystem::path out, double from, bool wall) {
         te.dwSize = sizeof te;
         for (BOOL ok = Thread32First(snap, &te); ok; ok = Thread32Next(snap, &te)) {
             if (te.th32OwnerProcessID != pid || te.th32ThreadID == self || slots.count(te.th32ThreadID)) continue;
-            HANDLE h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, te.th32ThreadID);
+            // (SYNCHRONIZE: the look for threads that have ended waits on the handle. Without it the wait
+            // failed, an ended thread was never let go, its handle was kept, and a new thread given its
+            // id by the system was taken for it and never sampled.)
+            HANDLE h = OpenThread(SYNCHRONIZE | THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, te.th32ThreadID);
             if (!h) continue;
             const unsigned slot = names.size() < kThreads ? static_cast<unsigned>(names.size()) : kThreads - 1;
             if (names.size() < kThreads) names.emplace_back(te.th32ThreadID, thread_name(h));

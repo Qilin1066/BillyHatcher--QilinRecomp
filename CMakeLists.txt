@@ -431,6 +431,15 @@ if(BUILD_TESTING)
     if(Python3_FOUND)
         add_test(NAME qilin_fp_check COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/recomp/tests/fp/fp_check.py
                  $<TARGET_FILE:qilin_fp_eval> --cases 40000)
+        # The frame-dump harness itself, and (with a disc and references: QILIN_DISC_IMAGE or
+        # BILLY_DISC, BILLY_DUMP_REFS) the game's pictures against them; skipped without.
+        add_test(NAME billyhatcher_frame_dump_harness_test COMMAND Python3::Interpreter
+                 ${CMAKE_CURRENT_SOURCE_DIR}/tools/frame_dump/frame_dump_test.py)
+        if(TARGET billyhatcher)
+            add_test(NAME billyhatcher_frame_dump COMMAND Python3::Interpreter
+                     ${CMAKE_CURRENT_SOURCE_DIR}/tools/frame_dump/frame_dump.py --ctest --game $<TARGET_FILE:billyhatcher>)
+            set_tests_properties(billyhatcher_frame_dump PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 3600)
+        endif()
         # The Android kit's touch controller's layout and fingers (TouchLayout.java), on a desktop
         # JVM where there is a JDK. (Its PC setup's test, android_builder_test.py, is CI's own step.)
         find_package(Java QUIET COMPONENTS Runtime Development)
