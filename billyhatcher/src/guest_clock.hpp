@@ -88,7 +88,12 @@ private:
     int64_t advance_locked(int64_t host_ns, int64_t& gap) {
         const int64_t seen = seen_.load(std::memory_order_relaxed);
         int64_t guest_ns = std::max(host_ns - offset_.load(std::memory_order_relaxed), seen);
-        if (guest_ns - seen >= kGap) {
+        // The first reading has no reading before it to have a gap after: a start-up of more than
+        // kGap before the game first looked at its clock (a slow disc, shaders compiling) was
+        // announced as the PC asleep, and left out of the clock.
+        const bool first = !started_;
+        started_ = true;
+        if (!first && guest_ns - seen >= kGap) {
             const int64_t restart = seen + 2 * kNote;
             gap = guest_ns - restart;
             offset_.store(host_ns - restart, std::memory_order_release);
@@ -103,6 +108,7 @@ private:
     std::atomic<int64_t> frozen_{-1};   // the guest's reading while paused, else -1
     std::atomic<int64_t> seen_{0};      // the newest reading handed out, to within kNote
     std::atomic<int64_t> left_out_{0};  // the gaps left out so far
+    bool started_ = false;              // read at least once (under lock_)
     std::mutex lock_;                   // publishing samples and clock transitions
 };
 

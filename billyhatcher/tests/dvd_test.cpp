@@ -239,6 +239,23 @@ int main() {
     check(callbacks.size() == 3 && callbacks[0].fn == cb + 28 && callbacks[1].fn == cb + 8 && callbacks[2].fn == cb + 4 &&
               holds(buffer2 + 0x50000, kA, 96),
           "a read queued from a finished read's callback, with the better priority, runs before the one waiting");
+    // A cancel made from inside a finished read's callback (of a read waiting) ends inside it: a read
+    // the callback queues after it still waits for the callback to be over.
+    callbacks.clear();
+    uint32_t state_inside = 0;
+    harness::on_callback = [&](rt::Cpu&, Callback done) {
+        if (done.fn != cb + 32) return;
+        dvd("DVDCancel", file2);
+        dvd("DVDReadAsyncPrio", file3, buffer2 + 0x50000, 96, 0, cb + 8, 1);
+        state_inside = rt::peek32(file3 + 0x0C);
+    };
+    dvd("DVDReadAsyncPrio", file1, buffer, 0x1000, 0, cb + 32, 2);
+    dvd("DVDReadAsyncPrio", file2, buffer2, 0x1000, 0, cb + 4, 3);
+    advance(cpu, ms(500));
+    harness::on_callback = nullptr;
+    check(state_inside == 2 && callbacks.size() == 3 && callbacks[0].fn == cb + 32 && callbacks[1].fn == cb + 4 &&
+              callbacks[1].a0 == 0xFFFFFFFDu && callbacks[2].fn == cb + 8,
+          "a cancel inside a read's callback leaves the drive the callback's: the read it queues next waits for its end");
     // ---- the reader thread: the bytes are fetched while the drive's time passes, but reach the
     // guest only when the read completes; a read cancelled after its fetch finished leaves none.
     callbacks.clear();

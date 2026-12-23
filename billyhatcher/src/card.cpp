@@ -37,6 +37,7 @@
 #include <cstring>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -441,9 +442,12 @@ uint32_t free_blocks(const Card& k) {
 // The OS's clock in seconds, as the card stamps its files (from 2000): now, or `later` ticks from
 // now, where the SDK stamps a file once part of the call is done (a write's sectors, a new file's
 // block map: WriteCallback, CreateCallbackFat).
+// The stamp is the calendar's, as the console's clock chip keeps it: the game's clock less the time
+// it stood still (the settings menu open, the PC asleep: calendar_lag_ticks). A save written after
+// a night with the PC asleep said it was written the evening before, in a card manager or Dolphin.
 uint32_t now_seconds(Cpu& c, uint64_t later = 0) {
     rt::call(c, build::at("OSGetTime"));
-    return static_cast<uint32_t>(((uint64_t{c.r[3]} << 32 | c.r[4]) + later) / kTimerHz);
+    return static_cast<uint32_t>(((uint64_t{c.r[3]} << 32 | c.r[4]) + later + calendar_lag_ticks()) / kTimerHz);
 }
 
 std::string guest_string(uint32_t a) { return reinterpret_cast<const char*>(rt::guest_ptr(a)); }
@@ -945,6 +949,23 @@ void finish(Cpu& c, uint32_t slot, const Outcome& o, const char* who) {
 }
 // The asynchronous forms: a refusal is returned; otherwise READY, and the
 // result goes to callback(slot, result) when the card is done.
+// An asynchronous call under way, until its time is up; a change in it may be made sooner
+// (card_finish_now), its result then kept for the callback.
+struct UnderWay {
+    uint32_t slot;
+    Outcome o;
+    bool settled = false;
+    int32_t result = kReady;
+};
+std::vector<std::shared_ptr<UnderWay>> g_under_way;
+int32_t settle_once(UnderWay& u) {
+    if (!u.settled) {
+        u.result = settle(u.slot, u.o);
+        u.settled = true;
+        change_ends(u.o.commit);
+    }
+    return u.result;
+}
 void finish_async(Cpu& c, uint32_t slot, Outcome o, uint32_t callback) {
     if (!o.transfer) {
         if (devices_log()) rt::log("card: an asynchronous call (slot %u) = %d", slot, o.result);
@@ -956,10 +977,12 @@ void finish_async(Cpu& c, uint32_t slot, Outcome o, uint32_t callback) {
     g_cards[slot].result = kBusy;
     change_begins(o.commit);
     const uint64_t ticks = o.ticks;
-    run_after(ticks, [slot, o = std::move(o), callback](Cpu& cc) {
+    auto u = std::make_shared<UnderWay>(UnderWay{slot, std::move(o)});
+    g_under_way.push_back(u);
+    run_after(ticks, [slot, u, callback](Cpu& cc) {
         g_cards[slot].busy = false;
-        const int32_t result = settle(slot, o);
-        change_ends(o.commit);
+        const int32_t result = settle_once(*u);
+        std::erase(g_under_way, u);
         g_cards[slot].result = result;
         if (devices_log()) rt::log("card: an asynchronous call (slot %u) = %d, by callback", slot, result);
         wake_all(cc, kWaitKey + slot);
@@ -1055,6 +1078,16 @@ bool card_present(uint32_t slot) {
 }
 bool card_busy() {
     return std::any_of(g_cards.begin(), g_cards.end(), [](const Card& k) { return k.busy; });
+}
+
+unsigned card_finish_now() {
+    unsigned made = 0;
+    for (const auto& u : std::vector(g_under_way))
+        if (u->o.commit && !u->settled) {
+            settle_once(*u);
+            ++made;
+        }
+    return made;
 }
 
 std::string take_card_problem() {

@@ -149,6 +149,16 @@ int main() {
         c.thaw(12 * ms);
         check(c.read_at(13 * ms) == 11 * ms, "a delayed pause still resumes from the frozen time");
     }
+    {
+        // The first reading, however long after the clock's start (a slow start-up), is no gap.
+        GuestClock c;
+        g_gaps = 0;
+        c.on_gap = [](int64_t) { ++g_gaps; };
+        check(c.read_at(5 * s) == 5 * s && g_gaps == 0 && c.left_out_ns() == 0, "a first reading 5 s in is no gap");
+        check(c.read_at(5 * s + ms) == 5 * s + ms, "and the clock follows the host from there");
+        c.read_at(9 * s);
+        check(g_gaps == 1, "a stop after it still is one");
+    }
     std::printf(g_failures ? "%d FAILED\n" : "all passed\n", g_failures);
     return g_failures ? 1 : 0;
 }

@@ -64,12 +64,16 @@ void returns_one(Cpu& c) { c.r[3] = 1; }
 // ---- SRAM (OSRtc.c): the console's settings, kept where the SDK keeps its
 // copy (the build's Scb), so a lock hands out the pointer it always did.
 // The copy is filled from the port's settings instead of the clock chip's SRAM
-// over EXI. Layout (the code at 801D7C54 and the accessors after it): checksum
-// +0, its inverse +2, counter bias +0xC, language +0x12, flags +0x13 (bits 0-1
-// video mode, bit 2 stereo, bit 6 EuRGB60 (PAL's 60 Hz), bit 7 progressive), then the extended part at
-// +0x14 (wireless pad IDs +0x30, Game Boy Player mode +0x3C).
+// over EXI. Layout (the code at 801D7C54 and the accessors after it, OSSram): checksum
+// +0, its inverse +2, counter bias +0xC, the display offset +0x10, NTD +0x11 (bit 6 EuRGB60,
+// PAL's 60 Hz), language +0x12, flags +0x13 (bits 0-1 video mode, bit 2 stereo, bit 6 the boot
+// ROM's "start in the menu", bit 7 progressive), then the extended part at +0x14 (wireless pad
+// IDs +0x30, Game Boy Player mode +0x3C).
 unsigned g_language = 0;
 bool g_stereo = true, g_progressive = false, g_eurgb60 = false;
+// The flags and NTD bytes as last committed (an unlock with commit, or set at start-up): what the
+// game changes in them is told to the settings (g_game_set_stereo, g_game_set_eurgb60).
+uint8_t g_committed_flags = 0, g_committed_ntd = 0;
 // Scb's place in the running build (OSRtc.c's static: 64 bytes of SRAM, then
 // offset +0x40, enabled +0x44, locked +0x48, sync +0x4C).
 uint32_t g_sram = 0;
@@ -78,7 +82,9 @@ uint32_t sram_at(uint32_t offset) {
     return g_sram + offset;
 }
 #define kSram sram_at(0)
+#define kSramNtd sram_at(0x11)
 #define kSramFlags sram_at(0x13)
+#define kSramGbs sram_at(0x3C)
 #define kSramEnabled sram_at(0x44)
 #define kSramLocked sram_at(0x48)
 #define kSramSync sram_at(0x4C)
@@ -97,7 +103,11 @@ void init_sram() {  // __OSInitSram
     rt::poke8(kSram + 0x12, static_cast<uint8_t>(g_language));
     // Bits 0-1 the console's video mode as its boot ROM keeps it: 0 NTSC, 1 PAL (a PAL console's read as NTSC's).
     const uint8_t video = build::current().video == qilin::Video::Pal ? 1 : 0;
-    rt::poke8(kSramFlags, static_cast<uint8_t>(video | (g_stereo ? 0x04 : 0) | (g_eurgb60 ? 0x40 : 0) | (g_progressive ? 0x80 : 0)));
+    // (EuRGB60 is NTD's bit 6: the flags' bit 6 is the boot ROM's, a hot reset's "go to the menu".)
+    g_committed_flags = static_cast<uint8_t>(video | (g_stereo ? 0x04 : 0) | (g_progressive ? 0x80 : 0));
+    g_committed_ntd = g_eurgb60 ? 0x40 : 0;
+    rt::poke8(kSramFlags, g_committed_flags);
+    rt::poke8(kSramNtd, g_committed_ntd);
     sram_checksum();
     rt::poke32(kSram + 0x40, 64);  // offset: nothing waits to be written
     rt::poke32(kSramSync, 1);
@@ -112,14 +122,32 @@ void lock_sram(Cpu& c, uint32_t part) {  // -> the SRAM, or NULL while it's lock
     rt::poke32(kSramLocked, 1);
     c.r[3] = kSram + part;
 }
-void unlock_sram(Cpu& c, bool commit, uint32_t part) {  // -> written (always: there's no chip to wait for)
-    if (commit) {
-        if (part == 0) {
-            const uint8_t flags = *rt::guest_ptr(kSramFlags);
-            if ((flags & 3) > 2) rt::poke8(kSramFlags, flags & 0xFCu);
-            sram_checksum();
+// OSSetGbsMode's rule, which the SDK applies to whatever is written there: a mode with an unknown
+// combination of bits (0x5000 in bits 10-14, or both of bits 6 and 7) is none (0).
+uint16_t gbs_mode(uint16_t mode) { return (mode & 0x7C00) == 0x5000 || (mode & 0xC0) == 0xC0 ? 0 : mode; }
+// A commit of SRAM's copy, as the SDK's UnlockSram makes one (the base part: a video mode past 2
+// cleared, the checksum), with what the game changed in the settings it keeps there told on:
+// the game's own writes to the copy (a lock, a change, an unlock with commit) count as much as
+// OSSetSoundMode's, and were forgotten at the next start.
+void commit_sram(uint32_t part) {
+    if (part == 0) {
+        uint8_t flags = *rt::guest_ptr(kSramFlags);
+        if ((flags & 3) > 2) {
+            flags &= 0xFCu;
+            rt::poke8(kSramFlags, flags);
         }
+        sram_checksum();
+        const uint8_t ntd = *rt::guest_ptr(kSramNtd);
+        const bool pal = build::current().video == qilin::Video::Pal;
+        if ((flags ^ g_committed_flags) & 0x04) g_game_set_stereo.store((flags >> 2) & 1, std::memory_order_relaxed);
+        if (pal && ((ntd ^ g_committed_ntd) & 0x40)) g_game_set_eurgb60.store((ntd >> 6) & 1, std::memory_order_relaxed);
+        g_committed_flags = flags;
+        g_committed_ntd = ntd;
     }
+    if (const uint16_t mode = rt::peek16(kSramGbs); gbs_mode(mode) != mode) rt::poke16(kSramGbs, gbs_mode(mode));
+}
+void unlock_sram(Cpu& c, bool commit, uint32_t part) {  // -> written (always: there's no chip to wait for)
+    if (commit) commit_sram(part);
     rt::poke32(kSramLocked, 0);
     set_interrupts_enabled(rt::peek32(kSramEnabled) != 0);
     deliver_interrupts(c);
@@ -149,30 +177,27 @@ void __OSUnlockSram(Cpu& c) { unlock_sram(c, c.r[3] != 0, 0); }
 void __OSUnlockSramEx(Cpu& c) { unlock_sram(c, c.r[3] != 0, 0x14); }
 void __OSSyncSram(Cpu& c) { c.r[3] = 1; }
 uint8_t sram_flags() { return *rt::guest_ptr(kSramFlags); }
-void set_sram_flag(uint8_t bit, bool on) {
-    const uint8_t flags = static_cast<uint8_t>((sram_flags() & ~bit) | (on ? bit : 0));
-    if (flags == sram_flags()) return;
-    rt::poke8(kSramFlags, flags);
-    sram_checksum();
+// A bit of the flags or NTD set as the OS's setters do (lock, change, unlock with a commit when it
+// changed): the settings hear of it through the commit.
+void set_sram_bit(uint32_t address, uint8_t bit, bool on) {
+    const uint8_t before = *rt::guest_ptr(address);
+    const uint8_t after = static_cast<uint8_t>((before & ~bit) | (on ? bit : 0));
+    if (after == before) return;
+    rt::poke8(address, after);
+    commit_sram(0);
 }
 void OSGetSoundMode(Cpu& c) { c.r[3] = (sram_flags() & 0x04) ? 1 : 0; }  // 0 mono, 1 stereo
-void OSSetSoundMode(Cpu& c) {
-    set_sram_flag(0x04, c.r[3] & 1);
-    g_game_set_stereo.store(c.r[3] & 1, std::memory_order_relaxed);
-}
+void OSSetSoundMode(Cpu& c) { set_sram_bit(kSramFlags, 0x04, c.r[3] & 1); }
 void OSGetProgressiveMode(Cpu& c) { c.r[3] = sram_flags() >> 7; }  // (NTSC's SDK)
 void OSSetProgressiveMode(Cpu& c) {
-    set_sram_flag(0x80, c.r[3] & 1);  // (the game's own; progressive scan is set at every start anyway: vi.cpp)
+    set_sram_bit(kSramFlags, 0x80, c.r[3] & 1);  // (the game's own; progressive scan is set at every start anyway: vi.cpp)
 }
-void OSGetEuRgb60Mode(Cpu& c) { c.r[3] = (sram_flags() >> 6) & 1; }  // (PAL's SDK, at the same place)
-void OSSetEuRgb60Mode(Cpu& c) {
-    set_sram_flag(0x40, c.r[3] & 1);
-    g_game_set_eurgb60.store(c.r[3] & 1, std::memory_order_relaxed);
-}
+void OSGetEuRgb60Mode(Cpu& c) { c.r[3] = (*rt::guest_ptr(kSramNtd) >> 6) & 1; }  // (PAL's SDK, at the same place)
+void OSSetEuRgb60Mode(Cpu& c) { set_sram_bit(kSramNtd, 0x40, c.r[3] & 1); }
 void OSGetWirelessID(Cpu& c) { c.r[3] = rt::peek16(kSram + 0x30 + 2 * (c.r[3] & 3)); }  // (channel)
 void OSSetWirelessID(Cpu& c) { rt::poke16(kSram + 0x30 + 2 * (c.r[3] & 3), static_cast<uint16_t>(c.r[4])); }
-void OSGetGbsMode(Cpu& c) { c.r[3] = rt::peek16(kSram + 0x3C); }
-void OSSetGbsMode(Cpu& c) { rt::poke16(kSram + 0x3C, static_cast<uint16_t>(c.r[3])); }
+void OSGetGbsMode(Cpu& c) { c.r[3] = rt::peek16(kSramGbs); }
+void OSSetGbsMode(Cpu& c) { rt::poke16(kSramGbs, gbs_mode(static_cast<uint16_t>(c.r[3]))); }
 
 // ---- start-up
 void DBInit(Cpu&) {}  // no debugger
@@ -312,7 +337,12 @@ std::string console_line(std::string_view raw) {
 }
 void InitializeUART(Cpu& c) { c.r[3] = 0; }  // (baud) -> 0: ready
 void WriteUARTN(Cpu& c) {                    // (buffer, count) -> 0
-    g_console.append(reinterpret_cast<const char*>(rt::guest_ptr(c.r[3])), c.r[4]);
+    // Only what lies in MEM1, by its cached or uncached address: a count past its end (a wild
+    // length), or a buffer in the uncached mirror, read beyond the guest's memory.
+    const uint32_t view = c.r[3] >> 28, physical = c.r[3] & 0x0FFFFFFFu;
+    const bool in_mem1 = (view == 0x8 || view == 0xC) && physical < 0x01800000u;
+    const uint32_t count = in_mem1 ? std::min(c.r[4], 0x01800000u - physical) : 0;
+    if (count) g_console.append(reinterpret_cast<const char*>(rt::guest_ptr(0x80000000u | physical)), count);
     for (size_t nl; (nl = g_console.find('\n')) != std::string::npos; g_console.erase(0, nl + 1)) {
         std::string line = g_console.substr(0, nl);
         if (!line.empty() && line.back() == '\r') line.pop_back();
@@ -669,6 +699,9 @@ void OSTicksToCalendarTime(Cpu& c) {
 std::vector<uint32_t> g_reset_functions;  // guest OSResetFunctionInfo, by priority
 void OSRegisterResetFunction(Cpu& c) {
     const uint32_t info = c.r[3], priority = rt::peek32(info + 4);
+    // One registered again (a library initialised twice: OSInit and the game both call some) is the
+    // one entry: it was called twice at each step of the reset.
+    if (std::find(g_reset_functions.begin(), g_reset_functions.end(), info) != g_reset_functions.end()) return;
     auto at = g_reset_functions.begin();
     while (at != g_reset_functions.end() && rt::peek32(*at + 4) <= priority) ++at;
     g_reset_functions.insert(at, info);
@@ -695,20 +728,34 @@ void OSResetSystem(Cpu& c) {  // (reset: 0 restart, 1 hot reset, 2 shutdown; res
     // As the OS's first call: no other thread runs while the reset functions
     // do, though interrupts come (what they wait for), at a lifted loop too.
     rt::call(c, build::at("OSDisableScheduler"));
+    // Then the sound stops, as __OSStopAudioSystem stops the DSP and the audio DMA: the last
+    // buffers played on (looping, or the music going on) through every wait below.
+    set_audio_sink(nullptr, nullptr);
     // Given ten seconds of the game's time, not a count of waits: each wait ends at the next timer's
     // deadline, which can be microseconds away (the audio counter's steps, dsp.cpp), so ten thousand
     // of them could pass in a fraction of a second on one machine and not on another.
     const uint64_t give_up = time_base() + 10 * kTimerHz;
     while (!call_reset_functions(c, false)) {
-        if (time_base() >= give_up) rt::fatal(&c, "OSResetSystem: a reset function never says it's ready (10 s)");
+        if (time_base() >= give_up) {
+            // The player's reset goes ahead all the same, as a console's switch would have it: it
+            // stopped the game with an error, the reset not done.
+            rt::log("OSResetSystem: a reset function isn't ready after 10 s: resetting all the same");
+            break;
+        }
         poll_loop(c);  // what it waits for arrives as an interrupt
     }
     // A memory card write still under way (committed when its time is up, card.cpp) is let finish,
     // as the SDK's own card reset function would have it (CARDInit's, which card.cpp's replaces):
     // reset during "Saving..." lost the save. (A write takes a second or so.)
     // (Up to ten seconds of the game's time, as above: ten thousand waits could be over before the
-    // write, the reset then cutting the save short, wherever the next deadline was close.)
-    for (const uint64_t card_give_up = time_base() + 10 * kTimerHz; card_busy() && time_base() < card_give_up;) poll_loop(c);
+    // write, the reset then cutting the save short, wherever the next deadline was close.) With
+    // interrupts off nothing could end it: no wait, it is written now.
+    if (interrupts_enabled())
+        for (const uint64_t card_give_up = time_base() + 10 * kTimerHz; card_busy() && time_base() < card_give_up;) poll_loop(c);
+    // What is still under way is written now, whole (each change is complete in memory when it is
+    // asked): the new process reads the card as it would after the card's own time. It was lost.
+    if (const unsigned written = card_finish_now())
+        rt::log("OSResetSystem: %u memory card change%s still under way written before the reset", written, written == 1 ? "" : "s");
     set_interrupts_enabled(false);
     call_reset_functions(c, true);
     c = saved;
@@ -835,7 +882,15 @@ void post_interrupt(std::function<void(Cpu&)> work) { g_pending.push_back(std::m
 bool call_interrupt_handler(Cpu& c, uint32_t n) {
     if (g_mask & (0x80000000u >> n)) return false;
     const uint32_t h = rt::peek32(kInterruptTable + 4 * n);
-    if (!h) rt::fatal(&c, "interrupt %u has no handler", n);
+    if (!h) {
+        // The OS's dispatcher returns to what was interrupted when nothing handles it (a handler
+        // taken away, __OSSetInterruptHandler(n, NULL), while its device still finished something):
+        // dropped, said once a source. It stopped the game.
+        static uint32_t said = 0;
+        if (!(said & (1u << n))) rt::log("interrupt %u has no handler: dropped, as the console's OS drops it", n);
+        said |= 1u << n;
+        return true;
+    }
     guest_callback(c, h, n, rt::peek32(kCurrentContext));
     return true;
 }
@@ -935,6 +990,11 @@ uint64_t steady_ns_at(uint64_t t) {
     return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(g_boot.time_since_epoch()).count() + since_boot);
 }
 
+uint64_t calendar_lag_ticks() {
+    const int64_t host = host_ns(), guest = g_clock.read([host] { return host; });
+    return host > guest ? static_cast<uint64_t>(host - guest) * 81u / 2000u : 0;
+}
+
 namespace {
 void ask_pause(bool& reason, bool on) {
     {
@@ -1017,14 +1077,29 @@ static void idle_sleep_for(uint64_t ns, bool on_time) {
     const auto slack = timer.fine ? std::chrono::microseconds(500) : std::chrono::microseconds(1500);
     const auto os_end = on_time ? end - slack : end;
     const HANDLE event = idle_event();
-    for (auto now = clock::now(); now < os_end && timer.h && event; now = clock::now()) {
-        LARGE_INTEGER due;
-        due.QuadPart = -std::max<int64_t>(1, std::chrono::duration_cast<std::chrono::nanoseconds>(os_end - now).count() / 100);
-        if (!SetWaitableTimer(timer.h, &due, 0, nullptr, nullptr, FALSE)) break;
-        const HANDLE both[2] = {event, timer.h};
-        const DWORD r = WaitForMultipleObjects(2, both, FALSE, INFINITE);
+    for (auto now = clock::now(); now < os_end; now = clock::now()) {
+        DWORD r = WAIT_FAILED;
+        if (timer.h && event) {
+            LARGE_INTEGER due;
+            due.QuadPart = -std::max<int64_t>(1, std::chrono::duration_cast<std::chrono::nanoseconds>(os_end - now).count() / 100);
+            if (SetWaitableTimer(timer.h, &due, 0, nullptr, nullptr, FALSE)) {
+                const HANDLE both[2] = {event, timer.h};
+                r = WaitForMultipleObjects(2, both, FALSE, INFINITE);
+            }
+        }
+        // Without a timer (none could be made, or it couldn't be set) the wait is the event's own,
+        // to the millisecond, or a plain sleep: it went straight to the yielding below, or (not on
+        // time) returned at once, and the idle loop kept a core busy.
+        if (r == WAIT_FAILED && event) {
+            const auto left = std::chrono::ceil<std::chrono::milliseconds>(os_end - clock::now()).count();
+            r = WaitForSingleObject(event, static_cast<DWORD>(std::clamp<int64_t>(left, 0, 1000)));
+        }
+        if (r == WAIT_FAILED) {
+            std::this_thread::sleep_until(os_end);
+            break;
+        }
         if (g_idle_woken.exchange(false, std::memory_order_acq_rel)) return;
-        if (r != WAIT_OBJECT_0) break;  // the timer (or a failure): on to the last stretch
+        if (r != WAIT_OBJECT_0) break;  // the timer or the timeout: on to the last stretch
         // The event without the flag: a wake already taken. Wait on.
     }
     if (!on_time) return;
@@ -1316,7 +1391,10 @@ void start_poll_clock() {
     // BILLY_POLL=0: no safe points in loops, as before them; BILLY_POLL=ms: the
     // flag every millisecond, deadline or not (development: to measure against).
     const char* mode = std::getenv("BILLY_POLL");
-    if (mode && *mode == '0') return;
+    if (mode && std::strcmp(mode, "0") == 0) return;
+    // (Anything else is the clock as normal, said: "10" or "00" turned it off, a typing mistake
+    // leaving lifted loops without safe points.)
+    if (mode && *mode && std::strcmp(mode, "ms") != 0) rt::log("BILLY_POLL=%s: expected 0 or ms; the poll clock as normal", mode);
     if (mode && std::strcmp(mode, "ms") == 0) {
         std::thread([] {
             for (;;) {

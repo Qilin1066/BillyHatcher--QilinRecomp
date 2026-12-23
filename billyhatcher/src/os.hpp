@@ -73,6 +73,10 @@ void on_wpar_write(void (*reset)());
 uint64_t time_base();
 // A time-base value as the steady clock's (ns since its epoch): what the guest's timers mean on the host.
 uint64_t steady_ns_at(uint64_t time_base_value);
+// How far the time base has fallen behind the calendar, in its ticks: the time the game's clock
+// stood still (the settings menu's pauses, the PC asleep). For what the console stamps with the
+// date from its clock chip (a memory card file's time); 0 while nothing was left out.
+uint64_t calendar_lag_ticks();
 // Tests only (BILLY_SPEED, runs without a window or sound): the guest's clock
 // runs `speed` times the host's, and every wait for a guest deadline is that
 // much shorter, so a scripted run reaches a stage sooner. The game sees the

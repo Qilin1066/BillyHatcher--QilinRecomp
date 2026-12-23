@@ -34,6 +34,8 @@ namespace billy {
 void dsp_interrupt_enables(uint32_t) {}  // no DSP here
 uint64_t ai_counter_next_step() { return UINT64_MAX; }  // nor its sample counter
 bool card_busy() { return false; }      // nor memory cards
+unsigned card_finish_now() { return 0; }
+void set_audio_sink(AudioSink, void*) {}  // nor sound
 }  // namespace billy
 
 namespace {
@@ -132,7 +134,7 @@ constexpr uint32_t kFnHigh = 0x80004000u, kFnLowWaker = 0x80004010u, kFnCounter 
                    kFnNothing = 0x800040F0u, kFnResumeA = 0x80004100u, kFnLoopingHandler = 0x80004110u,
                    kFnReset = 0x80004120u, kFnRanInReset = 0x80004130u, kFnCancelledAlarm = 0x80004140u,
                    kFnRaiser = 0x80004150u, kFnRescheduler = 0x80004160u, kFnWhichAlarm = 0x80004170u,
-                   kFnCancelInterrupted = 0x80004180u, kFnCancelledByAlarm = 0x80004190u;
+                   kFnCancelInterrupted = 0x80004180u, kFnCancelledByAlarm = 0x80004190u, kFnSleeper = 0x800041A0u;
 
 // A lifted loop as qilin lift emits it: each time round its back edge tests
 // the poll flag and, when it's set, calls the poll hook (a safe point).
@@ -219,6 +221,13 @@ void fn_cancelled_by_alarm(Cpu& c) {  // loops until an alarm's handler cancels 
     lifted_loop(c, 5000);
     note("FAIL a thread cancelled by an interrupt ran on");
 }
+void fn_sleeper(Cpu& c) {  // sleeps on the queue it's given, then says it woke
+    const uint32_t queue = c.r[3];
+    note("sleeps");
+    os(c, kSleepThread, queue);
+    note("woke");
+    c.r[3] = 0;
+}
 void fn_resume_a(Cpu& c) {  // an alarm handler that readies thread A
     os(c, kResumeThread, kThreadA);
 }
@@ -270,6 +279,7 @@ const rt::FunctionEntry kFunctions[] = {  // sorted at start-up
     {kFnWhichAlarm, fn_which_alarm},
     {kFnCancelInterrupted, fn_cancel_interrupted},
     {kFnCancelledByAlarm, fn_cancelled_by_alarm},
+    {kFnSleeper, fn_sleeper},
     {kDVDInit, fn_nothing},  // OSInit calls these four: other libraries', or lifted
     {kInitAudioSystem, fn_nothing},
     {kEXIInit, fn_nothing},
@@ -528,6 +538,86 @@ void test_cancellation(Cpu& c) {
     std::vector<std::string> expected;
     for (int i = 0; i < 64; ++i) { expected.push_back("cancel-me"); expected.push_back("high 5"); }
     expect("cancelled threads' addresses can be reused immediately", expected);
+}
+
+// A thread queue as the guest sees it while threads sleep on it (head +0, tail +4, each sleeper's
+// links at +0x2E0 and +0x2E4, the queue at +0x2DC, the priority at +0x2D0): by priority, a
+// suspended sleeper last at priority 32, a sleeper given another priority moved, and all of it
+// empty again once they are woken.
+void test_queue_structure(Cpu& c) {
+    constexpr uint32_t kThreadC = 0x80100800u, kStackC = 0x80128000u, kQueue2 = 0x80130280u;
+    const auto order = [](uint32_t queue) {
+        std::string out;
+        uint32_t prev = 0;
+        for (uint32_t t = rt::peek32(queue); t; prev = t, t = rt::peek32(t + 0x2E0)) {
+            if (rt::peek32(t + 0x2E4) != prev || rt::peek32(t + 0x2DC) != queue) return out + "broken";
+            out += t == kThreadA ? "A" : t == kThreadB ? "B" : t == kThreadC ? "C" : "?";
+        }
+        return rt::peek32(queue + 4) == prev ? out : out + " bad-tail";
+    };
+    const auto prio = [](uint32_t t) { return std::to_string(rt::peek32(t + 0x2D0)); };
+    os(c, kInitThreadQueue, kQueue2);
+    create(c, kThreadA, kFnSleeper, kQueue2, kStackA, 12);
+    create(c, kThreadB, kFnSleeper, kQueue2, kStackB, 8);
+    create(c, kThreadC, kFnSleeper, kQueue2, kStackC, 12);
+    os(c, kResumeThread, kThreadA);  // each above main: runs at once, and sleeps
+    os(c, kResumeThread, kThreadB);
+    os(c, kResumeThread, kThreadC);
+    note(order(kQueue2));  // B (8) first; A and C (12) in the order they came
+    os(c, kSuspendThread, kThreadB);
+    note(order(kQueue2) + " " + prio(kThreadB) + " " + std::to_string(os(c, kGetThreadPriority, kThreadB)));
+    os(c, kResumeThread, kThreadB);
+    note(order(kQueue2) + " " + prio(kThreadB));
+    os(c, kSetThreadPriority, kThreadC, 4);
+    note(order(kQueue2));
+    os(c, kWakeupThread, kQueue2);  // all three run before this returns (C, B, A)
+    note(order(kQueue2).empty() && rt::peek32(kQueue2 + 4) == 0 && rt::peek32(kThreadA + 0x2E0) == 0 && rt::peek32(kThreadB + 0x2E4) == 0
+             ? "empty"
+             : "left " + order(kQueue2));
+    join(c, kThreadA), join(c, kThreadB), join(c, kThreadC);
+    expect("a thread queue's head, tail and links follow its sleepers, in the OS's order",
+           {"sleeps", "sleeps", "sleeps", "BAC", "ACB 32 8", "BAC 8", "CBA", "woke", "woke", "woke", "empty"});
+
+    // The same queue named by its uncached address is the one queue.
+    create(c, kThreadA, kFnSleeper, 0xC0000000u | (kQueue2 & 0x01FFFFFFu), kStackA, 12);
+    os(c, kResumeThread, kThreadA);
+    note(rt::peek32(kQueue2) == kThreadA ? "on it" : "not on it");
+    os(c, kWakeupThread, kQueue2);
+    join(c, kThreadA);
+    expect("a sleeper on a queue's uncached address is woken by its cached one", {"sleeps", "on it", "woke"});
+}
+
+// A new thread's context, as OSInitContext makes it: its entry (SRR0), stack, argument, return
+// to OSExitThread, MSR; and a detached thread's exit value is left as it was.
+void test_new_thread(Cpu& c) {
+    std::memset(rt::guest_ptr(kThreadA), 0xA5, 0x2C8);
+    create(c, kThreadA, kFnHigh, 77, kStackA, 8);
+    const auto word = [](uint32_t at) { return rt::peek32(kThreadA + at); };
+    note(word(0x198) == kFnHigh && word(4) == kStackA - 8 && word(12) == 77 && word(0x84) == kExitThread && (word(0x19C) & ~0x900u) == 0x9032u &&
+                 word(0) == 0 && word(0x80) == 0 && word(0x88) == 0
+             ? "context"
+             : "bad context");
+    os(c, kResumeThread, kThreadA);
+    join(c, kThreadA);
+    create(c, kThreadA, kFnHigh, 5, kStackA, 8, true);  // detached: runs and ends at once
+    os(c, kResumeThread, kThreadA);
+    note("state " + std::to_string(rt::peek16(kThreadA + 0x2C8)) + (rt::peek32(kThreadA + 0x2D8) == 0xFFFFFFFFu ? " value -1" : " value set"));
+    // An alarm cancelled through the other view of memory doesn't fire.
+    os(c, kCreateAlarm, kAlarm2);
+    c.r[3] = kAlarm2, c.r[4] = 0, c.r[5] = 0, c.r[6] = static_cast<uint32_t>(billy::kTimerHz / 1000), c.r[7] = kFnCancelledAlarm;
+    rt::call(c, kSetAlarm);
+    os(c, kCancelAlarm, 0xC0000000u | (kAlarm2 & 0x01FFFFFFu));
+    lifted_loop(c, 5);
+    // An interrupt whose handler was taken away is dropped, as the OS's dispatcher drops it.
+    os(c, kSetInterruptHandler, 18, 0);
+    os(c, kUnmaskInterrupts, 0x80000000u >> 18);
+    const uint32_t was = os(c, kDisableInterrupts);
+    billy::raise_interrupt(18);
+    os(c, kRestoreInterrupts, was);
+    os(c, kMaskInterrupts, 0x80000000u >> 18);
+    note("dropped");
+    expect("a new thread's context, a detached thread's exit value, an alarm cancelled uncached, a handler-less interrupt",
+           {"context", "high 77", "high 5", "state 0 value -1", "dropped"});
 }
 
 // An alarm's handler cancels the thread it interrupted: the thread ends once the interrupt is over
@@ -804,6 +894,8 @@ int main(int argc, char** argv) {
     test_reschedule(c);
     test_cancellation(c);
     test_cancel_from_interrupt(c);
+    test_queue_structure(c);
+    test_new_thread(c);
     test_alarm_and_sleep(c);
     test_alarm_order(c);
     test_interrupts(c);

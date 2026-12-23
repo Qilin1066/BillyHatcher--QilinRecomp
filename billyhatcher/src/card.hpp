@@ -17,6 +17,10 @@ bool card_present(uint32_t slot);
 // Whether a card is in the middle of a call (a write committed when its time is up): the game's
 // thread's, as the cards are.
 bool card_busy();
+// The reset (OSResetSystem): every change a card has under way (a write, a create, a delete, a
+// status) is made now, whole, rather than when the card's time is up, so that a reset that can't
+// wait for it doesn't lose it; its callback still comes then, with the result it had. How many.
+unsigned card_finish_now();
 // Whether a call that changes a card (a write, a create, a delete) is under way, or the last one
 // ended less than `quiet_ns` ago, so that more of the same save is likely to follow: any thread
 // (main.cpp's quit lets a save finish first).

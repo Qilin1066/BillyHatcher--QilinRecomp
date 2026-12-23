@@ -90,6 +90,22 @@ int main(int argc, char** argv) {
     advance(cpu, us(10));
     check(callbacks.size() == 3, "without a callback a transfer just ends");
     ar("ARStartDMA", 0, from, 0x4000, 0x20);  // (a second one starting shows the first had ended)
+    advance(cpu, us(10));
+
+    // A transfer is over at its time whether or not its interrupt has been taken (the game's
+    // interrupts off): the next may start then. The interrupt is one bit: transfers ended before
+    // it is taken are told once.
+    ar("ARRegisterDMACallback", cb);
+    callbacks.clear();
+    ar("ARStartDMA", 0, from, 0x4000, 0x200);
+    now += us(100);  // its time passes with nothing delivered
+    ar("ARStartDMA", 1, to, 0x4000, 0x200);
+    check(callbacks.empty(), "a transfer started after the last one's time, before its interrupt, starts");
+    now += us(100);
+    advance(cpu, 0);
+    check(callbacks.size() == 1 && callbacks[0].fn == cb, "both over before the interrupt was taken: one callback");
+    advance(cpu, us(100));
+    check(callbacks.size() == 1, "and nothing after");
 
     check(exi(0, 2) == 1 && rt::peek32(id) == 0, "serial port 1 answers as a bare connector: no Broadband Adapter");
     check(exi(0, 0) == 0 && exi(1, 0) == 0, "an empty card slot has no ID");

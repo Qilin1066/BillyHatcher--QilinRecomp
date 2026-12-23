@@ -37,7 +37,11 @@ void os_get_time(rt::Cpu& c) {  // the OS's clock, where card.cpp calls it
     c.r[4] = static_cast<uint32_t>(t);
 }
 const rt::FunctionEntry kFunctions[] = {{0x801D98B8u, os_get_time}};  // OSGetTime
+uint64_t g_lag = 0;  // how far the game's clock is behind the calendar (os.cpp's calendar_lag_ticks)
 }  // namespace
+namespace billy {
+uint64_t calendar_lag_ticks() { return g_lag; }
+}
 namespace qilin::host {
 fs::path user_folder() { return folder; }
 }
@@ -501,6 +505,34 @@ int main() {
         check(mounted == 0 && call("CARDOpen", 0, name2, info2) == -4 && free_now > 0 && free_now <= 251 * 8192,
               "a file grown past the card's room while it was out is left out; the card's free space stays a card's");
         fs::remove(bannered);
+    }
+
+    // ---- the calendar's time on a file, though the game's clock stood still a while (the menu open,
+    // the PC asleep); and a reset that can't wait: the change under way is made at once, whole,
+    // and its callback still comes when the card's time is up, with the result it had.
+    {
+        callbacks.clear();
+        g_lag = 3600 * billy::kTimerHz;  // an hour behind
+        set(name2, "Reset");
+        check(create(0, name2, 8192, info) == 0 && call("CARDGetStatus", 0, rt::peek32(info + 4), stat) == 0 &&
+                  rt::peek32(stat + 0x24) == kSeconds + 3600,
+              "a file is stamped with the calendar's time, not the game's clock left behind by an hour");
+        g_lag = 0;
+        const fs::path reset_save = folder / "card-a" / "GEZE8P-Reset.gci";
+        std::memset(rt::guest_ptr(buffer), 0x6B, 8192);
+        check(call("CARDWriteAsync", info, buffer, 8192, 0, done) == 0 && bytes(reset_save)[64] == '\xFF',
+              "a write under way has changed nothing yet");
+        check(billy::card_finish_now() == 1 && bytes(reset_save)[64] == '\x6B' && bytes(reset_save)[64 + 8191] == '\x6B' &&
+                  !fs::exists(tmp_of(reset_save)),
+              "the reset makes it now, whole");
+        check(billy::card_finish_now() == 0, "and only once");
+        const size_t heard = callbacks.size();
+        advance(cpu, ms(400));
+        check(callbacks.size() == heard + 1 && callbacks.back().fn == done && callbacks.back().a1 == 0 &&
+                  call("CARDGetResultCode", 0) == 0 && bytes(reset_save)[64] == '\x6B',
+              "its callback comes at the card's time with READY, and the card is free again");
+        callbacks.clear();
+        check(remove(0, name2) == 0 && !fs::exists(reset_save), "(and it goes)");
     }
 
     fs::remove_all(folder);

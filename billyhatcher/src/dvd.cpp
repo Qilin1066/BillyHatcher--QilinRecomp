@@ -255,12 +255,16 @@ void finish(Cpu& c, const Command& cmd, uint32_t state, int32_t result, bool dri
         // The SDK calls it from the drive's interrupt, interrupts off. A cancel
         // comes here from the caller's own thread: off for the callback there
         // too, so nothing is delivered (and no thread switched to) inside it.
-        const bool enabled = interrupts_enabled();
+        // A cancel made from inside a read's callback (of another block, waiting) finishes inside
+        // this one: the drive stays the dummy's until the outer callback is over. (It was the
+        // drive's again after the inner one, and a read the outer callback queued then started
+        // before its callback had returned.)
+        const bool enabled = interrupts_enabled(), was_finishing = g_finishing;
         set_interrupts_enabled(false);
-        g_finishing = drive;
+        g_finishing = was_finishing || drive;
         if (cmd.callback) guest_callback(c, cmd.callback, static_cast<uint32_t>(result), cmd.block);
         if (cancel_callback) guest_callback(c, cancel_callback, 0, cmd.block);
-        g_finishing = false;
+        g_finishing = was_finishing;
         set_interrupts_enabled(enabled);
     }
     if (drive) start_next();

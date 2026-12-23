@@ -221,8 +221,17 @@ void poll_retrace() {
             }
             if (g_retraces % 300 == 0) report();
             if (g_flush_pending) {
-                if (g_flushed.tv != g_shown.tv) set_pal50(g_flushed.tv == 1);  // the field rate changes with the mode shown
+                const bool new_rate = g_flushed.tv != g_shown.tv && (g_flushed.tv == 1) != (g_shown.tv == 1);
                 g_shown = g_flushed, g_flush_pending = false;
+                if (new_rate) {
+                    // The field rate changes with the mode shown, and the field beginning here is the
+                    // new mode's first: the next retrace is a field of the new length away. (It came at
+                    // the old one's, the first field after a change of 50 and 60 Hz the wrong length.)
+                    set_pal50(g_shown.tv == 1);
+                    g_next_retrace = time_base() + g_period.load(std::memory_order_relaxed);
+                    g_next_retrace_seen.store(g_next_retrace, std::memory_order_relaxed);
+                    note_deadline(g_next_retrace);
+                }
             }
             show_frame(g_shown.black ? 0 : g_shown.fb, g_shown.width, g_shown.height);
             if (g_post_cb) guest_callback(c, g_post_cb, g_retraces, 0);
@@ -239,6 +248,7 @@ void VIInit(Cpu&) {
     g_set.tv = g_flushed.tv = g_shown.tv = tv;
     set_pal50(tv == 1);
     g_next_retrace = time_base() + g_period.load(std::memory_order_relaxed);
+    g_next_retrace_seen.store(g_next_retrace, std::memory_order_relaxed);  // (the main thread's pacing: from the first)
     add_timer_source(poll_retrace, [] { return g_next_retrace; }, true);  // it paces the frames
 }
 
