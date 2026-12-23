@@ -36,6 +36,7 @@
 #include "guest_clock.hpp"
 #include "input.hpp"
 #include "priority.hpp"
+#include "threads.hpp"
 #include "qilin/rt/options.hpp"
 #include "qilin/rt/report.hpp"
 
@@ -522,18 +523,57 @@ void OSPanic(Cpu& c) {
 
 
 // ---- error handlers (crash screens for CPU exceptions): kept in the OS's
-// own table, never called; a fault in the guest stops the runtime with its
-// own report. A handler for floating-point exceptions (16) makes the OS turn
-// them on in every thread's context: lifted code raises none, so that's only said.
+// own table; a fault in the guest stops the runtime with its own report. The
+// one for floating-point exceptions (16, OS_ERROR_FPE) is called: installing
+// it turns them on in every thread (MSR FE0 and FE1, FPSCR's enables from
+// __OSFpscrEnableBits, with non-IEEE mode), as the SDK does, and the lifted
+// code's FP enabled exception reaches it (fpe_exception) with the thread's
+// context, as __OSUnhandledException hands it over; the program goes on after
+// the instruction with the FPSCR the handler leaves in the context.
+namespace {
+void fpe_exception(Cpu& c, uint32_t pc) {
+    const uint32_t handler = rt::peek32(build::at("__OSErrorTable") + 4 * 16);
+    if (!handler) {
+        c.hooks->trap(c, pc, "floating-point enabled exception (FPSCR[FEX] with MSR[FE0/FE1] set) and no handler for it");
+        return;
+    }
+    static unsigned said = 0;
+    if (said++ < 5) rt::log("a floating-point exception at %08X (FPSCR %08X): the game's handler %08X", pc, c.fpscr, handler);
+    // The context as the exception saved it: the thread's own (its OSThread starts with it).
+    const uint32_t ctx = current_context();
+    if (ctx) {
+        for (unsigned i = 0; i < 32; ++i) rt::poke32(ctx + 4 * i, c.r[i]);
+        rt::poke32(ctx + 0x80, c.cr), rt::poke32(ctx + 0x84, c.lr), rt::poke32(ctx + 0x88, c.ctr), rt::poke32(ctx + 0x8C, c.xer());
+        for (unsigned i = 0; i < 32; ++i) {
+            const uint64_t f = std::bit_cast<uint64_t>(c.ps0[i]), g = std::bit_cast<uint64_t>(c.ps1[i]);
+            rt::poke32(ctx + 0x90 + 8 * i, uint32_t(f >> 32)), rt::poke32(ctx + 0x94 + 8 * i, uint32_t(f));
+            rt::poke32(ctx + 0x1C8 + 8 * i, uint32_t(g >> 32)), rt::poke32(ctx + 0x1CC + 8 * i, uint32_t(g));
+        }
+        rt::poke32(ctx + 0x194, c.fpscr);
+        rt::poke32(ctx + 0x198, pc);
+        rt::poke32(ctx + 0x19C, c.msr | 0x00100000u);  // SRR1: a floating-point enabled program exception
+    }
+    const uint32_t r6 = c.r[6];
+    c.r[6] = 0;  // dar (r5: dsisr, 0 as well)
+    guest_callback(c, handler, 16, ctx, 0);
+    c.r[6] = r6;
+    // On after the instruction, with the FPSCR the handler left (cleared causes, or the exception again).
+    if (ctx) rt::fp::write_fpscr(c, rt::peek32(ctx + 0x194), 0xFFFFFFFFu);
+}
+[[maybe_unused]] const bool g_fpe_hooked = (rt::fp::g_enabled_exception = fpe_exception, true);
+}  // namespace
+
 void OSSetErrorHandler(Cpu& c) {  // (error, handler) -> the previous handler
     const uint32_t e = c.r[3] & 0xFFFFu;
     if (e >= 17) rt::fatal(&c, "OSSetErrorHandler for error %u", e);
     const uint32_t table = build::at("__OSErrorTable");
     const uint32_t was = rt::peek32(table + 4 * e);
     rt::poke32(table + 4 * e, c.r[4]);
-    if (e == 16 && c.r[4] && !was)
-        rt::log("the game installs a handler for floating-point exceptions (enable bits %02X): none are raised here",
-                rt::peek32(build::at("__OSFpscrEnableBits")) & 0xF8u);
+    if (e == 16 && (c.r[4] != 0) != (was != 0)) {
+        const uint32_t enables = rt::peek32(build::at("__OSFpscrEnableBits")) & 0xF8u;
+        set_fp_exceptions(c.r[4] != 0, enables);
+        rt::log("the game %s its handler for floating-point exceptions (enable bits %02X)", c.r[4] ? "installs" : "takes away", enables);
+    }
     c.r[3] = was;
 }
 

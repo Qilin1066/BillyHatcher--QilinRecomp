@@ -590,6 +590,14 @@ uint64_t arg64(const Cpu& c, unsigned r) { return uint64_t{c.r[r]} << 32 | c.r[r
 // waits (the idle loop's), not the thread asleep whose host thread the handler borrows.
 void OSGetCurrentThread(Cpu& c) { c.r[3] = rt::peek32(kCurrentThread); }
 
+// A thread's FPSCR exception enables and non-IEEE mode set (FEX summarised again). Not through
+// fp::write_fpscr, which sets the rounding mode of the host thread calling it: here, another's.
+void set_enables(Cpu& cpu, uint32_t bits) {
+    uint32_t f = (cpu.fpscr & ~0xFCu) | (bits & 0xFCu);
+    f = rt::fp::enabled_exception_bits(f) ? f | 0x40000000u : f & ~0x40000000u;
+    cpu.fpscr = f;
+}
+
 void OSCreateThread(Cpu& c) {  // (thread, func, param, stack, stackSize, priority, attr) -> BOOL
     const uint32_t t = object_address(c.r[3], kThreadSize), func = c.r[4], param = c.r[5], stack = c.r[6], size = c.r[7], attr = c.r[9];
     const int32_t prio = static_cast<int32_t>(c.r[8]);
@@ -640,6 +648,10 @@ void OSCreateThread(Cpu& c) {  // (thread, func, param, stack, stackSize, priori
     if (rt::peek32(fpe_handler()) != 0) {
         msr |= 0x900u;
         rt::poke32(t + kContextFpscr, (rt::peek32(build::at("__OSFpscrEnableBits")) & 0xF8u) | 0x4u);
+        // The host CPU it runs on too: the lifted code raises the exception by its MSR and FPSCR, which
+        // only the guest's context had (the handler was never reached).
+        n.msr |= 0x900u;
+        set_enables(n, (rt::peek32(build::at("__OSFpscrEnableBits")) & 0xF8u) | 0x4u);
         std::memset(rt::guest_ptr(t + kContextFprs), 0xFF, 32 * 8);
         std::memset(rt::guest_ptr(t + kContextPsfs), 0xFF, 32 * 8);
         rt::poke16(t + kContextState, 1);  // OS_CONTEXT_STATE_FPSAVED: the FPRs are in the context
@@ -907,6 +919,19 @@ void log_threads() {
                 double(t->ran_ns) / 1e6, t->cpu->lr, stack.c_str());
     }
 }
+
+void set_fp_exceptions(bool on, uint32_t enables) {
+    const uint32_t fpscr_bits = on ? (enables & 0xF8u) | 0x4u : 0u;
+    for (auto& [guest, t] : g_threads) {
+        if (t->state == kMoribund) continue;
+        Cpu& cpu = *t->cpu;
+        cpu.msr = on ? cpu.msr | 0x900u : cpu.msr & ~0x900u;
+        set_enables(cpu, fpscr_bits);
+        rt::poke32(guest + kContextSrr1, on ? rt::peek32(guest + kContextSrr1) | 0x900u : rt::peek32(guest + kContextSrr1) & ~0x900u);
+        rt::poke32(guest + kContextFpscr, (rt::peek32(guest + kContextFpscr) & ~0xFCu) | fpscr_bits);
+    }
+}
+uint32_t current_context() { return g_current ? g_current->guest : 0; }
 
 uint64_t thread_switches() { return g_switches.load(std::memory_order_relaxed); }
 
