@@ -102,6 +102,7 @@
 - Code that switches the floating-point rounding mode no longer stops the game with an "unsupported FPSCR" error; the rounding mode is honoured.
 - Code that turns off the GameCube's flush-to-zero mode now gets tiny (denormal) values as the console does, rather than zeros.
 - A floating-point exception handler the game installs (OS_ERROR_FPE) is now switched on in every thread and called with the thread's saved state, instead of being ignored.
+- The game's code runs faster in busy scenes: the translated code no longer re-reads a status flag the game never sets, or its two fixed data base registers, around every function call.
 
 ### Discs
 

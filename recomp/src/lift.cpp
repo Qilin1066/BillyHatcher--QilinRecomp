@@ -659,6 +659,7 @@ public:
 private:
     // Register uses, recorded as the body is emitted.
     std::string R(unsigned n) {
+        if (f_.small_data_fixed && (n == 2 || n == 13)) return hex(n == 2 ? f_.r2_value : f_.r13_value);  // (LiftInput::small_data_fixed)
         gprs_.insert(n);
         return std::format("r{}", n);
     }
@@ -679,8 +680,8 @@ private:
         crs_.insert(n);
         return std::format("cr{}", n);
     }
-    std::string SO() { return use("so"); }
-    std::string OV() { return use("ov"); }
+    std::string SO() { return f_.xer_sticky_zero ? "0u" : use("so"); }  // (LiftInput::xer_sticky_zero)
+    std::string OV() { return f_.xer_sticky_zero ? "0u" : use("ov"); }
     std::string CA() { return use("ca"); }
     std::string LR() { return use("lr"); }
     std::string CTR() { return use("ctr"); }
@@ -930,6 +931,7 @@ public:
         unsigned bit = 8;
         for (const char* name : {"lr", "ctr", "so", "ov", "ca"}) s.own.other |= specials_.contains(name) ? 1u << bit : 0u, ++bit;
         if (writes_gqr_) s.own.other |= RegSet::kWritesGqr;
+        for (const Regs& d : defs_) s.assigned |= static_cast<uint32_t>(d.g);
         s.callees = callees_;
         return s;
     }
@@ -1536,6 +1538,10 @@ private:
             line(s + " }");
             return true;
         };
+        if (overflow_form && f_.xer_sticky_zero) {  // (the program was said to have none)
+            error_ = std::format("{}o in a program said never to set XER[SO]", ppc::spec(in.op).name);
+            return false;
+        }
         if (overflow_form) {
             const std::string carry = std::format("add_carry(x, y, {0}, {0})", CA());
             switch (in.op) {
@@ -1752,7 +1758,8 @@ private:
             line(in.crfd() == in.crfs() ? std::string("/* mcrf to itself */") : std::format("{} = {};", CR(in.crfd()), CR(in.crfs())));
             return true;
         case Op::mcrxr:
-            line(std::format("{} = ({} << 3) | ({} << 2) | ({} << 1); {} = 0u; {} = 0u; {} = 0u;", CR(in.crfd()), SO(), OV(), CA(), SO(), OV(), CA()));
+            if (f_.xer_sticky_zero) line(std::format("{} = {} << 1; {} = 0u;", CR(in.crfd()), CA(), CA()));
+            else line(std::format("{} = ({} << 3) | ({} << 2) | ({} << 1); {} = 0u; {} = 0u; {} = 0u;", CR(in.crfd()), SO(), OV(), CA(), SO(), OV(), CA()));
             return true;
         case Op::mfcr: {
             std::string v;
@@ -1793,7 +1800,10 @@ private:
             const unsigned n = in.spr();
             if (n == kLr) line(std::format("{} = {};", LR(), R(d)));
             else if (n == kCtr) line(std::format("{} = {};", CTR(), R(d)));
-            else if (n == kXer)
+            else if (n == kXer && f_.xer_sticky_zero) {
+                error_ = "mtxer in a program said never to set XER[SO]";
+                return false;
+            } else if (n == kXer)
                 line(std::format("{0} = {4} >> 31; {1} = ({4} >> 30) & 1u; {2} = ({4} >> 29) & 1u; c.xer_bc = {4} & 0x7Fu;", SO(), OV(), CA(), "", R(d)));
             else if (const auto value = supervisor_register(n); !value.empty()) {
                 const auto reg = R(d);

@@ -1095,6 +1095,47 @@ void test_lift() {
                   {0x80003008, ppc::decode(0x4E800020u)}};  // blr
     const Lifted sl = lift(self);
     CHECK(sl.ok && sl.code.contains("fp::add_s(f2, f3)") && !sl.code.contains("c.ps0[5]"));
+
+    // A program where nothing sets XER[SO] or XER[OV] (LiftInput::xer_sticky_zero): compares and
+    // record forms take a constant 0 for SO, and mcrxr moves only CA. cmpwi r3,0; andi. r4,r3,1;
+    // mcrxr cr2; blr. Without the flag the same code keeps SO and OV.
+    auto words = [](std::initializer_list<uint32_t> ws) {
+        LiftInput in;
+        in.start = 0x80003000;
+        uint32_t a = in.start;
+        for (uint32_t w : ws) in.insns.emplace_back(a, ppc::decode(w)), a += 4;
+        in.is_function = [](uint32_t) { return true; };
+        return in;
+    };
+    LiftInput xer = words({0x2C030000u, 0x70640001u, 0x7D000400u, 0x4E800020u});
+    CHECK(lift(xer).code.contains("compare_signed(static_cast<int32_t>(r3), 0, so);") && lift(xer).code.contains("c.xer_so = so;"));
+    xer.xer_sticky_zero = true;
+    const Lifted zero = lift(xer);
+    CHECK(zero.ok && zero.code.contains("cr0 = compare_signed(static_cast<int32_t>(r3), 0, 0u);"));
+    CHECK(zero.code.contains("r4 = r3 & 1u; cr0 = record(r4, 0u);") && zero.code.contains("cr2 = ca << 1; ca = 0u;"));
+    CHECK(!zero.code.contains("so") && !zero.code.contains("xer_ov"));
+    // An overflow form or mtxer under the flag is the program-wide scan's mistake: refused, not lifted wrong.
+    LiftInput add_ov = words({0x7C632614u, 0x4E800020u});  // addo r3,r3,r4
+    CHECK(lift(add_ov).ok);
+    add_ov.xer_sticky_zero = true;
+    CHECK(!lift(add_ov).ok);
+    LiftInput mtxer = words({0x7C6103A6u, 0x4E800020u});
+    mtxer.xer_sticky_zero = true;
+    CHECK(!lift(mtxer).ok);
+
+    // A program that never writes r2 or r13 (LiftInput::small_data_fixed): accesses off them are
+    // to known addresses, and neither register is read from the Cpu or written back.
+    // lwz r3,-6800(r2); stw r3,8(r13); addi r3,r2,16; blr.
+    LiftInput sda = words({0x8062E570u, 0x906D0008u, 0x38620010u, 0x4E800020u});
+    CHECK(lift(sda).code.contains("c.r[2]"));
+    sda.small_data_fixed = true;
+    sda.r2_value = 0x802CE2E0u, sda.r13_value = 0x802CB900u;
+    const Lifted fixed = lift(sda);
+    CHECK(fixed.ok && fixed.code.contains("r3 = read32(m, 0x802CE2E0u - 6800u);") && fixed.code.contains("write32(m, 0x802CB900u + 8u, r3);"));
+    CHECK(fixed.code.contains("r3 = 0x802CE2E0u + 16u;") && !fixed.code.contains("c.r[2]") && !fixed.code.contains("c.r[13]"));
+    // What tells the lifter it may: each function's summary has the registers it writes.
+    CHECK(summarize(sda).assigned == 1u << 3);
+    CHECK(summarize(words({0x3862FFF0u, 0x39A00000u, 0x4E800020u})).assigned == (1u << 3 | 1u << 13));  // addi r3,r2,-16; li r13,0
 }
 
 // The floating-point primitives lifted code and the differential test's

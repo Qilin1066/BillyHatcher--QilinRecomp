@@ -208,7 +208,8 @@ int main() {
             c.dec_value = c.cr;
             c.dec_written_at = test_time_base() - c.hid0;
             for (auto& counter : c.pmc) counter = value();
-            c.set_xer(static_cast<uint32_t>(rng()));
+            c.set_xer(static_cast<uint32_t>(rng()) & (t.constants ? 0x3FFFFFFFu : 0xFFFFFFFFu));  // (SO and OV clear where the lift knows them so)
+            c.r[2] = seqtest::kSmallData2, c.r[13] = seqtest::kSmallData13;
             c.lr = value();
             c.ctr = value();
             for (uint32_t& g : c.gqr) g = quant ? quant_gqr() : valid_gqr();  // (an invalid type traps from inside a helper: not compared here)

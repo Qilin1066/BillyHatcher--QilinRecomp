@@ -679,7 +679,7 @@ int cmd_lift(const Args& a) {
     // functions. Replaced and dropped code never runs as guest code, and the runtime's natives
     // never write a GQR (Billy Hatcher's one other mtspr GQR0 is in MetroTRK's register restore,
     // dropped with the rest of the debugger stub: counting it kept every psq on the slow path).
-    bool strict_fp = false, gqr0_float = true;
+    bool strict_fp = false, gqr0_float = true, xer_sticky_zero = true;
     for (const auto& [start, f] : cfg.functions()) {
         const PlanRange* r = plan_of(start);
         const bool lifted_here = !r || r->plan == "lift" || r->plan == "wrap";
@@ -687,8 +687,28 @@ int cmd_lift(const Args& a) {
             const ppc::Insn in = cfg.insn(at);
             if (lifted_here && changes_rounding(in)) strict_fp = true;
             if (lifted_here && in.op == ppc::Op::mtspr && in.spr() == 912) gqr0_float = false;
+            // XER[SO] and XER[OV] are set only by the overflow-enable forms and mtxer (LiftInput::xer_sticky_zero).
+            if (lifted_here && (((ppc::spec(in.op).flags & ppc::kOe) && in.oe()) || (in.op == ppc::Op::mtspr && in.spr() == 1)))
+                xer_sticky_zero = false;
         }
     }
+    // The small data bases (LiftInput::small_data_fixed): __init_registers' values, which the
+    // runtime sets before any lifted code runs and gives every new thread, where no lifted
+    // function writes r2 or r13. The lifted main checks them once, as it starts.
+    uint32_t r2_value = build ? build->address("_SDA2_BASE_") : 0, r13_value = build ? build->address("_SDA_BASE_") : 0;
+    bool small_data_fixed = !a.full_sync && r2_value && r13_value;
+    for (const auto& [start, f] : cfg.functions()) {
+        const PlanRange* r = plan_of(start);
+        if (!small_data_fixed || (r && r->plan != "lift" && r->plan != "wrap")) continue;
+        const auto it = summaries.find(start);
+        const uint32_t writes = it != summaries.end() ? it->second.assigned : summarize(lift_input(cfg, f)).assigned;
+        if (writes & (1u << 2 | 1u << 13)) {
+            std::println(stderr, "qilin: {:08X} writes r2 or r13: the small data bases stay registers", start);
+            small_data_fixed = false;
+        }
+    }
+    if (a.full_sync) xer_sticky_zero = false;  // (everything as it was, to measure against)
+    const uint32_t main_at = build ? build->address("main") : 0;
     if (strict_fp) std::println(stderr, "qilin: the program changes FPSCR[RN]: the lifted files ask for the strict floating-point environment");
     auto flush = [&] {
         if (chunk.empty() && !a.files) return;
@@ -720,6 +740,8 @@ int cmd_lift(const Args& a) {
             input.callee_regs = callee_regs;
             input.name = fn_name(start) + "_wrapped";
             input.gqr0_float = gqr0_float;
+            input.xer_sticky_zero = xer_sticky_zero;
+            input.small_data_fixed = small_data_fixed, input.r2_value = r2_value, input.r13_value = r13_value;
             input.rel_ha = rel_ha;
             input.relocatable = in_module(start);
             const Lifted l = lift(input);
@@ -748,10 +770,15 @@ int cmd_lift(const Args& a) {
         input.paired_vectors = !a.no_ps_vectors;  // (paired singles as two floats each, to measure against)
         input.callee_regs = callee_regs;         // (--full-sync: nothing known, everything goes back and forth)
         input.gqr0_float = gqr0_float;
+        input.xer_sticky_zero = xer_sticky_zero;
+        input.small_data_fixed = small_data_fixed, input.r2_value = r2_value, input.r13_value = r13_value;
         input.rel_ha = rel_ha;
         input.relocatable = in_module(start);
         const char* native = a.full_sync || input.relocatable ? nullptr : native_memory_helper(dol, build, f);
         if (native) input.native_entry = std::format("    if ({}(c)) return;\n", native);
+        if (small_data_fixed && start == main_at)  // (the lift's small data bases: the runtime's, once, as the game starts)
+            input.native_entry += std::format("    if (c.r[2] != 0x{:08X}u || c.r[13] != 0x{:08X}u) [[unlikely]] c.hooks->trap(c, 0x{:08X}u, \"r2 or r13 isn't the small data base the program was lifted with\");\n",
+                                              r2_value, r13_value, start);
         const Lifted l = lift(input);
         if (l.ok) {
             chunk += l.code + "\n";

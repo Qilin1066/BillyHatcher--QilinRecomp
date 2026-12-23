@@ -10,6 +10,10 @@ namespace qilin::seqtest {
 // Case k's caller is at kSeqBase + kCaseStride * k, its callee (if any) kCalleeOffset above.
 constexpr uint32_t kSeqBase = 0x81000000u, kCaseStride = 0x200u, kCalleeOffset = 0x100u;
 constexpr unsigned kMaxWords = 48;
+// r2 and r13: memory bases the programs never write, in the run's window. Half the programs that
+// set neither XER[SO] nor XER[OV] are lifted as a game is where that holds of the whole program
+// (LiftInput::xer_sticky_zero, small_data_fixed): the run starts those with SO and OV clear.
+constexpr uint32_t kSmallData2 = 0x80105000u, kSmallData13 = 0x80109000u;
 
 struct Case {
     uint32_t start;
@@ -18,6 +22,7 @@ struct Case {
     unsigned callee_count;          // the callee's words (0: none)
     uint32_t callee_words[kMaxWords];
     ::qilin::rt::GuestFn fn;        // the caller, lifted
+    bool constants;                 // lifted with SO, OV, r2 and r13 known (above)
 };
 extern const Case kCases[];
 extern const unsigned kCaseCount;
