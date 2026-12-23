@@ -83,6 +83,31 @@ uint64_t calendar_lag_ticks();
 // same frames; only the host does their work faster than real time. Set
 // before the clock is first read (the boot).
 void set_clock_speed(double speed);
+// Tests only (BILLY_DETERMINISTIC, runs without a window or sound): the guest's clock is the
+// guest's own, so a scripted run shows the same pictures every time. It stands still while the
+// game works, but for a fixed step at each reading of it by the game's thread, and moves on only
+// when every guest thread waits, straight to the next deadline (the retrace, an alarm, a disc
+// read's end); the host then waits until its own clock (times BILLY_SPEED) has caught up, so
+// pictures still come at the console's pace. The calendar starts at a fixed date. With it the
+// GPU's commands are decoded on the guest's thread (gpu.cpp), the scripts are played where the
+// game reads its pads (input.hpp's set_pad_source), and the EFB's depth peeks read far. Set
+// before the clock is first read (the boot).
+void set_deterministic();
+inline std::atomic<bool> g_deterministic{false};  // (set_deterministic's; inline: the tests' builds link no os.cpp)
+inline bool deterministic() { return g_deterministic.load(std::memory_order_relaxed); }
+// A host thread that runs guest code (the boot's, each guest thread's): its readings of the clock
+// are the game's own (set_deterministic's step).
+void mark_guest_thread();
+// Held while the game's thread waits on another host thread (the drawing thread reaching a
+// copy the CPU reads, the recorder's room): the deterministic clock's watchdog doesn't take that
+// stillness for a loop spinning on nothing.
+inline std::atomic<int> g_det_host_waits{0};
+struct DetHostWait {
+    DetHostWait() { g_det_host_waits.fetch_add(1, std::memory_order_relaxed); }
+    ~DetHostWait() { g_det_host_waits.fetch_sub(1, std::memory_order_relaxed); }
+    DetHostWait(const DetHostWait&) = delete;
+    DetHostWait& operator=(const DetHostWait&) = delete;
+};
 // Whether a component cable is plugged in (VIGetDTVStatus): always, as progressive scan is
 // always on (vi.cpp, ask_progressive).
 inline std::atomic<bool> g_component_cable{true};

@@ -90,8 +90,17 @@ void gc_stick(float right, float up, int8_t& x, int8_t& y, int full) {
 
 }  // namespace
 
+namespace {
+std::atomic<PadSource> g_pad_source{nullptr};
+}  // namespace
+void set_pad_source(PadSource source) { g_pad_source.store(source, std::memory_order_release); }
+
 GcPad gc_pad(int port) {
     if (port < 0 || port >= kGcPorts) return GcPad{};
+    if (const PadSource source = g_pad_source.load(std::memory_order_acquire)) {
+        GcPad pad{};
+        if (source(port, pad)) return pad;
+    }
     return unpack(g_pads[port].load(std::memory_order_relaxed));
 }
 void gc_rumble(int port, bool on) {
@@ -99,6 +108,10 @@ void gc_rumble(int port, bool on) {
 }
 GcPad consume_gc_pad(int port) {
     if (port < 0 || port >= kGcPorts) return GcPad{};
+    if (const PadSource source = g_pad_source.load(std::memory_order_acquire)) {  // (its presses are its own: no taps to keep)
+        GcPad pad{};
+        if (source(port, pad)) return pad;
+    }
     Presses& in = g_presses[port];
     const std::lock_guard lock(in.lock);
     GcPad pad = gc_pad(port);

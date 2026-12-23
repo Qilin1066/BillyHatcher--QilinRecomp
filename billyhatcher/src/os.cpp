@@ -973,7 +973,34 @@ std::condition_variable& g_pause_cv = *new std::condition_variable;
 bool g_parked = false;  // under g_pause_lock
 }  // namespace
 
+// ---- BILLY_DETERMINISTIC (os.hpp's set_deterministic): the guest's own clock, in ns.
+namespace {
+std::atomic<bool>& g_det = g_deterministic;
+std::atomic<int64_t> g_det_ns{0};
+thread_local bool tl_guest = false;
+// What one reading of the clock by the game's thread costs it. Small against a frame (the game
+// reads it some hundreds of times in one), large enough that a loop timing itself by the clock
+// (OSGetTick until n ticks have passed) gets there in a few thousand passes.
+constexpr int64_t kDetReadStep = 40;
+// 1 January 2004, 12:00: the calendar of every deterministic run (seconds since 2000).
+constexpr uint64_t kDetEpoch = (uint64_t{1461} * 86400 + 12 * 3600) * kTimerHz;
+void det_crossed(int64_t ns);  // (below, beside the poll clock's deadline)
+int64_t det_read() {
+    if (!tl_guest) return g_det_ns.load(std::memory_order_relaxed);
+    const int64_t v = g_det_ns.fetch_add(kDetReadStep, std::memory_order_relaxed) + kDetReadStep;
+    det_crossed(v);
+    return v;
+}
+}  // namespace
+
+void set_deterministic() {
+    g_det.store(true, std::memory_order_relaxed);
+    rt::log("deterministic run (BILLY_DETERMINISTIC: tests only): the game's clock is its own, its calendar 2004-01-01");
+}
+void mark_guest_thread() { tl_guest = true; }
+
 uint64_t time_base() {
+    if (g_det.load(std::memory_order_relaxed)) return kDetEpoch + static_cast<uint64_t>(det_read()) * 81u / 2000u;
     return g_epoch + static_cast<uint64_t>(g_clock.read(host_ns)) * 81u / 2000u;  // 40.5 MHz
 }
 }  // namespace billy
@@ -990,12 +1017,15 @@ void set_clock_speed(double speed) {
 }
 
 uint64_t steady_ns_at(uint64_t t) {
-    int64_t since_boot = g_clock.host_at(static_cast<int64_t>((t - g_epoch) * 2000u / 81u));
+    // (Deterministic: the guest's clock runs ahead of the host's by at most the host's wait for it.)
+    int64_t since_boot = g_det.load(std::memory_order_relaxed) ? static_cast<int64_t>((t - std::min(t, kDetEpoch)) * 2000u / 81u)
+                                                               : g_clock.host_at(static_cast<int64_t>((t - g_epoch) * 2000u / 81u));
     if (g_speed != 1.0) since_boot = int64_t(double(since_boot) / g_speed);
     return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(g_boot.time_since_epoch()).count() + since_boot);
 }
 
 uint64_t calendar_lag_ticks() {
+    if (g_det.load(std::memory_order_relaxed)) return 0;
     const int64_t host = host_ns(), guest = g_clock.read([host] { return host; });
     return host > guest ? static_cast<uint64_t>(host - guest) * 81u / 2000u : 0;
 }
@@ -1166,6 +1196,23 @@ std::atomic<uint64_t> g_idle_ns{0};
 }
 void idle_sleep(uint64_t ns, bool on_time) {
     const auto t0 = std::chrono::steady_clock::now();
+    if (g_det.load(std::memory_order_relaxed)) {
+        // The guest's clock goes straight on to the end of the wait, whatever wakes the host meanwhile;
+        // the host waits for its own clock (times BILLY_SPEED) to catch up, so the game keeps its pace.
+        const int64_t target = g_det_ns.load(std::memory_order_relaxed) + static_cast<int64_t>(ns);
+        const int64_t host = host_ns();
+        if (target > host) {
+            const DetHostWait pacing;
+            idle_sleep_for(host_wait(static_cast<uint64_t>(target - host)), false);
+        }
+        int64_t was = g_det_ns.load(std::memory_order_relaxed);
+        while (was < target && !g_det_ns.compare_exchange_weak(was, target, std::memory_order_relaxed)) {
+        }
+        det_crossed(target);
+        g_idle_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()),
+                            std::memory_order_relaxed);
+        return;
+    }
     idle_sleep_for(host_wait(ns), on_time);
     g_idle_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()),
                         std::memory_order_relaxed);
@@ -1213,7 +1260,33 @@ void publish_deadline(uint64_t t, uint64_t now) {
     g_published_at.store(now, std::memory_order_relaxed);
     if (t < was && t < g_clock_until.load() && g_clock_running.load(std::memory_order_relaxed)) wake_clock();
 }
+// Deterministic runs have no poll clock: the game's own reading of its clock past the next
+// deadline raises the flag, at the same instruction every run.
+void det_crossed(int64_t ns) {
+    const uint64_t due = g_due_at.load(std::memory_order_relaxed);
+    if (due != UINT64_MAX && kDetEpoch + static_cast<uint64_t>(ns) * 81u / 2000u >= due) rt::g_poll_due.store(true, std::memory_order_relaxed);
+}
+// A loop that never reads the clock and was never found to be one that waits (recomp's idle
+// loops) would spin for ever with nothing due: after kDetStuck of host time with the guest's clock
+// standing still and the game's thread not waiting on the host, the next safe point moves the clock
+// on to the next deadline, as an idle wait would (said: such a run may not repeat exactly).
+std::atomic<bool> g_det_kick{false};
+void det_watch() {
+    rt::set_thread_role("the deterministic clock's watchdog");
+    constexpr auto kDetStuck = std::chrono::milliseconds(250);
+    int64_t last = -1;
+    for (;;) {
+        std::this_thread::sleep_for(kDetStuck);
+        const int64_t now = g_det_ns.load(std::memory_order_relaxed);
+        if (now == last && g_det_host_waits.load(std::memory_order_relaxed) == 0 && !game_parked()) {
+            g_det_kick.store(true, std::memory_order_relaxed);
+            rt::g_poll_due.store(true, std::memory_order_relaxed);
+        }
+        last = now;
+    }
+}
 }  // namespace
+
 
 void note_deadline(uint64_t t) {
     if (t < g_due_at.load(std::memory_order_relaxed)) publish_deadline(t, time_base());
@@ -1319,6 +1392,16 @@ uint64_t poll_clock_count() { return g_clock_sets.load(std::memory_order_relaxed
 void poll_point(Cpu& c) {
     rt::g_poll_due.store(false, std::memory_order_relaxed);
     g_poll_points.fetch_add(1, std::memory_order_relaxed);
+    if (g_det_kick.exchange(false, std::memory_order_relaxed)) {  // (det_watch: a loop spinning on nothing)
+        const uint64_t now = time_base(), next = next_timer_deadline();
+        if (next != UINT64_MAX && next > now) {
+            static unsigned said = 0;
+            if (said++ < 5)
+                rt::log("deterministic run: the game's thread (in a function called from %08X) ran 250 ms without reading its clock: "
+                        "on to the next deadline (where a loop waits on an interrupt; a long computation may then not repeat exactly)", c.lr);
+            idle_sleep((next - now) * 2000 / 81, true);
+        }
+    }
     if (g_enabled && !g_in_interrupt) deliver_interrupts(c);
     else poll_timers();
     next_timer_deadline();  // published: the clock's next wait
@@ -1408,6 +1491,10 @@ void start_poll_clock() {
                 g_clock_sets.fetch_add(1, std::memory_order_relaxed);
             }
         }).detach();
+        return;
+    }
+    if (g_det.load(std::memory_order_relaxed)) {  // (its flag comes from the game's own readings: det_crossed)
+        std::thread(det_watch).detach();
         return;
     }
     g_clock_running.store(true, std::memory_order_relaxed);

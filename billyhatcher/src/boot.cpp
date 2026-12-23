@@ -146,6 +146,8 @@ void load_game(const std::filesystem::path& path) {
 [[noreturn]] void start_game() {
     rt::Cpu c = rt::new_cpu();
     rt::set_thread_cpu(&c);  // for a crash report's call stack
+    mark_guest_thread();     // (its readings of the clock are the game's: os.hpp)
+    rt::set_thread_role("a guest thread (the game's first: main, then DefaultThread)");
     // __init_registers: the stack and the two small-data bases.
     c.r[1] = build::at("_stack_addr");
     c.r[2] = build::at("_SDA2_BASE_");

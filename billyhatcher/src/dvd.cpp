@@ -351,6 +351,7 @@ void complete(Cpu& c, uint64_t serial) {  // as an interrupt
     // While the disc can't be read, the block and the drive say so (the game's disc message) and the
     // command stays running: looked at again a tenth of a second on.
     {
+        const DetHostWait fetching;
         std::unique_lock l(g_fetch->lock);
         g_fetch->ready.wait(l, [&] { return g_fetch->done || g_fetch->trouble != 0; });
         if (!g_fetch->done) {

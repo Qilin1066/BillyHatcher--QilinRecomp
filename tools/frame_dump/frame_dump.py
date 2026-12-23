@@ -22,12 +22,18 @@ pictures become the references (the folder is made, and references of pictures t
 no longer dumps are removed); without, a point with no reference, or a reference with no
 picture in the run (the game left early), is said and counts as failed.
 
-The game's clock is the host's, so its animations stand a few retraces ahead or behind at
-the same time from one run to the next (by how long its loads took). A point with a
-`window` of n pictures (odd) dumps the n around its time; its reference is the middle one,
-and the run's closest picture to it is the one compared. A point's `ignore` boxes ([left,
-top, right, bottom], shares of the picture) are left out of its comparison: a stage's
-running clock, which no two runs show alike.
+On the host's clock the game's animations stand a few retraces ahead or behind at the same
+time from one run to the next (by how long its loads took). points.json's own `env` (every
+point's) has BILLY_DETERMINISTIC: the game's clock is then its own, stepped by what it does,
+and two runs of a build show the same pictures (BILLY_SPEED lets it run faster than the
+console where the computer can). A point with a `window` of n pictures (odd) dumps the n
+around its time; its reference is the middle one, and the run's closest picture to it is the
+one compared. A point's `ignore` boxes ([left, top, right, bottom], shares of the picture)
+are left out of its comparison.
+
+Points with the same input, size, settings and env whose pictures don't overlap share one
+run of the game (BILLY_DUMP_AT: the windows of pictures it dumps), so a set of points along
+one playthrough costs one run rather than one each.
 
 The references are pictures of the game: they stay outside the repository, in the folder
 --refs names (or BILLY_DUMP_REFS for --ctest). Nothing here is run by CI: it needs the disc.
@@ -155,7 +161,14 @@ def compare(a, b, ignore=None):
 
 def load_points(path):
     with open(path, encoding="utf-8") as f:
-        points = json.load(f)["points"]
+        data = json.load(f)
+    points = data["points"]
+    # The file's own "env" is every point's, under the point's own (BILLY_DETERMINISTIC, say).
+    shared = data.get("env", {})
+    if not isinstance(shared, dict):
+        raise ValueError(f"{path}: env is an object of variables")
+    for p in points:
+        p["env"] = {**shared, **p.get("env", {})}
     names = set()
     for p in points:
         for key in ("name", "seconds"):
@@ -191,6 +204,39 @@ def settings_ini(point):
     return "\n".join(lines) + "\n" if lines else ""
 
 
+def dumped_span(point):
+    """(first, last) seconds of game time a point's pictures come from: its window around its time,
+    or its count of pictures `every` apart from it (at 60 a second, as BILLY_DUMP counts them)."""
+    window = window_of(point)
+    if window > 1:
+        start = max(0.0, float(point["seconds"]) - (window // 2) / 60.0)
+        return start, start + window / 60.0
+    start = float(point["seconds"])
+    return start, start + point.get("count", 1) * point.get("every", 1) / 60.0
+
+
+def run_key(point):
+    """What a run is made of besides its pictures: points alike in it share one run (BILLY_DUMP_AT)."""
+    scripts = point.get("input", [])
+    scripts = [scripts] if isinstance(scripts, str) else list(scripts)
+    while scripts and not scripts[-1]:
+        scripts.pop()
+    return json.dumps([scripts, point.get("settings", {}), point.get("env", {}), point.get("size"), point.get("burst")], sort_keys=True)
+
+
+def plan_runs(points):
+    """The points in runs: those of one run_key share a run, in order of time, as long as their
+    pictures don't overlap (a point overlapping one before it starts a run of its own)."""
+    runs = {}
+    for point in sorted(points, key=lambda p: dumped_span(p)[0]):
+        groups = runs.setdefault(run_key(point), [])
+        if groups and dumped_span(groups[-1][-1])[1] <= dumped_span(point)[0]:
+            groups[-1].append(point)
+        else:
+            groups.append([point])
+    return [g for groups in runs.values() for g in groups]
+
+
 def environment(point, dump, save):
     env = dict(os.environ)
     # (Nothing of the caller's run leaks in: another dump, a script, a profile.)
@@ -221,8 +267,10 @@ def environment(point, dump, save):
     return env
 
 
-def capture(game, disc, point, folder, timeout):
-    """Runs the game to the point; the pictures it dumped (names, in order), or an error."""
+def capture(game, disc, point, folder, timeout, group=None):
+    """Runs the game to the point; the pictures it dumped (names, in order), or an error. With a
+    `group` (plan_runs), one run dumps each of its points' pictures (BILLY_DUMP_AT), and the names
+    are a list for each point."""
     dump, save = folder / "dump", folder / "save"
     for f in (dump, save):
         shutil.rmtree(f, ignore_errors=True)
@@ -231,6 +279,12 @@ def capture(game, disc, point, folder, timeout):
     if ini:
         (save / "billy.ini").write_text(ini, encoding="utf-8")
     env = environment(point, dump, save)
+    if group:
+        for key in ("BILLY_DUMP_FROM", "BILLY_DUMP_EVERY", "BILLY_DUMP_COUNT"):
+            env.pop(key, None)
+        env["BILLY_DUMP_AT"] = ",".join(
+            f"{dumped_span(p)[0]:.4f}:{window_of(p) if window_of(p) > 1 else p.get('count', 1)}:{1 if window_of(p) > 1 else p.get('every', 1)}"
+            for p in group)
     started = time.monotonic()
     try:
         # (A .py stands in for the game in the script's own test.)
@@ -240,22 +294,42 @@ def capture(game, disc, point, folder, timeout):
     except subprocess.TimeoutExpired:
         return None, f"no pictures within {timeout} s (the log: {save / 'billy.log'})"
     index = dump / "frames.csv"
-    names = []
+    names, windows = [], []
     if index.exists():
         for line in index.read_text(encoding="utf-8").splitlines()[1:]:
             if line.strip():
-                names.append(line.split(",")[0])
+                fields = line.split(",")
+                names.append(fields[0])
+                windows.append(int(fields[4]) if len(fields) > 4 and fields[4].strip() else 0)
     if run.returncode != 0 or not names:
         tail = run.stdout.decode("utf-8", "replace").strip().splitlines()[-5:]
         return None, f"the game ended with {run.returncode} after {time.monotonic() - started:.0f} s, {len(names)} pictures: " + " | ".join(tail)
+    if group:
+        return [[n for n, w in zip(names, windows) if w == i] for i in range(len(group))], None
     return names, None
 
 
-def check_point(game, disc, refs, out, point, update, timeout):
-    """(passed, lines to report, captured at all)."""
+def split_capture(run_folder, names, folder):
+    """A shared run's pictures of one point, into the point's own folder, numbered from 1 as a run
+    of its own would have them (frame00001.ppm, frame00001_1of4.ppm ...)."""
+    dump = folder / "dump"
+    shutil.rmtree(dump, ignore_errors=True)
+    dump.mkdir(parents=True)
+    numbers, renamed = {}, []
+    for n in names:
+        number = numbers.setdefault(n[:len("frame00000")], len(numbers) + 1)
+        new = "frame%05d" % number + n[len("frame00000"):]
+        shutil.copyfile(run_folder / "dump" / n, dump / new)
+        renamed.append(new)
+    return renamed
+
+
+def check_point(game, disc, refs, out, point, update, timeout, captured=None):
+    """(passed, lines to report, captured at all). `captured`: the point's pictures from a shared
+    run, already in its folder (check_group), or the error that run ended with."""
     name = point["name"]
     folder = out / name
-    names, error = capture(game, disc, point, folder, timeout)
+    names, error = captured if captured is not None else capture(game, disc, point, folder, timeout)
     if error:
         return False, [f"{name}: {error}"], False
     lines, passed = [], True
@@ -316,6 +390,24 @@ def check_point(game, disc, refs, out, point, update, timeout):
         lines.append(f"{name}/{n}: {'ok  ' if ok else 'FAIL'} {o8:.3f}% over 8 (at most {over8_most}), {o48:.3f}% over 48 "
                      f"(at most {over48_most}), largest {largest}{which}")
     return passed, lines, True
+
+
+def check_group(game, disc, refs, out, group, update, timeout):
+    """Each point of a shared run (plan_runs): [(passed, lines, captured)] in the group's order."""
+    if len(group) == 1:
+        return [check_point(game, disc, refs, out, group[0], update, timeout)]
+    run_folder = out / ("_run_" + group[0]["name"])
+    per_point, error = capture(game, disc, group[0], run_folder, timeout, group)
+    results = []
+    for i, point in enumerate(group):
+        if error:
+            captured = (None, error)
+        elif not per_point[i]:
+            captured = (None, f"the shared run (with {group[0]['name']}) dumped none of its pictures")
+        else:
+            captured = (split_capture(run_folder, per_point[i], out / point["name"]), None)
+        results.append(check_point(game, disc, refs, out, point, update, timeout, captured))
+    return results
 
 
 def group_window(names):
@@ -386,12 +478,12 @@ def main(argv=None):
     out = args.out or Path(tempfile.mkdtemp(prefix="billy-frame-dump-"))
     out.mkdir(parents=True, exist_ok=True)
     failed = uncaptured = 0
-    for point in points:
-        passed, lines, captured = check_point(args.game, args.disc, args.refs, out, point, args.update, args.timeout)
-        for line in lines:
-            print(line, flush=True)
-        failed += not passed
-        uncaptured += not captured
+    for group in plan_runs(points):
+        for passed, lines, captured in check_group(args.game, args.disc, args.refs, out, group, args.update, args.timeout):
+            for line in lines:
+                print(line, flush=True)
+            failed += not passed
+            uncaptured += not captured
     print(f"frame_dump: {len(points) - failed} of {len(points)} points passed" + (f"; pictures in {out}" if failed or args.keep or not made_out else ""))
     if made_out and not failed and not args.keep:
         shutil.rmtree(out, ignore_errors=True)

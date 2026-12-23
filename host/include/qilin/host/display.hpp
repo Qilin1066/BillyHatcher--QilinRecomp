@@ -146,6 +146,8 @@ public:
     void* sdl_window() const;
     VkFormat swap_format() const;
     uint32_t swap_image_count() const;
+    // The picture's size in pixels: the window's drawable, or the offscreen target's (a UI drawn into it).
+    void target_size(uint32_t& width, uint32_t& height) const;
     // Called with every SDL event (an SDL_Event*) before the display's own
     // handling; true: taken, the display ignores it.
     void set_event_hook(std::function<bool(const void* sdl_event)> hook);

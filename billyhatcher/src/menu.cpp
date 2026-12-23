@@ -11,10 +11,13 @@
 
 #include <algorithm>
 #include <array>
+#include <iterator>
 #include <cstdio>
+#include <cstdlib>
 #include <ctime>
 #include <new>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "card.hpp"
@@ -50,6 +53,14 @@ constexpr const char* kNeedsFrameRate = "(not yet: the game's matrices can't be 
 // ImGui's Vulkan backend loads its functions through volk's loader.
 VkInstance g_instance = VK_NULL_HANDLE;
 PFN_vkVoidFunction load(const char* name, void*) { return vkGetInstanceProcAddr(g_instance, name); }
+// Offscreen (a scripted menu): the instance has no surface or swapchain extension, whose functions
+// ImGui's loader asks for all the same (for windows of its own, never made here) and without which
+// it gave up. A missing one is a function that does nothing.
+void missing_function() {}
+PFN_vkVoidFunction load_offscreen(const char* name, void*) {
+    if (const PFN_vkVoidFunction f = vkGetInstanceProcAddr(g_instance, name)) return f;
+    return reinterpret_cast<PFN_vkVoidFunction>(&missing_function);
+}
 void check(VkResult r) {
     if (r < 0) qilin::rt::log("settings menu: Vulkan error %d", int(r));
 }
@@ -116,23 +127,43 @@ std::string input_label(const Binding& b) {
 Menu::Menu(host::Display& display, Settings& settings, std::filesystem::path folder)
     : display_(display), s_(settings), folder_(std::move(folder)) {
     auto* window = static_cast<SDL_Window*>(display.sdl_window());
-    if (!window) return;
+    // Without a window, only for a script (BILLY_MENU, --offscreen: menu.hpp), drawn into the offscreen picture.
+    if (!window) {
+        const char* text = std::getenv("BILLY_MENU");
+        for (std::string_view rest = text ? text : ""; !rest.empty();) {
+            const size_t semi = rest.find(';');
+            std::string item(rest.substr(0, semi));
+            rest = semi == rest.npos ? std::string_view{} : rest.substr(semi + 1);
+            while (!item.empty() && item.front() == ' ') item.erase(item.begin());
+            if (item.empty()) continue;
+            const size_t split = item.find_first_of(":@");
+            ScriptStep step{item.substr(0, split), split == item.npos ? std::string{} : item.substr(split + 1)};
+            static constexpr const char* kSteps[] = {"open", "page", "press", "set", "expand", "scroll", "wait", "shot", "close"};
+            if (std::none_of(std::begin(kSteps), std::end(kSteps), [&](const char* k) { return step.what == k; })) {
+                qilin::rt::log("BILLY_MENU: \"%s\" isn't a step (menu.hpp has them): the script is left out", item.c_str());
+                script_.clear();
+                return;
+            }
+            script_.push_back(std::move(step));
+        }
+        if (script_.empty()) return;
+    }
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
     io.IniFilename = nullptr;  // the settings file is the only file
     io.LogFilename = nullptr;
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
-    dpi_ = menu_scale(window);
+    dpi_ = window ? menu_scale(window) : 1.0f;
     scale_style(dpi_);
 
-    sdl_backend_ = ImGui_ImplSDL3_InitForVulkan(window);
+    sdl_backend_ = window && ImGui_ImplSDL3_InitForVulkan(window);
     // Every controller works the menu, not only the first one SDL lists
     // (which can be a virtual pad, or a wheel's base).
     if (sdl_backend_) ImGui_ImplSDL3_SetGamepadMode(ImGui_ImplSDL3_GamepadMode_AutoAll);
     host::Gpu& gpu = display.gpu();
     g_instance = gpu.instance;
-    if (!sdl_backend_ || !ImGui_ImplVulkan_LoadFunctions(VK_API_VERSION_1_3, load)) {
+    if ((window && !sdl_backend_) || !ImGui_ImplVulkan_LoadFunctions(VK_API_VERSION_1_3, window ? load : load_offscreen)) {
         qilin::rt::log("the settings menu can't start (its SDL or Vulkan side)");
         return;
     }
@@ -148,7 +179,7 @@ Menu::Menu(host::Display& display, Settings& settings, std::filesystem::path fol
     ii.ImageCount = ii.MinImageCount;
     ii.UseDynamicRendering = true;
     static VkFormat format;  // the backend keeps a pointer to it
-    format = display.swap_format();
+    format = window ? display.swap_format() : VK_FORMAT_R8G8B8A8_UNORM;  // (the offscreen picture's)
     VkPipelineRenderingCreateInfoKHR& pr = ii.PipelineInfoMain.PipelineRenderingCreateInfo;
     pr = {};
     pr.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR;
@@ -176,8 +207,80 @@ Menu::Menu(host::Display& display, Settings& settings, std::filesystem::path fol
     });
     display.set_event_hook([this](const void* e) { return handle(e); });
     ok_ = true;
+    if (!window) {
+        qilin::rt::log("the settings menu: %zu scripted steps (BILLY_MENU), drawn into the offscreen picture", script_.size());
+        return;
+    }
     hint_until_ = SDL_GetTicks() + kHintMs;
     qilin::rt::log("%s", kHint);
+}
+
+// One pass's ImGui frame: the window's input and size through SDL, or (scripted, offscreen) the picture's size at 60 a second.
+void Menu::new_frame() {
+    follow_scale(static_cast<SDL_Window*>(display_.sdl_window()), dpi_);
+    ImGui_ImplVulkan_NewFrame();
+    if (sdl_backend_) {
+        ImGui_ImplSDL3_NewFrame();
+    } else {
+        ImGuiIO& io = ImGui::GetIO();
+        uint32_t w = 0, h = 0;
+        display_.target_size(w, h);
+        io.DisplaySize = ImVec2(float(std::max(1u, w)), float(std::max(1u, h)));
+        io.DeltaTime = 1.0f / 60.0f;
+    }
+    ImGui::NewFrame();
+}
+
+bool Menu::button(const char* label, bool small) {
+    const bool clicked = small ? ImGui::SmallButton(label) : ImGui::Button(label);
+    if (!press_.empty() && press_ == label) {
+        press_.clear();
+        qilin::rt::log("BILLY_MENU: pressed \"%s\"", label);
+        return true;
+    }
+    return clicked;
+}
+
+// BILLY_MENU's next step, once the one before has shown for a few pictures (menu.hpp).
+void Menu::run_script() {
+    constexpr unsigned kStepPictures = 6;
+    if (script_at_ >= script_.size()) return;
+    if (script_wait_) {
+        --script_wait_;
+        return;
+    }
+    if (!press_.empty()) {  // (a press nothing drew: said, and the script goes on)
+        qilin::rt::log("BILLY_MENU: no button \"%s\" was drawn", press_.c_str());
+        press_.clear();
+    }
+    const ScriptStep& step = script_[script_at_];
+    if (step.what == "open") {
+        if (open_ || opening_) {
+            ++script_at_;
+            return;
+        }
+        const double at = std::atof(step.arg.c_str());
+        if (frame_count() / 60.0 >= at) toggle();
+        return;  // (the next step once it is open: opening waits for the game to park)
+    }
+    if (!open_) return;  // the rest are the open menu's
+    if (step.what == "page") page_ = step.arg;
+    else if (step.what == "press") press_ = step.arg;
+    else if (step.what == "expand") expand_ = true;
+    else if (step.what == "scroll") scroll_ = std::clamp(float(std::atof(step.arg.c_str())), 0.0f, 1.0f);
+    else if (step.what == "wait") script_wait_ = unsigned(std::max(0, std::atoi(step.arg.c_str())));
+    else if (step.what == "shot") shot_ = step.arg.empty() ? "shot" : step.arg;
+    else if (step.what == "close") close_asked_ = true;
+    else if (step.what == "set") {
+        const size_t eq = step.arg.find('=');
+        const std::string field = step.arg.substr(0, eq), value = eq == std::string::npos ? std::string{} : step.arg.substr(eq + 1);
+        char* to = field == "import" ? import_path_ : field == "export" ? export_folder_ : nullptr;
+        if (!cards_loaded_ && field == "export") cards_section_defaults();
+        if (to) std::snprintf(to, sizeof import_path_, "%s", value.c_str());
+        else qilin::rt::log("BILLY_MENU: set:%s: the fields are import and export", field.c_str());
+    }
+    ++script_at_;
+    script_wait_ = step.what == "wait" ? script_wait_ : kStepPictures;
 }
 
 Menu::~Menu() {
@@ -398,6 +501,7 @@ void Menu::tick() {
         opening_ = false, open_ = true, hint_until_ = 0;
         ImGui::GetIO().ClearInputKeys();
     }
+    run_script();
     ImGuiIO& io = ImGui::GetIO();
     if (open_ && capture_ >= 0) {
         // A pad's button, stick or trigger, or a click, pressed since it began sets the control.
@@ -426,10 +530,7 @@ void Menu::tick() {
         capture_stuck_ = false;
     }
     if (open_) {
-        follow_scale(static_cast<SDL_Window*>(display_.sdl_window()), dpi_);
-        ImGui_ImplVulkan_NewFrame();
-        ImGui_ImplSDL3_NewFrame();
-        ImGui::NewFrame();
+        new_frame();
         if (!peek_) draw_menu();
         ImGui::Render();
         drawn_ = true;
@@ -447,11 +548,8 @@ void Menu::tick() {
         return;
     }
     const bool hint = SDL_GetTicks() < hint_until_ || SDL_GetTicks() < banner_until_;
-    if (hint || starting_ || s_.performance_overlay) {
-        follow_scale(static_cast<SDL_Window*>(display_.sdl_window()), dpi_);
-        ImGui_ImplVulkan_NewFrame();
-        ImGui_ImplSDL3_NewFrame();
-        ImGui::NewFrame();
+    if ((hint || starting_ || s_.performance_overlay) && sdl_backend_) {  // (a scripted menu draws only itself)
+        new_frame();
         if (starting_) draw_starting();
         if (hint) draw_hint();
         if (s_.performance_overlay) draw_frame_times();
@@ -649,6 +747,9 @@ void Menu::draw_menu() {
     ImGui::SetNextWindowSize(size);
     ImGui::SetNextWindowBgAlpha(0.88f);
     ImGui::Begin("Settings", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
+    // Every line of text wraps at the window's edge: the explanations ran on past it in a window
+    // narrower than they are (640 pixels cut most of them), out of sight with no way to scroll.
+    ImGui::PushTextWrapPos(0.0f);
     ImGui::TextUnformatted("Billy Hatcher and the Giant Egg - settings (the game is paused)");
     // Close and Quit, top right on every page, as in the other recomps.
     const ImGuiStyle& st = ImGui::GetStyle();
@@ -657,7 +758,7 @@ void Menu::draw_menu() {
     // drawn over the title, and in a very narrow one off the window's left edge, out of reach.)
     const float right = ImGui::GetContentRegionAvail().x - buttons + ImGui::GetCursorPosX();
     if (right >= ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x + st.ItemSpacing.x) ImGui::SameLine(right);
-    if (ImGui::Button("Close (Esc)")) close_asked_ = true;  // tick() closes it, once the frame is built
+    if (button("Close (Esc)")) close_asked_ = true;  // tick() closes it, once the frame is built
     ImGui::SameLine();
     // Asked first: the button sits beside Close, where a controller's press or a slip of the mouse lands, and
     // quitting loses what the game hasn't saved (as Captain Toad's).
@@ -679,22 +780,30 @@ void Menu::draw_menu() {
     ImGui::Separator();
     ImGui::PushItemWidth(ImGui::GetContentRegionAvail().x * 0.45f);
     if (ImGui::BeginTabBar("pages")) {
-        if (ImGui::BeginTabItem("Controls")) {
+        // (A script's page: selected once, then left to the tab bar.)
+        const auto chosen = [&](const char* name) { return page_ == name ? ImGuiTabItemFlags_SetSelected : ImGuiTabItemFlags_None; };
+        if (ImGui::BeginTabItem("Controls", nullptr, chosen("Controls"))) {
             controls_page();
             ImGui::EndTabItem();
         }
-        if (ImGui::BeginTabItem("Display")) {
+        if (ImGui::BeginTabItem("Display", nullptr, chosen("Display"))) {
             display_page();
             ImGui::EndTabItem();
         }
-        if (ImGui::BeginTabItem("Game")) {
+        if (ImGui::BeginTabItem("Game", nullptr, chosen("Game"))) {
             game_page();
             ImGui::EndTabItem();
         }
+        page_.clear();
         ImGui::EndTabBar();
     }
     ImGui::PopItemWidth();
+    if (scroll_ >= 0.0f) {  // (a script's scroll: the page's own, in the menu's window)
+        ImGui::SetScrollY(scroll_ * ImGui::GetScrollMaxY());
+        scroll_ = -1.0f;
+    }
     if (!banner_.empty() && SDL_GetTicks() < banner_until_) ImGui::TextWrapped("%s", banner_.c_str());
+    ImGui::PopTextWrapPos();
     ImGui::End();
 }
 
@@ -978,7 +1087,7 @@ void Menu::display_page() {
             if (ImGui::SliderInt("Vertical inset", &y, 0, int(kHudInsetMost), "%d%%", ImGuiSliderFlags_AlwaysClamp)) s_.hud_inset_y = unsigned(y);
         }
         if (ImGui::Button("Reset to original")) s_.hud_placement = HudPlacement::original, s_.hud_inset_x = s_.hud_inset_y = 0;
-        ImGui::TextDisabled("Parts at the sides move in by the horizontal inset, and those also at the top or bottom by the vertical one;\n"
+        ImGui::TextDisabled("Parts at the sides move in by the horizontal inset, and those also at the top or bottom by the vertical one; "
                             "the middle stays. In play only: menus and movies keep the game's own layout.");
     }
     {
@@ -1057,7 +1166,7 @@ void Menu::display_page() {
             int delay = int(std::min(s_.interpolation_delay, 100u));
             if (ImGui::SliderInt("Interpolation delay", &delay, 0, 100, "%d%% of a frame", ImGuiSliderFlags_AlwaysClamp))
                 s_.interpolation_delay = unsigned(delay);
-            ImGui::TextDisabled("(100%%: all between the game's two newest frames, the smoothest. Less: sooner, carried on past the\n"
+            ImGui::TextDisabled("(100%%: all between the game's two newest frames, the smoothest. Less: sooner, carried on past the "
                                 "newest as things were moving, with a little overshoot where they stop or turn)");
         }
         ImGui::EndDisabled();
@@ -1201,8 +1310,8 @@ void Menu::display_page() {
     ImGui::TextDisabled("PNG files in textures/load in the data folder (or folders in it), drawn in place of the textures they are named after.");
     ImGui::Checkbox("Dump textures", &s_.texture_dump);
     ImGui::TextDisabled("Each texture the game draws saved once to textures/dump, named <hash>_<format>_<width>x<height>.png.");
-    ImGui::TextDisabled("Both take effect when the menu closes (loading switched on reads the folder again; Reload reads it again for");
-    ImGui::TextDisabled("files added, edited or removed while the game runs).");
+    ImGui::TextDisabled("Both take effect when the menu closes (loading switched on reads the folder again; Reload reads it again for "
+                        "files added, edited or removed while the game runs).");
 }
 
 void Menu::restart_game() {
@@ -1236,16 +1345,18 @@ std::filesystem::path typed_path(const char* text) {
 // The memory cards (card.hpp's manager: the game is parked while the menu is open): each slot's
 // saves with their size, time and game; a save exported as a .gci, imported (a .gci, .gcs or .sav),
 // or deleted (kept in the save history first); card B put in or taken out.
+void Menu::cards_section_defaults() {
+    for (uint32_t slot = 0; slot < 2; ++slot) {
+        card_problems_[slot].clear();
+        card_saves_[slot] = card_saves(slot, &card_problems_[slot]);
+    }
+    if (!export_folder_[0]) std::snprintf(export_folder_, sizeof export_folder_, "%s", qilin::utf8_path(card_export_folder()).c_str());
+    cards_loaded_ = true;
+}
+
 void Menu::cards_section() {
     ImGui::SeparatorText("Memory cards");
-    if (!cards_loaded_) {
-        for (uint32_t slot = 0; slot < 2; ++slot) {
-            card_problems_[slot].clear();
-            card_saves_[slot] = card_saves(slot, &card_problems_[slot]);
-        }
-        if (!export_folder_[0]) std::snprintf(export_folder_, sizeof export_folder_, "%s", qilin::utf8_path(card_export_folder()).c_str());
-        cards_loaded_ = true;
-    }
+    if (!cards_loaded_) cards_section_defaults();
     const auto changed = [&] { cards_loaded_ = false, history_loaded_ = false; };
     const bool busy = card_busy();
     if (busy) ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.3f, 1.0f), "The game is using the memory card: close the menu a moment to let it finish, then come back.");
@@ -1257,7 +1368,7 @@ void Menu::cards_section() {
             ImGui::AlignTextToFramePadding();
             ImGui::Text("Card %c: not in%s.", letter, slot == 0 ? " (its folder is missing)" : "");
             ImGui::SameLine();
-            if (slot == 1 && ImGui::SmallButton("Put card B in")) {
+            if (slot == 1 && button("Put card B in", true)) {
                 std::string error;
                 card_note_ = set_card_inserted(slot, true, error) ? "Card B is in (the game sees it the next time it looks at the slot)." : "Card B: " + error;
                 changed();
@@ -1268,11 +1379,12 @@ void Menu::cards_section() {
         const auto& saves = card_saves_[slot];
         uint32_t used = 0;
         for (const CardSave& entry : saves) used += entry.blocks;
+        if (expand_) ImGui::SetNextItemOpen(true);
         const bool open = ImGui::TreeNode("card", "Card %c: %u save%s, %u of 251 blocks free", letter, unsigned(saves.size()), saves.size() == 1 ? "" : "s",
                                           used < kCardBlocks ? kCardBlocks - used : 0u);
         if (slot == 1) {
             ImGui::SameLine();
-            if (ImGui::SmallButton("Take card B out")) {
+            if (button("Take card B out", true)) {
                 std::string error;
                 card_note_ = set_card_inserted(slot, false, error)
                                  ? "Card B is out: its folder is now " + qilin::utf8_path(card_folder(slot)) + ".removed, kept as it is until it goes back in."
@@ -1284,11 +1396,17 @@ void Menu::cards_section() {
             ImGui::TextDisabled("%s", qilin::utf8_path(card_folder(slot)).c_str());
             if (saves.empty()) ImGui::TextDisabled("No saves.");
             if (!saves.empty() && ImGui::BeginTable("saves", 5, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
-                ImGui::TableSetupColumn("Save", ImGuiTableColumnFlags_WidthStretch, 0.38f);
-                ImGui::TableSetupColumn("Blocks", ImGuiTableColumnFlags_WidthStretch, 0.08f);
-                ImGui::TableSetupColumn("Last saved", ImGuiTableColumnFlags_WidthStretch, 0.18f);
-                ImGui::TableSetupColumn("Game", ImGuiTableColumnFlags_WidthStretch, 0.16f);
-                ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthStretch, 0.20f);
+                // The numbers, the time and the buttons as wide as they are, the names sharing the rest: as
+                // shares of the width, a narrow window cut the Delete button off (out of reach), the
+                // header "Blocks" and the time saved.
+                const ImGuiStyle& st = ImGui::GetStyle();
+                const float pad = 2 * st.CellPadding.x;
+                ImGui::TableSetupColumn("Save", ImGuiTableColumnFlags_WidthStretch, 0.6f);
+                ImGui::TableSetupColumn("Blocks", ImGuiTableColumnFlags_WidthFixed, ImGui::CalcTextSize("Blocks").x + pad);
+                ImGui::TableSetupColumn("Last saved", ImGuiTableColumnFlags_WidthFixed, ImGui::CalcTextSize("2004-01-01 12:00").x + pad);
+                ImGui::TableSetupColumn("Game", ImGuiTableColumnFlags_WidthStretch, 0.4f);
+                ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed,
+                                        ImGui::CalcTextSize("Export").x + ImGui::CalcTextSize("Delete").x + 4 * st.FramePadding.x + st.ItemSpacing.x + pad);
                 ImGui::TableHeadersRow();
                 for (size_t i = 0; i < saves.size(); ++i) {
                     const CardSave& entry = saves[i];
@@ -1305,22 +1423,28 @@ void Menu::cards_section() {
                     if (entry.this_game) ImGui::TextUnformatted("This game");
                     else ImGui::TextDisabled("%s", entry.game.c_str());
                     ImGui::TableNextColumn();
-                    if (ImGui::SmallButton("Export")) {
+                    if (button("Export", true)) {
                         std::filesystem::path written;
                         std::string error;
                         card_note_ = card_export(entry.file, typed_path(export_folder_), written, error) ? "Exported to " + qilin::utf8_path(written) + "."
                                                                                                          : "Not exported: " + error;
                     }
                     ImGui::SameLine();
-                    if (ImGui::SmallButton("Delete")) ImGui::OpenPopup("Delete this save?");
+                    if (button("Delete", true)) ImGui::OpenPopup("Delete this save?");
                     if (ImGui::BeginPopupModal("Delete this save?", nullptr,
                                                ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoMove)) {
+                        // (Wrapped within the screen: the window sizes itself to its text, which ran past a narrow one's edge.)
+                        ImGui::PushTextWrapPos(std::min(ImGui::GetFontSize() * 32.0f, ImGui::GetIO().DisplaySize.x * 0.85f));
                         ImGui::Text("Delete %s (%s) from card %c?", entry.name.c_str(), entry.this_game ? "this game's" : entry.game.c_str(), letter);
                         ImGui::TextUnformatted("A copy is kept in the previous saves (Save recovery, below), to restore it from.");
-                        if (ImGui::Button("Keep it") || ImGui::IsKeyPressed(ImGuiKey_Escape, false)) ImGui::CloseCurrentPopup();
+                        ImGui::PopTextWrapPos();
+                        // (A controller's back button keeps it too, as in the quit question: only the keyboard's Esc did.)
+                        if (button("Keep it") || ImGui::IsKeyPressed(ImGuiKey_Escape, false) ||
+                            ImGui::IsKeyPressed(ImGui::GetIO().ConfigNavSwapGamepadButtons ? ImGuiKey_GamepadFaceDown : ImGuiKey_GamepadFaceRight, false))
+                            ImGui::CloseCurrentPopup();
                         ImGui::SetItemDefaultFocus();
                         ImGui::SameLine();
-                        if (ImGui::Button("Delete")) {
+                        if (button("Delete")) {
                             std::string error;
                             if (card_delete(slot, entry.file, error)) {
                                 card_note_ = "Deleted " + entry.name + " from card " + letter + ".";
@@ -1351,7 +1475,7 @@ void Menu::cards_section() {
         char label[32];
         std::snprintf(label, sizeof label, "Import onto card %c", char('A' + slot));
         ImGui::BeginDisabled(!import_path_[0]);
-        if (ImGui::Button(label)) {
+        if (button(label)) {
             std::string said, error;
             if (card_import(slot, typed_path(import_path_), import_replace_, said, error)) {
                 card_note_ = said;
@@ -1373,7 +1497,7 @@ void Menu::cards_section() {
             if (save()) restart_game();
         }
     }
-    ImGui::TextDisabled("Each save is a .gci file in its card's folder, as emulators and card managers keep them. A .gcs or .sav\n"
+    ImGui::TextDisabled("Each save is a .gci file in its card's folder, as emulators and card managers keep them. A .gcs or .sav "
                         "put in the folder is made a .gci the next time the game looks at the card (the original kept).");
 }
 
@@ -1431,6 +1555,7 @@ void Menu::game_page() {
 
     ImGui::SeparatorText("Save recovery");
     ImGui::TextWrapped("The five latest previous copies of each save are kept. Restore restarts the game; the current save is backed up first.");
+    if (expand_) ImGui::SetNextItemOpen(true);
     if (ImGui::TreeNode("Previous saves")) {
         if (!history_loaded_ || ImGui::Button("Refresh previous saves")) { save_history_ = save_backups(folder_); history_loaded_ = true; }
         const auto& backups = save_history_;

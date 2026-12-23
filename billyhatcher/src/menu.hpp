@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "qilin/host/display.hpp"
@@ -79,6 +80,22 @@ public:
     // a minute or more on a busy PC, and a window with nothing in it looked like a hang. The
     // settings hint's seconds count from the first picture.
     void set_starting(bool starting);
+    // Scripted menus (tests: BILLY_MENU, with --offscreen, where the menu has no window and is drawn
+    // into the offscreen picture): steps separated by ';', each run once the one before has shown
+    // for a few pictures:
+    //   open@<seconds>     open it once the game reaches that time (frames shown over 60)
+    //   page:<name>        turn to the Controls, Display or Game page
+    //   press:<label>      press the button so labelled (the first drawn, a confirmation's too)
+    //   set:import=<path>  set:export=<folder>   the Game page's import and export fields
+    //   expand             open every card's list of saves and the previous saves
+    //   scroll:<0 to 1>    the page scrolled that far down
+    //   wait:<n>           n pictures more
+    //   shot:<name>        the picture as shown, menu_<name>.ppm in BILLY_DUMP's folder (take_shot)
+    //   close              close it, as Close does
+    // Whether a script runs (offscreen menus only start with one).
+    bool scripted() const { return !script_.empty(); }
+    // The name of a picture the script wants saved, once this pass's picture is presented ("": none).
+    std::string take_shot() { return std::exchange(shot_, std::string{}); }
 
 private:
     bool handle(const void* sdl_event);
@@ -90,6 +107,7 @@ private:
     void display_page();
     void game_page();
     void cards_section();
+    void cards_section_defaults();  // the cards' saves read again, the export folder's default
     // The game started again (the settings saved, a card change under way made first): a restore, an import.
     void restart_game();
     void draw_hint();
@@ -143,6 +161,21 @@ private:
     // When F9 was pressed or the most recent frame arrived.
     uint64_t capture_last_frame_ms_ = 0;
     bool capture_stuck_ = false;
+    // BILLY_MENU (scripted()): the steps, the next one, and the pictures left before it.
+    struct ScriptStep {
+        std::string what, arg;
+    };
+    std::vector<ScriptStep> script_;
+    size_t script_at_ = 0;
+    unsigned script_wait_ = 0;
+    std::string press_;          // a button's label to press in this pass's drawing
+    std::string page_;           // a page to turn to in it
+    float scroll_ = -1.0f;       // how far down to scroll in it (-1: as it is)
+    bool expand_ = false;        // the tree nodes opened
+    std::string shot_;
+    void run_script();
+    void new_frame();
+    bool button(const char* label, bool small = false);  // ImGui's (Small)Button, or pressed by the script
 };
 
 }  // namespace billy

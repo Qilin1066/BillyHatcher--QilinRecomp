@@ -7,7 +7,11 @@
 // guest records (renderer.cpp) and shows the frame buffer VI names.
 // --headless runs without a window, GPU or sound; --offscreen draws without a
 // window (with BILLY_DUMP=<folder>, every 60th frame shown is saved there as
-// PPM; BILLY_DUMP_EVERY=n changes the 60, BILLY_DUMP_FROM=s starts at s seconds of game time).
+// PPM; BILLY_DUMP_EVERY=n changes the 60, BILLY_DUMP_FROM=s starts at s seconds of game time,
+// BILLY_DUMP_AT=s:count[:every],... dumps several windows of pictures and leaves after the last).
+// BILLY_DETERMINISTIC=1 (offscreen or headless, no sound) runs the game on a clock of its own, so
+// two runs show the same pictures at the same time; BILLY_MENU=open@s;page:Game;shot:name;...
+// drives the settings menu in an offscreen run and saves its pictures (menu.hpp).
 // billy.ini in the game's data folder holds the settings (settings.hpp),
 // which the settings menu (F1 or Esc, menu.hpp) changes; BILLY_SCALE
 // overrides the render resolution.
@@ -562,6 +566,11 @@ int main(int argc, char** argv) {
     // BILLY_SPEED=n: the game's clock at n times the host's, for scripted test runs (os.hpp); never with a window or sound.
     if (const auto speed = rt::env_finite_real("BILLY_SPEED"); speed && (headless || offscreen) && !std::getenv("BILLY_AUDIO"))
         billy::set_clock_speed(*speed);
+    // BILLY_DETERMINISTIC=1: the game's clock its own, for frame-dump checks that repeat exactly (os.hpp); the same limits.
+    if (const char* e = std::getenv("BILLY_DETERMINISTIC"); e && *e && std::strcmp(e, "0") != 0) {
+        if ((headless || offscreen) && !std::getenv("BILLY_AUDIO")) billy::set_deterministic();
+        else rt::log("BILLY_DETERMINISTIC is for runs without a window or sound (--offscreen, --headless): the clock is the host's");
+    }
     billy::init_hardware();
     // A recording replayed with no game (--bench-dff) is read with GEZE8P's places (its matrix
     // tags name them); a game's build is chosen by its main.dol (load_game).
@@ -704,6 +713,9 @@ int main(int argc, char** argv) {
                 menu->tick();
                 display->present_again();  // Give the window a picture before the renderer and audio initialise.
             }
+        } else if (offscreen && std::getenv("BILLY_MENU")) {  // a scripted menu, drawn into the offscreen picture (menu.hpp)
+            menu = std::make_unique<billy::Menu>(*display, settings, data);
+            if (!menu->ok()) menu.reset();
         }
         // The render resolution: auto is the smallest whole multiple whose 480 picture lines fill the
         // window as it is now (full screen: the screen). The renderer keeps it for the run.
@@ -805,6 +817,35 @@ int main(int argc, char** argv) {
         scripted[p] = text != nullptr;
         if (text && !billy::parse_input_script(text, scripts[p], error)) rt::fatal(nullptr, "%s: %s", variable.c_str(), error.c_str());
     }
+    // Deterministic runs: the scripts are played on the game's thread, where it reads its pads, at its own frame.
+    if (billy::deterministic() && std::any_of(scripted, scripted + billy::kPlayers, [](bool on) { return on; })) {
+        static std::vector<billy::ScriptStep>* s_scripts = scripts;
+        static bool* s_scripted = scripted;
+        billy::set_pad_source([](int port, billy::GcPad& pad) {
+            if (port < 0 || port >= int(billy::kPlayers) || !s_scripted[port]) return false;
+            const double now = billy::frame_count() / 60.0;
+            static double marked_at[billy::kPlayers] = {-1.0, -1.0, -1.0, -1.0};
+            if (marked_at[port] != now) {
+                marked_at[port] = now;
+                if (billy::update_script_marks(
+                        s_scripts[port], now, [](uint32_t a) { return a >= 0x80000000u && a < 0x817FFFFCu ? rt::peek32(a) : 0u; },
+                        [](uint32_t a, uint32_t v) {
+                            if (a >= 0x80000000u && a < 0x817FFFFCu) rt::poke32(a, v);
+                        }))
+                    rt::log("input script %d: a mark came or a poke was written at %.2f s", port + 1, now);
+                bool reset = false;
+                for (unsigned p = 0; p < billy::kPlayers; ++p) reset = reset || billy::script_reset(s_scripts[p], now);
+                if (billy::g_reset_button.exchange(reset, std::memory_order_relaxed) != reset)
+                    rt::log("the reset button %s", reset ? "pressed" : "let go");
+            }
+            billy::ScriptWorld world;
+            world.camera = billy::mtxtag::camera_heading(world.heading[0], world.heading[1]);
+            world.player = billy::mtxtag::player_position(world.at[0], world.at[1]);
+            pad = billy::GcPad{true, 0, 0, 0, 0, 0, 0, 0};
+            billy::apply_input_script(s_scripts[port], now, pad, &world);
+            return true;
+        });
+    }
 
     const auto dump = offscreen ? rt::environment_path("BILLY_DUMP") : std::filesystem::path{};
     // (Said: set with a window or --headless, nothing was dumped and nothing said why.)
@@ -820,17 +861,46 @@ int main(int argc, char** argv) {
             rt::fatal(nullptr, "BILLY_DUMP: can't make the folder %s: %s", qilin::utf8_path(dump).c_str(), dump_ec.message().c_str());
         dump_index.open(dump / "frames.csv", std::ios::trunc);
         if (!dump_index) rt::fatal(nullptr, "BILLY_DUMP: can't write %s", qilin::utf8_path(dump / "frames.csv").c_str());
-        dump_index << "file,vi_retrace,game_seconds,phase\n";
+        dump_index << "file,vi_retrace,game_seconds,phase,window\n";
     }
-    const uint64_t every = std::max<uint64_t>(1, rt::env_integer<uint64_t>("BILLY_DUMP_EVERY").value_or(60));
-    // Convert game seconds to frame indices without overflowing uint32_t.
-    const double dump_seconds = rt::env_finite_real("BILLY_DUMP_FROM").value_or(0.0);
-    const uint32_t dump_from = static_cast<uint32_t>(std::clamp(dump_seconds * 60.0, 0.0, double(UINT32_MAX)));
+    // What is dumped: windows of pictures, each from a time of the game's (seconds, converted to frames without
+    // overflowing uint32_t), `count` of them (0: on and on) taken `every` pictures shown. BILLY_DUMP_FROM,
+    // BILLY_DUMP_EVERY and BILLY_DUMP_COUNT make one; BILLY_DUMP_AT=<seconds>:<count>[:<every>],... several, in
+    // order of time, for checking several points of one scripted run (tools/frame_dump): the run leaves once
+    // the last is dumped. BILLY_DUMP_COUNT=n: leave once n pictures are dumped (a check's run that would
+    // otherwise go on until it is stopped from outside, the card's write perhaps cut short).
+    struct DumpWindow {
+        uint32_t from;
+        uint64_t count, every;
+    };
+    const auto to_frames = [](double seconds) { return static_cast<uint32_t>(std::clamp(seconds * 60.0, 0.0, double(UINT32_MAX))); };
+    std::vector<DumpWindow> dump_windows;
+    bool leave_after_windows = false;
+    if (!dump.empty()) {
+        if (const char* at = std::getenv("BILLY_DUMP_AT"); at && *at) {
+            for (std::string_view text = at; !text.empty();) {
+                const size_t comma = text.find(',');
+                const std::string item(text.substr(0, comma));
+                text = comma == text.npos ? std::string_view{} : text.substr(comma + 1);
+                double seconds = 0;
+                unsigned long long count = 0, step = 1;
+                const int got = std::sscanf(item.c_str(), "%lf:%llu:%llu", &seconds, &count, &step);
+                if (got < 2 || !std::isfinite(seconds) || seconds < 0 || count == 0 || step == 0 ||
+                    (!dump_windows.empty() && to_frames(seconds) < dump_windows.back().from))
+                    rt::fatal(nullptr, "BILLY_DUMP_AT: \"%s\" isn't <seconds>:<count>[:<every>] after the one before", item.c_str());
+                dump_windows.push_back({to_frames(seconds), count, step});
+            }
+            leave_after_windows = true;
+        } else {
+            const uint64_t count = rt::env_integer<uint64_t>("BILLY_DUMP_COUNT").value_or(0);
+            dump_windows.push_back({to_frames(rt::env_finite_real("BILLY_DUMP_FROM").value_or(0.0)), count,
+                                    std::max<uint64_t>(1, rt::env_integer<uint64_t>("BILLY_DUMP_EVERY").value_or(60))});
+            leave_after_windows = count != 0;
+        }
+    }
+    size_t dump_window = 0;                                 // the window being dumped
+    uint64_t window_shown = 0, window_dumped = 0, dumped = 0;  // pictures shown and dumped in it, and dumped in all
     const uint32_t dump_w = dump_size.w, dump_h = dump_size.h;  // the offscreen target's size (above)
-    // BILLY_DUMP_COUNT=n: leave once n pictures are dumped (a check's run that would otherwise go on
-    // until it is stopped from outside, the card's write perhaps cut short).
-    const uint64_t dump_count = dump.empty() ? 0 : rt::env_integer<uint64_t>("BILLY_DUMP_COUNT").value_or(0);
-    uint64_t dumped = 0;
     const uint32_t dump_burst = [] {  // BILLY_DUMP_BURST=n: see the dump, at the end of the loop
         return static_cast<uint32_t>(std::clamp(rt::env_integer<int>("BILLY_DUMP_BURST").value_or(1), 1, 16));
     }();
@@ -856,7 +926,7 @@ int main(int argc, char** argv) {
     // -Wmaybe-uninitialized can't follow an optional's value across the loop's passes.)
     bool analog_waiting = false;
     std::chrono::steady_clock::time_point analog_wait_since{};
-    uint64_t sequence = 0, shown = 0;
+    uint64_t sequence = 0;
     // The wait for a frame to draw ends at VI's next retrace too, which is then shown at once: a
     // retrace while the main thread waited showed its picture only when a frame came or the wait
     // ran out (4 ms, or the input's time before the next retrace), as Punch-Out!! Wii
@@ -1015,6 +1085,15 @@ int main(int argc, char** argv) {
                 }
                 display->rumble_off();
                 display->present_again();
+                // A scripted menu's picture (BILLY_MENU's shot), beside BILLY_DUMP's.
+                if (const std::string shot = menu->take_shot(); !shot.empty()) {
+                    const auto out = rt::environment_path("BILLY_DUMP");
+                    uint32_t sw = 0, sh = 0;
+                    display->target_size(sw, sh);
+                    const auto path = (out.empty() ? data : out) / ("menu_" + shot + ".ppm");
+                    if (rt::write_ppm(path, display->read_back(), sw, sh, sw, sh)) rt::log("BILLY_MENU: %s written", qilin::utf8_path(path).c_str());
+                    else rt::log("BILLY_MENU: can't write %s", qilin::utf8_path(path).c_str());
+                }
                 // Without vsync the menu needn't spin: the display's own (Unlimited turns it off whatever
                 // the setting says, and the menu was drawn as fast as the GPU could).
                 if (!display->picture().vsync) SDL_Delay(8);
@@ -1113,6 +1192,7 @@ int main(int argc, char** argv) {
             // The reset button, held while its input is; the game's own reset (ResetAgent) does the rest.
             bool reset = billy::reset_held(bound_reset, states, billy::kPlayers, keys);
             for (unsigned p = 0; p < billy::kPlayers; ++p) {
+                if (billy::deterministic() && scripted[p]) continue;  // (played on the game's thread: set_pad_source above)
                 if (billy::update_script_marks(
                         scripts[p], now, [](uint32_t a) { return a >= 0x80000000u && a < 0x817FFFFCu ? rt::peek32(a) : 0u; },
                         [](uint32_t a, uint32_t v) {
@@ -1141,7 +1221,7 @@ int main(int argc, char** argv) {
                 if (open) wait_control_release = false, analog_waiting = false;
             }
             if (wait_control_release) reset = false;
-            if (billy::g_reset_button.exchange(reset, std::memory_order_relaxed) != reset)
+            if (!billy::deterministic() && billy::g_reset_button.exchange(reset, std::memory_order_relaxed) != reset)
                 rt::log("the reset button %s", reset ? "pressed" : "let go");
             billy::ScriptWorld world;  // (a script's Walk and Goto)
             if (std::any_of(scripted, scripted + billy::kPlayers, [](bool s) { return s; })) {
@@ -1150,7 +1230,7 @@ int main(int argc, char** argv) {
             }
             for (unsigned p = 0; p < billy::kPlayers; ++p) {
                 if (wait_control_release) pads[p] = billy::GcPad{pads[p].connected, 0, 0, 0, 0, 0, 0, 0};
-                billy::apply_input_script(scripts[p], now, pads[p], &world);
+                if (!billy::deterministic() || !scripted[p]) billy::apply_input_script(scripts[p], now, pads[p], &world);
                 if (p == 0) billy::latency::sample(pads[p], now);  // BILLY_LATENCY: the probe's press
                 billy::set_gc_pad(int(p), pads[p]);
                 if (display) display->rumble_pad(int(p), settings.players[p].rumble && billy::gc_rumble_wanted(int(p)));
@@ -1459,20 +1539,22 @@ int main(int argc, char** argv) {
         // Counted from BILLY_DUMP_FROM, and only passes that presented a picture: the dumps land at the
         // same point of the game however many pictures came before (pictures between frames on or
         // off, a slower start), and a pass that showed nothing new isn't dumped as a picture of its own.
-        if (!dump.empty() && presented_now && billy::frame_count() >= dump_from && ++shown % every == 0) {
+        if (!dump.empty() && presented_now && dump_window < dump_windows.size() && billy::frame_count() >= dump_windows[dump_window].from &&
+            ++window_shown % dump_windows[dump_window].every == 0) {
+            ++dumped;
             const auto write = [&](const char* name, const std::vector<uint8_t>& px, double phase) {
                 const auto path = dump / name;
                 if (!rt::write_ppm(path, px, dump_w, dump_h, dump_w, dump_h))
                     rt::fatal(nullptr, "cannot write capture frame %s", qilin::utf8_path(path).c_str());
-                char line[64];
-                std::snprintf(line, sizeof line, ",%.3f,%.3f", billy::frame_count() / 60.0, phase);
+                char line[80];
+                std::snprintf(line, sizeof line, ",%.3f,%.3f,%zu", billy::frame_count() / 60.0, phase, dump_window);
                 dump_index << name << ',' << sequence << line << '\n';
                 dump_index.flush();
                 if (!dump_index) rt::fatal(nullptr, "capture frame index write failed");
                 rt::log("dumped %s at %.1f s of game time (phase %.3f)", name, billy::frame_count() / 60.0, phase);
             };
             char name[80];
-            std::snprintf(name, sizeof name, "frame%05llu.ppm", static_cast<unsigned long long>(shown / every));
+            std::snprintf(name, sizeof name, "frame%05llu.ppm", static_cast<unsigned long long>(dumped));
             write(name, display->read_back(), shown_phase);
             // BILLY_DUMP_BURST=n, with pictures between frames: the same two frames at phases 1/n to
             // n/n as well (whatever the clock says), for comparing a picture between with its
@@ -1492,12 +1574,15 @@ int main(int argc, char** argv) {
                     renderer->set_shown(x);
                     display->present_image(x->image, x->view, x->width, x->height, billy::enhance::shown_aspect(),
                                            vi_h ? vi_h : x->height / renderer->scale());
-                    std::snprintf(name, sizeof name, "frame%05llu_%uof%u%s.ppm", static_cast<unsigned long long>(shown / every), k,
+                    std::snprintf(name, sizeof name, "frame%05llu_%uof%u%s.ppm", static_cast<unsigned long long>(dumped), k,
                                   dump_burst, blended || k == dump_burst ? "" : "_unblended");
                     write(name, display->read_back(), phase);
                 }
             }
-            if (dump_count && ++dumped >= dump_count) leave("BILLY_DUMP_COUNT: the pictures asked for are dumped");
+            if (dump_windows[dump_window].count && ++window_dumped >= dump_windows[dump_window].count) {
+                ++dump_window, window_shown = window_dumped = 0;
+                if (dump_window == dump_windows.size() && leave_after_windows) leave("BILLY_DUMP_COUNT: the pictures asked for are dumped");
+            }
         }
     }
 }

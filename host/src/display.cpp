@@ -1585,6 +1585,10 @@ void Display::move_to(const std::string& monitor) {
 void* Display::sdl_window() const { return impl_->window; }
 VkFormat Display::swap_format() const { return impl_->window ? impl_->swap_format : VK_FORMAT_UNDEFINED; }
 uint32_t Display::swap_image_count() const { return static_cast<uint32_t>(impl_->swap_images.size()); }
+void Display::target_size(uint32_t& width, uint32_t& height) const {
+    width = impl_->window ? impl_->extent.width : impl_->target.width;
+    height = impl_->window ? impl_->extent.height : impl_->target.height;
+}
 void Display::set_event_hook(std::function<bool(const void*)> hook) { impl_->hook = std::move(hook); }
 void Display::set_overlay(std::function<void(VkCommandBuffer)> overlay) { impl_->overlay = std::move(overlay); }
 

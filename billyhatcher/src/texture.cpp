@@ -6,6 +6,7 @@
 // and 14-bit indices into a palette in TMEM; CMPR as 2x2 DXT1-like blocks
 // with the console's own blends.
 #include "texture.hpp"
+#include "os.hpp"
 #include "recorder.hpp"
 
 #include <algorithm>
@@ -1680,7 +1681,9 @@ bool await_cpu_copy(uint32_t dest) {
     std::unique_lock l(g_cpu_lock);
     const uint32_t key = cpu_key(dest);
     if (!g_cpu_outstanding.contains(key)) return true;
-    const uint64_t t0 = now_ns(), deadline = t0 + 250'000'000ull;
+    // (Deterministic runs wait as long as it takes: the memory's old contents would differ from run to run.)
+    const uint64_t t0 = now_ns(), deadline = t0 + (deterministic() ? 30'000'000'000ull : 250'000'000ull);
+    const DetHostWait drawing;
     bool ok = true;
     while (g_cpu_outstanding.contains(key)) {
         const uint64_t now = now_ns();
@@ -1732,6 +1735,8 @@ constexpr uint64_t kPeeksWanted = 2'000'000'000ull;  // keep depth for two secon
 }  // namespace
 
 bool peek_z(uint32_t x, uint32_t y, uint32_t& z) {
+    // (Deterministic runs: far, as with nothing rendering; which frame is kept depends on the host's timing.)
+    if (deterministic()) return false;
     g_last_peek_ns.store(now_ns(), std::memory_order_relaxed);
     if (x >= kEfbZWidth || y >= kEfbZHeight) return false;
     std::lock_guard l(g_z_lock);

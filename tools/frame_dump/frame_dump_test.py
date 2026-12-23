@@ -32,14 +32,22 @@ level = int(os.environ.get("FAKE_LEVEL", "100"))
 spot = int(os.environ.get("FAKE_SPOT", "0"))
 # FAKE_PEAK=k: the pictures grow darker away from the k-th (a window's moment, a run late or early).
 peak = int(os.environ.get("FAKE_PEAK", "-1"))
-lines = ["file,vi_retrace,game_seconds,phase"]
-for n in range(int(os.environ.get("BILLY_DUMP_COUNT", "1"))):
-    px = bytearray([max(0, level - 30 * abs(n - peak)) if peak >= 0 else level]) * (w * h * 3)
-    for i in range(spot):
-        px[3 * i] = 255
-    name = "frame%05d.ppm" % (n + 1)
-    (dump / name).write_bytes(b"P6\n%d %d\n255\n" % (w, h) + bytes(px))
-    lines.append("%s,%d,%s,1.000" % (name, n, os.environ["BILLY_DUMP_FROM"]))
+lines = ["file,vi_retrace,game_seconds,phase,window"]
+# BILLY_DUMP_AT=<seconds>:<count>[:<every>],...: several windows in one run, numbered on.
+windows = [(float(f.split(":")[0]), int(f.split(":")[1])) for f in os.environ["BILLY_DUMP_AT"].split(",")] if "BILLY_DUMP_AT" in os.environ \
+    else [(float(os.environ["BILLY_DUMP_FROM"]), int(os.environ.get("BILLY_DUMP_COUNT", "1")))]
+with open(dump / "windows.txt", "w") as f:
+    f.write(os.environ.get("BILLY_DUMP_AT", ""))
+number = 0
+for k, (start, count) in enumerate(windows):
+    for n in range(count):
+        px = bytearray([max(0, level - 30 * abs(n - peak)) if peak >= 0 else level]) * (w * h * 3)
+        for i in range(spot):
+            px[3 * i] = 255
+        number += 1
+        name = "frame%05d.ppm" % number
+        (dump / name).write_bytes(b"P6\n%d %d\n255\n" % (w, h) + bytes(px))
+        lines.append("%s,%d,%s,1.000,%d" % (name, n, start, k))
 (dump / "frames.csv").write_text("\n".join(lines) + "\n")
 ini = Path(os.environ["BILLY_SAVE_DIR"]) / "billy.ini"
 if ini.exists():
@@ -182,6 +190,34 @@ class Runs(unittest.TestCase):
             code, text = self.run_tool(*common, "--update")
             self.assertEqual(code, 0, text)
             self.assertFalse((refs / "w" / "frame00002.ppm").exists())
+
+    def test_points_alike_share_a_run(self):
+        # Two points of one script and settings at different times, and a third with other settings:
+        # two runs, the first dumping both windows (BILLY_DUMP_AT), each point checked on its own pictures.
+        a = {"name": "a", "seconds": 5, "window": 3, "size": "16x12", "input": "A@1"}
+        b = {"name": "b", "seconds": 9, "count": 2, "size": "16x12", "input": "A@1"}
+        c = {"name": "c", "seconds": 6, "size": "16x12", "input": "A@1", "settings": {"display": {"aspect": "16:9"}}}
+        overlapping = {"name": "d", "seconds": 5, "size": "16x12", "input": "A@1"}
+        runs = frame_dump.plan_runs([b, c, a])
+        self.assertEqual([[p["name"] for p in r] for r in runs], [["a", "b"], ["c"]])
+        self.assertEqual([[p["name"] for p in r] for r in frame_dump.plan_runs([a, overlapping])], [["a"], ["d"]])
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            game, disc, refs, out = d / "game.py", d / "disc.iso", d / "refs", d / "out"
+            game.write_text(FAKE_GAME)
+            disc.write_bytes(b"")
+            points = d / "points.json"
+            points.write_text(json.dumps({"env": {"BILLY_DETERMINISTIC": "1"}, "points": [a, b, c]}))
+            self.assertEqual(frame_dump.load_points(points)[0]["env"], {"BILLY_DETERMINISTIC": "1"})
+            common = ["--game", game, "--disc", disc, "--refs", refs, "--points", points, "--out", out, "--timeout", 60]
+            code, text = self.run_tool(*common, "--update")
+            self.assertEqual(code, 0, text)
+            self.assertEqual((out / "_run_a" / "dump" / "windows.txt").read_text(), "4.9833:3:1,9.0000:2:1")
+            self.assertEqual(sorted(f.name for f in (out / "b" / "dump").iterdir()), ["frame00001.ppm", "frame00002.ppm"])
+            self.assertTrue((refs / "b" / "frame00002.ppm").exists() and (refs / "a" / "frame00001.ppm").exists())
+            code, text = self.run_tool(*common)
+            self.assertEqual(code, 0, text)
+            self.assertEqual(text.count("ok "), 4, text)
 
     def test_ctest_skips_without_a_disc(self):
         saved = {k: os.environ.pop(k) for k in ("QILIN_DISC_IMAGE", "BILLY_DISC", "BILLY_DUMP_REFS") if k in os.environ}

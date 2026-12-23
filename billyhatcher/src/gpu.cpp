@@ -857,8 +857,10 @@ void consume(Cpu& c, const uint8_t* bytes, size_t n);
 // allow for: they sync with the GPU before reusing it. BILLY_GPU_THREAD=0
 // decodes on the guest's thread.
 const bool g_gpu_threaded = [] {
+    // (BILLY_DETERMINISTIC too: a decoder that trails the game by a varying number of draws reads
+    // memory the game may have rewritten meanwhile, differently each run.)
     const char* e = std::getenv("BILLY_GPU_THREAD");
-    return !(e && *e == '0');
+    return !(e && *e == '0') && !std::getenv("BILLY_DETERMINISTIC");
 }();
 // Bytes queued before the guest waits. Small, as the hardware's lag is: with
 // 1 MB the decoder fell whole draws behind and read vertex arrays and

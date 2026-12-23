@@ -418,6 +418,12 @@ void host_main(Thread* t) {
     }
     set_interrupts_enabled(true);  // a new thread's context has interrupts on
     rt::set_thread_cpu(t->cpu);    // for a crash report's call stack
+    mark_guest_thread();
+    {  // (a name for the profiler's report and a debugger: the guest's OSThread and where it starts)
+        thread_local char role[64];  // (kept: the report's role is this pointer)
+        std::snprintf(role, sizeof role, "a guest thread (OSThread %08X, from %08X)", t->guest, t->entry);
+        rt::set_thread_role(role);
+    }
     uint32_t value;
     try {
         rt::call(*t->cpu, t->entry);

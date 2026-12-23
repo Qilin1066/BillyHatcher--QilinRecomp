@@ -32,5 +32,11 @@ enum GcButton : uint16_t {
 // The main thread's side.
 void set_gc_pad(int port, const GcPad& pad);
 bool gc_rumble_wanted(int port);
+// Deterministic runs (os.hpp's set_deterministic): a port's controller worked out where the game
+// reads it, on the game's thread (gc_pad, consume_gc_pad), so a script's press lands on the same
+// frame every run, not on whichever the main thread's last pass happened to be. True: the port's
+// pad is `pad`; false: the main thread's, as ever. Set once, before the game starts.
+using PadSource = bool (*)(int port, GcPad& pad);
+void set_pad_source(PadSource source);
 
 }  // namespace billy
