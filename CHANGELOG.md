@@ -10,6 +10,15 @@
 - Pictures drawn into a 16-bit (RGB565) frame buffer, and copies made from it, have the console's colour depth; screen clears store the frame buffer's reduced colour depth too, so cleared areas match drawn ones in effects that copy the screen.
 - Textures drawn smaller than their size use the game's own minifying filter. Drawing while the frame buffer is set up for a depth copy keeps its depth testing. With FSR 3 upscaling, lines and points keep their size.
 - A texture whose mipmaps would run past the end of memory no longer stops the game.
+- Lines and points are now drawn at their real thickness on every graphics card, including phones, the Raspberry Pi and Macs, which drew them 1 pixel thin before; thick lines and big points are no longer cut down at high resolutions.
+- Lines widen the way the GameCube widens them; textures on lines and points line up as on the console.
+- Effects made from copies of the screen (blurs, heat shimmer) no longer pick up the TV gamma setting.
+- Colours from stacked texture effects round as on the console.
+- The 16-bit colour mode used with antialiasing is now dithered as on the console, so it shows less banding.
+- Fixed black specks on some shiny (environment-mapped) surfaces.
+- The anisotropic filtering setting no longer blurs pixel-art textures such as text and HUD icons.
+- Clearing the screen is faster on phones and the Raspberry Pi.
+- Fixed wrong colours after a scene switches pixel formats with a depth copy in between.
 
 ### Display and controls
 
@@ -25,6 +34,24 @@
 - Phones and tablets: menu changes are saved as soon as you switch away from the game.
 - The menu: closing it while typing a number no longer leaves the keyboard or held keys behind; binding a reserved key says so; the vsync box says when Unlimited turns vsync off; the frame-time readout names pictures between frames, and its lows cover the last 20 seconds at any refresh rate.
 - A settings file that is a link stays a link when saved; on Linux and macOS it keeps its permissions.
+- Smooth motion (pictures between frames) now works with PAL discs and keeps an even pace instead of stalling near the end of each frame; frames are timed as they arrive, not after they are drawn.
+- A PAL game on a 60 Hz display now gets pictures between frames too.
+- Camera cuts that change the zoom or the view distance are no longer blended into a smear.
+- Menus that show a model in a small window are no longer stretched in widescreen.
+- Pictures the game draws directly, without the GPU, are shown at their own 4:3 shape.
+- After resizing the window or changing the aspect, the picture takes its new shape at once instead of up to a second later.
+- With the frame rate set to Unlimited, opening the menu no longer hitches or runs a core flat out.
+- The sharpness slider now shows when FSR 3 is on; About credits FidelityFX Super Resolution 3.
+- The frame-rate note and the timing readout no longer report pictures between frames when none are being made.
+- A custom frame rate above the display's, with vsync on, now moves evenly.
+- Developer: BILLY_DUMP_SIZE and BILLY_DUMP_COUNT, presented-only dump counting, and tools/frame_dump for picture regression checks against your own references.
+- Quick button taps between two frames are no longer missed, on controllers and on the touch controls.
+- The camera (C-stick) now turns with the full travel of the right stick instead of hitting full speed two thirds of the way.
+- A worn trigger that rests slightly pressed no longer reads as held all the time; a low trigger threshold no longer leaves L or R stuck pressed.
+- A resting thumb on a touch stick no longer keeps the game from its controls after the menu.
+- A controller plugged in after another was unplugged takes that player's place instead of becoming a new player.
+- Screenshots are read back correctly on GPUs that need the extra sync step.
+- Fixed a possible hang when the game checks for a Game Boy Advance link.
 
 ### Sound
 
@@ -33,6 +60,12 @@
 - Unplug your chosen audio device and plug it back in, and sound goes back to it within seconds; after an audio failure your chosen device is tried first. No click when the audio buffer is trimmed.
 - Simulated surround's rear channels cover 100 Hz–7 kHz with proper edges, keeping bass and hiss out of the rear speakers.
 - Exclusive sound mode (Windows): follows a change of default device or an unplugged device at once, keeps playing through short driver hiccups, places speakers correctly on devices that report no layout, applies Windows volume within a tenth of a second, and gives plain error messages.
+- Sound: when the game switches its audio rate (32 to 48 kHz and back), the sound already queued is converted and plays on, surround included, instead of dropping out for a moment.
+- Sound: going to the background (iPad, iPhone, Android) fades the sound out and back in instead of clicking; going back to your chosen sound device and quitting fade out too.
+- Exclusive sound mode (Windows): follows Windows' volume and mute the moment they change, smoothly instead of in clicking steps; starts at Windows' volume instead of a blip at full; fades out when it stops.
+- The console's Dolby Surround encoding (AX's surround encoder) no longer stops the game.
+- 8-bit sound samples are read as signed, as on the console (a voice with an unusual gain played distorted).
+- Developer: with BILLY_AX=lifted and check, voices on the high-quality resampler and the surround encoder play instead of stopping the game, using a coefficient ROM stand-in of our own; BILLY_AX=check and billyhatcher_dsp_bench --compare now compare such runs instead of skipping them.
 
 ### Saves and the console
 
@@ -43,11 +76,20 @@
 - After the game resets itself it knows it was a reset, as on the console; a shutdown request closes the game cleanly. Resetting on Linux and macOS no longer carries the old process's sound and GPU devices into the new one. A thread cancelled from an interrupt no longer freezes the game.
 - European release: the console starts at 50 Hz until the game picks its video mode.
 - `billy.log` keeps its last lines across a restart from the menu; the Japanese release's console text is readable; crash reports name the game's memory address; SDK error messages show their values.
+- A save being written when you reset or quit to the menu is now finished in full instead of lost.
+- Saves on the memory card show the real date and time, even after the game was paused in the menu or the PC slept.
+- Resetting no longer leaves a sound playing while the game shuts down, and no longer stops the program if a part of the game is slow to finish.
+- The PAL 60 Hz choice is kept in the console settings where the game expects it, and changing it takes effect at once.
+- Less CPU use while idle on PCs where Windows' high-resolution timer isn't available.
+- Fixed a possible crash when the game starts a new audio-memory transfer while its interrupts are off.
+- Fixed a crash when a hardware interrupt arrives that the game has no handler for.
 
 ### Recompiler
 
 - Game code using the overflow-checking arithmetic, the string loads and stores, `mcrfs`, the processor version register, the locked cache's DMA, or the floating-point and paired-single record forms is translated instead of stopping the game when reached; NaN compares record the console's invalid-operation flags.
 - DSP microcode: status flags tested after a conditionally skipped return or jump, or after a call into the DSP ROM, are no longer dropped.
+- Code that switches the floating-point rounding mode no longer stops the game with an "unsupported FPSCR" error; the rounding mode is honoured.
+- Code that turns off the GameCube's flush-to-zero mode now gets tiny (denormal) values as the console does, rather than zeros.
 
 ### Discs
 
@@ -55,6 +97,8 @@
 - WIA and RVZ images whose raw data starts partway into a block are read; images from Dolphin's early pre-release versions, whose layout differs, are refused with a message to convert them again.
 - An NKit image's message says how to restore it. An extracted disc folder without its `files` folder, or with a file in its place, is said plainly.
 - `qilin-disc dol` no longer destroys the disc image when given it as the output, and a failed copy leaves an earlier `main.dol` as it was. Windows: extracting into deep folders (over 260 characters) works.
+- A compressed disc image that can't be read (failing drive, file cut short) now says why.
+- A failed extraction no longer leaves behind empty folders it created.
 
 ### Launcher and downloads
 
@@ -65,6 +109,13 @@
 - RecompLauncher: stopping setup also stops the compilers it started, and launcher updates are left to RecompLauncher.
 - The disc path box takes `file://` links and paths starting with `~`. If the built game has gone missing (an antivirus), Play builds it again. The free-space check before unpacking a compressed image uses the full disc size. Linux: the menu entry hides itself once the download is moved or deleted; source builds respect memory limits in older (cgroup v1) containers.
 - Android: a disc copy cut short (a cloud drive) is reported with advice instead of failing later as damaged; the APK is attached to its release even when the Mac download builds slowly, and the release notes list every image type the app reads.
+- Android: copying a game image can now be cancelled. The partial copy is deleted and the image you had stays.
+- Android: a full phone, a file Android no longer lets the app read, or a file moved since you picked it are now explained plainly instead of showing system error text. A full phone during the build is said the same way.
+- Android: saving the troubleshooting log over an existing file no longer leaves old text at its end.
+- Updates check there is room on the drive before downloading, instead of failing partway with a cryptic unpacking error.
+- Linux/macOS: builds no longer fail every tool with "exit code 255" when the launcher was started from a program that ignores child signals.
+- RecompLauncher: closing RecompLauncher during setup now stops the setup and its compilers, which on macOS used to keep running.
+- billy.sh rebuilds after an uncommitted change to the source before starting the game.
 
 ## [0.5.4] - 2026-12-21
 
