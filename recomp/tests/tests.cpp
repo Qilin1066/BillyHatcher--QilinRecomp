@@ -2066,7 +2066,7 @@ void test_int_to_float() {
     };
     constexpr uint32_t kLis = 0x3C004330u, kXoris = 0x6C638000u, kStwLo = 0x9061000Cu, kStwHi = 0x90010008u, kLfd = 0xC8210008u;
     constexpr uint32_t kFsub = 0xFC211028u, kFsubs = 0xEC211028u, kBlr = 0x4E800020u;
-    const std::string kForwarded = "f1 = fp::from_bits((uint64_t{stk0} << 32) | stk1);";
+    const std::string kForwarded = "f1 = fp::from_words(stk0, stk1);";
     // lis r0,0x4330; xoris r3,r3,0x8000; stw r3,12(r1); stw r0,8(r1); lfd f1,8(r1); fsub f1,f1,f2; blr:
     // the stores stay, each value kept, the load goes.
     const Lifted plain = fn({kLis, kXoris, kStwLo, kStwHi, kLfd, kFsub, kBlr});
@@ -2091,7 +2091,7 @@ void test_int_to_float() {
     // Single mode (lfs f2,0(r4) first; fsubs on the loaded double): the double goes to the Cpu's
     // register as lfd's would.
     const Lifted single = fn({0xC0440000u, kLis, kXoris, kStwLo, kStwHi, kLfd, kFsubs, kBlr});
-    CHECK(single.ok && single.code.contains("c.ps0[1] = fp::from_bits((uint64_t{stk0} << 32) | stk1);") && !single.code.contains("read64") &&
+    CHECK(single.ok && single.code.contains("c.ps0[1] = fp::from_words(stk0, stk1);") && !single.code.contains("read64") &&
           single.code.contains("float f1"));
     // Where something can come between, a word is read from memory at the lfd as a word of its
     // own (or, with neither word kept, the slot as before); where nothing can, it's the kept one.
@@ -2100,8 +2100,8 @@ void test_int_to_float() {
         const Lifted l = fn(program);
         if (!l.ok) return kOther;
         if (l.code.contains(kForwarded)) return kBoth;
-        if (l.code.contains("f1 = fp::from_bits((uint64_t{read32_stack(m, r1 + 8u)} << 32) | stk0);")) return kHighRead;
-        if (l.code.contains("f1 = fp::from_bits((uint64_t{stk0} << 32) | read32_stack(m, r1 + 12u));")) return kLowRead;
+        if (l.code.contains("f1 = fp::from_words(read32_stack(m, r1 + 8u), stk0);")) return kHighRead;
+        if (l.code.contains("f1 = fp::from_words(stk0, read32_stack(m, r1 + 12u));")) return kLowRead;
         return l.code.contains("f1 = fp::from_bits(read64_stack(m, r1 + 8u));") && !l.code.contains("stk") ? kNone : kOther;
     };
     CHECK(words({kStwLo, kStwHi, 0x9881000Du, kLfd, kFsub, kBlr}) == kNone);                 // stb r4,13(r1): into the slot

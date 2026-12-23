@@ -978,13 +978,14 @@ private:
             forwards_[k] = {kept[0], kept[1]};
         }
     }
-    // The lfd being emitted as its double from its words (kept, or read), or empty.
+    // The lfd being emitted as its double from its words (kept, or read): fp::from_words, which
+    // keeps the compiler from folding arithmetic on it as if in round to nearest. Or empty.
     std::string forwarded() {
         const auto it = forwards_.find(cur_);
         if (it == forwards_.end()) return {};
         const int32_t slot = f_.insns[cur_].second.simm();
         auto word = [&](int kept, int32_t at) { return kept >= 0 ? std::format("stk{}", kept) : std::format("read32(m, {}{})", R(1), plus(at)); };
-        return std::format("(uint64_t{{{}}} << 32) | {}", word(it->second.first, slot), word(it->second.second, slot + 4));
+        return std::format("fp::from_words({}, {})", word(it->second.first, slot), word(it->second.second, slot + 4));
     }
 
 public:
@@ -1214,7 +1215,7 @@ private:
                 // (sync_out only where there is a fetch: it notes the "written" flags it reads.)
                 const std::string again = single_->need[cur_] ? fetch(single_->need[cur_], sync_out(bit)) : std::string();
                 if (const std::string words = forwarded(); !words.empty())
-                    line(std::format("{{ c.ps0[{}] = fp::from_bits({});{}{} }}", d, words, wrote(bit, false), again));
+                    line(std::format("{{ c.ps0[{}] = {};{}{} }}", d, words, wrote(bit, false), again));
                 else
                     line(std::format("{{ const uint32_t ea = {}; c.ps0[{}] = fp::from_bits(read64(m, ea));{}{}{} }}", ea, d, update,
                                      wrote(bit, false), again));
@@ -2088,7 +2089,7 @@ private:
         case Op::lfs: return fill(out, d, std::format("fp::load_single(read32(m, {}))", ea_d()));
         case Op::lfsx: return fill(out, d, std::format("fp::load_single(read32(m, {}))", ea_x()));
         case Op::lfd:
-            if (const std::string words = forwarded(); !words.empty()) line(std::format("{} = fp::from_bits({});", F(d), words));
+            if (const std::string words = forwarded(); !words.empty()) line(std::format("{} = {};", F(d), words));
             else line(std::format("{} = fp::from_bits(read64(m, {}));", F(d), ea_d()));
             return true;
         case Op::lfdx: line(std::format("{} = fp::from_bits(read64(m, {}));", F(d), ea_x())); return true;

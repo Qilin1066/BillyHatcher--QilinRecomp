@@ -518,6 +518,19 @@ constexpr uint64_t kQuiet = 0x0008000000000000ull, kDefaultNan = 0x7FF8000000000
 
 QILIN_INLINE uint64_t bits(double d) { return std::bit_cast<uint64_t>(d); }
 QILIN_INLINE double from_bits(uint64_t b) { return std::bit_cast<double>(b); }
+// The double an lfd reads back from two words the lifted code stored (lift.cpp, find_forwards):
+// the int-to-float idiom's slot. Where both words are constants (lis and a stored constant),
+// the compiler would know the double and fold the arithmetic on it as if in round to nearest:
+// GCC and Clang fold an exact cancellation to +0 even with the rounding mode honoured
+// (-frounding-math, FENV_ACCESS), where round toward -infinity makes it -0. The words go
+// through an empty asm, so the value is only known at run time and the host's rounding applies.
+QILIN_INLINE double from_words(uint32_t high, uint32_t low) {
+    uint64_t b = (uint64_t{high} << 32) | low;
+#if defined(__GNUC__) || defined(__clang__)
+    __asm__("" : "+r"(b));
+#endif
+    return std::bit_cast<double>(b);
+}
 
 // FPSCR[RN] (bits 0-1: nearest, toward zero, toward +infinity, toward -infinity) and FPSCR[NI]
 // (bit 2) as this host thread runs them. The SDK's settings until the guest writes the FPSCR.
