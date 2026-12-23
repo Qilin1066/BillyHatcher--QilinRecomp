@@ -180,8 +180,11 @@ void test_posix_children(const fs::path& top) {
         return false;
     };
     for (const bool build_tool : {true, false}) {
-        const auto pid_file = top / (build_tool ? "tool.pid" : "other.pid");
-        auto first = Process::start(shell("echo $$ > \"" + pid_file.string() + "\"; exec sleep 30", top / "first.log", build_tool));
+        // (Named from the child's folder, top: the full path has the kit's $ and quotes in it,
+        // which the shell would expand.)
+        const std::string pid_name = build_tool ? "tool.pid" : "other.pid";
+        const auto pid_file = top / pid_name;
+        auto first = Process::start(shell("echo $$ > " + pid_name + "; exec sleep 30", top / "first.log", build_tool));
         CHECK(first.has_value());
         if (!first) continue;
         const pid_t pid = started_pid(pid_file);
