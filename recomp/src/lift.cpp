@@ -868,13 +868,70 @@ private:
     // two words of a stack slot, loading the slot with lfd and subtracting the magic constant.
     // Loaded straight back, the double waits for the stores to reach memory (a host can't
     // forward a narrower store, let alone two, into a wider load). Where stw through r1 stored a
-    // word of the slot in the straight run before the lfd (no label, resume point, branch or
-    // call after it, r1 unchanged, no other store that can reach the word), the lfd takes that
-    // word from the value stored, kept in a local at the stw (the register may change after
-    // it); the stores still happen. A word not stored so (often the high one, stored once
-    // before a loop) is read from memory as a word of its own, there and then.
+    // word of the slot before the lfd on every way to it (in the run of instructions just
+    // before it, with no resume point or call after it, r1 unchanged, no other store that can
+    // reach the word, and every label in between entered only from in between: branches that
+    // skip forward within the run, the if-then-else a loop body makes of a few conditional
+    // updates, are no way around the store; a store through another register can't reach the
+    // word where the function never makes a pointer into its frame, frame_private), the lfd takes that word from the value stored,
+    // kept in a local at the stw (the register may change after it); the stores still happen.
+    // A word not stored so (often the high one, stored once before a loop) is read from memory
+    // as a word of its own, there and then.
     static constexpr size_t kForwardWindow = 32;  // instructions looked back from the lfd
+    // The branches into each label (instruction indices): b and bc to it, and a jump table's dispatch.
+    std::map<uint32_t, std::vector<size_t>> entries_;
+    void find_entries() {
+        for (size_t k = 0; k < f_.insns.size(); ++k) {
+            const auto& [a, in] = f_.insns[k];
+            if ((in.op == Op::b || in.op == Op::bc) && !in.lk()) entries_[in.branch_target(a)].push_back(k);
+            if (auto it = tables_.find(a); it != tables_.end())
+                for (uint32_t t : it->second->targets) entries_[t].push_back(k);
+        }
+    }
+    // Whether every way into instruction k's run from the store at j passes through j: each label
+    // after j up to k is entered only from instructions after j and before k.
+    bool dominated(size_t j, size_t k) const {
+        for (size_t i = j + 1; i <= k; ++i) {
+            const auto it = entries_.find(f_.insns[i].first);
+            if (it == entries_.end()) continue;
+            for (size_t from : it->second)
+                if (from <= j || from >= k) return false;
+        }
+        return true;
+    }
+    // Whether no pointer into the function's stack frame is ever made: r1 is read only as a load's
+    // or store's base, or to move r1 itself (the frame made and let go), and never stored but as
+    // stwu's back chain. Then a store through any other register can't reach the frame's slots:
+    // a callee's frame is below it, a caller's above, and nothing is given its address.
+    bool frame_private() const {
+        for (const auto& [a, in] : f_.insns) {
+            const ppc::Spec& s = ppc::spec(in.op);
+            if (s.flags & (ppc::kLoad | ppc::kStore)) {
+                if (!(s.flags & ppc::kStore)) continue;
+                if (in.op == Op::stswi || in.op == Op::stswx) return false;  // (registers stored round to r0: r1 may be among them)
+                if (in.op == Op::stmw) {
+                    if (in.rd() <= 1) return false;  // (r1 among the registers stored)
+                    continue;
+                }
+                if (s.operands[0] == ppc::Opnd::rD && in.rd() == 1 && !(in.op == Op::stwu && in.ra() == 1)) return false;
+                continue;
+            }
+            bool reads = false;
+            for (unsigned k = 0; k < 5; ++k) {
+                const ppc::Opnd o = s.operands[k];
+                const unsigned r = o == ppc::Opnd::rD ? in.rd() : (o == ppc::Opnd::rA || o == ppc::Opnd::rA0) ? in.ra() : o == ppc::Opnd::rB ? in.rb() : 32;
+                if (r == 1 && (k > 0 || (s.flags & ppc::kPrivileged) || in.op == Op::mtspr || in.op == Op::mtcrf)) reads = true;
+            }
+            if (!reads) continue;
+            const ppc::Opnd d = s.operands[0];
+            const unsigned to = d == ppc::Opnd::rD ? in.rd() : d == ppc::Opnd::rA ? in.ra() : 32;
+            if (to != 1 || (s.flags & ppc::kPrivileged) || in.op == Op::mtspr || in.op == Op::mtcrf) return false;
+        }
+        return true;
+    }
     void find_forwards() {
+        find_entries();
+        const bool private_frame = frame_private();
         for (size_t k = 0; k < f_.insns.size(); ++k) {
             const Insn& load = f_.insns[k].second;
             if (load.op != Op::lfd || load.ra() != 1) continue;
@@ -882,14 +939,25 @@ private:
             size_t word[2] = {k, k};  // the stw of the high word (slot) and of the low one (slot + 4); k: none yet
             for (size_t j = k; j-- > 0 && k - j <= kForwardWindow;) {
                 const auto& [a, in] = f_.insns[j];
-                if (f_.insns[j + 1].first != a + 4 || labels_.contains(a + 4) || (resume_ && resume_->resume[j])) break;
+                if (f_.insns[j + 1].first != a + 4 || (resume_ && resume_->resume[j])) break;
+                // A branch within the run: where it goes is a label, which dominated() looks at.
+                if ((in.op == Op::b || in.op == Op::bc) && !in.lk()) continue;
                 if (!(ppc::spec(in.op).flags & ppc::kStore)) {
                     if (!keeps_stack(in)) break;
                     continue;
                 }
                 int32_t at;
                 unsigned width;
-                if (!stack_store(in, at, width)) break;
+                if (!stack_store(in, at, width)) {
+                    // Through another register, with no pointer into the frame: not the slot. (An
+                    // indexed store with r1 in it, stmw and the update forms through r1 still end the run.)
+                    bool through_r1 = false;
+                    for (const ppc::Opnd o : ppc::spec(in.op).operands)
+                        through_r1 = through_r1 || ((o == ppc::Opnd::rA || o == ppc::Opnd::rA0 || o == ppc::Opnd::d_rA0 || o == ppc::Opnd::psq_d_rA0) && in.ra() == 1) ||
+                                     (o == ppc::Opnd::rB && in.rb() == 1);
+                    if (private_frame && !through_r1 && in.op != Op::stmw && in.op != Op::stswi && in.op != Op::stswx) continue;
+                    break;
+                }
                 bool clash = false;
                 for (unsigned w = 0; w < 2; ++w) {
                     const int32_t from = slot + 4 * static_cast<int32_t>(w);
@@ -899,6 +967,8 @@ private:
                 }
                 if (clash || (word[0] != k && word[1] != k)) break;
             }
+            for (size_t& w : word)
+                if (w != k && !dominated(w, k)) w = k;  // (a way around it: the word is read)
             if (word[0] == k && word[1] == k) continue;
             int kept[2];
             for (unsigned w = 0; w < 2; ++w) {

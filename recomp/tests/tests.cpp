@@ -2108,8 +2108,11 @@ void test_int_to_float() {
     CHECK(words({kStwLo, kStwHi, 0xD8410008u, kLfd, kFsub, kBlr}) == kNone);                 // stfd f2,8(r1): over it
     CHECK(words({kStwLo, kStwHi, 0xB0810006u, kLfd, kFsub, kBlr}) == kBoth);                 // sth r4,6(r1): next to it
     CHECK(words({kStwLo, 0xB081000Eu, kStwHi, kLfd, kFsub, kBlr}) == kLowRead);              // sth r4,14(r1) into the low word
-    CHECK(words({kStwLo, kStwHi, 0x90850000u, kLfd, kFsub, kBlr}) == kNone);                 // stw r4,0(r5): may be the slot
-    CHECK(words({kStwLo, 0x90850000u, kStwHi, kLfd, kFsub, kBlr}) == kLowRead);              // ... before the high word's stw
+    CHECK(words({kStwLo, kStwHi, 0x90850000u, kLfd, kFsub, kBlr}) == kBoth);                 // stw r4,0(r5): no pointer into the frame is made
+    CHECK(words({0x38A10008u, kStwLo, kStwHi, 0x90850000u, kLfd, kFsub, kBlr}) == kNone);    // ... but addi r5,r1,8 made one: may be the slot
+    CHECK(words({0x7C250B78u, kStwLo, 0x90850000u, kStwHi, kLfd, kFsub, kBlr}) == kLowRead); // mr r5,r1 (or), and before the high word's stw
+    CHECK(words({0x90250000u, kStwLo, kStwHi, 0x90850000u, kLfd, kFsub, kBlr}) == kNone);    // stw r1,0(r5): the frame's address stored
+    CHECK(words({kStwLo, kStwHi, 0x7C85092Eu, kLfd, kFsub, kBlr}) == kNone);                 // stwx r4,r5,r1: through r1
     CHECK(words({kStwLo, kStwHi, 0x38210000u, kLfd, kFsub, kBlr}) == kNone);                 // addi r1,r1,0: r1 written
     CHECK(words({kStwLo, kStwHi, 0x48000101u, kLfd, kFsub, kBlr}) == kNone);                 // bl: a call
     CHECK(words({kStwLo, kLfd, kFsub, kBlr}) == kHighRead);                                  // the low word alone
@@ -2118,7 +2121,16 @@ void test_int_to_float() {
     CHECK(words({0x2C050000u, 0x4182000Cu, kStwLo, kStwHi, kLfd, kFsub, kBlr}) == kNone);    // ... or to the lfd
     CHECK(words({0x2C050000u, 0x41820008u, 0x60000000u, kStwLo, kStwHi, kLfd, kFsub, kBlr}) == kBoth);  // ... or to the first stw
     CHECK(words({kStwLo, 0x7C0004ACu, kStwHi, kLfd, kFsub, kBlr}) == kLowRead);              // sync
-    CHECK(words({kStwLo, 0x7C0B1FECu, kStwHi, kLfd, kFsub, kBlr}) == kLowRead);              // dcbz r11,r3
+    CHECK(words({kStwLo, 0x7C0B1FECu, kStwHi, kLfd, kFsub, kBlr}) == kBoth);                 // dcbz r11,r3: not into the frame
+    CHECK(words({kStwLo, 0x7C000FECu, kStwHi, kLfd, kFsub, kBlr}) == kLowRead);              // dcbz 0,r1: the frame's own block
+    // Branches within the run after the stores (a loop body's conditional updates): every way to
+    // the lfd passes both stores. cmpwi r5,0; beq over li r4,0 to the lfd.
+    CHECK(words({kStwLo, kStwHi, 0x2C050000u, 0x41820008u, 0x38800000u, kLfd, kFsub, kBlr}) == kBoth);
+    // ... over a store into the low word: that word may be either value, so it is read.
+    CHECK(words({kStwLo, kStwHi, 0x2C050000u, 0x41820008u, 0x9081000Cu, kLfd, kFsub, kBlr}) == kLowRead);
+    // A label in the run entered from after the lfd (bne back to the nop before it): a way in from
+    // outside the run, so nothing is taken from the stores.
+    CHECK(words({kStwLo, kStwHi, 0x60000000u, kLfd, kFsub, 0x4082FFF4u, kBlr}) == kNone);
 }
 
 // The floating-point record forms (fp::record, fp::record_pair) and the compares' exception bits:
