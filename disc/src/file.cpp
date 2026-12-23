@@ -39,9 +39,17 @@ std::string show(const std::filesystem::path& path) {
 
 std::filesystem::path native_path(const std::filesystem::path& path) {
 #if defined(_WIN32)
-    std::error_code ec;
-    const std::wstring text = std::filesystem::absolute(path, ec).lexically_normal().make_preferred().wstring();
-    if (ec || text.starts_with(L"\\\\?\\") || text.starts_with(L"\\\\.\\")) return path;
+    // Made whole by Windows itself: llvm-mingw's libstdc++ loses the root's backslash in
+    // absolute(...).lexically_normal() ("C:Users\\..."), which names another folder.
+    const std::wstring given = path.wstring();
+    if (given.empty() || given.starts_with(L"\\\\?\\") || given.starts_with(L"\\\\.\\")) return path;
+    const DWORD need = GetFullPathNameW(given.c_str(), 0, nullptr, nullptr);
+    if (need == 0) return path;
+    std::wstring text(need, L'\0');
+    const DWORD got = GetFullPathNameW(given.c_str(), need, text.data(), nullptr);
+    if (got == 0 || got >= need) return path;
+    text.resize(got);
+    if (text.starts_with(L"\\\\?\\") || text.starts_with(L"\\\\.\\")) return path;
     // Always prefixed, not only when long: a short folder can still hold a
     // file whose whole path passes the limit.
     if (text.starts_with(L"\\\\")) return std::filesystem::path(L"\\\\?\\UNC\\" + text.substr(2));  // \\server\share\...
