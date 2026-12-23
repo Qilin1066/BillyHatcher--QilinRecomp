@@ -64,7 +64,8 @@ bool flat(const gx::State& s, const gx::Draw& d) {
     return screen && screen(d);
 }
 
-constexpr float kFills = 0.9f;     // of the view's width: not a part of the HUD
+constexpr float kFills = 0.9f;     // of the view's width: not a part of the HUD (where it reaches the sides, or is tall)
+constexpr float kSide = 0.03f;     // of the view's width: this near a side reaches it (Billy's dialogue box stands 3.75% in)
 constexpr float kLineGap = 0.03f;  // of the view's width: pieces of one line
 constexpr float kReaches = 0.05f;  // of the view's width: a part this near the middle reaches it
 constexpr float kPort = 0.45f;     // of the viewport, both ways: a scissor this large bounds a view (a quarter is 0.498)
@@ -149,7 +150,7 @@ bool inset_of(float left, float right, float top, float bottom, float x0, float 
     dx = dy = 0;
     const float width = right - left, height = bottom - top;
     if (!(width > 0) || !(height > 0) || !(across > 0 || down > 0)) return false;
-    if (std::min(x1, right) - std::max(x0, left) >= kFills * width) return false;
+    if (std::min(x1, right) - std::max(x0, left) >= kFills * width) return false;  // (wide: a panel, about the middle, or filling it)
     const float centre = 0.5f * (x0 + x1), middle = 0.5f * (left + right), reach = kReaches * width;
     // At a side, and not reaching the middle (anchor_of keeps such a part about the middle).
     if (centre < left + width / 3 && x1 < middle - reach) dx = across * width;
@@ -168,7 +169,6 @@ void set_screen_space(bool (*source)(const gx::Draw&)) { g_screen.store(source, 
 bool anchor_of(Place p, float left, float right, float x0, float x1, bool follows_world, float& anchor) {
     const float width = right - left;
     if (!(width > 0)) return false;
-    if (std::min(x1, right) - std::max(x0, left) >= kFills * width) return false;
     const float centre = 0.5f * (x0 + x1), middle = 0.5f * (left + right), reach = kReaches * width;
     // A mark over something in the scene (the lock-on cursor): the game places it at the 4:3
     // picture's pixels about the view's middle, where what it marks is drawn at 4:3. Squeezed
@@ -191,6 +191,13 @@ bool anchor_of(Place p, float left, float right, float x0, float x1, bool follow
     // apart (Mario Kart's end-of-race menu: its stars, each with its trail, stood far out from the text).
     else anchor = middle;
     return true;
+}
+
+bool fills_view(float left, float right, float top, float bottom, float x0, float x1, float y0, float y1) {
+    const float width = right - left, height = bottom - top;
+    if (!(width > 0) || std::min(x1, right) - std::max(x0, left) < kFills * width) return false;
+    // Across the view, side to side (a fade, a wipe, a letterbox bar), or most of its height (a backdrop).
+    return (x0 <= left + kSide * width && x1 >= right - kSide * width) || std::min(y1, bottom) - std::max(y0, top) >= 0.5f * height;
 }
 
 bool was_widened(float p00, float p11, float width, float height, float widening) {
@@ -335,7 +342,7 @@ void squeeze(gx::Frame& f, float w, Place p, float across, float down) {
         fl.left = view.x0, fl.right = view.x1;
         fl.top = view.y0, fl.bottom = view.y1;
         if (!(fl.right > fl.left)) continue;
-        if (std::min(fl.x1, fl.right) - std::max(fl.x0, fl.left) >= kFills * (fl.right - fl.left)) continue;
+        if (fills_view(fl.left, fl.right, fl.top, fl.bottom, fl.x0, fl.x1, fl.y0, fl.y1)) continue;
         // Read back by a texture copy later in the frame: something's work area.
         const auto later = std::upper_bound(reads.begin(), reads.end(), pi, [](uint32_t at, const Read& r) { return at < r.packet; });
         if (std::any_of(later, reads.end(), [&](const Read& r) { return r.x0 < fl.x1 && r.x1 > fl.x0 && r.y0 < fl.y1 && r.y1 > fl.y0; })) continue;
@@ -388,6 +395,30 @@ void squeeze(gx::Frame& f, float w, Place p, float across, float down) {
         y0[r] = std::min(y0[r], flats[i].y0), y1[r] = std::max(y1[r], flats[i].y1);
     }
 
+    // Panels: parts nearly as wide as their view but short of its sides and of half its height (a
+    // dialogue box's frame). Such a part is the HUD's, kept about the middle at its proportions;
+    // and a part inside one (the box's button icon) stays with it rather than going to a side.
+    // (As backgrounds, the box was stretched across a wide picture while its text stayed in the
+    // middle 4:3, and its icon went off to the picture's edge, out of the box.)
+    thread_local std::vector<uint32_t> panels;
+    thread_local std::vector<uint8_t> in_panel;
+    panels.clear();
+    in_panel.assign(flats.size(), 0);
+    for (uint32_t i = 0; i < flats.size(); ++i) {
+        const Flat& fl = flats[i];
+        if (root(i) == i && x1[i] - x0[i] >= kFills * (fl.right - fl.left) && !fills_view(fl.left, fl.right, fl.top, fl.bottom, x0[i], x1[i], y0[i], y1[i]))
+            panels.push_back(i);
+    }
+    for (uint32_t i = 0; i < flats.size(); ++i) {
+        if (root(i) != i || flats[i].follows) continue;
+        for (uint32_t q : panels)
+            if (q != i && flats[q].left == flats[i].left && flats[q].right == flats[i].right && x0[i] >= x0[q] - 1 && x1[i] <= x1[q] + 1 &&
+                y0[i] >= y0[q] - 1 && y1[i] <= y1[q] + 1) {
+                in_panel[i] = 1;
+                break;
+            }
+    }
+
     struct Made {
         uint32_t from, to;
         float anchor, dx, dy;
@@ -398,10 +429,13 @@ void squeeze(gx::Frame& f, float w, Place p, float across, float down) {
     for (uint32_t i = 0; i < flats.size(); ++i) {
         const Flat& fl = flats[i];
         const uint32_t r = root(i);
+        if (fills_view(fl.left, fl.right, fl.top, fl.bottom, x0[r], x1[r], y0[r], y1[r])) continue;
         float at = 0;
-        const bool squeezed = widened && anchor_of(p, fl.left, fl.right, x0[r], x1[r], fl.follows, at);
+        bool squeezed = widened && anchor_of(p, fl.left, fl.right, x0[r], x1[r], fl.follows, at);
+        if (squeezed && in_panel[r]) at = 0.5f * (fl.left + fl.right);  // (its panel's anchor: panels are about the middle)
         float dx = 0, dy = 0;  // the insets' move, EFB pixels (a mark over the scene stays on what it marks)
-        const bool moved = !fl.follows && inset_of(fl.left, fl.right, fl.top, fl.bottom, x0[r], x1[r], y0[r], y1[r], across, down, dx, dy);
+        const bool moved =
+            !fl.follows && !in_panel[r] && inset_of(fl.left, fl.right, fl.top, fl.bottom, x0[r], x1[r], y0[r], y1[r], across, down, dx, dy);
         if (!squeezed && !moved) continue;
         const float k = squeezed ? 1.0f / w : 1.0f;
         // In the middle 4:3 the HUD's sides are that box's: moved in by a share of its width, not the

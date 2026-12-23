@@ -54,9 +54,16 @@ bool inset_of(float left, float right, float top, float bottom, float x0, float 
               float& dx, float& dy);
 
 // The rule itself, in EFB pixels: where a part spanning [x0, x1] in a view
-// spanning [left, right] is squeezed about; false if it's left as it is (it
-// fills the view's width, or the HUD is stretched and it marks nothing in the scene).
+// spanning [left, right] is squeezed about; false if it's left as it is (the
+// HUD is stretched and it marks nothing in the scene). One that fills its view
+// (fills_view) isn't asked about.
 bool anchor_of(Place p, float left, float right, float x0, float x1, bool follows_world, float& anchor);
+
+// Whether a part spanning [x0, x1] and [y0, y1] fills its view, which leaves it as the game drew
+// it (stretched with the picture): nine tenths of the width or more, and reaching both sides or
+// half the height (a fade, a letterbox bar, a backdrop). A part as wide but short of the sides
+// and the height is a panel (a dialogue box): the HUD's, kept about the middle.
+bool fills_view(float left, float right, float top, float bottom, float x0, float x1, float y0, float y1);
 
 // A perspective projection whose x scale is `p00` and y scale `p11`, drawn in a
 // viewport `width` by `height`: whether it is a camera the perspective setter

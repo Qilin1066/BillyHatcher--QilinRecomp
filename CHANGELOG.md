@@ -55,6 +55,7 @@
 - A controller plugged in after another was unplugged takes that player's place instead of becoming a new player.
 - Screenshots are read back correctly on GPUs that need the extra sync step.
 - Fixed a possible hang when the game checks for a Game Boy Advance link.
+- On a widescreen or ultrawide picture, dialogue boxes keep their shape in the middle with their text and button icon, instead of being stretched to the screen's edges while the text stayed in the middle.
 - The settings menu's explanations wrap at the window's edge instead of running off it in a small window.
 - The memory card list keeps the Export and Delete buttons, the block count and the save time in full in a narrow window; the delete question fits the screen and a controller's back button answers it with "Keep it".
 
