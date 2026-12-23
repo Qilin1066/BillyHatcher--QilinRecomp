@@ -255,6 +255,43 @@ void test_hud() {
                   g.quad(48, 336, 318, 382);           // 2: the text
               },
               {{0, kLeave, "the backdrop"}, {1, 320, "the box"}, {2, 320, "the text"}}, 3);
+        // Billy's battle timer: its line across the screen and the dark oval behind the numbers are
+        // one draw (BILLY_HUD_LOG). Widened, the draw is cut in two: the line left across, the oval
+        // about the middle with the numbers, at their proportions (as one bar, the oval stood stretched).
+        {
+            const float w = aspect / (4.0f / 3.0f);
+            const auto timer = [](Gx& g) {
+                g.quad(0, 236, 640, 244);          // 0: the line
+                g.quad(266, 214, 374, 266, false);  //    and the oval, the same draw
+                g.quad(275, 222, 365, 258);        // 1: the numbers
+            };
+            hud::set_place(hud::Place::edges);
+            Gx g;
+            g_test_widening = 1.0f;
+            g.setup(), timer(g), g.backdrop(1.0f);
+            auto plain = g.end();
+            g_test_widening = w;
+            g.setup(), timer(g), g.backdrop(w);
+            auto wide = g.end();
+            const std::string at = "the battle timer at " + std::to_string(aspect).substr(0, 4) + ": ";
+            if (!plain || !wide || plain->draws.size() != 3 || wide->draws.size() != 4) {
+                check(false, at + "the line and oval's draw is cut in two (draws: " + std::to_string(wide ? wide->draws.size() : 0) + ")");
+            } else {
+                const Span line = span_of(*wide, 0), oval = span_of(*wide, 3), numbers = span_of(*wide, 1);
+                check(plain->draws[0].index_count == 12 && wide->draws[0].index_count == 6 && wide->draws[3].index_count == 6,
+                      at + "each piece keeps its own triangles");
+                check(close(line.x0, 0) && close(line.x1, 640), at + "the line stays across the screen");
+                check(close(oval.x0, 320 + (266 - 320) / w) && close(oval.x1, 320 + (374 - 320) / w), at + "the oval is squeezed about the middle");
+                check(close(numbers.x0, 320 + (275 - 320) / w) && close(numbers.x1, 320 + (365 - 320) / w), at + "the numbers go with it");
+                // The oval's packet right after the line's: drawn in the game's order.
+                const auto first = std::find_if(wide->packets.begin(), wide->packets.end(),
+                                                [](const gx::Packet& pk) { return pk.kind == gx::Packet::kDraw && pk.index == 0; });
+                check(first != wide->packets.end() && first + 1 != wide->packets.end() && (first + 1)->kind == gx::Packet::kDraw && (first + 1)->index == 3,
+                      at + "the oval is drawn straight after the line");
+            }
+            gx::recycle_frame(std::move(plain));
+            gx::recycle_frame(std::move(wide));
+        }
         scene("one view, stretched", hud::Place::stretched, aspect, one_view,
               {{0, kLeave, "a part at the left"}, {1, kLeave, "a part at the right"}, {2, kLeave, "a part in the middle"}, {5, kLeave, "a line"}},
               10);

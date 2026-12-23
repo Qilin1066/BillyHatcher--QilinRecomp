@@ -141,9 +141,11 @@ struct Flat {
     bool clip;             // its scissor clips a pane: squeezed with it
 };
 
-// The extent of a draw's vertices as the vertex shader places them.
+// The extent of a draw's vertices as the vertex shader places them (of `count` of its indices from
+// `from`, where given: a piece of it).
 template <class V>
-void extent(const gx::Frame& f, const gx::Draw& d, const gx::State& s, const V* v, float lo[2], float hi[2]) {
+void extent(const gx::Frame& f, const gx::Draw& d, const gx::State& s, const V* v, float lo[2], float hi[2], uint32_t from = 0,
+            uint32_t count = ~0u) {
     const auto one = [&](const V& p) {
         const uint32_t row = gx::vertex_matrices(d, p)[0] & 63u;
         float view[4] = {0, 0, 0, 1};
@@ -160,10 +162,19 @@ void extent(const gx::Frame& f, const gx::Draw& d, const gx::State& s, const V* 
             lo[a] = std::min(lo[a], c), hi[a] = std::max(hi[a], c);
         }
     };
+    const uint32_t end = from + std::min(count, d.index_count - std::min(from, d.index_count));
     if (d.direct)
-        for (uint32_t i = 0; i < d.index_count; ++i) one(v[d.first_index + i]);
+        for (uint32_t i = from; i < end; ++i) one(v[d.first_index + i]);
     else
-        for (uint32_t i = 0; i < d.index_count; ++i) one(v[f.indices[d.first_index + i]]);
+        for (uint32_t i = from; i < end; ++i) one(v[f.indices[d.first_index + i]]);
+}
+// The same for any of the vertex layouts.
+void extent_of(const gx::Frame& f, const gx::Draw& d, const gx::State& s, float lo[2], float hi[2], uint32_t from = 0, uint32_t count = ~0u) {
+    if (d.pipeline.small_vertices == gx::kLayoutGround) extent(f, d, s, f.ground.data(), lo, hi, from, count);
+    else if (d.pipeline.small_vertices == gx::kLayoutLit) extent(f, d, s, f.lit.data(), lo, hi, from, count);
+    else if (d.pipeline.small_vertices == gx::kLayoutTiny) extent(f, d, s, f.tiny.data(), lo, hi, from, count);
+    else if (d.pipeline.small_vertices) extent(f, d, s, f.small.data(), lo, hi, from, count);
+    else extent(f, d, s, f.vertices.data(), lo, hi, from, count);
 }
 
 }  // namespace
@@ -294,9 +305,107 @@ void narrow(gx::Frame& f, float w) {
     }
 }
 
+// A clip-space extent in EFB pixels, as the vertex shader and the viewport place it.
+Box efb_box(const gx::Draw& d, const gx::State& s, const float lo[2], const float hi[2]) {
+    const float sign = s.pixel_center[0] < 0 ? -1.0f : 1.0f, flip = s.pixel_center[1] < 0 ? 1.0f : -1.0f;
+    const float a = d.viewport[0] + (sign * lo[0] + 1) * 0.5f * d.viewport[2], b = d.viewport[0] + (sign * hi[0] + 1) * 0.5f * d.viewport[2];
+    const float ya = d.viewport[1] + (1 - flip * lo[1]) * 0.5f * d.viewport[3], yb = d.viewport[1] + (1 - flip * hi[1]) * 0.5f * d.viewport[3];
+    return {std::min(a, b), std::min(ya, yb), std::max(a, b), std::max(ya, yb)};
+}
+
+// A flat draw that fills its view but is pieces apart, one of them a bar across it and another
+// something short of the sides: each piece its own draw, so the bar is left alone and the rest is
+// the HUD's. (The battle timer's backing, a dark oval about the middle, is one draw with the blue
+// line between the two players' halves: as a bar the whole draw was left stretched, and at 21:9 the
+// oval stood 1.75 times as wide as the numbers on it.) Pieces are runs of triangles each sharing a
+// corner with the one before; only triangle lists are cut (a strip's triangles share their
+// neighbours' vertices).
+void split_bars(gx::Frame& f) {
+    constexpr uint32_t kMostTriangles = 64, kMostPieces = 8;
+    struct Piece {
+        uint32_t from, count;
+        Box box;
+    };
+    thread_local std::vector<Piece> pieces;
+    thread_local gx::State s;
+    uint32_t s_at = ~0u;
+    for (uint32_t pi = 0; pi < f.packets.size(); ++pi) {
+        if (f.packets[pi].kind != gx::Packet::kDraw) continue;
+        const uint32_t di = f.packets[pi].index;
+        {
+            const gx::Draw& d = f.draws[di];
+            if (d.pipeline.topology != 0 || d.direct == 2 || d.index_count < 6 || d.index_count % 3 != 0 || d.index_count / 3 > kMostTriangles ||
+                !is_port(d))
+                continue;
+            if (d.state != s_at) f.states.resolve(d.state, s), s_at = d.state;
+            if (!flat(s, d)) continue;
+            const Box view = cut(viewport_of(d), d);
+            float lo[2] = {1e30f, 1e30f}, hi[2] = {-1e30f, -1e30f};
+            extent_of(f, d, s, lo, hi);
+            if (!std::isfinite(lo[0]) || !std::isfinite(hi[0]) || !std::isfinite(lo[1]) || !std::isfinite(hi[1])) continue;
+            const Box all = efb_box(d, s, lo, hi);
+            if (!fills_view(view.x0, view.x1, view.y0, view.y1, all.x0, all.x1, all.y0, all.y1)) continue;
+            pieces.clear();
+            bool too_many = false;
+            float before[3][2] = {};  // the last triangle's corners, clip space
+            for (uint32_t t = 0; t < d.index_count && !too_many; t += 3) {
+                float corner[3][2];
+                float tlo[2] = {1e30f, 1e30f}, thi[2] = {-1e30f, -1e30f};
+                for (uint32_t k = 0; k < 3 && !too_many; ++k) {
+                    float plo[2] = {1e30f, 1e30f}, phi[2] = {-1e30f, -1e30f};
+                    extent_of(f, d, s, plo, phi, t + k, 1);
+                    if (!std::isfinite(plo[0]) || !std::isfinite(plo[1])) too_many = true;  // (a vertex behind the eye: not measured, not cut)
+                    corner[k][0] = plo[0], corner[k][1] = plo[1];
+                    tlo[0] = std::min(tlo[0], plo[0]), tlo[1] = std::min(tlo[1], plo[1]);
+                    thi[0] = std::max(thi[0], plo[0]), thi[1] = std::max(thi[1], plo[1]);
+                }
+                if (too_many) break;
+                const Box b = efb_box(d, s, tlo, thi);
+                // One piece while each triangle shares a corner with the one before (a quad's two do;
+                // the battle timer's oval lies over its line but shares none of its corners).
+                bool shares = false;
+                for (const auto& c : corner)
+                    for (const auto& e : before) shares = shares || (std::fabs(c[0] - e[0]) < 1e-5f && std::fabs(c[1] - e[1]) < 1e-5f);
+                std::memcpy(before, corner, sizeof before);
+                if (!pieces.empty() && shares) {
+                    Box& last = pieces.back().box;
+                    last = {std::min(last.x0, b.x0), std::min(last.y0, b.y0), std::max(last.x1, b.x1), std::max(last.y1, b.y1)};
+                    pieces.back().count += 3;
+                    continue;
+                }
+                if (pieces.size() == kMostPieces) too_many = true;
+                else pieces.push_back({t, 3, b});
+            }
+            if (g_logging && !too_many)
+                for (const Piece& q : pieces)
+                    std::fprintf(stderr, "hud:  draw %u's piece at index %u (%u): %.2f-%.2f x %.2f-%.2f\n", di, q.from, q.count, q.box.x0, q.box.x1, q.box.y0,
+                                 q.box.y1);
+            if (too_many || pieces.size() < 2) continue;
+            const auto fills = [&](const Piece& q) { return fills_view(view.x0, view.x1, view.y0, view.y1, q.box.x0, q.box.x1, q.box.y0, q.box.y1); };
+            if (std::none_of(pieces.begin(), pieces.end(), fills) || std::all_of(pieces.begin(), pieces.end(), fills)) continue;
+            if (g_logging)
+                std::fprintf(stderr, "hud:  draw %u (packet %u) is %zu pieces, a bar among them: cut\n", di, pi, pieces.size());
+        }
+        // The first piece keeps the draw; the others follow it as draws and packets of their own.
+        const uint32_t whole_first = f.draws[di].first_index;
+        f.draws[di].index_count = pieces[0].count;
+        for (uint32_t k = 1; k < pieces.size(); ++k) {
+            gx::Draw piece = f.draws[di];
+            piece.first_index = whole_first + pieces[k].from;
+            piece.index_count = pieces[k].count;
+            const uint32_t at = uint32_t(f.draws.size());
+            f.draws.push_back(piece);
+            f.packets.insert(f.packets.begin() + pi + k, gx::Packet{gx::Packet::kDraw, at});
+            if (f.z_at > int32_t(pi)) ++f.z_at;  // (the depth kept after the same draws)
+        }
+        pi += uint32_t(pieces.size()) - 1;
+    }
+}
+
 // The flat parts placed: squeezed back to their proportions on a picture `w` times wider than the
 // game drew it for (1: not widened), and moved in by the insets (fractions of the view).
 void squeeze(gx::Frame& f, float w, Place p, float across, float down) {
+    split_bars(f);
 
     // The frame's views: what any draw's scissor bounds when it covers most of its viewport.
     thread_local std::vector<Box> ports;
@@ -336,11 +445,7 @@ void squeeze(gx::Frame& f, float w, Place p, float across, float down) {
         if (d.state != s_at) f.states.resolve(d.state, s), s_at = d.state;
         if (!flat(s, d) || d.index_count == 0) continue;  // perspective: the cameras' business
         float lo[2] = {1e30f, 1e30f}, hi[2] = {-1e30f, -1e30f};
-        if (d.pipeline.small_vertices == gx::kLayoutGround) extent(f, d, s, f.ground.data(), lo, hi);
-        else if (d.pipeline.small_vertices == gx::kLayoutLit) extent(f, d, s, f.lit.data(), lo, hi);
-        else if (d.pipeline.small_vertices == gx::kLayoutTiny) extent(f, d, s, f.tiny.data(), lo, hi);
-        else if (d.pipeline.small_vertices) extent(f, d, s, f.small.data(), lo, hi);
-        else extent(f, d, s, f.vertices.data(), lo, hi);
+        extent_of(f, d, s, lo, hi);
         if (!std::isfinite(lo[0]) || !std::isfinite(hi[0]) || !std::isfinite(lo[1]) || !std::isfinite(hi[1])) continue;
         Flat fl{};
         fl.draw = f.packets[pi].index;
