@@ -673,10 +673,25 @@ int cmd_lift(const Args& a) {
             if (other != start && (g.tails.contains(start) || g.falls_into == start))
                 throw Failure{std::format("can't wrap {:08X}: {:08X} {} it, so it isn't only called", start, other, g.falls_into == start ? "falls into" : "branches to")};
     }
+    // A lifted function that changes the rounding direction: every file asks for the strict
+    // floating-point environment (lift.hpp, changes_rounding). Replaced and dropped code isn't
+    // lifted. And whether anything at all writes GQR0 (LiftInput::gqr0_float): every function
+    // the analysis found, whatever the plan does with it (the runtime's own code never does).
+    bool strict_fp = false, gqr0_float = true;
+    for (const auto& [start, f] : cfg.functions()) {
+        const PlanRange* r = plan_of(start);
+        const bool lifted_here = !r || r->plan == "lift" || r->plan == "wrap";
+        for (uint32_t at : f.insns) {
+            const ppc::Insn in = cfg.insn(at);
+            if (lifted_here && changes_rounding(in)) strict_fp = true;
+            if (in.op == ppc::Op::mtspr && in.spr() == 912) gqr0_float = false;
+        }
+    }
+    if (strict_fp) std::println(stderr, "qilin: the program changes FPSCR[RN]: the lifted files ask for the strict floating-point environment");
     auto flush = [&] {
         if (chunk.empty() && !a.files) return;
         write(std::format("lifted_{:03}.cpp", files++),
-              std::string(kLiftedBanner) + "#include \"functions.hpp\"\n" +
+              std::string(kLiftedBanner) + (strict_fp ? strict_fp_preamble() : std::string()) + "#include \"functions.hpp\"\n" +
                   (chunk_has_native ? "#include \"qilin/rt/native_memory.hpp\"\n" : "") +
                   "\nnamespace qilin::gen {\nusing namespace ::qilin::rt;\n\n" + chunk + "}  // namespace qilin::gen\n");
         chunk.clear();
@@ -702,6 +717,7 @@ int cmd_lift(const Args& a) {
             LiftInput input = lift_input(cfg, f);
             input.callee_regs = callee_regs;
             input.name = fn_name(start) + "_wrapped";
+            input.gqr0_float = gqr0_float;
             input.rel_ha = rel_ha;
             input.relocatable = in_module(start);
             const Lifted l = lift(input);
@@ -729,6 +745,7 @@ int cmd_lift(const Args& a) {
         input.single_leaf_only = a.leaf_single;  // (single mode as it was, to measure against)
         input.paired_vectors = !a.no_ps_vectors;  // (paired singles as two floats each, to measure against)
         input.callee_regs = callee_regs;         // (--full-sync: nothing known, everything goes back and forth)
+        input.gqr0_float = gqr0_float;
         input.rel_ha = rel_ha;
         input.relocatable = in_module(start);
         const char* native = a.full_sync || input.relocatable ? nullptr : native_memory_helper(dol, build, f);

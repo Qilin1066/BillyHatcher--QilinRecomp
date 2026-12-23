@@ -128,7 +128,8 @@ std::string stack_accesses(std::string s) {
     // (a prologue's stfd and psq_st of the registers it saves, stwu, lmw and stmw, and their
     // loads in the epilogue). Inside that block, each access through ea is the stack's.
     static constexpr std::string_view kEaNames[] = {"read8", "read16", "read32", "read64", "write8", "write16", "write32", "write64",
-                                                    "psq_load", "psq_store", "psq_load_s", "psq_store_s", "psq_load_v", "psq_store_v"};
+                                                    "psq_load", "psq_store", "psq_load_s", "psq_store_s", "psq_load_v", "psq_store_v",
+                                                    "psq_load0", "psq_store0", "psq_load_s0", "psq_store_s0", "psq_load_v0", "psq_store_v0"};
     static constexpr std::string_view kHead = "{ const uint32_t ea = r1";
     for (size_t at = s.find(kHead); at != std::string::npos; at = s.find(kHead, at + 1)) {
         size_t k = at + kHead.size();
@@ -694,6 +695,12 @@ private:
         specials_.insert(n);
         return n;
     }
+    // A psq_l or psq_st helper's call at ea (cpu.hpp): `name` with GQR i's number and value, or,
+    // for GQR0 in a program that never writes it (LiftInput::gqr0_float), its float form ("psq_load0").
+    std::string psq(const char* name, unsigned i, bool w, const std::string& regs) {
+        if (i == 0 && f_.gqr0_float) return std::format("{}0(m, ea, {}, {})", name, w, regs);
+        return std::format("{}(m, ea, {}, {}, {}, {})", name, i, GQR(i), w, regs);
+    }
 
     std::string prologue() {
         std::string p;
@@ -793,9 +800,20 @@ private:
         // some paths if this run wrote them, the rest are the registers' own still.
         std::string s = head + " ";
         if (const RegSet* t = regs_of(callee)) except |= ~(uint64_t{t->fpr1} << 32 | t->fpr0);
+        // In vector mode a register whose two halves both go back unconditionally goes as one
+        // conversion of the pair (cpu.hpp, ps::put).
+        uint64_t done = 0;
+        if (vec_)
+            for (unsigned n = 0; n < 32; ++n) {
+                const uint64_t both = FP(n);
+                if ((single_->must[cur_] & single_->may[cur_] & both) != both || (except & both)) continue;
+                fprs_.insert(n), ps1s_.insert(n);
+                s += std::format("ps::put(c.ps0[{0}], c.ps1[{0}], q{0}); ", n);
+                done |= both;
+            }
         for (unsigned h = 0; h < 64; ++h) {
             const uint64_t bit = uint64_t{1} << h;
-            if (!(single_->may[cur_] & bit) || (except & bit)) continue;
+            if (!(single_->may[cur_] & bit) || ((except | done) & bit)) continue;
             (h < 32 ? fprs_ : ps1s_).insert(h & 31);
             const std::string store = std::format("c.ps{}[{}] = fp::to_d({}); ", h < 32 ? 0 : 1, h & 31, half(h));
             if (!(single_->must[cur_] & bit)) flags_read_ |= bit;
@@ -1160,7 +1178,7 @@ private:
                 const std::string base = u ? R(a) : RA0(a);
                 ea = x ? (base == "0u" ? R(b) : std::format("{} + {}", base, R(b)))
                        : (base == "0u" ? std::format("{}u", static_cast<uint32_t>(in.psq_d())) : base + plus(in.psq_d()));
-                s = std::format("psq_store(m, ea, {}, {}, {}, {}, {});", i, GQR(i), w != 0, dv(d), w ? std::string("0.0") : dv(32 + d));
+                s = psq("psq_store", i, w != 0, std::format("{}, {}", dv(d), w ? std::string("0.0") : dv(32 + d))) + ";";
             }
             line(std::format("{{ const uint32_t ea = {}; {}{} }}", ea, s, u ? std::format(" {} = ea;", R(a)) : ""));
             return true;
@@ -1214,11 +1232,10 @@ private:
                                      : (base == "0u" ? std::format("{}u", static_cast<uint32_t>(in.psq_d())) : base + plus(in.psq_d()));
             std::string s = std::format("{{ const uint32_t ea = {}; ", ea);
             if (vec_)
-                s += load ? std::format("psq_load_v(m, ea, {}, {}, {}, {});{}", i, GQR(i), w != 0, Q(d), wrote(FP(d)))
-                          : std::format("psq_store_v(m, ea, {}, {}, {}, {});", i, GQR(i), w != 0, Q(d));
+                s += load ? std::format("{};{}", psq("psq_load_v", i, w != 0, Q(d)), wrote(FP(d))) : psq("psq_store_v", i, w != 0, Q(d)) + ";";
             else
-                s += load ? std::format("psq_load_s(m, ea, {}, {}, {}, {}, {});{}", i, GQR(i), w != 0, F(d), P(d), wrote(FP(d)))
-                          : std::format("psq_store_s(m, ea, {}, {}, {}, {}, {});", i, GQR(i), w != 0, F(d), w ? std::string("0.0f") : P(d));
+                s += load ? std::format("{};{}", psq("psq_load_s", i, w != 0, std::format("{}, {}", F(d), P(d))), wrote(FP(d)))
+                          : psq("psq_store_s", i, w != 0, std::format("{}, {}", F(d), w ? std::string("0.0f") : P(d))) + ";";
             if (u) s += std::format(" {} = ea;", R(a));
             line(s + " }");
             return true;
@@ -1446,8 +1463,15 @@ private:
         const std::string call = paired
             ? std::format("fp::record_pair(c.fpscr, fp::Rec::{}, o0, o1, o2, {}, fp::Rec::{}, o3, o4, o5, {}, {})", h0.rec, F(d), h1.rec, P(d), negated)
             : std::format("fp::record(c.fpscr, fp::Rec::{}, {}, o0, o1, o2, {}, {})", h0.rec, is_single, F(d), negated);
-        out = cr1 ? std::format("    {{ {} {} {} = {}; }}\n", saves, body, CR(1), call) : std::format("    {{ {} {} (void){}; }}\n", saves, body, call);
+        out = cr1 ? std::format("    {{ {} {} {} = {};{} }}\n", saves, body, CR(1), call, enabled_check(pc))
+                  : std::format("    {{ {} {} (void){};{} }}\n", saves, body, call, enabled_check(pc));
         return true;
+    }
+    // After an instruction that may leave FPSCR[FEX] set (an FPSCR write; one whose FPSCR effects
+    // fp::record works out): the program exception, if the MSR lets it through (cpu.hpp,
+    // fp::exception_pending), with the registers written back for the handler and read again.
+    std::string enabled_check(uint32_t pc) {
+        return std::format(" if (fp::exception_pending(c)) [[unlikely]] {{ {} fp::enabled_exception(c, {}); {} }}", sync_out(), hex(pc), sync_in());
     }
     // The instructions whose FPSCR effects fp::record works out (the arithmetic, rounding,
     // estimates and conversions; not the moves, selects, merges, loads and stores, which have none).
@@ -1935,14 +1959,15 @@ private:
                     mask = 0x80000000u >> d;
                     value = hex(in.op == Op::mtfsb1 ? mask : 0u);
                 }
-                body = std::format("if (!fp::write_fpscr(c, {}, {}, {})) {{ {} }}",
-                                   value, hex(mask), in.op == Op::mtfsb1,
-                                   trap(pc, "unsupported FPSCR exception enable"));
+                body = std::format("fp::write_fpscr(c, {}, {}, {});", value, hex(mask), in.op == Op::mtfsb1);
                 // A write that may change the rounding direction (or NI): the function's FPRs go
                 // through fp::pin on both sides of it, so no arithmetic moves across (@PIN@: expand()).
                 if (mask & 7u) body = "@PIN@" + body + " @PIN@";
             }
             if (record_form) body += std::format(" {} = c.fpscr >> 28;", CR(1));
+            // An exception enable (the SDK's OSSetErrorHandler for OS_ERROR_FPE), or a cause set
+            // under one: the instruction done, a program exception if the MSR lets it through.
+            if (in.op == Op::mtfsf || in.op == Op::mtfsfi || in.op == Op::mtfsb1) body += enabled_check(pc);
             line(std::format("if (!(c.msr & Cpu::kFloatingPointAvailable)) {{ {} }} else {{ {} }}",
                              trap(pc, "floating-point unit unavailable"), body));
             return true;
@@ -2019,8 +2044,7 @@ private:
             const std::string ea = x ? (base == "0u" ? R(b) : std::format("{} + {}", base, R(b)))
                                      : (base == "0u" ? std::format("{}u", static_cast<uint32_t>(in.psq_d())) : base + plus(in.psq_d()));
             std::string s = std::format("{{ const uint32_t ea = {}; ", ea);
-            s += load ? std::format("psq_load(m, ea, {}, {}, {}, {}, {});", i, GQR(i), w != 0, F(d), P(d))
-                      : std::format("psq_store(m, ea, {}, {}, {}, {}, {});", i, GQR(i), w != 0, F(d), P(d));
+            s += psq(load ? "psq_load" : "psq_store", i, w != 0, std::format("{}, {}", F(d), P(d))) + ";";
             if (load) defs_[cur_].f |= uint64_t{1} << d | uint64_t{1} << (32 + d);  // (out-parameters: not assignments in the text)
             if (u) s += std::format(" {} = ea;", R(a));
             line(s + " }");
@@ -2114,12 +2138,36 @@ private:
 
 }  // namespace
 
+bool changes_rounding(const Insn& in) {
+    switch (in.op) {
+    case Op::mtfsf: return (in.fm() & 1u) != 0;  // (FM's low bit: field 7, RN and NI)
+    case Op::mtfsfi: return in.crfd() == 7;
+    case Op::mtfsb0: case Op::mtfsb1: return in.rd() >= 30;
+    default: return false;
+    }
+}
+
+std::string strict_fp_preamble() {
+    return "// The program changes FPSCR[RN], which the host's rounding direction follows: the compiler\n"
+           "// must not fold or move floating-point arithmetic as if it were always round to nearest.\n"
+           "#if defined(_MSC_VER) && !defined(__clang__)\n"
+           "#pragma fenv_access(on)\n"
+           "#elif defined(__clang__)\n"
+           "#pragma clang diagnostic ignored \"-Wunknown-pragmas\"\n"
+           "#pragma clang diagnostic ignored \"-Wignored-pragmas\"\n"
+           "#pragma STDC FENV_ACCESS ON\n"
+           "#elif defined(__GNUC__)\n"
+           "#pragma GCC optimize(\"rounding-math\")\n"
+           "#endif\n";
+}
+
 CallSummary summarize(const LiftInput& f) {
     Emitter e(f);
     const Lifted l = e.run();
     CallSummary s = e.summary();
-    // A stub, or a call through a pointer (the dispatcher's: anything may run): everything.
-    if (!l.ok || l.code.contains("c.hooks->call")) s.own.all = true;
+    // A stub, a call through a pointer (the dispatcher's: anything may run) or a floating-point
+    // enabled exception's way to the guest's handler: everything.
+    if (!l.ok || l.code.contains("c.hooks->call") || l.code.contains("fp::enabled_exception")) s.own.all = true;
     return s;
 }
 

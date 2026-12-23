@@ -21,6 +21,9 @@ struct int32x2_t {
 struct uint64x1_t {
     uint64_t v[1];
 };
+struct float64x2_t {
+    double v[2];
+};
 
 inline float32x2_t vdup_n_f32(float a) { return {{a, a}}; }
 inline uint32x2_t vdup_n_u32(uint32_t a) { return {{a, a}}; }
@@ -80,3 +83,5 @@ inline int32_t fcvtzs(float f) {  // toward zero, saturating, a NaN to 0
     return static_cast<int32_t>(f);
 }
 inline int32x2_t vcvt_s32_f32(float32x2_t q) { return {{fcvtzs(q.v[0]), fcvtzs(q.v[1])}}; }
+inline float64x2_t vcvt_f64_f32(float32x2_t q) { return {{static_cast<double>(q.v[0]), static_cast<double>(q.v[1])}}; }  // (exact)
+inline double vgetq_lane_f64(float64x2_t q, int n) { return q.v[n]; }

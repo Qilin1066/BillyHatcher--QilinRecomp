@@ -200,7 +200,9 @@ int main() {
             if (rng() % 4) c.msr |= rt::Cpu::kFloatingPointAvailable;
             c.hid0 = static_cast<uint32_t>(rng());
             c.hid2 = static_cast<uint32_t>(rng());
-            c.fpscr = c.cr & ~0xF8u;  // (any rounding direction and NI; the exception enables off)
+            // Any rounding direction and NI; the exception enables (VE, OE, UE, ZE, XE) on in a quarter of
+            // the trials, where an enabled exception the MSR lets through is a program exception (a trap here).
+            c.fpscr = c.cr & (rng() % 4 ? ~0xF8u : ~0u);
             c.l2cr = c.cr & ~1u;
             c.mmcr0 = c.cr & 0x80000000u;
             c.dec_value = c.cr;

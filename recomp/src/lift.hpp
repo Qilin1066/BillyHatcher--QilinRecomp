@@ -53,6 +53,10 @@ struct LiftInput {
     std::string native_entry;                           // optional guarded C++ path before the lifted body
     bool single_leaf_only = false;                      // single mode for leaf functions only, as before v0.23 (to measure against)
     bool paired_vectors = true;                         // single mode with paired-single work keeps each FPR as one vector (cpu.hpp, ps::V)
+    // Nothing in the program writes GQR0 (no mtspr to it, lifted or not; the runtime never does):
+    // it keeps the SDK's 0 from reset, floats without a scale, and psq_l and psq_st with it take
+    // the float pair without looking at the type (cpu.hpp, psq_load0 and the rest).
+    bool gqr0_float = false;
     std::function<bool(uint32_t)> is_function;          // a known function start (tail and call targets)
     std::function<bool(uint32_t)> outside_image;        // not in the DOL's image: a `bla` there goes to the dispatcher
     // What a called function, with all it calls, may touch (close_over_calls); null, or a null
@@ -81,6 +85,15 @@ std::string fn_name(uint32_t address);  // "fn_80004000"
 bool in_slice(const ppc::Insn& in, std::string* why = nullptr);
 
 Lifted lift(const LiftInput& f);
+
+// An FPSCR write that may change the rounding direction (RN, bits 30-31): mtfsf with field 7,
+// mtfsfi 7, mtfsb0 and mtfsb1 of bit 30 or 31. The lifted code then runs in the host's own
+// rounding direction (cpu.hpp, fp), and every lifted file of the program asks the compiler
+// to honour the floating-point environment (strict_fp_preamble): with it left out, constant
+// folding and code motion assume round to nearest. A program without one needs neither.
+bool changes_rounding(const ppc::Insn& in);
+// The text a lifted file starts with (before its includes) when the program changes RN.
+std::string strict_fp_preamble();
 
 // For LiftInput::callee_regs: each function's summary, then the sets closed over the call
 // graph (a callee with no summary makes its callers' sets "all").

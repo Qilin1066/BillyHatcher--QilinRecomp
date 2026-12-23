@@ -535,21 +535,44 @@ QILIN_INLINE void pin(double& d) {
     d = v;
 }
 
-// mtfsf, mtfsfi, mtfsb0 and mtfsb1. False (nothing changes) for an exception enable, which
-// lifted code doesn't do (an enabled exception changes what the instruction writes).
-inline bool write_fpscr(Cpu& cpu, uint32_t value, uint32_t mask, bool sticky = false) {
+// FPSCR[FEX]: an exception whose enable is set (VE, OE, UE, ZE, XE, bits 24-28, against VX, OX,
+// UX, ZX and XX). VX must be summed first.
+constexpr bool enabled_exception_bits(uint32_t f) {
+    return ((f & 0x20000000u) && (f & 0x80u)) || ((f & 0x10000000u) && (f & 0x40u)) || ((f & 0x08000000u) && (f & 0x20u)) ||
+           ((f & 0x04000000u) && (f & 0x10u)) || ((f & 0x02000000u) && (f & 0x08u));
+}
+
+// mtfsf, mtfsfi, mtfsb0 and mtfsb1. FEX and VX are summaries the instruction can't set itself:
+// worked out again from what it wrote. The exception enables are kept like the rest (the SDK's
+// OSSetErrorHandler for OS_ERROR_FPE sets them); whether the write leaves an enabled exception
+// pending that the MSR lets through is exception_pending's to say, after it.
+inline void write_fpscr(Cpu& cpu, uint32_t value, uint32_t mask, bool sticky = false) {
     constexpr uint32_t kInvalidCauses = 0x01F80700u;
     constexpr uint32_t kExceptionCauses = kInvalidCauses | 0x1E000000u;
-    constexpr uint32_t kUnsupportedControls = 0x000000F8u;  // VE, OE, UE, ZE, XE
     constexpr uint32_t kReservedAndSummaries = 0x60000800u;
     uint32_t next = (cpu.fpscr & ~mask) | (value & mask);
-    if (next & kUnsupportedControls) return false;
     if (sticky && (next & ~cpu.fpscr & kExceptionCauses)) next |= 0x80000000u;
     next &= ~kReservedAndSummaries;
     if (next & kInvalidCauses) next |= 0x20000000u;
+    if (enabled_exception_bits(next)) next |= 0x40000000u;
     cpu.fpscr = next;
     if ((next & kModeBits) != t_mode) [[unlikely]] set_mode(next);
-    return true;
+}
+
+// A floating-point enabled exception: FPSCR[FEX] set while MSR[FE0] or MSR[FE1] asks for the
+// program exception (with both clear, the 750's "ignore exceptions" mode, nothing is taken and
+// the instruction's results stand). The lifted code checks after an FPSCR write and after any
+// instruction that works out the FPSCR (the record forms; arithmetic where the FPSCR is read
+// back), with its registers written back, and goes on after the instruction if this returns.
+constexpr uint32_t kMsrFE0 = 0x00000800u, kMsrFE1 = 0x00000100u;
+QILIN_INLINE bool exception_pending(const Cpu& c) { return (c.fpscr & 0x40000000u) && (c.msr & (kMsrFE0 | kMsrFE1)); }
+// The runtime's program-exception path for it (the guest's OS_ERROR_FPE handler, as the SDK's
+// __OSUnhandledException calls it); with none set, the trap hook reports it and stops.
+using EnabledExceptionHook = void (*)(Cpu&, uint32_t pc);
+inline EnabledExceptionHook g_enabled_exception = nullptr;
+QILIN_COLD_OUTLINE void enabled_exception(Cpu& c, uint32_t pc) {
+    if (g_enabled_exception) return g_enabled_exception(c, pc);
+    c.hooks->trap(c, pc, "floating-point enabled exception (FPSCR[FEX] with MSR[FE0/FE1] set) and no handler for it");
 }
 // mcrfs: FPSCR field `field` (0-7) for a CR field. The exception bits it copied are cleared (FX
 // and the exception causes; FEX and VX are summaries, VX worked out again), the rest stay.
@@ -559,6 +582,9 @@ inline uint32_t move_fpscr_field(Cpu& cpu, unsigned field) {
     const uint32_t value = (cpu.fpscr >> shift) & 15u;
     uint32_t next = cpu.fpscr & ~((15u << shift) & kCleared);
     next = (next & ~0x20000000u) | ((next & kInvalidCauses) ? 0x20000000u : 0u);
+    // FEX summarises too: clearing an enabled exception's cause clears it (and the next
+    // record form's CR1 with it).
+    next = (next & ~0x40000000u) | (enabled_exception_bits(next) ? 0x40000000u : 0u);
     cpu.fpscr = next;
     return value;
 }
@@ -1048,9 +1074,10 @@ QILIN_INLINE uint32_t compare_s(float a, float b) {
 // ---- the FPSCR's exception bits where an instruction sets them
 //
 // Lifted arithmetic leaves the FPSCR alone (above): tracking it would cost every operation.
-// Three places set it all the same, as Broadway does with every exception disabled (the only
-// mode lifted code runs in), out of line and for nothing on the common path: a compare with a
-// NaN operand; the record forms (fadd. and the rest, ps_add. and the rest), which copy FX,
+// Three places set it all the same, as Broadway does with every exception disabled (results
+// are those of disabled exceptions throughout: an enabled invalid operation or zero divide,
+// which would leave frD unchanged, writes it as a disabled one does), out of line and for
+// nothing on the common path: a compare with a NaN operand; the record forms (fadd. and the rest, ps_add. and the rest), which copy FX,
 // FEX, VX and OX to CR1 and so must know what the instruction itself raised; and, in a function
 // that reads the FPSCR back (mffs, mcrfs, a record form), every instruction that sets it, so
 // what it reads is what the instructions before it left (lift.cpp).
@@ -1074,10 +1101,7 @@ inline uint32_t merge_fpscr(uint32_t& fpscr, uint32_t raised, bool rounding, boo
     if (rounding) f = (f & ~(kFpscrFR | kFpscrFI)) | (raised & (kFpscrFR | kFpscrFI));
     if (sets_fprf) f = (f & ~kFpscrFPRF) | fprf;
     f = (f & ~kFpscrVX) | ((f & kFpscrInvalid) ? kFpscrVX : 0u);
-    // FEX: an exception whose enable is set (VE, OE, UE, ZE, XE at bits 24-28 against VX, OX, UX, ZX, XX).
-    const uint32_t enabled = ((f & kFpscrVX) && (f & 0x80u)) || ((f & kFpscrOX) && (f & 0x40u)) || ((f & kFpscrUX) && (f & 0x20u)) ||
-                             ((f & kFpscrZX) && (f & 0x10u)) || ((f & kFpscrXX) && (f & 0x08u));
-    f = (f & ~kFpscrFEX) | (enabled ? kFpscrFEX : 0u);
+    f = (f & ~kFpscrFEX) | (enabled_exception_bits(f) ? kFpscrFEX : 0u);
     fpscr = f;
     return f >> 28;
 }
@@ -1920,9 +1944,40 @@ QILIN_INLINE V madd(V a, V c, V b, bool subtract) {
 }
 #endif
 
-// ps_sum0, ps_sum1, ps_res, ps_rsqrte: the scalar helpers per lane (rare in hot code).
+// ps_sum0 and ps_sum1 (a dot product's last step, a few in every matrix routine): the sum
+// a0 + b1 into one lane, the moved half of c into the other, with one check of both. Where
+// both are ordinary (fp::ordinary) that is the scalar helpers' answer too: add_s's sum is the
+// host's then, and single_s of an ordinary single is itself. Else both lanes the scalar way.
+QILIN_RARE V QILIN_VCALL sum0_lanes(V a, V b, V c) { return make(fp::add_s(lo(a), hi(b)), fp::single_s(hi(c))); }
+QILIN_RARE V QILIN_VCALL sum1_lanes(V a, V b, V c) { return make(fp::single_s(lo(c)), fp::add_s(lo(a), hi(b))); }
+#if QILIN_PS_IMPL == 0
 QILIN_INLINE V sum0(V a, V b, V c) { return make(fp::add_s(lo(a), hi(b)), fp::single_s(hi(c))); }
 QILIN_INLINE V sum1(V a, V b, V c) { return make(fp::single_s(lo(c)), fp::add_s(lo(a), hi(b))); }
+#else
+QILIN_INLINE V sum0(V a, V b, V c) {
+#if QILIN_PS_IMPL == 1
+    const V r = _mm_unpacklo_ps(add_fast(a, dup_hi(b)), dup_hi(c));  // a0 + b1, c1
+#else
+    const V r = vzip1_f32(add_fast(a, dup_hi(b)), dup_hi(c));
+#endif
+    if (not_normal(r)) [[unlikely]] {
+        if (not_ordinary(r)) return sum0_lanes(a, b, c);
+    }
+    return r;
+}
+QILIN_INLINE V sum1(V a, V b, V c) {
+#if QILIN_PS_IMPL == 1
+    const V r = _mm_unpacklo_ps(c, add_fast(a, dup_hi(b)));  // c0, a0 + b1
+#else
+    const V r = vzip1_f32(c, add_fast(a, dup_hi(b)));
+#endif
+    if (not_normal(r)) [[unlikely]] {
+        if (not_ordinary(r)) return sum1_lanes(a, b, c);
+    }
+    return r;
+}
+#endif
+// ps_res and ps_rsqrte: the scalar helpers per lane (rare in hot code).
 QILIN_INLINE V res(V b) { return make(fp::res_s(lo(b)), fp::res_s(hi(b))); }
 QILIN_INLINE V rsqrte(V b) { return make(fp::rsqrte_s(lo(b)), fp::rsqrte_s(hi(b))); }
 
@@ -1938,6 +1993,30 @@ QILIN_INLINE bool fetch_hi(double d, V& q) {
     const bool exact = fp::to_f_exact(d, f);
     q = set_hi(q, f);
     return exact;
+}
+// Both lanes back to a register's halves as doubles (fp::to_d, each): one conversion of the
+// pair, where neither is a NaN (the host's conversion is the manual's then, a denormal coming
+// out normalised); a NaN keeps its bits the scalar way. A vector-mode function writes its
+// registers back so at every call and way out: a dozen of them at a time.
+QILIN_RARE void QILIN_VCALL put_lanes(double& d0, double& d1, V q) {
+    d0 = fp::to_d(lo(q));
+    d1 = fp::to_d(hi(q));
+}
+QILIN_INLINE void put(double& d0, double& d1, V q) {
+#if QILIN_PS_IMPL == 1
+    if (_mm_movemask_ps(_mm_cmpunord_ps(q, q)) & 3) [[unlikely]] return put_lanes(d0, d1, q);
+    const __m128d d = _mm_cvtps_pd(q);
+    _mm_store_sd(&d0, d);
+    _mm_storeh_pd(&d1, d);
+#elif QILIN_PS_IMPL == 2
+    if (vget_lane_u64(vreinterpret_u64_u32(vceq_f32(q, q)), 0) != ~uint64_t{0}) [[unlikely]] return put_lanes(d0, d1, q);
+    const float64x2_t d = vcvt_f64_f32(q);
+    d0 = vgetq_lane_f64(d, 0);
+    d1 = vgetq_lane_f64(d, 1);
+#else
+    d0 = fp::to_d(q.a);
+    d1 = fp::to_d(q.b);
+#endif
 }
 
 }  // inline namespace
@@ -2008,6 +2087,76 @@ QILIN_INLINE void psq_load_v_stack(Mem m, uint32_t ea, unsigned i, uint32_t g, b
 QILIN_INLINE void psq_store_v_stack(Mem m, uint32_t ea, unsigned i, uint32_t g, bool w, ps::V q) {
     if ((g & 7) == 0 && !w) [[likely]] return write64_stack(m, ea, ps::to_pair(ps::flush_subnormal(q)));
     psq_store_v(m, ea, i, g, w, q);
+}
+
+// psq_l and psq_st with GQR0 in a program that never writes it (LiftInput::gqr0_float): it holds
+// the SDK's 0, floats without a scale, from reset on, so the type needn't be looked at (nor the
+// quantised types' way kept beside the float pair's, with the call that clobbers registers). Each
+// is its general form's float path, for doubles (lfs's conversion), floats and vectors.
+QILIN_INLINE void psq_load0(Mem m, uint32_t ea, bool w, double& ps0, double& ps1) {
+    if (w) {
+        ps0 = fp::load_single(read32(m, ea)), ps1 = 1.0;
+        return;
+    }
+    const uint64_t v = read64(m, ea);
+    ps0 = fp::load_single(static_cast<uint32_t>(v >> 32)), ps1 = fp::load_single(static_cast<uint32_t>(v));
+}
+QILIN_INLINE void psq_store0(Mem m, uint32_t ea, bool w, double ps0, double ps1) {
+    if (w) return write32(m, ea, fp::store_single_ftz(ps0));
+    write64(m, ea, uint64_t{fp::store_single_ftz(ps0)} << 32 | fp::store_single_ftz(ps1));
+}
+QILIN_INLINE void psq_load_s0(Mem m, uint32_t ea, bool w, float& ps0, float& ps1) {
+    if (w) {
+        ps0 = fp::ffrom(read32(m, ea)), ps1 = 1.0f;
+        return;
+    }
+    const uint64_t v = read64(m, ea);
+    ps0 = fp::ffrom(static_cast<uint32_t>(v >> 32)), ps1 = fp::ffrom(static_cast<uint32_t>(v));
+}
+QILIN_INLINE void psq_store_s0(Mem m, uint32_t ea, bool w, float ps0, float ps1) {
+    if (w) return write32(m, ea, psq_bits_s(ps0));
+    write64(m, ea, uint64_t{psq_bits_s(ps0)} << 32 | psq_bits_s(ps1));
+}
+QILIN_INLINE void psq_load_v0(Mem m, uint32_t ea, bool w, ps::V& q) {
+    if (!w) q = ps::from_pair(read64(m, ea));
+    else q = ps::make(fp::ffrom(read32(m, ea)), 1.0f);
+}
+QILIN_INLINE void psq_store_v0(Mem m, uint32_t ea, bool w, ps::V q) {
+    if (!w) write64(m, ea, ps::to_pair(ps::flush_subnormal(q)));
+    else write32(m, ea, psq_bits_s(ps::lo(q)));
+}
+// The same through the stack pointer (plain memory, as read32_stack and the rest).
+QILIN_INLINE void psq_load0_stack(Mem m, uint32_t ea, bool w, double& ps0, double& ps1) {
+    if (w) {
+        ps0 = fp::load_single(read32_stack(m, ea)), ps1 = 1.0;
+        return;
+    }
+    const uint64_t v = read64_stack(m, ea);
+    ps0 = fp::load_single(static_cast<uint32_t>(v >> 32)), ps1 = fp::load_single(static_cast<uint32_t>(v));
+}
+QILIN_INLINE void psq_store0_stack(Mem m, uint32_t ea, bool w, double ps0, double ps1) {
+    if (w) return write32_stack(m, ea, fp::store_single_ftz(ps0));
+    write64_stack(m, ea, uint64_t{fp::store_single_ftz(ps0)} << 32 | fp::store_single_ftz(ps1));
+}
+QILIN_INLINE void psq_load_s0_stack(Mem m, uint32_t ea, bool w, float& ps0, float& ps1) {
+    if (w) {
+        ps0 = fp::ffrom(read32_stack(m, ea)), ps1 = 1.0f;
+        return;
+    }
+    const uint64_t v = read64_stack(m, ea);
+    ps0 = fp::ffrom(static_cast<uint32_t>(v >> 32)), ps1 = fp::ffrom(static_cast<uint32_t>(v));
+}
+QILIN_INLINE void psq_store_s0_stack(Mem m, uint32_t ea, bool w, float ps0, float ps1) {
+    if (w) return write32_stack(m, ea, psq_bits_s(ps0));
+    write64_stack(m, ea, uint64_t{psq_bits_s(ps0)} << 32 | psq_bits_s(ps1));
+}
+QILIN_INLINE void psq_load_v0_stack(Mem m, uint32_t ea, bool w, ps::V& q) {
+    if (!w) q = ps::from_pair(read64_stack(m, ea));
+    else q = ps::make(fp::ffrom(read32_stack(m, ea)), 1.0f);
+}
+QILIN_INLINE void psq_store_v0_stack(Mem m, uint32_t ea, bool w, ps::V q) {
+    if (!w) write64_stack(m, ea, ps::to_pair(ps::flush_subnormal(q)));
+    else write32_stack(m, ea, psq_bits_s(ps::lo(q)));
 }
 
 }  // namespace qilin::rt

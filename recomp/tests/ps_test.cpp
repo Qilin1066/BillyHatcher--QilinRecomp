@@ -95,6 +95,11 @@ void check_all(float a0, float a1, float b0, float b1, float c0, float c1) {
     const uint64_t pair = uint64_t{fp::fbits(a0)} << 32 | fp::fbits(a1);
     bad += ps::to_pair(a) != pair || !same(ps::from_pair(pair), a0, a1);
     bad += ps::to_pair(ps::flush_subnormal(a)) != (uint64_t{qilin::rt::psq_bits_s(a0)} << 32 | qilin::rt::psq_bits_s(a1));
+    {   // A register's write-back: both halves at once, as fp::to_d gives each (NaN payloads kept).
+        double d0 = -7.0, d1 = -7.0;
+        ps::put(d0, d1, a);
+        bad += fp::bits(d0) != fp::bits(fp::to_d(a0)) || fp::bits(d1) != fp::bits(fp::to_d(a1));
+    }
     if (bad) {
         if (g_bad < 8)
             std::println(stderr, "ps: lanes a {:08X} {:08X} b {:08X} {:08X} c {:08X} {:08X}: {} wrong", fp::fbits(a0), fp::fbits(a1), fp::fbits(b0),
@@ -209,6 +214,64 @@ void test_psq() {
                 }
             }
     CHECK(bad == 0 && runs == 2 * 5 * 64 * 120);
+}
+
+// psq_l and psq_st with GQR0 known to be the SDK's float pair (psq_load0 and the rest, for a
+// program that never writes GQR0) against the general forms with g = 0: doubles, floats and
+// vectors, both widths, plain memory, the mirror and the stack's forms.
+void test_psq0() {
+    qilin::rt::GuestMemory memory;
+    if (!memory.reserve() || !memory.commit(0x80000000u, 0x01800000u)) {
+        CHECK(!"guest memory for the psq test");
+        return;
+    }
+    qilin::rt::Cpu c;
+    c.mem = memory.base();
+    const qilin::rt::Mem m{c.mem, c};
+    namespace rt = qilin::rt;
+    unsigned bad = 0;
+    for (unsigned n = 0; n < 200000; ++n) {
+        const bool w = n % 4 == 3, mirror = n % 8 == 5, stack = n % 8 == 2;
+        const uint32_t at = 0x80100000u + rnd() % 4096, ea = mirror ? at + 0x40000000u : at;
+        uint8_t bytes[8];
+        const uint32_t f0 = fp::fbits(operand()), f1 = fp::fbits(operand());
+        for (int k = 0; k < 4; ++k) bytes[k] = static_cast<uint8_t>(f0 >> (24 - 8 * k)), bytes[4 + k] = static_cast<uint8_t>(f1 >> (24 - 8 * k));
+        std::memcpy(c.mem + at, bytes, 8);
+        double d0 = -7.0, d1 = -7.0, e0 = -9.0, e1 = -9.0;
+        rt::psq_load(m, ea, 0, 0u, w, d0, d1);
+        if (stack) rt::psq_load0_stack(m, at, w, e0, e1);
+        else rt::psq_load0(m, ea, w, e0, e1);
+        bad += fp::bits(d0) != fp::bits(e0) || fp::bits(d1) != fp::bits(e1);
+        float s0 = -7.0f, s1 = -7.0f, t0 = -9.0f, t1 = -9.0f;
+        rt::psq_load_s(m, ea, 0, 0u, w, s0, s1);
+        if (stack) rt::psq_load_s0_stack(m, at, w, t0, t1);
+        else rt::psq_load_s0(m, ea, w, t0, t1);
+        bad += fp::fbits(s0) != fp::fbits(t0) || fp::fbits(s1) != fp::fbits(t1);
+        V q = ps::make(-9.0f, -9.0f), r = q;
+        rt::psq_load_v(m, ea, 0, 0u, w, q);
+        if (stack) rt::psq_load_v0_stack(m, at, w, r);
+        else rt::psq_load_v0(m, ea, w, r);
+        bad += !same(r, ps::lo(q), ps::hi(q));
+        // Stores: doubles of any kind (a double in the Cpu stored as a single), floats.
+        const float v0 = operand(), v1 = operand();
+        const double x0 = n % 3 ? fp::to_d(v0) : fp::from_bits(uint64_t{rnd()} << 32 | rnd()), x1 = n % 5 ? fp::to_d(v1) : fp::from_bits(uint64_t{rnd()} << 32 | rnd());
+        uint8_t want[8];
+        const auto stored = [&](auto general, auto fixed) {
+            std::memcpy(c.mem + at, bytes, 8);
+            general();
+            std::memcpy(want, c.mem + at, 8);
+            std::memcpy(c.mem + at, bytes, 8);
+            fixed();
+            bad += std::memcmp(want, c.mem + at, 8) != 0;
+        };
+        stored([&] { rt::psq_store(m, ea, 0, 0u, w, x0, x1); },
+               [&] { stack ? rt::psq_store0_stack(m, at, w, x0, x1) : rt::psq_store0(m, ea, w, x0, x1); });
+        stored([&] { rt::psq_store_s(m, ea, 0, 0u, w, v0, v1); },
+               [&] { stack ? rt::psq_store_s0_stack(m, at, w, v0, v1) : rt::psq_store_s0(m, ea, w, v0, v1); });
+        stored([&] { rt::psq_store_v(m, ea, 0, 0u, w, ps::make(v0, v1)); },
+               [&] { stack ? rt::psq_store_v0_stack(m, at, w, ps::make(v0, v1)) : rt::psq_store_v0(m, ea, w, ps::make(v0, v1)); });
+    }
+    CHECK(bad == 0);
 }
 
 // The integer types' vector forms (ps::load_ints / ps::store_ints through psq_load_v and
@@ -340,6 +403,7 @@ int main() {
     test_operations();
     test_fetch();
     test_psq();
+    test_psq0();
     test_psq_ints();
     if (failures) {
         std::println(stderr, "{} check(s) failed", failures);

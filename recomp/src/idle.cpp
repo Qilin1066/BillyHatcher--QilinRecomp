@@ -74,6 +74,9 @@ bool simple_effects(const Insn& in, RegEffects& e) {
         }
         first = false;
     }
+    // rlwimi inserts into rA: the bits outside the mask are rA's own, so it reads rA as well (a
+    // value built up through it pass after pass is carried, not recomputed).
+    if (in.op == Op::rlwimi) e.reads |= bit(in.ra());
     if ((s.flags & ppc::kLoad) && (n.ends_with("u") || n.ends_with("ux"))) {  // update forms write the base
         e.reads |= bit(in.ra());
         e.writes |= bit(in.ra());

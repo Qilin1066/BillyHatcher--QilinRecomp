@@ -267,6 +267,7 @@ bool step_record(State& s, const ppc::Insn& in, bool cr1_too = true) {
         return fp::record_pair(s.fpscr, op, x0, y0, z0, r0, op, x1, y1, z1, r1, neg);
     };
     uint32_t cr1;
+    bool worked_out = true;  // (the FPSCR worked out again)
     switch (in.op) {
     case Op::fadd: cr1 = one(R::kAdd, false, a0, b0, 0.0); break;
     case Op::fadds: cr1 = one(R::kAdd, true, a0, b0, 0.0); break;
@@ -305,9 +306,11 @@ bool step_record(State& s, const ppc::Insn& in, bool cr1_too = true) {
     case Op::ps_sum1: cr1 = fp::record_pair(s.fpscr, R::kRound, 0.0, c0, 0.0, r0, R::kAdd, a0, b1, 0.0, r1); break;
     case Op::ps_res: cr1 = two(R::kRes, 0.0, b0, 0.0, 0.0, b1, 0.0); break;
     case Op::ps_rsqrte: cr1 = two(R::kRsqrte, 0.0, b0, 0.0, 0.0, b1, 0.0); break;
-    default: cr1 = s.fpscr >> 28; break;  // the moves, sign changes and selects change nothing
+    default: cr1 = s.fpscr >> 28, worked_out = false; break;  // the moves, sign changes and selects change nothing
     }
     if (cr1_too) set_crf(s, 1, cr1);
+    // The FPSCR as it worked out, with an enabled exception (FEX) the MSR lets through: the program exception.
+    if (worked_out && (s.fpscr & 0x40000000u) && (s.msr & 0x900u)) s.trapped = true;
     return true;
 }
 
@@ -553,6 +556,9 @@ bool step(State& s, const ppc::Insn& in, uint32_t pc) {
             set_crf(s, bits(w, 6, 8), s.fpscr >> shift);
             uint32_t next = s.fpscr & ~((15u << shift) & 0x9FF80700u) & ~0x20000000u;
             if (next & 0x01F80700u) next |= 0x20000000u;
+            next &= ~0x40000000u;  // FEX again, from what's left
+            for (unsigned k = 0; k < 5; ++k)
+                if ((next & (0x20000000u >> k)) && (next & (0x80u >> k))) next |= 0x40000000u;
             s.fpscr = next;
             return true;
         }
@@ -576,16 +582,19 @@ bool step(State& s, const ppc::Insn& in, uint32_t pc) {
             }
         }
         if (in.op != Op::mffs) {
-            if (next & 0xF8u) {  // an exception enable (RN and NI are lifted)
-                s.trapped = true;
-                return true;
-            }
-            next &= 0x9FFFF7FFu;
+            next &= 0x9FFFF7FFu;  // FEX and VX: summaries, never written
             if (next & 0x01F80700u) next |= 0x20000000u;
+            // FEX: an exception (VX, OX, UX, ZX, XX: bits 2-6) whose enable (VE, OE, UE, ZE, XE: bits 24-28) is set.
+            for (unsigned k = 0; k < 5; ++k)
+                if ((next & (0x20000000u >> k)) && (next & (0x80u >> k))) next |= 0x40000000u;
             s.fpscr = next;
             ::qilin::rt::fp::set_mode(next);  // (the host's rounding direction and NI, as the lifted code's)
         }
         if (bits(w, 31, 31)) set_crf(s, 1, s.fpscr >> 28);
+        // An enabled exception pending with MSR[FE0] or [FE1] set: the program exception, after
+        // the instruction (the difftest has no handler for it: its trap).
+        if ((in.op == Op::mtfsf || in.op == Op::mtfsfi || in.op == Op::mtfsb1) && (s.fpscr & 0x40000000u) && (s.msr & 0x900u))
+            s.trapped = true;
         return true;
     }
     case Op::mfmsr: case Op::mtmsr:
