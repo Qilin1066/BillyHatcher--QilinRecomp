@@ -90,6 +90,27 @@ const char* bp_source(uint32_t reg, char* text, size_t room) {
 }
 size_t g_dl_call_at = 0;          // BILLY_DFF: where in the commands the call to it is
 
+// Display lists copied as the guest sent the calls to them (ListScan, below): those called from
+// the FIFO in the batch being decoded, each with its call's stream offset (the GPU thread's).
+struct ListCopy {
+    uint64_t at;             // the call's offset in the stream
+    uint32_t address, size;  // physical and 32-byte aligned, as the decoder takes them
+    size_t offset;           // of its bytes in the copies' bytes
+};
+std::vector<ListCopy> g_list_copies;
+std::vector<uint8_t> g_list_copy_bytes;
+size_t g_list_copy_next = 0;
+bool g_dl_copied = false;  // the display list being decoded is a copy
+// The copy of the list called at stream offset `at`, or null (those of calls passed are dropped).
+const uint8_t* copied_list(uint64_t at, uint32_t address, uint32_t size) {
+    while (g_list_copy_next < g_list_copies.size() && g_list_copies[g_list_copy_next].at < at) ++g_list_copy_next;
+    if (g_list_copy_next == g_list_copies.size()) return nullptr;
+    const ListCopy& l = g_list_copies[g_list_copy_next];
+    if (l.at != at || l.address != address || l.size != size) return nullptr;
+    ++g_list_copy_next;
+    return g_list_copy_bytes.data() + l.offset;
+}
+
 std::vector<uint8_t> g_fifo;  // bytes written to the pipe, not yet a whole command
 size_t g_fifo_at = 0;
 
@@ -142,9 +163,9 @@ unsigned index_size(unsigned how) { return how == 2 ? 1 : 2; }                  
 
 // The size of one vertex in format `vat`, from the vertex descriptor and the
 // attribute table (VertexLoaderBase::GetVertexSize's rules).
-unsigned vertex_size_of(unsigned vat) {
-    const uint32_t lo = g_cpmem[0x50], hi = g_cpmem[0x60];
-    const uint32_t a = g_cpmem[0x70 + vat], b = g_cpmem[0x80 + vat], c = g_cpmem[0x90 + vat];
+unsigned vertex_size_of(const std::array<uint32_t, 256>& cp, unsigned vat) {
+    const uint32_t lo = cp[0x50], hi = cp[0x60];
+    const uint32_t a = cp[0x70 + vat], b = cp[0x80 + vat], c = cp[0x90 + vat];
     unsigned size = std::popcount(lo & 0x1FFu);  // position and texture matrix indices
     auto part = [&](unsigned how, unsigned direct) { return how == 0 ? 0u : how == 1 ? direct : index_size(how); };
     size += part((lo >> 9) & 3, ((a & 1) ? 3 : 2) * component_size((a >> 1) & 7));  // position: xy or xyz
@@ -168,7 +189,7 @@ unsigned vertex_size_of(unsigned vat) {
 uint16_t g_vertex_size[8];
 uint8_t g_vertex_size_known = 0;  // a bit a format
 unsigned vertex_size(unsigned vat) {
-    if (!(g_vertex_size_known & (1u << vat))) g_vertex_size[vat] = uint16_t(vertex_size_of(vat)), g_vertex_size_known |= uint8_t(1u << vat);
+    if (!(g_vertex_size_known & (1u << vat))) g_vertex_size[vat] = uint16_t(vertex_size_of(g_cpmem, vat)), g_vertex_size_known |= uint8_t(1u << vat);
     return g_vertex_size[vat];
 }
 void cp_written() {
@@ -304,7 +325,7 @@ void on_bp(Cpu& c, uint32_t reg, uint32_t value) {
 
 void decode(Cpu& c, const uint8_t* data, size_t size, size_t& used, bool in_display_list);
 
-void call_display_list(Cpu& c, uint32_t address, uint32_t size) {
+void call_display_list(Cpu& c, uint32_t address, uint32_t size, const uint8_t* copy) {
     // A physical address in MEM1, cached at +0x80000000. The GPU ignores the
     // top three bits, so a virtual address (GXCallDisplayList passes the
     // caller's pointer) reaches the same memory.
@@ -313,9 +334,10 @@ void call_display_list(Cpu& c, uint32_t address, uint32_t size) {
     if (!gx::in_memory(physical, size)) rt::fatal(reported(c), "GX display list at %08X (%u bytes) is outside MEM1", address, size);
     ++g_stats.display_lists;
     size_t used = 0;
-    g_dl_address = physical;
-    decode(c, rt::guest_ptr(0x80000000u | physical), size, used, true);
-    g_dl_address = 0;
+    g_dl_address = physical, g_dl_copied = copy != nullptr;
+    if (copy) ++g_stats.display_lists_copied;
+    decode(c, copy ? copy : rt::guest_ptr(0x80000000u | physical), size, used, true);
+    g_dl_address = 0, g_dl_copied = false;
 }
 
 // The last primitive decoded, for bad_command: a wrong vertex size is the
@@ -345,10 +367,15 @@ unsigned g_cp_write_count = 0;
         const CpWrite& w = g_cp_writes[(g_cp_write_count - std::min(g_cp_write_count, 8u) + i) % 8];
         n += static_cast<unsigned>(std::snprintf(cp + n, sizeof cp - n, "%02X=%08X%s ", w.reg, w.value, w.in_display_list ? "(DL)" : ""));
     }
+    const char* where = !in_display_list ? ""
+                        : !g_dl_copied ? "in a display list "
+                        : std::memcmp(base, rt::guest_ptr(0x80000000u | g_dl_address), size_t{used} + left) == 0
+                            ? "in a display list (copied as it was called; its memory is still the same) "
+                            : "in a display list (copied as it was called; its memory has changed since) ";
     rt::fatal(reported(c),
               "GX command stream: unknown command %02X %s(before: %s| from it: %s); the decoder has lost its place. "
               "The last primitive: %02X, %u vertices of %u bytes (VCD %08X %08X, VAT %08X %08X %08X); the last CP writes: %s",
-              at[0], in_display_list ? "in a display list " : "", before, bytes, l.op, l.count, l.size, l.vcd_lo, l.vcd_hi,
+              at[0], where, before, bytes, l.op, l.count, l.size, l.vcd_lo, l.vcd_hi,
               l.vat[0], l.vat[1], l.vat[2], cp);
 }
 
@@ -774,7 +801,11 @@ void decode(Cpu& c, const uint8_t* data, size_t size, size_t& used, bool in_disp
                 g_dff->prims += line;
                 gx::dff_use_memory(be32(p + 1) & 0x03FFFFE0u, be32(p + 5) & ~31u);
             }
-            call_display_list(c, be32(p + 1), be32(p + 5));
+            {
+                const uint32_t list = be32(p + 1), list_size = be32(p + 5);
+                const uint8_t* copy = data == g_fifo.data() ? copied_list(g_stream_base + at, list & 0x03FFFFE0u, list_size & ~31u) : nullptr;
+                call_display_list(c, list, list_size, copy);
+            }
             n = 9;
             break;
         case kMetrics:     // 0x44
@@ -885,6 +916,118 @@ std::atomic<Cpu*> g_guest_cpu{nullptr};
 std::mutex g_stats_lock;
 Stats g_stats_seen;  // g_stats as of the last batch, for other threads
 
+// ---- display lists copied as they're called (the guest's side)
+// The GPU thread reads a display list when it reaches the call to it: up to the queue's 16 KB
+// after the game sent it, more while it waits for the main thread to take a frame. A list the
+// game frees, clears or builds again meanwhile would be decoded as it is then, not as it was
+// called (cleared, it stops the game with "unknown command"; Wii Fit QilinRecomp's runtime hit
+// this at a scene change). The console's GPU reads a list a few commands after the call. So the
+// guest's side follows the commands it sends, only as far as their lengths (the vertex formats,
+// as the FIFO and the lists set them), and copies each list called as the call goes; the decoder
+// reads the copy. BILLY_GPU_COPY_LISTS=0 reads them from memory as before.
+unsigned head_size(uint8_t op) {  // a command's first bytes, enough to know its length (0: unknown)
+    if (op == 0x00 || op == 0x44 || op == 0x48) return 1;
+    if (op == 0x08) return 6;
+    if (op == 0x10 || op == 0x20 || op == 0x28 || op == 0x30 || op == 0x38 || op == 0x61) return 5;
+    if (op == 0x40) return 9;
+    if (op >= 0x80 && op <= 0xBF) return 3;
+    return 0;
+}
+struct ListScan {
+    std::array<uint32_t, 256> cp{};  // the CP registers as the commands sent so far set them
+    uint8_t head[9] = {};            // the first bytes of the command being read
+    unsigned have = 0, need = 0;
+    uint64_t skip = 0;        // the rest of its bytes, still to pass
+    uint64_t at = 0;          // the stream offset of the next byte (g_forwarded's count)
+    uint64_t command_at = 0;  // and of the command being read
+    bool lost = false;        // an unknown command: the decoder stops there, so this does too
+    struct Known {
+        uint32_t lo, hi, a, b, c;
+        unsigned size;
+        bool valid;
+    } known[8] = {};
+    unsigned vertex(unsigned vat) {  // (as vertex_size, from this one's registers)
+        Known& k = known[vat];
+        const uint32_t lo = cp[0x50], hi = cp[0x60], a = cp[0x70 + vat], b = cp[0x80 + vat], c = cp[0x90 + vat];
+        if (!(k.valid && k.lo == lo && k.hi == hi && k.a == a && k.b == b && k.c == c)) k = {lo, hi, a, b, c, vertex_size_of(cp, vat), true};
+        return k.size;
+    }
+    void feed(const uint8_t* p, size_t n);
+    void walk_list(const uint8_t* d, size_t size);
+    void called(uint64_t call_at, uint32_t address, uint32_t size);
+};
+ListScan g_scan;
+const bool g_copy_lists = [] {
+    const char* e = std::getenv("BILLY_GPU_COPY_LISTS");
+    return !(e && *e == '0');
+}();
+constexpr uint32_t kMaxListCopy = 4u << 20;  // a larger list is read from memory when decoded
+std::vector<ListCopy> g_lists_out;  // copies made since the last hand_over
+std::vector<uint8_t> g_list_bytes_out;
+std::vector<ListCopy> g_lists_in;   // handed over with the bursts, not yet taken (under g_gpu_lock)
+std::vector<uint8_t> g_list_bytes_in;
+
+void ListScan::feed(const uint8_t* p, size_t n) {
+    for (size_t i = 0; i < n && !lost;) {
+        if (skip) {
+            const size_t k = static_cast<size_t>(std::min<uint64_t>(skip, n - i));
+            skip -= k, i += k;
+            continue;
+        }
+        if (have == 0) {
+            command_at = at + i;
+            if ((need = head_size(p[i])) == 0) {
+                lost = true;
+                break;
+            }
+        }
+        head[have++] = p[i++];
+        if (have < need) continue;
+        have = 0;
+        const uint8_t op = head[0];
+        if (op == 0x08) cp[head[1]] = be32(head + 2);
+        else if (op == 0x10) skip = 4u * ((head[2] & 0xFu) + 1);
+        else if (op == 0x40) called(command_at, be32(head + 1), be32(head + 5));
+        else if (op >= 0x80) skip = uint64_t{static_cast<uint32_t>(head[1] << 8 | head[2])} * vertex(op & 7);
+    }
+    at += n;
+}
+
+// A list's commands, as the decoder takes them: a command cut off at its end ends it, and a call
+// in it is passed over.
+void ListScan::walk_list(const uint8_t* d, size_t size) {
+    for (size_t used = 0; used < size;) {
+        const uint8_t op = d[used];
+        const size_t left = size - used, h = head_size(op);
+        if (h == 0) {
+            lost = true;
+            return;
+        }
+        if (left < h) return;
+        size_t n = h;
+        if (op == 0x10) n += 4u * ((d[used + 2] & 0xFu) + 1);
+        else if (op >= 0x80) n += size_t{static_cast<uint32_t>(d[used + 1] << 8 | d[used + 2])} * vertex(op & 7);
+        if (left < n) return;
+        if (op == 0x08) cp[d[used + 1]] = be32(d + used + 2);
+        used += n;
+    }
+}
+
+void ListScan::called(uint64_t call_at, uint32_t address, uint32_t size) {
+    const uint32_t physical = address & 0x03FFFFE0u;
+    size &= ~31u;
+    if (!gx::in_memory(physical, size)) {
+        lost = true;  // the decoder stops at it
+        return;
+    }
+    const uint8_t* list = rt::guest_ptr(0x80000000u | physical);
+    if (size <= kMaxListCopy) {
+        g_lists_out.push_back({call_at, physical, size, g_list_bytes_out.size()});
+        g_list_bytes_out.insert(g_list_bytes_out.end(), list, list + size);
+    }
+    walk_list(list, size);
+}
+
 // (Measured 2026-12-02, a word store loop: taking the word into the burst in cpu.hpp's write_slow,
 // without this call through rt::g_pipe_write, saved nothing; in write32 itself, at each of the
 // lifted code's 45,600 stores, 0.6 ns a word, some 17 us a stage frame, for 3.4 MB more code.)
@@ -943,6 +1086,7 @@ void send_burst(Cpu& c) {
     // To the GPU thread, a few bursts at a time: a fight's frame is 13,000 of
     // them, and each trip takes the queue's lock and may wake the thread.
     g_guest_cpu.store(&c, std::memory_order_relaxed);
+    if (g_copy_lists) g_scan.feed(g_gather, 32);
     std::memcpy(g_outgoing + g_outgoing_size, g_gather, 32);
     if ((g_outgoing_size += 32) == sizeof g_outgoing) hand_over();
 }
@@ -962,6 +1106,12 @@ void hand_over() {
                                  std::memory_order_relaxed);
     }
     const bool was_empty = g_incoming.empty();
+    for (ListCopy copy : g_lists_out) {  // (their bytes' offsets, past those already waiting)
+        copy.offset += g_list_bytes_in.size();
+        g_lists_in.push_back(copy);
+    }
+    g_list_bytes_in.insert(g_list_bytes_in.end(), g_list_bytes_out.begin(), g_list_bytes_out.end());
+    g_lists_out.clear(), g_list_bytes_out.clear();
     g_incoming.insert(g_incoming.end(), g_outgoing, g_outgoing + g_outgoing_size);
     g_outgoing_size = 0;
     if (was_empty) g_gpu_cv.notify_all();
@@ -1004,6 +1154,9 @@ void gpu_thread() {
             if (g_gpu_busy) g_gpu_busy = false, g_gpu_cv.notify_all();  // (abort_fifo may be waiting for it)
             g_gpu_cv.wait(l, [] { return !g_incoming.empty(); });
             batch.swap(g_incoming);
+            g_list_copies.clear(), g_list_copy_bytes.clear();  // (the last batch's: its calls are all decoded)
+            g_list_copies.swap(g_lists_in), g_list_copy_bytes.swap(g_list_bytes_in);
+            g_list_copy_next = 0;
             g_gpu_busy = true;
             c = g_guest_cpu.load(std::memory_order_relaxed);
         }
@@ -1021,16 +1174,20 @@ void gpu_thread() {
 // pipe is the CPU's and keeps its bytes (only a WPAR write empties it).
 void abort_fifo() {
     g_outgoing_size = 0;
+    g_lists_out.clear(), g_list_bytes_out.clear();
     size_t dropped = 0;
     if (g_gpu_threaded) {
         std::unique_lock l(g_gpu_lock);
         dropped = g_incoming.size();
         g_incoming.clear();
+        g_lists_in.clear(), g_list_bytes_in.clear();
         g_gpu_cv.wait(l, [] { return !g_gpu_busy; });  // the batch it has is decoded: the GPU had read it
     }
     dropped += g_fifo.size() - g_fifo_at;
     g_fifo.clear(), g_fifo_at = 0;
     g_stream_base = g_forwarded.load(std::memory_order_relaxed);  // what was sent is decoded or dropped
+    // The guest's scan starts again there too, at a command's start, with the vertex formats it has.
+    g_scan.have = 0, g_scan.skip = 0, g_scan.lost = false, g_scan.at = g_stream_base;
     rt::log("GPU: the FIFO is reset (GXAbortFrame), %llu bytes of commands dropped", static_cast<unsigned long long>(dropped));
 }
 

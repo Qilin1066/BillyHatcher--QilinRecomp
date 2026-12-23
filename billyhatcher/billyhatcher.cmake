@@ -300,6 +300,8 @@ if(BUILD_TESTING)
     # The pixel engine's token and draw-done interrupts, one per acknowledgement (no GPU needed).
     add_test(NAME billyhatcher_pe_test COMMAND billyhatcher_render_test --pe)
     set_tests_properties(billyhatcher_pe_test PROPERTIES TIMEOUT 60)
+    add_test(NAME billyhatcher_list_copy_test COMMAND billyhatcher_render_test --list-copy)
+    set_tests_properties(billyhatcher_list_copy_test PROPERTIES TIMEOUT 60)
     if(NOT MSVC)  # (Vulkan structures written {sType}, the rest zeroed, as the renderer's)
         set_source_files_properties(billyhatcher/tests/render_test.cpp PROPERTIES COMPILE_OPTIONS -Wno-missing-field-initializers)
     endif()

@@ -3701,6 +3701,44 @@ int pe_interrupts() {
     return g_failures ? 1 : 0;
 }
 
+// billy_render_test --list-copy: a display list the game clears after sending the call to it, before
+// the GPU thread gets there (a list freed at a scene change), is decoded as it was when called. Two
+// calls with an XF load between them (the guest's side follows the commands' lengths to find the
+// second), each list an indexed load padded with NOPs; both lists are cleared to NOPs before the
+// bursts are handed to the GPU thread. Read from memory, neither load would be seen.
+int list_copy_test() {
+    constexpr uint32_t kFifo = 0x00700000u, kList1 = 0x80300100u, kList2 = 0x80300200u;
+    billy::init_gpu();
+    rt::Cpu c = rt::new_cpu();
+    const auto reg = [&](uint32_t address, uint32_t value, unsigned size) {
+        for (const billy::MmioRange& r : billy::g_mapped)
+            if (address >= r.begin && address < r.end) return r.write(c, address, value, size);
+        rt::fatal(nullptr, "render_test: register %08X isn't mapped", address);
+    };
+    reg(0xCC00300Cu, kFifo, 4), reg(0xCC003010u, kFifo + 0xFFE0u, 4), reg(0xCC003014u, kFifo, 4);
+    reg(0xCC000002u, 0x10, 2);  // the CPU's FIFO linked to the GPU
+    const uint8_t list[32] = {0x20, 0x00, 0x00, 0x05, 0x00};  // LOAD_INDX_A: one word into XF 0x500
+    std::memcpy(rt::guest_ptr(kList1), list, sizeof list);
+    std::memcpy(rt::guest_ptr(kList2), list, sizeof list);
+    billy::sync_decoder();
+    const billy::Stats before = billy::gpu_stats();
+    const auto byte = [&](uint32_t v) { rt::write8(c, 0xCC008000u, v); };
+    const auto word = [&](uint32_t v) { rt::write32(c, 0xCC008000u, v); };
+    byte(0x40), word(kList1 & 0x03FFFFFFu), word(32);
+    byte(0x10), word(0x00010510u), word(0), word(0);  // LOAD_XF_REG: two words (0, as XF holds) at 0x510
+    byte(0x40), word(kList2 & 0x03FFFFFFu), word(32);
+    byte(0x00);  // (the burst's last byte)
+    std::memset(rt::guest_ptr(kList1), 0, 32);
+    std::memset(rt::guest_ptr(kList2), 0, 32);
+    billy::sync_decoder();
+    const billy::Stats after = billy::gpu_stats();
+    check(after.display_lists - before.display_lists == 2, "list copy: both display lists called are decoded once each");
+    check(after.display_lists_copied - before.display_lists_copied == 2, "list copy: both from the copies made as the calls were sent");
+    check(after.indexed_loads - before.indexed_loads == 2, "list copy: each as it was when called (its indexed load), not cleared");
+    std::puts(g_failures ? "FAILED" : "all passed");
+    return g_failures ? 1 : 0;
+}
+
 // A count of times (loops, frames) given to a benchmark or replay: a whole number from 1, or the
 // default without one. Before, atoi read "0" (an empty set of times: a median of nothing, a
 // division by zero), "-1" (four billion loops) and "ten" (0) as given.
@@ -3721,6 +3759,7 @@ int main(int argc, char** argv) {
     // (These need no GPU either.)
     if (argc >= 2 && std::strcmp(argv[1], "--decode-test") == 0) return decode_test();
     if (argc >= 2 && std::strcmp(argv[1], "--pe") == 0) return pe_interrupts();
+    if (argc >= 2 && std::strcmp(argv[1], "--list-copy") == 0) return list_copy_test();
     if (argc >= 2 && std::strcmp(argv[1], "--pack-test") == 0) return pack_test();
     if (argc >= 2 && std::strcmp(argv[1], "--mtxtag") == 0) return mtxtag_bytes();
     if (argc >= 2 && std::strcmp(argv[1], "--mtxtag-check") == 0) return mtxtag_check();

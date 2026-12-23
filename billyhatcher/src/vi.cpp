@@ -76,9 +76,10 @@ void report() {
     static Stats last;
     static uint32_t last_frames = 0;
     const Stats& s = gpu_stats();
-    rt::log("%u retraces: %u frame buffers shown, %llu draws, %llu vertices, %llu display lists, %llu XFB and %llu texture copies, %llu KB of commands (last 5 s)",
+    rt::log("%u retraces: %u frame buffers shown, %llu draws, %llu vertices, %llu display lists (%llu copied as called), %llu XFB and %llu texture copies, %llu KB of commands (last 5 s)",
             g_retraces, g_frames - last_frames, static_cast<unsigned long long>(s.draws - last.draws),
             static_cast<unsigned long long>(s.vertices - last.vertices), static_cast<unsigned long long>(s.display_lists - last.display_lists),
+            static_cast<unsigned long long>(s.display_lists_copied - last.display_lists_copied),
             static_cast<unsigned long long>(s.xfb_copies - last.xfb_copies), static_cast<unsigned long long>(s.texture_copies - last.texture_copies),
             static_cast<unsigned long long>((s.fifo_bytes - last.fifo_bytes) / 1024));
     last = s;
