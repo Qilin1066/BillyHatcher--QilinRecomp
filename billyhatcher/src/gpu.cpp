@@ -1060,6 +1060,13 @@ uint32_t read_reg(Cpu& c, uint32_t a, unsigned size) {
         const unsigned i = (off & 0x7F) / 2;
         if (i == kPeToken) return g_token;
         if (i == kPeCtrl) return (g_pe[i] & 3u) | (g_token_pending ? 4u : 0u) | (g_finish_pending ? 8u : 0u);
+        // 0x00-0x08 configure the CPU's own access to the EFB (z mode, colour/alpha update and
+        // blending, destination alpha, alpha test and read): registers apart from the BP's, which
+        // read back what was written. GXPokeColorUpdate, GXPokeAlphaUpdate, GXPokeDither and
+        // GXPokeBlendMode change 0x02 a field at a time (read, change, write); __GXInitGX calls all
+        // four, which between them set its 16 bits, before anything touches the EFB, so the reset
+        // value the first one reads (0 here) never shows.
+        if (i <= 4) return g_pe[i];
         if (!g_pe_written[i]) unwritten_read(a);
         return g_pe[i];
     }
