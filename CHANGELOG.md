@@ -5,6 +5,7 @@
 ### Saves and captures
 
 - Settings, F9 captures and F12 screenshots are written on a thread of their own. F3, F11, closing the menu, the window's size at exit and the game changing its sound or video mode each wrote billy.ini with a disk sync on the thread that presents the picture; an F9 capture wrote its archive (megabytes) and F12 encoded and synced its PNG there too, so the game stopped for the write. Only the newest of several settings saves waiting is written. Failures are still said on screen. The writes are waited for when the program ends, restarts or stops on an error.
+- An F9 capture's pictures are made into PNGs on the file thread with the archive, no longer on the thread that presents: each of the four took about 16 ms there at 1920x1080, between the frames being captured. The archive is the same, byte for byte. The pictures kept for it are held to 96 MB; past that the rest are made into PNGs as they are taken, as before, and the log says so once.
 
 ### Graphics
 

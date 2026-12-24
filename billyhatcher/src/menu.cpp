@@ -593,9 +593,14 @@ void Menu::take_capture_frame() {
     // exception ending the game (it was thrown out of the main loop).
     try {
         uint32_t w = 0, h = 0;
-        const std::vector<uint8_t> rgba = display_.capture(w, h);
-        auto png = host::png_rgb(rgba, w, h);
-        if (!png.empty()) frames_.push_back(std::move(png));
+        std::vector<uint8_t> rgba = display_.capture(w, h);
+        const bool picture = w && h && w <= 16384 && h <= 16384 && rgba.size() == size_t{w} * h * 4;
+        // Kept as read back: the PNG is made on the file thread with the archive (capture.hpp's CaptureFrames).
+        const host::CaptureFrames::Kept kept = frames_.add(std::move(rgba), w, h);
+        if (kept == host::CaptureFrames::Kept::first_encoded)
+            qilin::rt::log("F9: the pictures are large: the rest are made into PNGs as they are taken (%zu MB kept raw)",
+                           frames_.raw_bytes() >> 20);
+        if (kept == host::CaptureFrames::Kept::none && picture) throw std::bad_alloc();  // (the only reason add refuses a whole picture)
     } catch (const std::bad_alloc&) {
         if (frames_lost_++ == 0) qilin::rt::log("F9: not enough memory for a picture of the capture: it goes on without");
     }
@@ -629,8 +634,8 @@ void Menu::finish_capture() {
     char stamp[32] = "unknown";
     const std::time_t now = std::time(nullptr);
     if (const std::tm* local = std::localtime(&now)) std::strftime(stamp, sizeof stamp, "%Y%m%d-%H%M%S", local);
-    qilin::host::file_writes().post([folder = folder_, base = std::string("capture-") + stamp, frames = std::move(frames_),
-                                     ini = settings_text(s_), text = std::move(info)]() -> std::string {
+    qilin::host::file_writes().post([folder = folder_, base = std::string("capture-") + stamp, frames = std::exchange(frames_, {}),
+                                     ini = settings_text(s_), text = std::move(info)]() mutable -> std::string {
         const std::filesystem::path dir = folder / "captures";
         std::error_code ec;
         std::filesystem::create_directories(dir, ec);
@@ -638,9 +643,10 @@ void Menu::finish_capture() {
         std::string name = base;
         for (int n = 2; n < 100 && std::filesystem::exists(dir / (name + ".tar"), ec); ++n) name = base + "-" + std::to_string(n);
         const std::filesystem::path file = dir / (name + ".tar");
+        const std::vector<std::vector<uint8_t>> pngs = frames.take_pngs();
         host::TarWriter tar(file);
-        for (size_t i = 0; i < frames.size(); ++i)
-            tar.add(name + "/frame_" + std::to_string(i + 1) + ".png", frames[i].data(), frames[i].size());
+        for (size_t i = 0; i < pngs.size(); ++i)
+            tar.add(name + "/frame_" + std::to_string(i + 1) + ".png", pngs[i].data(), pngs[i].size());
         tar.add_text(name + "/billy.ini", ini);
         tar.add_text_file(name + "/billy.log", folder / "billy.log");  // (a run with BILLY_SAVE_DIR elsewhere has none here: left out)
         tar.add_text(name + "/info.txt", text);
@@ -649,7 +655,6 @@ void Menu::finish_capture() {
         qilin::rt::log("%s", banner.c_str());
         return banner;
     });
-    frames_.clear();
     frames_lost_ = 0;
 }
 
