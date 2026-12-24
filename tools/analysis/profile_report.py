@@ -88,13 +88,20 @@ def nm_resolver():
 
 
 def lifted_functions(path):
-    """A Windows executable's lifted functions without its PDB: [(start, end, guest address)] by RVA.
+    """A Windows executable's lifted functions without its PDB: [(start, end, guest address, others)] by RVA.
 
     The lifted code's table of functions is a run of 16-byte entries {guest address, 0, host
-    function's address}, the guest addresses rising; each host function's extent (and that of
-    the parts the compiler split off it) comes from .pdata. Empty where nothing is found."""
+    function's address}, the guest addresses rising; each host function's extent comes from
+    .pdata, and so do the parts the compiler split off it: those whose unwind information is
+    chained (UNW_FLAG_CHAININFO), followed back to the function they belong to. An extent that
+    is not chained to a lifted function is another function (a runtime one placed after a lifted
+    function that identical-code folding put among the runtime's), so it is left unnamed. A leaf
+    function has no .pdata entry: it runs to the next function start that is known. Where
+    identical-code folding left several lifted functions one host function, the lowest guest
+    address names it and "others" counts the rest."""
     import struct
-    data = open(path, 'rb').read()
+    with open(path, 'rb') as image:
+        data = image.read()
     if data[:2] != b'MZ':
         return []
     pe = struct.unpack_from('<I', data, 0x3C)[0]
@@ -128,15 +135,44 @@ def lifted_functions(path):
     if len(best) < 16:
         return []
     starts = sorted((rva, guest) for _, guest, rva in best)
+    sections = sorted((rva, rva + max(virtual, raw_size), raw_offset) for virtual, rva, raw_size, raw_offset in table.values())
+
+    def file_offset(rva, length):
+        for low, high, raw_offset in sections:
+            if low <= rva and rva + length <= high and raw_offset + (rva - low) + length <= len(data):
+                return raw_offset + (rva - low)
+        return None
+
+    def owner(begin, unwind):
+        # The start of the function an extent belongs to: its own, or that of the entry its
+        # chained unwind information names, followed to the end of the chain.
+        for _ in range(32):
+            at = file_offset(unwind, 4)
+            if at is None or not data[at] >> 3 & 0x4:
+                return begin
+            chained = file_offset(unwind + 4 + 2 * ((data[at + 2] + 1) & ~1), 12)
+            if chained is None:
+                return None
+            begin, _, unwind = struct.unpack_from('<III', data, chained)
+        return None
+
     size, _, _, raw = table[b'.pdata']
-    extents = sorted(struct.unpack_from('<II', data, o) for o in range(raw, raw + size - 11, 12) if struct.unpack_from('<I', data, o)[0])
-    rvas = [r for r, _ in starts]
+    extents = sorted(struct.unpack_from('<III', data, o) for o in range(raw, raw + size - 11, 12) if struct.unpack_from('<I', data, o)[0])
+    guests = {}
+    for rva, guest in starts:
+        guests.setdefault(rva, []).append(guest)
     out = []
-    for begin, end in extents:
-        i = bisect.bisect_right(rvas, begin) - 1
-        # A function's own extent, or a part split off it that lies before the next one's start.
-        if i >= 0 and (begin == rvas[i] or (i + 1 < len(rvas) and begin < rvas[i + 1] and begin - rvas[i] < 0x20000)):
-            out.append((begin, end, starts[i][1]))
+    for begin, end, unwind in extents:
+        start = owner(begin, unwind)
+        if start in guests:
+            out.append((begin, end, guests[start][0], len(guests[start]) - 1))
+    known = sorted({begin for begin, _, _ in extents} | set(guests))
+    named = {begin for begin, _, _, _ in out}
+    for rva, folded in guests.items():
+        i = bisect.bisect_right(known, rva)
+        if rva not in named and i < len(known):
+            out.append((rva, known[i], folded[0], len(folded) - 1))
+    out.sort()
     return out
 
 
@@ -170,7 +206,7 @@ def dbghelp_resolver():
     lifted, lifted_starts = [], []
     if not os.path.exists(os.path.splitext(exe)[0] + '.pdb'):
         lifted = lifted_functions(exe)
-        lifted_starts = [b for b, _, _ in lifted]
+        lifted_starts = [b for b, _, _, _ in lifted]
         print(f'(no {os.path.splitext(os.path.basename(exe))[0]}.pdb beside the executable: {len(lifted)} lifted functions named from its own table,'
               ' the rest from exports only; build with -DQILIN_PROFILE_SYMBOLS=ON for all)', file=sys.stderr)
     buffer = ctypes.create_string_buffer(ctypes.sizeof(SymbolInfo) + 2 * 2048)
@@ -191,7 +227,8 @@ def dbghelp_resolver():
         if lifted and module and os.path.exists(module) and os.path.samefile(module, exe):
             i = bisect.bisect_right(lifted_starts, a - base) - 1
             if i >= 0 and a - base < lifted[i][1]:
-                name = f'qilin::gen::fn_{lifted[i][2]:08X}'
+                _, _, guest, others = lifted[i]
+                name = f'qilin::gen::fn_{guest:08X}' + (f' (and {others} identical, folded together)' if others else '')
         if module is None:
             name = '[outside every module: generated code]'
         elif not (os.path.exists(module) and os.path.samefile(module, exe)):

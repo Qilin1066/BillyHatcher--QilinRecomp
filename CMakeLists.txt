@@ -440,6 +440,9 @@ if(BUILD_TESTING)
     if(Python3_FOUND)
         add_test(NAME qilin_fp_check COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/recomp/tests/fp/fp_check.py
                  $<TARGET_FILE:qilin_fp_eval> --cases 40000)
+        # BILLY_PROFILE's report naming lifted functions without a PDB (a synthetic image).
+        add_test(NAME billyhatcher_profile_report_test COMMAND Python3::Interpreter
+                 ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/profile_report_test.py)
         # The frame-dump harness itself, and (with a disc and references: QILIN_DISC_IMAGE or
         # BILLY_DISC, BILLY_DUMP_REFS) the game's pictures against them; skipped without.
         add_test(NAME billyhatcher_frame_dump_harness_test COMMAND Python3::Interpreter
