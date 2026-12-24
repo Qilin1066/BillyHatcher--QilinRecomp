@@ -95,8 +95,10 @@ int main() {
     qilin::set_running_build(qilin::pinned_build());  // (the places of GEZE8P, the build these tests are written for: builds.cpp)
 #if defined(_WIN32)
     _putenv("BILLY_DVD_SPEED=1");
+    _putenv("BILLY_DVD_HOST_WAIT=1");  // (its clock is its own: a completion waits for the reader thread)
 #else
     setenv("BILLY_DVD_SPEED", "1", 1);
+    setenv("BILLY_DVD_HOST_WAIT", "1", 1);  // (its clock is its own: a completion waits for the reader thread)
 #endif
     const auto path = std::filesystem::temp_directory_path() / ("billy_dvd_test-" + std::to_string(std::random_device{}()) + ".iso");  // this run's own
     {

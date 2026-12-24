@@ -115,6 +115,7 @@ struct Fetch {
     uint32_t length;
     std::vector<uint8_t> data;
     std::string error;  // empty: read
+    uint64_t host_ns = 0;  // the host's time for the read (the trace's)
     std::atomic<bool> dropped{false};
     std::mutex lock;
     std::condition_variable ready;
@@ -213,12 +214,18 @@ Reader& reader() {
                     f = std::move(made.queue.front());
                     made.queue.pop_front();
                 }
-                if (!f->dropped.load(std::memory_order_relaxed)) read_with_trouble(*f, reopened);
+                if (!f->dropped.load(std::memory_order_relaxed)) {
+                    const auto began = std::chrono::steady_clock::now();
+                    read_with_trouble(*f, reopened);
+                    f->host_ns = static_cast<uint64_t>(
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - began).count());
+                }
                 {
                     std::lock_guard l(f->lock);
                     f->done = true;
                 }
                 f->ready.notify_all();
+                wake_idle();  // (a completion put off for these bytes is looked at again)
             }
         }).detach();
         return made;
@@ -245,6 +252,9 @@ struct Command {
 std::deque<Command> g_waiting;
 Command g_executing{};
 std::shared_ptr<Fetch> g_fetch;  // the executing command's bytes
+uint64_t g_due_at = 0;          // the drive's own end for the running read, before any wait for the host
+uint64_t g_read_waited_ns = 0;  // what the game's thread has waited for the running read's bytes
+bool g_read_looked = false;     // its completion found them not there yet: looked at again without waiting
 bool g_busy = false, g_completion_posted = false;
 // While the finished command's callbacks run, the SDK's executing block is its dummy (a read's end:
 // 801DDF6C, its callback at 801DDF90): a read queued from them waits (issueCommand starts one only
@@ -304,9 +314,46 @@ void start_next() {
     const uint32_t b = g_executing.block;
     rt::poke32(b + kState, kBusy);
     g_fetch = fetch(rt::peek32(b + kOffset), rt::peek32(b + kLength));
-    g_done_at = read_deadline(time_base(), rt::peek32(b + kOffset), rt::peek32(b + kLength));
+    g_read_waited_ns = 0, g_read_looked = false;
+    g_done_at = g_due_at = read_deadline(time_base(), rt::peek32(b + kOffset), rt::peek32(b + kLength));
     note_deadline(g_done_at);  // the poll clock
     wake_idle();
+}
+
+// Whether a completion waits for the host's read however long it takes, the game's threads
+// standing still meanwhile: always in a deterministic run (an end put off by the host's time would
+// differ from run to run), and with BILLY_DVD_HOST_WAIT=1 (the old behaviour, for comparing, and
+// for tests whose clock is their own).
+bool host_wait() {
+    static const bool asked = [] {
+        const char* e = std::getenv("BILLY_DVD_HOST_WAIT");
+        return e && *e == '1';
+    }();
+    return asked || deterministic();
+}
+
+// The host's reads and what the game's thread waited of them. BILLY_DVD_TRACE=1: each read said,
+// with the totals so far.
+struct HostReads {
+    uint64_t reads = 0, bytes = 0, host_ns = 0, worst_ns = 0, waited_ns = 0, worst_wait_ns = 0, late = 0, late_ticks = 0;
+};
+HostReads g_host_reads;
+void note_host_read(const Fetch& f, uint64_t waited_ns, uint64_t late_ticks) {
+    static const bool trace = [] {
+        const char* e = std::getenv("BILLY_DVD_TRACE");
+        return e && *e && *e != '0';
+    }();
+    HostReads& h = g_host_reads;
+    ++h.reads, h.bytes += f.length, h.host_ns += f.host_ns, h.worst_ns = std::max(h.worst_ns, f.host_ns);
+    h.waited_ns += waited_ns, h.worst_wait_ns = std::max(h.worst_wait_ns, waited_ns);
+    h.late += late_ticks != 0, h.late_ticks += late_ticks;
+    if (trace)
+        rt::log("DVD: host read of %u bytes at %08llX: %.3f ms, the game waited %.3f ms, %.3f ms after the drive's time; %llu reads, "
+                "%.1f MB, %.1f ms reading (worst %.2f), %.1f ms waited (worst %.2f), %llu late by %.1f ms in all",
+                f.length, static_cast<unsigned long long>(f.offset), double(f.host_ns) / 1e6, double(waited_ns) / 1e6,
+                double(late_ticks) * 1e3 / double(kTimerHz), static_cast<unsigned long long>(h.reads), double(h.bytes) / 1048576.0,
+                double(h.host_ns) / 1e6, double(h.worst_ns) / 1e6, double(h.waited_ns) / 1e6, double(h.worst_wait_ns) / 1e6,
+                static_cast<unsigned long long>(h.late), double(h.late_ticks) * 1e3 / double(kTimerHz));
 }
 
 // `drive`: the command the drive was running, whose end starts the next one after the callbacks
@@ -346,14 +393,33 @@ void complete(Cpu& c, uint64_t serial) {  // as an interrupt
     if ((view != 0x0 && view != 0x8 && view != 0xC) || uint64_t{physical} + length > 0x01800000u)
         rt::fatal(&c, "DVD read of %u bytes to %08X, outside memory", length, addr);
     const uint32_t to = 0x80000000u | physical;
-    // The bytes, which the reader thread has had the drive's time to fetch: waited for only if
-    // the host's disc is slower than the drive (or BILLY_DVD_SPEED makes the drive instant).
-    // While the disc can't be read, the block and the drive say so (the game's disc message) and the
-    // command stays running: looked at again a tenth of a second on.
+    // The bytes, which the reader thread has had the drive's time to fetch. A host slower than the
+    // drive (a disc image on a hard disk, not yet in the system's cache) makes the drive's end
+    // later, as a slower drive's would be: the game's threads run on meanwhile. (The completion
+    // waited for the read here, and every guest thread stood still for it, the sound and the
+    // frames with them.) Waited for a millisecond at most the first time, then looked at every half
+    // millisecond (and when the reader is done) without waiting; one command at a time, so the
+    // order the reads end in is the same. While the disc can't be read, the block and the drive say
+    // so (the game's disc message) and the command stays running: looked at again a tenth of a
+    // second on.
     {
-        const DetHostWait fetching;
+        const auto began = std::chrono::steady_clock::now();
         std::unique_lock l(g_fetch->lock);
-        g_fetch->ready.wait(l, [&] { return g_fetch->done || g_fetch->trouble != 0; });
+        const auto there = [&] { return g_fetch->done || g_fetch->trouble != 0; };
+        if (host_wait()) {
+            const DetHostWait fetching;
+            g_fetch->ready.wait(l, there);
+        } else {
+            (void)g_fetch->ready.wait_for(l, std::chrono::milliseconds(g_read_looked ? 0 : 1), there);  // (looked at below)
+        }
+        g_read_waited_ns +=
+            static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - began).count());
+        if (!g_fetch->done && g_fetch->trouble == 0) {  // (the host still reading)
+            g_read_looked = true;
+            g_done_at = time_base() + kTimerHz / 2000;
+            note_deadline(g_done_at);
+            return;
+        }
         if (!g_fetch->done) {
             if (g_trouble != g_fetch->trouble) {
                 g_trouble = g_fetch->trouble;
@@ -374,6 +440,11 @@ void complete(Cpu& c, uint64_t serial) {  // as an interrupt
     if (f->offset != offset || f->length != length)
         rt::fatal(&c, "DVD read: its block (%08X) changed in flight, from %u bytes at %08llX to %u at %08X", b, f->length,
                   static_cast<unsigned long long>(f->offset), length, offset);
+    {
+        const uint64_t now = time_base();
+        note_host_read(*f, g_read_waited_ns, now > g_due_at ? now - g_due_at : 0);
+        g_read_waited_ns = 0, g_read_looked = false;
+    }
     if (!f->error.empty())
         rt::fatal(&c, "DVD read of %u bytes at %08X: %s (past the end of the disc image: a trimmed or damaged image)", length, offset,
                   f->error.c_str());

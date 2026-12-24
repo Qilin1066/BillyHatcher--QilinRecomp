@@ -113,6 +113,7 @@
 
 ### Discs
 
+- A disc image the host reads slower than the console's drive (on a hard disk, not yet in the system's cache) no longer freezes the game: the read's end comes later, as with a slower drive, while the game, its sound and its pictures carry on. On a cold copy of the image the game's thread stood still for 4.0 s in the first 50 s (one read 1.7 s); now 0.03 s. Reads still end in the same order. `BILLY_DVD_HOST_WAIT=1` brings back the old wait (deterministic runs always use it); `BILLY_DVD_TRACE=1` logs each read's host time and wait.
 - GCZ images: each block's checksum is checked, so a damaged block is reported instead of read as wrong game data; images of stored blocks read faster.
 - WIA and RVZ images whose raw data starts partway into a block are read; images from Dolphin's early pre-release versions, whose layout differs, are refused with a message to convert them again.
 - An NKit image's message says how to restore it. An extracted disc folder without its `files` folder, or with a file in its place, is said plainly.
