@@ -118,7 +118,7 @@ bool scene_state(const gx::Frame& f, size_t state);
 
 // The blocks of a state (gx::States) Blender::place may make anew for a picture: the position and
 // normal matrices', the lights' and the projection's. The rest are always the frame's own. The
-// renderer's pictures read these through a table (state.glsl's BLENDED: keep the two in step).
+// renderer's pictures read these through a table (state.glsl's TABLE_BLOCKS: keep the two in step).
 constexpr uint32_t kBlendedBlocks = 0x1C3Fu;
 
 // The arc a slerp (interp.cpp) takes between two rotations, found once a pair of frames for every

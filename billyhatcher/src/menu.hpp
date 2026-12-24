@@ -27,6 +27,7 @@
 #include <utility>
 #include <vector>
 
+#include "qilin/host/capture.hpp"
 #include "qilin/host/display.hpp"
 #include "card.hpp"
 #include "settings.hpp"
@@ -161,7 +162,7 @@ private:
     unsigned running_scale_ = 1;
     // F9: the frames still to take, and those taken (PNG).
     unsigned frames_wanted_ = 0;
-    std::vector<std::vector<uint8_t>> frames_;
+    qilin::host::CaptureFrames frames_;  // (raw, made into PNGs on the file thread)
     unsigned frames_lost_ = 0;  // pictures of the capture that couldn't be kept (out of memory)
     // When F9 was pressed or the most recent frame arrived.
     uint64_t capture_last_frame_ms_ = 0;

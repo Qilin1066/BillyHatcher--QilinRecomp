@@ -21,8 +21,8 @@ instruction's own rules:
   - fctiw rounds to nearest-even, fctiwz truncates; both saturate.
   - stfs truncates (the manual's conversion); lfs is exact.
   - fres and frsqrte: the special cases and an accuracy of 1/4096 from the
-    manual, plus frsqrte's hardware results for Dolphin's 57 test inputs
-    (Source/UnitTests/Common/FloatUtilsTest.cpp, measured on a Wii).
+    750CL User's Manual, plus exact results from Andrew Church's PowerPC
+    750CL tests, validated on a real Espresso (ESTIMATES below).
   - Paired-single quantisation: dequantise exactly; quantise rounds to single,
     scales, clamps and truncates toward zero; NaN stores 0.
 
@@ -354,6 +354,16 @@ def vanishing_product_case(rng):
     return a, c, b
 
 
+# Exact results from https://achurch.org/cpu-tests/ppc750cl.s ("No copyright is
+# claimed on this file"): instruction, operand and result, as doubles.
+ESTIMATES = [
+    ("fres", 0x4000000000000000, 0x3FDFFF0000000000), ("fres", 0xC000000000000000, 0xBFDFFF0000000000),
+    ("fres", 0x36A0000000000000, 0x47EFFFFFE0000000), ("fres", 0xB6A0000000000000, 0xC7EFFFFFE0000000),
+    ("fres", 0x37F0000000000000, 0x47EFFF0000000000), ("fres", 0xB7F0000000000000, 0xC7EFFF0000000000),
+    ("frsqrte", 0x4000000000000000, 0x3FE69FA000000000), ("frsqrte", 0x4010000000000000, 0x3FDFFE8000000000),
+    ("frsqrte", 0x7FEFFFFFFFFFFFFF, 0x1FF000082C000000), ("frsqrte", 0x0000000000000001, 0x617FFE8000000000),
+]
+
 # Inputs that once disagreed: kept so they're always tested.
 REGRESSIONS = [
     ("fmadds", 0x203A4A9B659A9F11, 0x8000000000000001, 0x47EFFFFFF0000000),
@@ -418,9 +428,7 @@ def main():
     args = ap.parse_args()
     rng = random.Random(args.seed)
 
-    import json, pathlib
-    vectors = json.loads((pathlib.Path(__file__).with_name("dolphin_frsqrte.json")).read_text())
-    all_cases = [("frsqrte", x) for x in vectors["inputs"]] + REGRESSIONS + cases(args.cases, rng)
+    all_cases = [e[:2] for e in ESTIMATES] + REGRESSIONS + cases(args.cases, rng)
     text = "".join(c[0] + " " + " ".join(f"{v:x}" for v in c[1:]) + "\n" for c in all_cases)
     out = subprocess.run([args.fp_eval], input=text, capture_output=True, text=True, check=True).stdout.split()
     assert len(out) == len(all_cases)
@@ -430,9 +438,9 @@ def main():
         got = int(got, 16)
         op = c[0]
         counts[op] = counts.get(op, 0) + 1
-        if i < len(vectors["inputs"]):
-            want = vectors["frsqrte"][i]
-            why = None if got == want else f"want {want:016x} (Wii)"
+        if i < len(ESTIMATES):
+            want = ESTIMATES[i][2]
+            why = None if got == want else f"want {want:016x} (Espresso)"
         elif op in ("fres", "frsqrte"):
             why = check_estimate(c[1], got, op)
         else:

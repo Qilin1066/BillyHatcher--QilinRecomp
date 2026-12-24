@@ -13,9 +13,8 @@
 // in the Core, every store to data memory made the compiler reload them.)
 //
 // The instruction set and its flags are those of the "GameCube DSP User's
-// Manual" kept with Dolphin; details the manual leaves out (the address
-// registers' wrapping, the product's rounding, the multiplier's unsigned modes,
-// the extended loads' shared bus) are Dolphin's facts. The code is ours.
+// Manual" kept with Dolphin; details the manual leaves out (the
+// multiplier's unsigned modes, the extended loads' shared bus) are Dolphin's facts. The code is ours.
 //
 // Nothing here knows the game's runtime: tests drive a Core on its own.
 //
@@ -234,44 +233,51 @@ BILLY_DSP_INLINE int64_t mul(uint16_t sr, uint16_t a, uint16_t b, int mode = 0) 
     else p = int64_t(static_cast<int16_t>(a)) * static_cast<int16_t>(b);
     return (sr & kAM) ? p : p * 2;
 }
-// The product with its low word rounded away, to even.
-BILLY_DSP_INLINE int64_t round_low(int64_t p) { return ((p & 0x10000) ? p + 0x8000 : p + 0x7FFF) & ~int64_t(0xFFFF); }
+// p to a multiple of 65536, the nearest, a half way to the even one: half is added and the low word
+// dropped; a low word of zero then means p lay half way, and an odd multiple gives one back.
+BILLY_DSP_INLINE int64_t round_low(int64_t p) {
+    const int64_t up = p + 0x8000;
+    return up & ((up & 0xFFFF) ? ~int64_t{0xFFFF} : ~int64_t{0x1FFFF});
+}
 
-// Address registers: stepping wraps by the wrap register.
-BILLY_DSP_INLINE uint16_t ar_inc(uint32_t a, uint32_t w) {
-    uint32_t n = a + 1;
-    if ((n ^ a) > ((w | 1) << 1)) n -= w + 1;
-    return static_cast<uint16_t>(n);
-}
-BILLY_DSP_INLINE uint16_t ar_dec(uint32_t a, uint32_t w) {
-    uint32_t n = a + w;
-    if (((n ^ a) & ((w | 1) << 1)) > w) n -= w + 1;
-    return static_cast<uint16_t>(n);
-}
-BILLY_DSP_INLINE uint16_t ar_add(uint32_t a, uint32_t w, uint16_t index) {
-    const int32_t ix = static_cast<int16_t>(index);
-    const uint32_t mx = (w | static_cast<uint32_t>(ix)) << 1;
-    uint32_t n = a + static_cast<uint32_t>(ix);
-    const uint32_t d = (n ^ a ^ static_cast<uint32_t>(ix)) & mx;
-    if (ix >= 0) {
-        if (d > w) n -= w + 1;
-    } else if ((((n + w + 1) ^ n) & d) <= w) {
-        n += w + 1;
+// The address registers. Each steps inside a ring of w + 1 words, w being its wrap register. With
+// w = 2^k - 1 the low k bits go round and the rest stay (the DSP manual; 0xFFFF is the whole memory,
+// no ring). Of other sizes one case is known: the Wii's sound microcode has five words at 0D03 to
+// 0D07 with w = 4, and after 0D07 comes 0D03. So the ring is taken to be the last w + 1 words before
+// a multiple of the next power of two, there where the low bits carry; for 2^k words that is the
+// same rule. Not known, but this project's extension of it: steps back and by an index, and going
+// round as often as a step longer than the ring needs.
+
+#if defined(_MSC_VER)
+#define BILLY_DSP_COLD __declspec(noinline) inline
+#elif defined(__GNUC__) || defined(__clang__)
+#define BILLY_DSP_COLD inline __attribute__((noinline, cold))
+#else
+#define BILLY_DSP_COLD inline
+#endif
+
+// The step when w + 1 is not a power of two.
+BILLY_DSP_COLD uint16_t ar_step_odd(uint32_t a, uint32_t w, int32_t step) {
+    const uint32_t power = std::bit_ceil(w + 1), low = a & (power - 1);
+    const auto size = static_cast<int32_t>(w + 1), end = static_cast<int32_t>(power), first = end - size;
+    int32_t to = static_cast<int32_t>(low) + step;
+    // (An address under the ring, of which nothing is known, steps up into it: only the carry sends it round.)
+    const int32_t lowest = step >= 0 && static_cast<int32_t>(low) < first ? 0 : first;
+    if (to < lowest || to >= end) {
+        const int32_t left = (to - first) % size;  // has the sign of what it divides
+        to = first + (left < 0 ? left + size : left);
     }
-    return static_cast<uint16_t>(n);
+    return static_cast<uint16_t>(a - low + static_cast<uint32_t>(to));
 }
-BILLY_DSP_INLINE uint16_t ar_sub(uint32_t a, uint32_t w, uint16_t index) {
-    const int32_t ix = static_cast<int16_t>(index);
-    const uint32_t mx = (w | static_cast<uint32_t>(ix)) << 1;
-    uint32_t n = a - static_cast<uint32_t>(ix);
-    const uint32_t d = (n ^ a ^ ~static_cast<uint32_t>(ix)) & mx;
-    if (static_cast<uint32_t>(ix) > 0xFFFF8000u) {
-        if (d > w) n -= w + 1;
-    } else if ((((n + w + 1) ^ n) & d) <= w) {
-        n += w + 1;
-    }
-    return static_cast<uint16_t>(n);
+// a moved by step words, -0x8000 to 0x8000. With w = 2^k - 1 only the bits under w change.
+BILLY_DSP_INLINE uint16_t ar_step(uint32_t a, uint32_t w, int32_t step) {
+    if ((w & (w + 1)) != 0) [[unlikely]] return ar_step_odd(a, w, step);
+    return static_cast<uint16_t>((a & ~w) | ((a + static_cast<uint32_t>(step)) & w));
 }
+BILLY_DSP_INLINE uint16_t ar_inc(uint32_t a, uint32_t w) { return ar_step(a, w, 1); }
+BILLY_DSP_INLINE uint16_t ar_dec(uint32_t a, uint32_t w) { return ar_step(a, w, -1); }
+BILLY_DSP_INLINE uint16_t ar_add(uint32_t a, uint32_t w, uint16_t index) { return ar_step(a, w, static_cast<int16_t>(index)); }
+BILLY_DSP_INLINE uint16_t ar_sub(uint32_t a, uint32_t w, uint16_t index) { return ar_step(a, w, -int32_t{static_cast<int16_t>(index)}); }
 
 struct Core {
     Regs r;
@@ -447,57 +453,60 @@ BILLY_DSP_INLINE uint16_t Core::accelerator_unit(uint32_t address, uint16_t size
     }
 }
 
+// One read of the sample port. FORMAT (D1) says what a unit is (bits 0-1), where samples come from
+// (bits 2-3: 0 ADPCM in ARAM, 1 and 3 the PCM register DF, 2 PCM in ARAM; all but 1 move the address)
+// and by how much PCM is shifted (bits 4-5).
 BILLY_DSP_INLINE uint16_t Core::accelerator_sample() {
     if (acc_samples_stopped) return 0;
+    const auto s16 = [this](unsigned reg) { return int64_t{static_cast<int16_t>(ifx[reg])}; };
+    const uint32_t at = acc_current;
+    const uint16_t format = ifx[0xD1], scale = ifx[0xDA];
+    const unsigned source = (format >> 2) & 3u, pair = 0xA0u + ((scale >> 4) & 7u) * 2u;
+    const int64_t last = s16(0xDB) * s16(pair), before = s16(0xDC) * s16(pair + 1);
     progress = true;
-    const auto format = ifx[0xD1];
-    const auto decode = (format >> 2) & 3u;
-    const auto encoded = (decode & 1u) ? ifx[0xDF] : accelerator_unit(acc_current, format & 3u);
-    const auto signed_reg = [&](unsigned reg) { return std::bit_cast<int16_t>(ifx[reg]); };
-    const auto predictor_scale = ifx[0xDA];
-    const auto coef = 0xA0u + 2u * ((predictor_scale >> 4) & 7u);
-    const int64_t history_1 = int64_t(signed_reg(coef)) * signed_reg(0xDB);
-    const int64_t history_2 = int64_t(signed_reg(coef + 1)) * signed_reg(0xDC);
-    uint32_t end_bias = 1;
-    uint16_t sample;
-    if (decode == 0) {
-        const int nibble = encoded & 15u;
-        const int delta = (nibble < 8 ? nibble : nibble - 16) * (1 << (predictor_scale & 15u));
-        const auto prediction = (history_1 + history_2 + 1024) >> 11;
-        sample = static_cast<uint16_t>(std::clamp<int64_t>(prediction + delta, -32768, 32767));
 
-        ++acc_current;
-        // A frame is one header byte followed by fourteen four-bit samples.
-        // The two end positions inside a header wrap without raising ACSOV.
-        if ((acc_end & 15u) == 0 && acc_current == acc_end) {
-            acc_current = acc_start + 1;
-        } else if ((acc_end & 15u) == 1 && acc_current == acc_end - 1) {
-            acc_current = acc_start;
-        } else if ((acc_current & 15u) == 0) {
-            ifx[0xDA] = accelerator_unit(acc_current / 2, 1) & 0x7Fu;
-            acc_current += 2;
-            end_bias += 2;
-        }
+    uint16_t sample;
+    if (source == 0) {
+        // The published DSP-ADPCM rule: a signed nibble, scaled, and a prediction in 1/2048ths.
+        const int64_t nibble = static_cast<int64_t>((accelerator_unit(at, format & 3u) & 15u) ^ 8u) - 8;
+        const int64_t value = nibble * (int64_t{1} << (scale & 15u)) + ((last + before + 1024) >> 11);
+        sample = static_cast<uint16_t>(std::clamp<int64_t>(value, -32768, 32767));
     } else {
-        constexpr unsigned gain_shift[]{11, 0, 16};
-        const auto gain_mode = (format >> 4) & 3u;
-        if (gain_mode >= std::size(gain_shift))
-            die("the accelerator reads PCM with reserved gain scale (FORMAT %04X)", format);
-        const auto shift = gain_shift[gain_mode];
-        // 8-bit PCM from ARAM is signed, as the 16-bit is: a byte of 0x80 and over is below zero
-        // (it was taken as 128 to 255, which only came out right at a gain of 0x100 with no shift).
-        const int64_t value = !(decode & 1u) && (format & 3u) == 1 ? int64_t{static_cast<int8_t>(encoded)} : int64_t{std::bit_cast<int16_t>(encoded)};
-        const int64_t scaled = int64_t(signed_reg(0xDE)) * value;
-        sample = static_cast<uint16_t>((scaled >> shift) + (history_1 >> shift) + (history_2 >> shift));
-        if (decode != 1u) ++acc_current;
+        // PCM: gain and prediction each shifted on its own, and nothing limited (known from this
+        // project's earlier version alone). A byte has a sign: a choice, and unsettled, as no public
+        // document or game here tells (AV-Flipper reads it without one).
+        static constexpr uint8_t kShift[4] = {11, 0, 16, 0};
+        const unsigned kind = (format >> 4) & 3u;
+        if (kind == 3) die("the accelerator reads with a reserved PCM shift (FORMAT %04X)", format);
+        const uint16_t unit = source == 2 ? accelerator_unit(at, format & 3u) : ifx[0xDF];
+        const int64_t value = source == 2 && (format & 3u) == 1 ? static_cast<int8_t>(unit) : static_cast<int16_t>(unit);
+        const unsigned shift = kShift[kind];
+        sample = static_cast<uint16_t>(((s16(0xDE) * value) >> shift) + (last >> shift) + (before >> shift));
     }
     ifx[0xDC] = ifx[0xDB];
     ifx[0xDB] = sample;
-    if (acc_current == acc_end + end_bias) {
-        acc_current = acc_start;
+    if (source == 1) return sample;
+
+    // The next unit; the address has no bit 30.
+    uint32_t next = (at + 1) & ~0x40000000u;
+    if (source == 0 && (next & 15u) == 0) {
+        // An ADPCM frame begins with two nibbles of header, the next predictor and scale. An end
+        // address on either of them is not an end but a jump, with no header read (known from
+        // this project's earlier version alone).
+        if (next == acc_end) {
+            next = acc_start + 1;
+        } else if (next + 1 == acc_end) {
+            next = acc_start;
+        } else {
+            ifx[0xDA] = accelerator_unit(next / 2, 1) & 0x7Fu;
+            next += 2;
+        }
+    }
+    if (at == acc_end) {  // (where the sample was, whatever header came after it: known the same way)
+        next = acc_start;
         acc_samples_stopped = acc_sample_exception = true;
     }
-    acc_current &= 0xBFFFFFFFu;
+    acc_current = next;
     return sample;
 }
 

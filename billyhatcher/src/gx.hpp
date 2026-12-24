@@ -131,7 +131,7 @@ struct State {
         float cosatt[4], distatt[4], pos[4], dir[4];
     } lights[8];
     float projection[4][4];  // rows
-    float pixel_center[4];   // xy: half-pixel correction; z, w: depth range terms
+    float pixel_center[4];   // xy: the pixel centre's correction, signed as the viewport's half sizes; z, w: depth range terms
     int32_t materials[4][4];  // ambient 0, 1, material 0, 1 (RGBA 0-255)
     uint32_t xf[8][4];       // see the shader: channel controls, texgens, post matrices
     uint32_t bp[64][4];      // the BP registers, all 256
@@ -147,7 +147,7 @@ struct State {
     // each vertex on that triangle's plane of depth, as the hardware's setup unit keeps it.
     float zfreeze[3][4];
 };
-// Where state.glsl finds each member, in 16-byte vectors (its st_ functions).
+// Where state.glsl finds each member, in 16-byte vectors (its AT_ constants).
 static_assert(sizeof(State) == 315 * 16 && offsetof(State, zfreeze) == 312 * 16 && offsetof(State, nrmmtx) == 64 * 16 && offsetof(State, postmtx) == 96 * 16 &&
               offsetof(State, lights) == 160 * 16 && offsetof(State, projection) == 200 * 16 && offsetof(State, pixel_center) == 204 * 16 &&
               offsetof(State, materials) == 205 * 16 && offsetof(State, xf) == 209 * 16 && offsetof(State, bp) == 217 * 16 &&
@@ -198,7 +198,7 @@ constexpr uint16_t half_bits(float v) {
 }
 static_assert(half_bits(1.0f) == 0x3C00 && half_bits(0.5f) == 0x3800 && half_bits(65504.0f) == 0x7BFF && half_bits(1e9f) == 0x7BFF &&
               half_bits(0.0f) == 0 && half_bits(std::bit_cast<float>(0x33800000u)) == 1);  // (2^-24: the smallest subnormal)
-// A draw of lines or points as quads: its half extents in Vulkan's normalised device coordinates (gx.vert's EXPAND), packed
+// A draw of lines or points as quads: its half extents in Vulkan's normalised device coordinates (gx.vert's to_corner), packed
 // as two halves (x low): a line's half width, a point's half size, across and down. `size` in EFB
 // pixels (Draw::line_width or point_size over 6), the viewport `vp_w` x `vp_h` target pixels over
 // `efb_w` x `efb_h` EFB pixels (Draw::viewport). At least one target pixel, as Vulkan's own lines and
@@ -241,7 +241,7 @@ struct PipelineKey {
 // differ only elsewhere share one.
 constexpr unsigned kShapeWords = 71;
 using ShapeWords = std::array<uint32_t, kShapeWords>;
-// The last word: what the pixel does after the TEV (gx.frag's KOUT): bits 0-3 the fog's
+// The last word: what the pixel does after the TEV (gx.frag's K_OUTPUT): bits 0-3 the fog's
 // projection and function (BP 0xF1 bits 20-23) and bit 4 its range adjustment (0xE8 bit 10),
 // both only with fog; bit 5 an EFB of six bits a channel (0x43 format 1); bit 6 the dither
 // (0x41 bit 2), only with that EFB or the next; bit 7 the constant destination alpha (0x42 bit 8);

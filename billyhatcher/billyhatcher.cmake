@@ -382,6 +382,21 @@ if(BUILD_TESTING)
     target_link_libraries(billyhatcher_audio_dma_test PRIVATE qilin_rt qilin_warnings)
     add_test(NAME billyhatcher_audio_dma_test COMMAND billyhatcher_audio_dma_test)
 
+    # The DSP's boot and control (dsp.cpp) with two small microcodes of the test's own; and what must
+    # stop with a message, each by the text it has to have.
+    add_executable(billyhatcher_dsp_control_test billyhatcher/tests/dsp_control_test.cpp ${billy_src}/dsp.cpp ${billy_src}/dsp_trace.cpp
+                   host/src/dsp_core.cpp host/src/dsp_ax.cpp)
+    target_include_directories(billyhatcher_dsp_control_test PRIVATE ${billy_src} host/src)
+    target_link_libraries(billyhatcher_dsp_control_test PRIVATE qilin_rt qilin_warnings)
+    add_test(NAME billyhatcher_dsp_control_test COMMAND billyhatcher_dsp_control_test)
+    foreach(stop name:12345678 parameter:80F3D002 place:00000123 data:00000456 "program:62 bytes at 00100000" rom:8123)
+        string(REPLACE ":" ";" stop "${stop}")
+        list(GET stop 0 what)
+        list(GET stop 1 text)
+        add_test(NAME billyhatcher_dsp_control_test_${what} COMMAND billyhatcher_dsp_control_test ${what})
+        set_tests_properties(billyhatcher_dsp_control_test_${what} PROPERTIES PASS_REGULAR_EXPRESSION "${text}")
+    endforeach()
+
     # The DVD replacements over a small synthetic disc image (later.cpp: DVDCancelAsync's callback).
     add_executable(billyhatcher_dvd_test billyhatcher/tests/dvd_test.cpp ${billy_src}/dvd.cpp ${billy_src}/later.cpp ${billy_src}/priority.cpp)
     target_include_directories(billyhatcher_dvd_test PRIVATE ${billy_src})

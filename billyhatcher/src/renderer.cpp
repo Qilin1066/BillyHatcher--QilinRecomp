@@ -101,33 +101,38 @@ static_assert(offsetof(MotionPush, half) == 112 && sizeof(MotionPush) <= 128, "f
 // A state's row of a picture's table (state.glsl): its blocks, as Blender::placed has them.
 constexpr size_t kTableRow = gx::States::kBlocks * 4;
 
-// GX's logic ops as blending, for GPUs without logic ops (Dolphin's
-// ApproximateLogicOpWithBlending): blend on or off, reverse-subtract, the
-// Vulkan factors (alpha as colour), and what the shader must do to its output
-// (1 output 0, 2 output 1, 3 invert). Exact for clear, copy, no-op, invert,
-// copy-inverted and set; close for the rest.
+// GX's logic ops as blending, for GPUs without logic ops. On single bits each op is a polynomial in
+// the source s and the destination d (and is s d; xor is s (1 - d) + d (1 - s)), and blending makes
+// s times one factor plus d times another. So each op's factors are its polynomial's, for alpha as for
+// colour; where it needs another source than s, the shader puts it out (help: 1 zero, 2 one, 3 the
+// inverse of s). `subtract` is Vulkan's reverse subtract, which none of them needs.
+//
+// Exact for clear, copy, no-op, invert, copy-inverted and set. The others are exact where a channel
+// is all zeros or all ones, and between those in between, but for or-reverse and nand: with d = 0
+// both are one whatever s is, so that s would have to be put out as a one and be lost where d = 1.
+// They are drawn as the copy that is right in three of the four cases.
 struct LogicBlend {
     bool blend, subtract;
     VkBlendFactor src, dst;
     uint32_t help;
 };
 constexpr LogicBlend kLogicBlend[16] = {
-    {false, false, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, 1},                                    // clear
-    {true, false, VK_BLEND_FACTOR_DST_COLOR, VK_BLEND_FACTOR_ZERO, 0},                               // and
-    {true, true, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR, 0},                       // and reverse
-    {false, false, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, 0},                                    // copy
-    {true, true, VK_BLEND_FACTOR_DST_COLOR, VK_BLEND_FACTOR_ONE, 0},                                 // and inverted
-    {true, false, VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ONE, 0},                                     // no-op
-    {true, false, VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR, VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR, 0},      // xor
-    {true, false, VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR, VK_BLEND_FACTOR_ONE, 0},                      // or
-    {true, false, VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR, VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR, 0},      // nor
-    {true, false, VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR, VK_BLEND_FACTOR_ZERO, 0},                     // equivalent
-    {true, false, VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR, VK_BLEND_FACTOR_ZERO, 2},                     // invert
-    {true, false, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA, 0},                      // or reverse
-    {false, false, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, 3},                                    // copy inverted
-    {true, false, VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR, VK_BLEND_FACTOR_ONE, 0},                      // or inverted
-    {true, false, VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR, VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR, 0},      // nand
-    {false, false, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, 2},                                    // set
+    {false, false, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, 1},                                        // clear: 0
+    {true, false, VK_BLEND_FACTOR_DST_COLOR, VK_BLEND_FACTOR_ZERO, 0},                                   // and: s d
+    {true, false, VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR, VK_BLEND_FACTOR_ZERO, 0},                         // and reverse: s (1 - d)
+    {false, false, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, 0},                                        // copy: s
+    {true, false, VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR, 0},                         // and inverted: d (1 - s)
+    {true, false, VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ONE, 0},                                         // no-op: d
+    {true, false, VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR, VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR, 0},          // xor: s (1 - d) + d (1 - s)
+    {true, false, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR, 0},                          // or: s + d (1 - s)
+    {true, false, VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR, VK_BLEND_FACTOR_ZERO, 3},                         // nor: s' (1 - d), s' = 1 - s
+    {true, false, VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR, VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR, 3},          // equivalent: s' xor d
+    {true, false, VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR, VK_BLEND_FACTOR_ZERO, 2},                         // invert: 1 - d
+    {false, false, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, 0},                                        // or reverse: as copy (wrong for s = d = 0)
+    {false, false, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, 3},                                        // copy inverted: s'
+    {true, false, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR, 3},                          // or inverted: s' + d (1 - s')
+    {false, false, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, 3},                                        // nand: as copy inverted (wrong for s = 1, d = 0)
+    {false, false, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, 2},                                        // set: 1
 };
 
 // Once per run: something drawn differently from the console on this GPU.
@@ -321,7 +326,7 @@ std::vector<uint32_t> with_centroid(std::vector<uint32_t> spv) {
     return spv;
 }
 
-// gx.frag's second output (ocol1, an output at location 1) moved to location 0, index 1: the
+// gx.frag's second output (`factor`, at location 1) moved to location 0, index 1: the
 // blend's second source, with dual-source blending. (Its decoration is rewritten and an Index
 // one added beside it, rather than a second copy of every module in shaders.inc.)
 std::vector<uint32_t> with_second_output(std::vector<uint32_t> spv) {
@@ -928,7 +933,7 @@ struct Renderer::Impl {
         }
     };
     // The bits of a draw's pc.flags (DrawBlend::flags) that its shape's output reads, made the
-    // specialised shader's constant KFLAGS (gx.frag): the logic op's help; true colour only with
+    // specialised shader's constant K_FLAGS (gx.frag): the logic op's help; true colour only with
     // an EFB of six bits a channel or of RGB565; and with GX's constant alpha, whether it is written (bit 0
     // clear) or the TEV's (bit 0 set), so draws that differ only where nothing reads them share.
     static uint32_t out_flags(uint32_t flags, uint32_t out) {

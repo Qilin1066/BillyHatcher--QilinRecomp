@@ -237,76 +237,96 @@ void Core::hw_write(uint16_t a, uint16_t v) {
     }
 }
 
-// The AX mixer firmware entries operate on 32-sample batches. Use the
-// core's own product, accumulator, and address-register rules so the
-// native routines return both the mixed data and the guest register state.
-bool Core::run_rom_mixer(uint16_t address) {
-    if (address != 0x81F9 && address != 0x845D && address != 0x80E7 && address != 0x8282)
-        return false;
+// The four mixers in the DSP's ROM that the AX microcodes call. The ROM isn't here: what they do is
+// taken from what the calling microcodes hand them and use afterwards, and from the tests.
+//   81F9 one bus, 845D one bus with a ramp, 80E7 two buses, 8282 two buses with ramps
+//   ar0 the samples (32); ar1 the volume and its step, the second bus's two words on; ar2 the bus
+//   (32 values of two words, the high one first); ar3 the results' place, or with a ramp 32 words of
+//   work area; ix0 and ix1 the second samples and the second bus.
+// Back come axl0 and, for two buses, axh1: the high word of each bus's last product (AX's click
+// remover keeps it). A ramp leaves the volume it has reached. No other register changes: one caller
+// uses ix0 again without setting it.
+namespace {
 
-    const auto read_next = [&](uint16_t& pointer, uint16_t wrap) {
-        const auto value = rd(pointer);
-        pointer = ar_inc(pointer, wrap);
-        return value;
-    };
-    const auto write_next = [&](uint16_t& pointer, uint16_t wrap, uint16_t value) {
-        wr(pointer, value);
-        pointer = ar_inc(pointer, wrap);
-    };
-    const bool ramp = address == 0x845D || address == 0x8282;
-    const auto mix = [&] {
-        if (ramp) {
-            const auto gain = rd(r.ar1);
-            const auto step = rd(ar_inc(r.ar1, r.wr1));
-            r.ac0 = set_acl(mov(r.sr, 0), gain);
-            r.ac1 = set_acl(mov(r.sr, 0), step);
-            r.ix2 = r.ar3;
-            for (unsigned i = 0; i < 32; ++i) {
-                write_next(r.ar3, r.wr3, acl(r.ac0));
-                r.ac0 = add(r.sr, r.ac0, r.ac1);
-            }
-            write_next(r.ar1, r.wr1, acl(r.ac0));
-            r.ix3 = ar_inc(r.ar1, r.wr1);
-            r.ar1 = r.ix2;
-            r.ar3 = r.ar2;
-        } else {
-            r.axl1 = read_next(r.ar1, r.wr1);
-            r.ar1 = ar_inc(r.ar1, r.wr1);
-        }
-        for (unsigned i = 0; i < 32; ++i) {
-            const auto high = read_next(r.ar2, r.wr2);
-            const auto low = read_next(r.ar2, r.wr2);
-            const auto mixed = lsl(r.sr, ax(high, low), 16);
-            r.axh0 = read_next(r.ar0, r.wr0);
-            if (ramp) r.axl1 = read_next(r.ar1, r.wr1);
-            r.set_product(mul(r.sr, r.axl1, r.axh0, 2));
-            r.ac0 = asr(r.sr, add(r.sr, mixed, r.product()), 16);
-            write_next(r.ar3, r.wr3, acm_sat(r.sr, r.ac0));
-            write_next(r.ar3, r.wr3, acl(r.ac0));
-        }
-        r.ac0 = mov(r.sr, r.product());
-        r.axl0 = acm_sat(r.sr, r.ac0);
-        if (ramp) {
-            r.ar1 = r.ix3;
-            r.ar3 = r.ix2;
-        } else {
-            r.axh1 = r.ar3;
-        }
-    };
+constexpr unsigned kMixerSamples = 32;
 
-    mix();
-    if (address == 0x80E7 || address == 0x8282) {
-        r.ar0 = r.ix0;
-        r.ar2 = r.ix1;
-        if (ramp) r.ix1 = r.axl0;
-        else {
-            r.ar3 = r.ix1;
-            r.ix0 = r.axl0;
-        }
-        mix();
-        r.axh1 = r.axl0;
-        r.axl0 = ramp ? r.ix1 : r.ix0;
+// Words of data memory as an address register with this wrap goes over them.
+struct Words {
+    uint16_t at, wrap;
+    bool plain(unsigned count) const { return wrap == 0xFFFF && at + count <= 0x1000u; }  // one after another, in the RAM
+};
+struct MixerBus {
+    Words samples, bus, results;
+    uint16_t volume, step;
+};
+
+// Mixes one bus and gives its last product. `Plain`: all of its words are plain, as AX's always are.
+// Volume times sample is 16.16, doubled unless AM is set, and the volume has no sign while SU is set.
+// The bus's value is a whole number, so the product's whole part (rounded down) is added. The sum
+// passes through the 40-bit accumulator 16 bits up, which keeps its low 24 bits, sign-extended; the
+// high word then always fits, so SXM's saturation never shows in it. (That rounding and the 24 bits
+// are known from this project's earlier version alone.)
+template <bool Plain>
+int64_t mix_bus(Core& c, const MixerBus& m, bool ramped, Words work) {
+    const auto place = [](Words w, unsigned i) -> unsigned {
+        if constexpr (Plain) return w.at + i;
+        else return ar_add(w.at, w.wrap, static_cast<uint16_t>(i));
+    };
+    const auto get = [&c](unsigned a) -> uint16_t {
+        if constexpr (Plain) return c.dram[a];
+        else return c.rd(static_cast<uint16_t>(a));
+    };
+    const auto put = [&c](unsigned a, int32_t v) {
+        if constexpr (Plain) c.dram[a] = static_cast<uint16_t>(v);
+        else c.wr(static_cast<uint16_t>(a), static_cast<uint16_t>(v));
+    };
+    const bool no_sign = (c.r.sr & kSU) != 0, doubled = !(c.r.sr & kAM);
+    const unsigned fraction = doubled ? 15 : 16;
+    uint16_t volume = m.volume;
+    int32_t product = 0;
+    for (unsigned i = 0; i < kMixerSamples; ++i) {
+        if (ramped) put(place(work, i), volume);
+        product = (no_sign ? int32_t{volume} : int32_t{static_cast<int16_t>(volume)}) * static_cast<int16_t>(get(place(m.samples, i)));
+        const uint32_t before = (uint32_t{get(place(m.bus, 2 * i))} << 16) | get(place(m.bus, 2 * i + 1));
+        const uint32_t sum = before + static_cast<uint32_t>(product >> fraction);
+        const int32_t kept = static_cast<int32_t>(sum << 8) >> 8;
+        put(place(m.results, 2 * i), kept >> 16);
+        put(place(m.results, 2 * i + 1), kept);
+        volume = static_cast<uint16_t>(volume + m.step);
     }
+    c.progress = true;
+    return int64_t{product} * (doubled ? 2 : 1);
+}
+
+}  // namespace
+
+bool Core::run_rom_mixer(uint16_t address) {
+    bool ramped = false, two = false;
+    switch (address) {
+        case 0x81F9: break;
+        case 0x845D: ramped = true; break;
+        case 0x80E7: two = true; break;
+        case 0x8282: ramped = two = true; break;
+        default: return false;
+    }
+    const Words work{r.ar3, r.wr3};
+    const auto mix = [&](uint16_t entry, Words samples, Words bus, Words results) {
+        const uint16_t volume = rd(entry), step = ramped ? rd(ar_inc(entry, r.wr1)) : uint16_t{0};
+        const MixerBus m{samples, bus, results, volume, step};
+        const bool plain = samples.plain(kMixerSamples) && bus.plain(2 * kMixerSamples) && results.plain(2 * kMixerSamples) &&
+                           (!ramped || work.plain(kMixerSamples));
+        const int64_t product = plain ? mix_bus<true>(*this, m, ramped, work) : mix_bus<false>(*this, m, ramped, work);
+        if (ramped) wr(entry, static_cast<uint16_t>(volume + kMixerSamples * step));
+        return acm_sat(r.sr, product);
+    };
+    const Words bus{r.ar2, r.wr2};
+    const uint16_t first = mix(r.ar1, {r.ar0, r.wr0}, bus, ramped ? bus : Words{r.ar3, r.wr3});
+    if (two) {
+        // (Index registers have no wrap of their own; the first bus's are used. They are all FFFF in practice.)
+        const Words second{r.ix1, r.wr2};
+        r.axh1 = mix(ar_add(r.ar1, r.wr1, 2), {r.ix0, r.wr0}, second, second);
+    }
+    r.axl0 = first;
     pc = pop(0);
     return true;
 }
@@ -376,91 +396,72 @@ void Core::dma() {
     }
 }
 
-// accelerator_sample() over a run: ADPCM and PCM from ARAM in loops of their own, anything else
-// (a sample from the PCM register, a reserved size or gain) one sample at a time as before.
+// Runs of samples. Between two places where something happens (an ADPCM frame's last sample, the
+// end address) a run only decodes and steps, so its state is in locals and the coefficients are
+// read once; the sample at such a place is accelerator_sample()'s.
 unsigned Core::accelerator_samples(uint16_t* out, unsigned n) {
     if (acc_samples_stopped) {
         std::fill_n(out, n, uint16_t{0});
         return n;
     }
     const uint16_t format = ifx[0xD1];
-    const unsigned decode = (format >> 2) & 3u, size = format & 3u, gain_mode = (format >> 4) & 3u;
-    const bool adpcm = decode == 0 && size == 0, pcm = decode == 2 && (size == 1 || size == 2) && gain_mode < 3;
-    if (!n || !(adpcm || pcm)) {
-        unsigned k = 0;
-        while (k < n) {
-            out[k++] = accelerator_sample();
-            if (acc_sample_exception) break;
+    const unsigned source = (format >> 2) & 3u, unit = format & 3u, kind = (format >> 4) & 3u;
+    const bool from_aram = source == 0 || source == 2, adpcm = source == 0;
+    // (Reserved formats, and ADPCM in units other than nibbles, are left to accelerator_sample.)
+    const bool plain = adpcm ? unit == 0 : kind != 3 && !(source == 2 && unit == 3);
+    const auto s16 = [this](unsigned reg) { return int64_t{static_cast<int16_t>(ifx[reg])}; };
+    const uint8_t* const sound = aram;
+    const auto byte = [sound](uint32_t at) { return uint32_t{sound[at & (kAramSize - 1)]}; };
+
+    unsigned given = 0;
+    while (given < n) {
+        uint32_t at = acc_current;
+        unsigned count = plain && !(at & 0x40000000u) ? n - given : 0;
+        if (source != 1) {
+            if (adpcm) count = std::min(count, 15u - (at & 15u));
+            count = std::min(count, acc_end - at);  // (an end behind is as good as none: it wraps to a large number)
         }
-        return k;
-    }
-    progress = true;
-    const uint8_t* const ram = aram;
-    constexpr uint32_t mask = static_cast<uint32_t>(kAramSize - 1);
-    const uint32_t start = acc_start, end = acc_end;
-    uint32_t at = acc_current;
-    uint16_t predictor_scale = ifx[0xDA], y1 = ifx[0xDB], y2 = ifx[0xDC];
-    const auto reg = [&](unsigned at_reg) { return int64_t{std::bit_cast<int16_t>(ifx[at_reg])}; };
-    const auto s16 = [](uint16_t v) { return int64_t{std::bit_cast<int16_t>(v)}; };
-    uint64_t reads = 0;
-    unsigned k = 0;
-    bool hit = false;
-    if (adpcm) {
-        while (k < n) {
-            const uint8_t byte = ram[(at / 2) & mask];
-            ++reads;
-            const int nibble = static_cast<int>((at & 1u) ? byte & 15u : byte >> 4u);
-            const unsigned coef = 0xA0u + 2u * ((predictor_scale >> 4) & 7u);
-            const int64_t history_1 = reg(coef) * s16(y1), history_2 = reg(coef + 1) * s16(y2);
-            const int delta = (nibble < 8 ? nibble : nibble - 16) * (1 << (predictor_scale & 15u));
-            const int64_t prediction = (history_1 + history_2 + 1024) >> 11;
-            const auto sample = static_cast<uint16_t>(std::clamp<int64_t>(prediction + delta, -32768, 32767));
-            uint32_t end_bias = 1;
-            ++at;
-            if ((end & 15u) == 0 && at == end) {
-                at = start + 1;
-            } else if ((end & 15u) == 1 && at == end - 1) {
-                at = start;
-            } else if ((at & 15u) == 0) {  // the next frame's header byte
-                predictor_scale = ram[(at / 2) & mask] & 0x7Fu;
-                ++reads;
-                at += 2;
-                end_bias += 2;
+        if (count) {
+            const uint16_t scale = ifx[0xDA];
+            const unsigned pair = 0xA0u + ((scale >> 4) & 7u) * 2u;
+            const int64_t k1 = s16(pair), k2 = s16(pair + 1);
+            int64_t last = s16(0xDB), before = s16(0xDC);
+            const auto keep = [&](int64_t sample) {
+                before = last, last = sample;
+                out[given++] = static_cast<uint16_t>(sample);
+            };
+            if (adpcm) {
+                const int64_t step = int64_t{1} << (scale & 15u);
+                for (const uint32_t to = at + count; at != to; ++at) {
+                    const auto nibble = static_cast<int8_t>(byte(at / 2) << ((at & 1u) * 4)) >> 4;
+                    keep(std::clamp<int64_t>(nibble * step + ((k1 * last + k2 * before + 1024) >> 11), -32768, 32767));
+                }
+            } else {
+                const unsigned shift = kind == 0 ? 11 : kind == 1 ? 0 : 16;
+                const int64_t gain = s16(0xDE);
+                const auto pcm = [&](int64_t value) {
+                    keep(static_cast<int16_t>(((gain * value) >> shift) + ((k1 * last) >> shift) + ((k2 * before) >> shift)));
+                };
+                const uint32_t to = at + count;
+                if (source != 2)
+                    for (const int64_t value = s16(0xDF); at != to; ++at) pcm(value);
+                else if (unit == 0)
+                    for (; at != to; ++at) pcm((byte(at / 2) >> ((~at & 1u) * 4)) & 15u);
+                else if (unit == 1)
+                    for (; at != to; ++at) pcm(static_cast<int8_t>(byte(at)));  // (signed: accelerator_sample)
+                else
+                    for (; at != to; ++at) pcm(static_cast<int16_t>((byte(at * 2) << 8) | byte(at * 2 + 1)));
             }
-            y2 = y1;
-            y1 = sample;
-            out[k++] = sample;
-            if (at == end + end_bias) at = start, hit = true;
-            at &= 0xBFFFFFFFu;
-            if (hit) break;
+            ifx[0xDB] = static_cast<uint16_t>(last), ifx[0xDC] = static_cast<uint16_t>(before);
+            if (source != 1) acc_current = at & ~0x40000000u;
+            if (from_aram) aram_reads += count;
+            progress = true;
+            if (given == n) break;
         }
-    } else {
-        constexpr unsigned gain_shift[]{11, 0, 16};
-        const unsigned shift = gain_shift[gain_mode];
-        const unsigned coef = 0xA0u + 2u * ((predictor_scale >> 4) & 7u);
-        const int64_t gain = reg(0xDE), c1 = reg(coef), c2 = reg(coef + 1);
-        while (k < n) {
-            const int64_t encoded = size == 1 ? int64_t{static_cast<int8_t>(ram[at & mask])}  // (signed, as accelerator_sample's)
-                                              : s16(static_cast<uint16_t>((ram[(at * 2) & mask] << 8) | ram[(at * 2 + 1) & mask]));
-            ++reads;
-            const int64_t scaled = gain * encoded;
-            const auto sample = static_cast<uint16_t>((scaled >> shift) + ((c1 * s16(y1)) >> shift) + ((c2 * s16(y2)) >> shift));
-            ++at;
-            y2 = y1;
-            y1 = sample;
-            out[k++] = sample;
-            if (at == end + 1) at = start, hit = true;
-            at &= 0xBFFFFFFFu;
-            if (hit) break;
-        }
+        out[given++] = accelerator_sample();
+        if (acc_sample_exception) break;
     }
-    acc_current = at;
-    ifx[0xDA] = predictor_scale;
-    ifx[0xDB] = y1;
-    ifx[0xDC] = y2;
-    aram_reads += reads;
-    if (hit) acc_samples_stopped = acc_sample_exception = true;
-    return k;
+    return given;
 }
 
 // The raw port steps its address a unit at a time; reaching the end address it goes back to the
