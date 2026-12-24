@@ -198,6 +198,20 @@ void cp_written() {
     g_vertex_size_known = 0;
     gx::cp_changed();
 }
+// The register a LOAD_CP_REG writes. The CP decodes only part of the address: 0x30-0x3F all write the
+// matrix indices A, 0x40-0x4F B, 0x50-0x5F and 0x60-0x6F the two vertex descriptor words, and in each
+// attribute table (0x70, 0x80, 0x90) the low three bits pick the format, so 0x7B writes format 3's 0x73.
+// Stored at the raw address, a write through such an alias was never read: the vertex size it set was
+// lost, and the decoder (and the display-list scan) read the next primitive's vertices by the old one.
+constexpr uint8_t cp_register(uint8_t reg) {
+    switch (reg & 0xF0u) {
+    case 0x30: case 0x40: case 0x50: case 0x60: return static_cast<uint8_t>(reg & 0xF0u);
+    case 0x70: case 0x80: case 0x90: return static_cast<uint8_t>(reg & 0xF7u);
+    default: return reg;
+    }
+}
+static_assert(cp_register(0x58) == 0x50 && cp_register(0x7B) == 0x73 && cp_register(0x9F) == 0x97 && cp_register(0x3C) == 0x30 &&
+              cp_register(0xA5) == 0xA5 && cp_register(0xB3) == 0xB3);
 // One CP register changed: only what reads it is made again. The vertex sizes read the descriptors and
 // the attribute tables (0x50-0x9F); the recorder's format and plan those, the matrix indices (0x30, 0x40)
 // and vertex arrays 0-11 (0xA0-0xAB, 0xB0-0xBB). Arrays 12-15 hold the indexed loads' matrices, read by
@@ -728,7 +742,7 @@ void decode(Cpu& c, const uint8_t* data, size_t size, size_t& used, bool in_disp
                     if (n == 0) return stop();
                     break;
                 }
-                const uint8_t reg = p[n + 1];
+                const uint8_t reg = cp_register(p[n + 1]);
                 const uint32_t v = be32(p + n + 2);
                 // Vertex formats and arrays: read by each primitive, not part of a draw's state. (The game writes
                 // the same values again nine times in ten.)
@@ -736,7 +750,7 @@ void decode(Cpu& c, const uint8_t* data, size_t size, size_t& used, bool in_disp
                 // (Member by member: a whole CpWrite made on the stack and copied in was read back
                 // before its byte stores had landed, a stall each write.)
                 CpWrite& w = g_cp_writes[g_cp_write_count++ % 8];
-                w.reg = reg, w.value = v, w.in_display_list = in_display_list;
+                w.reg = p[n + 1], w.value = v, w.in_display_list = in_display_list;
                 n += 6;
             } while (!dff && n < left && p[n] == 0x08);
             break;
@@ -935,7 +949,7 @@ Stats g_stats_seen;  // g_stats as of the last batch, for other threads
 // command from the burst where it lies, and gathers only one cut off at a burst's end.)
 struct ListScan : CommandScan<ListScan> {
     std::array<uint32_t, 256> cp{};  // the CP registers as the commands sent so far set them
-    void set_cp(uint8_t written, uint32_t value) { cp[written] = value; }
+    void set_cp(uint8_t written, uint32_t value) { cp[cp_register(written)] = value; }  // (as the decoder's LOAD_CP_REG)
     struct Known {
         uint32_t lo, hi, a, b, c;
         unsigned size;
@@ -976,7 +990,7 @@ void ListScan::walk_list(const uint8_t* d, size_t size) {
         if (op == 0x10) n += 4u * ((d[used + 2] & 0xFu) + 1);
         else if (op >= 0x80) n += size_t{static_cast<uint32_t>(d[used + 1] << 8 | d[used + 2])} * vertex(op & 7);
         if (left < n) return;
-        if (op == 0x08) cp[d[used + 1]] = be32(d + used + 2);
+        if (op == 0x08) set_cp(d[used + 1], be32(d + used + 2));
         used += n;
     }
 }

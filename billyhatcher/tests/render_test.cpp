@@ -3815,7 +3815,10 @@ int pe_interrupts() {
 // the GPU thread gets there (a list freed at a scene change), is decoded as it was when called. Two
 // calls with an XF load between them (the guest's side follows the commands' lengths to find the
 // second), each list an indexed load padded with NOPs; both lists are cleared to NOPs before the
-// bursts are handed to the GPU thread. Read from memory, neither load would be seen.
+// bursts are handed to the GPU thread. Read from memory, neither load would be seen. Before the
+// calls the FIFO sets the vertex descriptor through its alias 0x58 (the CP reads 0x50-0x5F as one
+// register: positions by 8-bit index, one byte a vertex) and draws a triangle whose indices, 1 2 3,
+// aren't commands: sized by the descriptor as it was, the decoder and the scan both read them as such.
 int list_copy_test() {
     constexpr uint32_t kFifo = 0x00700000u, kList1 = 0x80300100u, kList2 = 0x80300200u;
     billy::init_gpu();
@@ -3834,10 +3837,12 @@ int list_copy_test() {
     const billy::Stats before = billy::gpu_stats();
     const auto byte = [&](uint32_t v) { rt::write8(c, 0xCC008000u, v); };
     const auto word = [&](uint32_t v) { rt::write32(c, 0xCC008000u, v); };
+    byte(0x08), byte(0x58), word(2u << 9);                      // LOAD_CP_REG 0x58: position by 8-bit index
+    byte(0x90), byte(0x00), byte(0x03), byte(1), byte(2), byte(3);  // a triangle in format 0
     byte(0x40), word(kList1 & 0x03FFFFFFu), word(32);
     byte(0x10), word(0x00010510u), word(0), word(0);  // LOAD_XF_REG: two words (0, as XF holds) at 0x510
     byte(0x40), word(kList2 & 0x03FFFFFFu), word(32);
-    byte(0x00);  // (the burst's last byte)
+    for (int i = 0; i < 21; ++i) byte(0x00);  // (NOPs to the second burst's end)
     std::memset(rt::guest_ptr(kList1), 0, 32);
     std::memset(rt::guest_ptr(kList2), 0, 32);
     billy::sync_decoder();
@@ -3845,6 +3850,9 @@ int list_copy_test() {
     check(after.display_lists - before.display_lists == 2, "list copy: both display lists called are decoded once each");
     check(after.display_lists_copied - before.display_lists_copied == 2, "list copy: both from the copies made as the calls were sent");
     check(after.indexed_loads - before.indexed_loads == 2, "list copy: each as it was when called (its indexed load), not cleared");
+    check(after.draws - before.draws == 1 && after.vertices - before.vertices == 3,
+          "list copy: the triangle's vertices sized by the descriptor written through its alias 0x58 (" +
+              std::to_string(after.vertices - before.vertices) + " vertices)");
     std::puts(g_failures ? "FAILED" : "all passed");
     return g_failures ? 1 : 0;
 }

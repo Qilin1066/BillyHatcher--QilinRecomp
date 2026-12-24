@@ -4,6 +4,7 @@
 
 ### Graphics
 
+- Renderer: a vertex format written through one of the command processor's register aliases (0x58 for 0x50, 0x7B for 0x73, as the console decodes them) now takes effect, in the decoder and in the display-list copier alike; it was stored where nothing read it, and the next draw's vertices were misread.
 - Recording the game's frames takes less of the GPU thread's time: about 9-11% less in a captured stage frame (1165 draws, 65,000 vertices) and the title screen, the picture unchanged. The frame's vertices and indices grow without a call for every primitive, the vertex decoders skip their index checks where every array they read holds as many elements as an index can number, and the decode checks and the rare formats' reader no longer weigh on the usual path.
 - `--bench-record` also gives the recording thread's CPU time (median, lower quarter, fastest), which a busy machine moves less than the clock's times.
 - Pipelines: the ones first met in the last 20 s before the program ended (the window closed, the game's own end, a reset) are written to `pipelines.keys` as it ends; they were lost, and compiled again at the next start. The end's save and the periodic one now take turns, so the two can't write the file at once.
