@@ -1157,35 +1157,44 @@ void test_fp() {
     CHECK(fp::quantize(0, 0, 1.0) == 0x3F800000u && fp::quantize(0, 0, -0.0) == 0x80000000u);
     CHECK(fp::quantize(0, 0, d(0x3800000000000000ull)) == 0 && fp::quantize(0, 0, -d(0x3800000000000000ull)) == 0x80000000u);  // 2^-127: single subnormal → signed zero
     CHECK(fp::quantize(0, 0, d(0x3810000000000000ull)) == 0x00800000u);                          // 2^-126: smallest normal kept
-    // frsqrte: input and Broadway's result, from the Dolphin project's hardware-derived
-    // unit tests (Source/UnitTests/Common/FloatUtilsTest.cpp, Core/PowerPC/TestValues.h).
-    // Copyright 2018 and 2021 Dolphin Emulator Project (GPL-2.0-or-later).
-    // Adapted for QilinRecomp. See docs/provenance.md.
-    static const std::pair<uint64_t, uint64_t> rsqrt[] = {
-        {0x0000000000000000ull, 0x7FF0000000000000ull}, {0x0000000000000001ull, 0x617FFE8000000000ull}, {0x0000000001000000ull, 0x60BFFE8000000000ull},
-        {0x000FFFFFFFFFFFFFull, 0x5FE000082C000000ull}, {0x0010000000000000ull, 0x5FDFFE8000000000ull}, {0x0010000000000002ull, 0x5FDFFE8000000000ull},
-        {0x3FF0000000000000ull, 0x3FEFFE8000000000ull}, {0x7FEFFFFFFFFFFFFFull, 0x1FF000082C000000ull}, {0x7FF0000000000000ull, 0x0000000000000000ull},
-        {0x7FF0000000000001ull, 0x7FF8000000000001ull}, {0x7FF7FFFFFFFFFFFFull, 0x7FFFFFFFFFFFFFFFull}, {0x7FF8000000000000ull, 0x7FF8000000000000ull},
-        {0x7FFFFFFFFFFFFFFFull, 0x7FFFFFFFFFFFFFFFull}, {0x8000000000000000ull, 0xFFF0000000000000ull}, {0x8000000000000001ull, 0x7FF8000000000000ull},
-        {0x8000000001000000ull, 0x7FF8000000000000ull}, {0x800FFFFFFFFFFFFFull, 0x7FF8000000000000ull}, {0x8010000000000000ull, 0x7FF8000000000000ull},
-        {0x8010000000000002ull, 0x7FF8000000000000ull}, {0xBFF0000000000000ull, 0x7FF8000000000000ull}, {0xFFEFFFFFFFFFFFFFull, 0x7FF8000000000000ull},
-        {0xFFF0000000000000ull, 0x7FF8000000000000ull}, {0xFFF0000000000001ull, 0xFFF8000000000001ull}, {0xFFF7FFFFFFFFFFFFull, 0xFFFFFFFFFFFFFFFFull},
-        {0xFFF8000000000000ull, 0xFFF8000000000000ull}, {0xFFFFFFFFFFFFFFFFull, 0xFFFFFFFFFFFFFFFFull}, {0x3800000000000000ull, 0x43E69FA000000000ull},
-        {0x3810000000000000ull, 0x43DFFE8000000000ull}, {0xB800000000000000ull, 0x7FF8000000000000ull}, {0xB810000000000000ull, 0x7FF8000000000000ull},
-        {0x3800123456789ABCull, 0x43E6936060000000ull}, {0x3810123456789ABCull, 0x43DFED3070000000ull}, {0xB800123456789ABCull, 0x7FF8000000000000ull},
-        {0xB810123456789ABCull, 0x7FF8000000000000ull}, {0x3680000000000000ull, 0x44A69FA000000000ull}, {0x36A0000000000000ull, 0x44969FA000000000ull},
-        {0x36B0000000000000ull, 0x448FFE8000000000ull}, {0xB680000000000000ull, 0x7FF8000000000000ull}, {0xB6A0000000000000ull, 0x7FF8000000000000ull},
-        {0xB6B0000000000000ull, 0x7FF8000000000000ull}, {0x3680123456789ABCull, 0x44A6936060000000ull}, {0x36A0123456789ABCull, 0x4496936060000000ull},
-        {0x36B0123456789ABCull, 0x448FED3070000000ull}, {0xB680123456789ABCull, 0x7FF8000000000000ull}, {0xB6A0123456789ABCull, 0x7FF8000000000000ull},
-        {0xB6B0123456789ABCull, 0x7FF8000000000000ull}, {0x47C0000000000000ull, 0x3C069FA000000000ull}, {0x47D0000000000000ull, 0x3BFFFE8000000000ull},
-        {0xC7C0000000000000ull, 0x7FF8000000000000ull}, {0xC7D0000000000000ull, 0x7FF8000000000000ull}, {0x37F0000000000000ull, 0x43EFFE8000000000ull},
-        {0x37E0000000000000ull, 0x43F69FA000000000ull}, {0xB7F0000000000000ull, 0x7FF8000000000000ull}, {0xB7E0000000000000ull, 0x7FF8000000000000ull},
-        {0x3FF8000000000000ull, 0x3FEA204000000000ull}, {0x408F400000000000ull, 0x3FA0310800000000ull}, {0xC008000000000000ull, 0x7FF8000000000000ull}};
-    for (const auto& [in, want] : rsqrt) {
-        if (b(fp::estimate_rsqrt(d(in))) != want) std::println(stderr, "  frsqrte({:016X}) = {:016X}, not {:016X}", in, b(fp::estimate_rsqrt(d(in))), want);
-        CHECK(b(fp::estimate_rsqrt(d(in))) == want);
+    // fres and frsqrte. The lines (each segment's start and step) and single results are from Andrew
+    // Church's PowerPC 750CL tests (https://achurch.org/cpu-tests/ppc750cl.s, "No copyright is claimed
+    // on this file"), whose author ran them on a real Espresso; the special operands' results are the
+    // 750CL User's Manual's.
+    static constexpr uint16_t kRes[32][2] = {
+        {0x3FFC, 0x3E1}, {0x3C1C, 0x3A7}, {0x3875, 0x371}, {0x3504, 0x340}, {0x31C4, 0x313}, {0x2EB1, 0x2EA}, {0x2BC8, 0x2C4}, {0x2904, 0x2A0},
+        {0x2664, 0x27F}, {0x23E5, 0x261}, {0x2184, 0x245}, {0x1F40, 0x22A}, {0x1D16, 0x212}, {0x1B04, 0x1FB}, {0x190A, 0x1E5}, {0x1725, 0x1D1},
+        {0x1554, 0x1BE}, {0x1396, 0x1AC}, {0x11EB, 0x19B}, {0x104F, 0x18B}, {0x0EC4, 0x17C}, {0x0D48, 0x16E}, {0x0BD7, 0x15B}, {0x0A7C, 0x15B},
+        {0x0922, 0x143}, {0x07DF, 0x143}, {0x069C, 0x12D}, {0x056F, 0x12D}, {0x0442, 0x11A}, {0x0328, 0x11A}, {0x020E, 0x108}, {0x0106, 0x106}};
+    static constexpr uint16_t kRsqrt[32][2] = {  // x in [1, 2), then [2, 4)
+        {0x7FF4, 0x7A4}, {0x7852, 0x700}, {0x7154, 0x670}, {0x6AE4, 0x5F2}, {0x64F2, 0x584}, {0x5F6E, 0x524}, {0x5A4C, 0x4CC}, {0x5580, 0x47E},
+        {0x5102, 0x43A}, {0x4CCA, 0x3FA}, {0x48D0, 0x3C2}, {0x450E, 0x38E}, {0x4182, 0x35E}, {0x3E24, 0x332}, {0x3AF2, 0x30A}, {0x37E8, 0x2E6},
+        {0x34FD, 0x568}, {0x2F97, 0x4F3}, {0x2AA5, 0x48D}, {0x2618, 0x435}, {0x21E4, 0x3E7}, {0x1DFE, 0x3A2}, {0x1A5C, 0x365}, {0x16F8, 0x32E},
+        {0x13CA, 0x2FC}, {0x10CE, 0x2D0}, {0x0DFE, 0x2A8}, {0x0B57, 0x283}, {0x08D4, 0x261}, {0x0673, 0x243}, {0x0431, 0x226}, {0x020B, 0x20B}};
+    for (uint64_t k = 0; k < 32; ++k) {  // every step of every segment: 32 of 1024, and 16 of 2048 an octave
+        int wrong = 0;
+        for (uint64_t n = 0; n < 1024; ++n)
+            wrong += b(fp::estimate_reciprocal(d(0x3FF0000000000000ull | k << 47 | n << 37))) !=
+                     (0x3FE0000000000000ull | (((uint64_t{kRes[k][0]} << 10) - kRes[k][1] * n) >> 1) << 29);
+        for (uint64_t n = 0; n < 2048; ++n)
+            wrong += b(fp::estimate_rsqrt(d((k < 16 ? 0x3FF0000000000000ull : 0x4000000000000000ull) | (k & 15) << 48 | n << 37))) !=
+                     (0x3FE0000000000000ull | ((uint64_t{kRsqrt[k][0]} << 11) - kRsqrt[k][1] * n) << 26);
+        CHECK(wrong == 0);
     }
-    CHECK(b(fp::estimate_reciprocal(1.0)) == 0x3FEFFF0000000000ull);  // the table's first entry, by hand
+    static constexpr std::pair<uint32_t, uint32_t> kResults[] = {  // fres, as singles
+        {0x40000000u, 0x3EFFF800u}, {0xC0000000u, 0xBEFFF800u}, {0x00000001u, 0x7F7FFFFFu}, {0x80000001u, 0xFF7FFFFFu},
+        {0x001FFFFFu, 0x7F7FFFFFu}, {0x801FFFFFu, 0xFF7FFFFFu}, {0x00200000u, 0x7F7FF800u}, {0x80200000u, 0xFF7FF800u},
+        // The same tests, run with FPSCR[NI] clear, have the subnormal 00200020 for these: a zero with NI set.
+        {0x7F7FFFFFu, 0x00000000u}, {0xFF7FFFFFu, 0x80000000u},
+        {0x00000000u, 0x7F800000u}, {0x80000000u, 0xFF800000u}, {0x7F800000u, 0x00000000u}, {0xFF800000u, 0x80000000u}};
+    for (const auto& [in, want] : kResults) CHECK(fp::store_single(fp::estimate_reciprocal(fp::load_single(in))) == want);
+    static constexpr std::pair<uint64_t, uint64_t> kRoots[] = {  // frsqrte
+        {0x4000000000000000ull, 0x3FE69FA000000000ull}, {0x4010000000000000ull, 0x3FDFFE8000000000ull},
+        {0x7FEFFFFFFFFFFFFFull, 0x1FF000082C000000ull}, {0x0000000000000001ull, 0x617FFE8000000000ull},
+        {0x0000000000000000ull, 0x7FF0000000000000ull}, {0x8000000000000000ull, 0xFFF0000000000000ull},
+        {0x7FF0000000000000ull, 0x0000000000000000ull}, {0xFFF0000000000000ull, fp::kDefaultNan},
+        {0xBFF0000000000000ull, fp::kDefaultNan}, {0x8000000000000001ull, fp::kDefaultNan}};
+    for (const auto& [in, want] : kRoots) CHECK(b(fp::estimate_rsqrt(d(in))) == want);
     // fmadds rounds once: the case found in Mario Strikers Charged, where a double fma
     // rounded again to single gives 0xBF55BF18 instead of hardware's 0xBF55BF17.
     const double ma = fp::load_single(0x42480000u), mc = fp::load_single(0xBC88CC38u), mb = fp::load_single(0x1B1C72A0u);
@@ -1215,6 +1224,84 @@ void test_fp() {
     CHECK(b(fp::round25(std::numeric_limits<double>::infinity())) == 0x7FF0000000000000ull);
     CHECK(b(fp::single(fp::mul(2.0, fp::round25(d(0xFFFFFFFFFFFFFFFFull))))) == 0xFFFFFFFFE0000000ull);  // fmuls keeps frC's NaN
     CHECK(b(fp::madd_single(2.0, d(0xFFFFFFFFFFFFFFFFull), 1.0, false)) == 0xFFFFFFFFFFFFFFFFull);  // and fmadds
+    CHECK(b(fp::round25(d(0x0000000003FFFFFFull))) == 0x0000000004000000ull);  // a subnormal's 25 bits count from its first
+    CHECK(b(fp::round25(d(0x0000000001FFFFFFull))) == 0x0000000001FFFFFFull);
+    CHECK(b(fp::round25(d(0x000FFFFFFFFFFFFFull))) == 0x0010000000000000ull);  // the carry makes a normal number
+    CHECK(b(fp::round25(d(0x7FF0000000000000ull))) == 0x7FF0000000000000ull && b(fp::round25(0.0)) == 0 && b(fp::round25(-0.0)) == fp::kSign);
+    CHECK(b(fp::round25(d(0x3FFFFFFFFFFFFFFFull))) == 0x4000000000000000ull);  // the carry reaches the exponent
+    {
+        // Any operand: as it is made to be (once is enough, the sign apart, 25 bits at most and near).
+        uint64_t x = 0x9E3779B97F4A7C15ull;
+        int again = 0, sign = 0, wide = 0, far = 0;
+        for (int n = 0; n < 200000; ++n) {
+            x ^= x << 13, x ^= x >> 7, x ^= x << 17;
+            const uint64_t i = n % 4 == 0 ? (x & 0x800FFFFFFFFFFFFFull) >> (n / 4 % 40) : x;  // (a quarter subnormal, some of few bits)
+            if ((i & fp::kExp) == fp::kExp) continue;
+            const uint64_t r = b(fp::round25(d(i))), m = r & ~fp::kSign;
+            again += b(fp::round25(d(r))) != r;
+            sign += b(fp::round25(d(i ^ fp::kSign))) != (r ^ fp::kSign);
+            const uint64_t digits = (m & fp::kFrac) | (m >> 52 ? 1ull << 52 : 0);
+            if (digits) wide += std::bit_width(digits) - std::countr_zero(digits) > 25;
+            const uint64_t from = i & ~fp::kSign, off = m > from ? m - from : from - m;
+            const uint64_t from_digits = (from & fp::kFrac) | (from >> 52 ? 1ull << 52 : 0);
+            const int spare = static_cast<int>(std::bit_width(from_digits)) - 25;
+            far += spare > 0 ? off > 1ull << (spare - 1) : off != 0;
+        }
+        CHECK(again == 0 && sign == 0 && wide == 0 && far == 0);
+    }
+    // stfs: the rows of Andrew Church's ppc750cl.s, and every exponent around the subnormal singles'.
+    CHECK(fp::store_single(d(0x3FF5555555555555ull)) == 0x3FAAAAAAu && fp::store_single(d(0x380FFFFFFFFFFFFFull)) == 0x007FFFFFu);
+    CHECK(fp::store_single(d(0x50123456789ABCDEull)) == 0x4091A2B3u);  // too large: not an infinity
+    CHECK(fp::store_single(-0.0) == 0x80000000u && fp::store_single(d(0xFFF0000000000000ull)) == 0xFF800000u);
+    CHECK(fp::store_single(d(0x7FF0000020000000ull)) == 0x7F800001u);  // signalling still
+    for (uint64_t e = 872; e <= 898; ++e)
+        for (const uint64_t f : {uint64_t{0}, fp::kFrac})
+            for (const uint64_t s : {uint64_t{0}, fp::kSign}) {
+                const uint64_t i = s | e << 52 | f;
+                const uint32_t top = s ? 0x80000000u : 0u;
+                const uint32_t want = e >= 874 && e <= 896 ? top | static_cast<uint32_t>(std::floor(std::ldexp(std::fabs(d(i)), 149)))
+                                                           : static_cast<uint32_t>(i >> 62) << 30 | static_cast<uint32_t>(i >> 29 & 0x3FFFFFFFu);
+                CHECK(fp::store_single(d(i)) == want);
+                CHECK(fp::store_single_ftz(d(i)) == (e > 896 ? want : top));
+            }
+    {
+        int changed = 0, rounded = 0;  // lfs then stfs gives back every word; and frC's rounding leaves every single alone
+        for (uint64_t w = 0; w < 1ull << 32; w += 257) {
+            const double v = fp::load_single(static_cast<uint32_t>(w));
+            changed += fp::store_single(v) != static_cast<uint32_t>(w);
+            rounded += b(fp::round25(v)) != b(v);
+        }
+        CHECK(changed == 0 && rounded == 0);
+    }
+    // fmadds around the midpoints between singles, where rounding twice goes wrong: a, c, b, whether b is
+    // taken off, and the single, by exact fractions (Python's): ties to even both ways, just above and just
+    // below, products too small for a double, and what random products leave of a midpoint.
+    struct Madd { uint64_t a, c, b; bool subtract; uint32_t want; };
+    static constexpr Madd kMadds[] = {
+        {0x4170000010000000ull, 0x3E70000000000000ull, 0x0000000000000000ull, false, 0x3F800000u}, {0xC170000010000000ull, 0x3E70000000000000ull, 0x0000000000000000ull, false, 0xBF800000u},
+        {0x3FF0000000000000ull, 0x3FF0000000000000ull, 0x3E70000000000000ull, false, 0x3F800000u}, {0x4170000030000000ull, 0x3E70000000000000ull, 0x0000000000000000ull, false, 0x3F800002u},
+        {0xC170000030000000ull, 0x3E70000000000000ull, 0x0000000000000000ull, false, 0xBF800002u}, {0x3FF0000000000000ull, 0x3FF0000000000000ull, 0x3E88000000000000ull, false, 0x3F800002u},
+        {0x4173CEB3F0000000ull, 0x3E70000000000000ull, 0x3C30000000000000ull, false, 0x3F9E75A0u}, {0xC1797B7510000000ull, 0x3E70000000000000ull, 0x3C30000000000000ull, false, 0xBFCBDBA8u},
+        {0x4178B529B0000000ull, 0x3E70000000000000ull, 0xBC30000000000000ull, false, 0x3FC5A94Du}, {0xC172163630000000ull, 0x3E70000000000000ull, 0xBC30000000000000ull, false, 0xBF90B1B2u},
+        {0x4175EB5610000000ull, 0x3E70000000000000ull, 0x0000000000000010ull, false, 0x3FAF5AB1u}, {0xC17EA7B5B0000000ull, 0x3E70000000000000ull, 0x0000000000000010ull, false, 0xBFF53DADu},
+        {0x4179A9A810000000ull, 0x3E70000000000000ull, 0x8000000000000010ull, false, 0x3FCD4D40u}, {0xC17795B930000000ull, 0x3E70000000000000ull, 0x8000000000000010ull, false, 0xBFBCADCAu},
+        {0x3370000000000000ull, 0x4008000000000000ull, 0x3FFA02F350000000ull, false, 0x3FD0179Bu}, {0x16687E92154EF7ACull, 0x16687E92154EF7ACull, 0x3FF94B2B90000000ull, false, 0x3FCA595Du},
+        {0x0000000000000001ull, 0x07B0000000000000ull, 0x3FF10C67F0000000ull, false, 0x3F886340u}, {0xB370000000000000ull, 0x4008000000000000ull, 0x3FF9B08930000000ull, true, 0xBFCD844Au},
+        {0x96687E92154EF7ACull, 0x16687E92154EF7ACull, 0x3FF035EFB0000000ull, true, 0xBF81AF7Eu}, {0x8000000000000001ull, 0x07B0000000000000ull, 0x3FFE8A8530000000ull, true, 0xBFF4542Au},
+        {0x3FDE07E7ACC8BF52ull, 0x401FDC5231162427ull, 0x40151D2B00B9F1E0ull, true, 0xBFC53EA1u}, {0xBFD450C73B5F3D87ull, 0x3FBF056F70ABA640ull, 0x402119F7845FF35Aull, false, 0x4108322Fu},
+        {0x3FA5E8797524D6B0ull, 0x3FEBB266D2D58443ull, 0xBFFA1BCA600EE767ull, false, 0xBFCC20C0u}, {0xBFF5815CF729B4C9ull, 0x3FF03B556BD0638Bull, 0xBFF5698BCC3F759Dull, false, 0xC02CEAA3u},
+        {0x400CF3448AB12C33ull, 0x3FD4F9F2B6BCB64Full, 0x40210667725EC803ull, true, 0xC0EA7221u}, {0x3FCBEDB56A4A5ED7ull, 0x3FC3AA409AE085BFull, 0xBFFC0809478F8198ull, false, 0xBFDBF5DBu},
+        {0x3FEF615EEC007B1Bull, 0x3FA2704FF9E48410ull, 0x3FB96C170DCC3588ull, false, 0x3E09DA2Du}, {0xBFDEAD565C35D7EDull, 0x3FFD7758C0E5891Eull, 0x4004368F245D4DEAull, false, 0x3FD26AF3u},
+        {0xBFC7B62574B0A4E4ull, 0x3FE30F54D805F5D3ull, 0x3FE910E94F42C4B3ull, true, 0xBF64C650u}, {0x4014C9056F6B8421ull, 0x3FE339211A124C15ull, 0x400245CD73D9DC9Aull, true, 0x3F566406u},
+        {0x3FB477795AB1B1E8ull, 0x3FF23058E288B165ull, 0xBFE0B12EBBC87DA0ull, true, 0x3F1CCDB7u}, {0x3FC86C43D4901F34ull, 0x3FD1D475BA3A812Eull, 0x402D240D79AEA339ull, false, 0x4169FA27u},
+        {0x3FFD75A809196DA5ull, 0x3F8318198B8B6C80ull, 0xC02E1D2E15C5F554ull, false, 0xC170A321u}, {0x401DAD12FC5AB8F3ull, 0x3FF7DB5308460087ull, 0xC03916D1EB8804EDull, false, 0xC1606EC6u},
+        {0xBFD16CE6E46A6E88ull, 0x3FD9ED171EB81433ull, 0x3FCEAE233831B5AEull, false, 0x3E047F9Eu}, {0x3FA94238E21A3A6Cull, 0x3FCEA680AF69DC4Cull, 0xC022083A2F6448B0ull, true, 0x41107235u},
+        {0x3F3DA3A398EAB600ull, 0x3F9FE7805E962A88ull, 0x3FC7B923DC355DAEull, false, 0x3E3DCCD1u}, {0xC0007E31160C7C39ull, 0x3FC419F1437A4E64ull, 0x3FC3D2149DFC5E7Bull, false, 0xBE2CF70Fu},
+        {0xBFD376AD2C588E0Eull, 0x3FEF9DE130EABFEDull, 0x3FF6C9A64F0EBFEAull, false, 0x3F8FD735u}, {0xBFBB9F3BC5E82D4Eull, 0x400FC0F34140609Aull, 0x3FD20C0A593744A6ull, true, 0xBF35D367u},
+        {0xBFEBFCB0FAF71DECull, 0x3FC2E07AB1F69AF3ull, 0xC0270E61CEC56133ull, true, 0x413662BFu}, {0xC01A05E9F0665D75ull, 0x3FEBCF25572A86A8ull, 0x4019BE222206BBD7ull, false, 0x3F482C0Au},
+        {0x3FCB460BD76EE017ull, 0x3FED76FEC0655268ull, 0xC000424E8A689290ull, false, 0xBFEB0803u}, {0x400FE13E0948F14Bull, 0x4011BE271B538E13ull, 0xC0316F31604ABAA3ull, false, 0x3E779FBDu},
+    };
+    for (const Madd& m : kMadds) CHECK(fp::store_single(fp::single(fp::madd_single(d(m.a), d(m.c), d(m.b), m.subtract))) == m.want);
     // fctiw / fctiwz.
     CHECK(b(fp::to_int(3.7, true)) == 0xFFF8000000000003ull);
     CHECK(b(fp::to_int(2.5, false)) == 0xFFF8000000000002ull);  // ties to even

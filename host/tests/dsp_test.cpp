@@ -23,6 +23,7 @@
 #include <cstring>
 #include <iterator>
 #include <memory>
+#include <utility>
 #include <vector>
 
 #include "dsp_ax.hpp"
@@ -255,6 +256,194 @@ void arithmetic() {
     CHECK_EQ(qilin::dsp::ector_hash(reinterpret_cast<const uint8_t*>("\x01\x02"), 2), 0x50);
 }
 
+// round_low at the half way points: to the even multiple, below zero too.
+void rounding() {
+    using qilin::dsp::round_low;
+    constexpr int64_t k = 0x10000;
+    for (int64_t whole = -6; whole <= 6; ++whole) {
+        const int64_t even = whole % 2 == 0 ? whole : whole + 1;  // of whole and whole + 1
+        CHECK_EQ(round_low(whole * k), whole * k);
+        CHECK_EQ(round_low(whole * k + 0x7FFF), whole * k);
+        CHECK_EQ(round_low(whole * k + 0x8000), even * k);
+        CHECK_EQ(round_low(whole * k + 0x8001), (whole + 1) * k);
+    }
+    CHECK_EQ(round_low((int64_t{1} << 39) - 1), int64_t{1} << 39);  // (40 bits are kept elsewhere)
+}
+
+// The address registers against their rule: a ring of w + 1 words that ends just under a multiple of the
+// smallest power of two not under w + 1.
+void address_rings() {
+    using namespace qilin::dsp;
+    std::vector<uint32_t> wraps = {2, 4, 5, 6, 0x27, 0x9F, 0x140, 0x1234, 0x7FFE, 0x8000, 0xFFFE};
+    for (uint32_t size = 1; size <= 0x10000; size *= 2) wraps.push_back(size - 1);
+    const auto u16 = [](int64_t v) { return static_cast<uint16_t>(v); };
+    for (const uint32_t w : wraps) {
+        const int failed_before = g_failed;
+        const uint32_t size = w + 1;
+        uint32_t block = 1;
+        while (block < size) block *= 2;
+
+        // Every index, from a few places: one word at a time round the ring, both ways.
+        const uint32_t under = block - size;  // the words of the block before the ring
+        const uint32_t last_block = 0x10000 - block, middle_block = 0x8000 / block * block;
+        for (const uint32_t start : {under, middle_block + under + w / 2, last_block + under + w}) {
+            const uint32_t first = start / block * block + under, last = first + w;
+            uint32_t ahead = start, behind = start;
+            for (int32_t n = 0; n <= 0x8000 && g_failed == failed_before; ++n) {
+                if (n < 0x8000) {
+                    CHECK_EQ(ar_add(start, w, u16(n)), ahead);
+                    CHECK_EQ(ar_sub(start, w, u16(n)), behind);
+                }
+                CHECK_EQ(ar_add(start, w, u16(-n)), behind);
+                CHECK_EQ(ar_sub(start, w, u16(-n)), ahead);
+                ahead = ahead == last ? first : ahead + 1;
+                behind = behind == first ? last : behind - 1;
+            }
+        }
+
+        // Addresses throughout, by the remainder.
+        for (uint32_t at = 0; at <= 0xFFFF && g_failed == failed_before; at += 17) {
+            const int64_t offset = int64_t{at % block} - under, first = at - offset;
+            const auto moved = [&](int64_t step) { return first + ((offset + step) % size + size) % size; };
+            // Under the ring the rule says nothing: the result stays in the block.
+            const bool inside = offset >= 0;
+            if (inside) {
+                CHECK_EQ(ar_inc(at, w), moved(1));
+                CHECK_EQ(ar_dec(at, w), moved(-1));
+            } else {
+                CHECK_EQ(ar_inc(at, w) / block, at / block);
+                CHECK_EQ(ar_dec(at, w) / block, at / block);
+            }
+            for (const int step : {0, 1, -1, 2, -3, 0x7F, -0x140, 0x7FFF, -0x7FFF, -0x8000}) {
+                if (inside) {
+                    CHECK_EQ(ar_add(at, w, u16(step)), moved(step));
+                    CHECK_EQ(ar_sub(at, w, u16(step)), moved(-int64_t{step}));
+                } else {
+                    CHECK_EQ(ar_add(at, w, u16(step)) / block, at / block);
+                    CHECK_EQ(ar_sub(at, w, u16(step)) / block, at / block);
+                }
+            }
+        }
+        if (g_failed != failed_before) {
+            std::printf("address_rings: failed with w = %X\n", static_cast<unsigned>(w));
+            return;
+        }
+    }
+
+    // By hand. 128 words at 0x1F80, one word, all of memory.
+    CHECK_EQ(ar_inc(0x1FFF, 0x7F), 0x1F80);
+    CHECK_EQ(ar_dec(0x1F80, 0x7F), 0x1FFF);
+    CHECK_EQ(ar_add(0x1FFF, 0x7F, 2), 0x1F81);
+    CHECK_EQ(ar_sub(0x1F81, 0x7F, 2), 0x1FFF);
+    CHECK_EQ(ar_inc(0x1234, 0), 0x1234);
+    CHECK_EQ(ar_sub(0x1234, 0xFFFF, 0x8000), 0x9234);
+    // The Wii's sound microcode: five words at 0x0D03 (the one step known is the first line's).
+    CHECK_EQ(ar_inc(0x0D07, 4), 0x0D03);
+    for (uint16_t at = 0x0D03; at < 0x0D07; ++at) {
+        CHECK_EQ(ar_inc(at, 4), at + 1);
+        CHECK_EQ(ar_dec(at + 1u, 4), at);
+    }
+    CHECK_EQ(ar_dec(0x0D03, 4), 0x0D07);
+    CHECK_EQ(ar_add(0x0D06, 4, 3), 0x0D04);
+    CHECK_EQ(ar_add(0x0D04, 4, 0xFFFD), 0x0D06);
+    CHECK_EQ(ar_sub(0x0D04, 4, 3), 0x0D06);
+    CHECK_EQ(ar_sub(0x0D06, 4, 0xFFFD), 0x0D04);
+    CHECK_EQ(ar_add(0x0D05, 4, 5), 0x0D05);
+    CHECK_EQ(ar_add(0x0D05, 4, 12), 0x0D07);
+    // Forty words at 0x0458, where 0x8000 steps are 819 rounds and 8 words.
+    CHECK_EQ(ar_add(0x0458, 0x27, 40), 0x0458);
+    CHECK_EQ(ar_sub(0x0458, 0x27, 0x8000), 0x0460);
+    CHECK_EQ(ar_add(0x0458, 0x27, 0x8000), 0x0478);
+    // Forty-eight, up to a multiple of 64. Mario Kart: Double Dash!!'s microcode has its queue of 48 at
+    // 0x0280: by this rule it goes through 0x02BF once and then round 0x0290 to 0x02BF, the writer and
+    // the reader alike. (Whether the console does so is not known.)
+    CHECK_EQ(ar_inc(0x02BF, 0x2F), 0x0290);
+    CHECK_EQ(ar_dec(0x0290, 0x2F), 0x02BF);
+    uint16_t at = 0x0280;
+    for (unsigned i = 0; i < 64; ++i, at = ar_inc(at, 0x2F)) CHECK_EQ(at, 0x0280 + i);
+    CHECK_EQ(at, 0x0290);
+    for (unsigned i = 0; i < 48; ++i) at = ar_inc(at, 0x2F);
+    CHECK_EQ(at, 0x0290);
+}
+
+// The sample port by hand: what one read gives, and where the address goes.
+void accelerator_by_hand() {
+    std::vector<uint8_t> aram(qilin::dsp::kAramSize);
+    const auto fresh = [&](uint16_t format, uint32_t start, uint32_t end, uint32_t current) {
+        auto c = std::make_unique<Core>();
+        c->aram = aram.data();
+        c->ifx[0xD1] = format, c->acc_start = start, c->acc_end = end, c->acc_current = current;
+        return c;
+    };
+    const auto s16 = [](int v) { return static_cast<uint16_t>(v); };
+    // ADPCM is limited to 16 bits: 7 x 2^15, and -8 x 2^15.
+    aram[0x101] = 0x78;
+    auto c = fresh(0, 0, 0x1000, 0x202);
+    c->ifx[0xDA] = 0x0F;
+    CHECK_EQ(c->accelerator_sample(), 0x7FFF);
+    CHECK_EQ(c->accelerator_sample(), 0x8000);
+    CHECK(c->ifx[0xDB] == 0x8000 && c->ifx[0xDC] == 0x7FFF && c->acc_current == 0x204 && c->progress);
+    // Its prediction, in 64 bits: 2 x (-32768 x -32768) + 1024 is 2^31 + 1024, over 2048 past 32767.
+    c = fresh(0, 0, 0x1000, 0x210 + 4);
+    c->ifx[0xDA] = 0x30, c->ifx[0xA6] = c->ifx[0xA7] = c->ifx[0xDB] = c->ifx[0xDC] = 0x8000;
+    CHECK_EQ(c->accelerator_sample(), 0x7FFF);
+    // PCM16, gain 3, last 100, before -7, coefficients 5 and 2. Shift 0: 3 x -2 + 500 - 14 = 480.
+    // Shift 11, each on its own: -6 >> 11 = -1, 500 >> 11 = 0, -14 >> 11 = -1. Shift 16 the same.
+    aram[0x40] = 0xFF, aram[0x41] = 0xFE;
+    struct { uint16_t format; int expected; } const kShifts[] = {{0x1A, 480}, {0x0A, -2}, {0x2A, -2}};
+    for (const auto& [format, expected] : kShifts) {
+        c = fresh(format, 0, 0x1000, 0x20);
+        c->ifx[0xDE] = 3, c->ifx[0xDB] = 100, c->ifx[0xDC] = s16(-7), c->ifx[0xA0] = 5, c->ifx[0xA1] = 2;
+        CHECK_EQ(c->accelerator_sample(), s16(expected));
+        CHECK_EQ(c->acc_current, 0x21);
+    }
+    // PCM isn't limited: 2 x 0x7FFF keeps its low 16 bits. A byte has a sign.
+    aram[0x42] = 0x7F, aram[0x43] = 0xFF, aram[0x44] = 0x80;
+    c = fresh(0x1A, 0, 0x1000, 0x21), c->ifx[0xDE] = 2;
+    CHECK_EQ(c->accelerator_sample(), 0xFFFE);
+    c = fresh(0x19, 0, 0x1000, 0x44), c->ifx[0xDE] = 1;
+    CHECK_EQ(c->accelerator_sample(), 0xFF80);
+    // From the register: 1 leaves the address (at its end too), 3 moves it. Neither reads ARAM.
+    c = fresh(0x16, 5, 0x30, 0x30), c->ifx[0xDE] = 1, c->ifx[0xDF] = s16(-9);
+    CHECK_EQ(c->accelerator_sample(), s16(-9));
+    CHECK(c->acc_current == 0x30 && !c->acc_sample_exception);
+    c->ifx[0xD1] = 0x1E;
+    CHECK_EQ(c->accelerator_sample(), s16(-9));
+    CHECK(c->acc_current == 5 && c->acc_sample_exception && c->acc_samples_stopped && c->aram_reads == 0);
+    // Stopped: zeros, and nothing moves.
+    uint16_t out[4] = {1, 1, 1, 1};
+    CHECK_EQ(c->accelerator_samples(out, 4), 4);
+    CHECK(!out[0] && !out[1] && !out[2] && !out[3] && c->acc_current == 5 && c->ifx[0xDB] == s16(-9));
+    // Bit 30 of the address never survives a step.
+    c = fresh(0x1A, 0, 0x1000, 0x40000020);
+    c->accelerator_sample();
+    CHECK_EQ(c->acc_current, 0x21);
+    c = fresh(0x1A, 0, 0xFFFFFFFF, 0x3FFFFFFE);
+    CHECK_EQ(c->accelerator_samples(out, 4), 4);
+    CHECK_EQ(c->acc_current, 2);
+
+    // Where an ADPCM frame ends: at 0x2F, the next one's header in 0x30 and 0x31, its byte 0x95.
+    aram[0x18] = 0x95;
+    struct { uint32_t end, next; bool stops; uint16_t scale; } const kEnds[] = {
+        {0x1000, 0x32, false, 0x15},  // no end near: the header is read (seven bits) and passed
+        {0x2F, 0x07, true, 0x15},     // the last sample is the end, though the header was passed
+        {0x30, 0x08, false, 0x02},    // the end on a header's first nibble: the start and one
+        {0x31, 0x07, false, 0x02},    // on its second: the start
+        {0x32, 0x32, false, 0x15},    // on the first sample after: not yet
+    };
+    for (const auto& e : kEnds) {
+        c = fresh(0, 0x07, e.end, 0x2F), c->ifx[0xDA] = 0x02;
+        c->accelerator_sample();
+        CHECK_EQ(c->acc_current, e.next);
+        CHECK_EQ(c->ifx[0xDA], e.scale);
+        CHECK(c->acc_sample_exception == e.stops && c->acc_samples_stopped == e.stops);
+        c = fresh(0, 0x07, e.end, 0x22), c->ifx[0xDA] = 0x02;  // the same at the end of a run
+        uint16_t frame[14];
+        CHECK_EQ(c->accelerator_samples(frame, 14), 14);
+        CHECK(c->acc_current == e.next && c->ifx[0xDA] == e.scale && c->acc_sample_exception == e.stops);
+    }
+}
+
 // Core::accelerator_samples (runs of samples, as the native AX microcode reads them) gives what
 // accelerator_sample gives one at a time: the samples, where the end-address exception comes,
 // and the state after. Random ARAM, coefficients and histories; ADPCM (its frames' headers, the
@@ -438,7 +627,6 @@ void rom_mixer() {
     CHECK(c.run_rom_mixer(0x81F9));
     CHECK_EQ(c.pc, 0x0040);
     CHECK_EQ(c.r.axl0, 25);
-    CHECK_EQ(c.r.axh1, 0x340);
     for (unsigned i = 0; i < 32; ++i) CHECK_EQ(c.dram[0x301 + i * 2], 32);
 
     // The ramp updates the starting gain and uses its own work area.
@@ -485,6 +673,92 @@ void rom_mixer() {
             CHECK_EQ(pair.dram[0x401 + i * 2], uint16_t(-gain));
         }
     }
+}
+
+// The ROM's mixers as the AX microcodes call them: SU and SXM set, AM clear. By hand: a sample s at
+// volume v adds s * v * 2 / 65536, rounded down, to a bus value; the volume has no sign.
+void rom_mixer_as_called() {
+    using namespace qilin::dsp;
+    const auto fresh = [] {
+        auto c = std::make_unique<Core>();
+        c->r.sr = kSU | kSXM;
+        c->r.ar0 = 0x100, c->r.ix0 = 0x180, c->r.ar1 = 0x200;
+        c->r.ar2 = c->r.ar3 = 0x300, c->r.ix1 = 0x400;
+        c->push(0, 0x0040);
+        return c;
+    };
+    const auto bus = [](const Core& c, unsigned at, unsigned i) { return (uint32_t{c.dram[at + 2 * i]} << 16) | c.dram[at + 2 * i + 1]; };
+    const auto set_bus = [](Core& c, unsigned at, unsigned i, uint32_t v) {
+        c.dram[at + 2 * i] = static_cast<uint16_t>(v >> 16), c.dram[at + 2 * i + 1] = static_cast<uint16_t>(v);
+    };
+
+    // Not a mixer: nothing happens.
+    auto c = fresh();
+    CHECK(!c->run_rom_mixer(0x8000) && !c->run_rom_mixer(0x80B5) && c->sp[0] == 1 && c->pc == 0);
+
+    // Volume 0xC000 is one and a half. 1000 gives 1500; -1 gives -1.5, down to -2.
+    c->dram[0x200] = 0xC000, c->dram[0x201] = 0x1234;  // (a fixed volume's step is not used)
+    c->dram[0x100] = 1000, set_bus(*c, 0x300, 0, 7);
+    c->dram[0x101] = 0xFFFF;
+    c->dram[0x102] = 0xFFFF, set_bus(*c, 0x300, 2, 0x00010001);
+    c->dram[0x103] = 2, set_bus(*c, 0x300, 3, 0x0000FFFF);  // + 3: a carry into the high word
+    c->dram[0x104] = 1000, set_bus(*c, 0x300, 4, 0xFFFFFC18);  // -1000
+    c->dram[0x11F] = 0xFFFF;
+    CHECK(c->run_rom_mixer(0x81F9));
+    CHECK_EQ(c->pc, 0x0040);
+    CHECK_EQ(c->sp[0], 0);
+    CHECK_EQ(bus(*c, 0x300, 0), 1507);
+    CHECK_EQ(bus(*c, 0x300, 1), 0xFFFFFFFE);
+    CHECK_EQ(bus(*c, 0x300, 2), 0x0000FFFF);
+    CHECK_EQ(bus(*c, 0x300, 3), 0x00010002);
+    CHECK_EQ(bus(*c, 0x300, 4), 500);
+    CHECK_EQ(bus(*c, 0x300, 5), 0);
+    CHECK_EQ(c->r.axl0, 0xFFFE);
+    CHECK_EQ(c->dram[0x200], 0xC000);
+
+    // The loudest: 32767 * 65535 * 2 is 65533 and a bit, -32768 * 65535 * 2 is -65535. Past 32 bits,
+    // the click remover's words are the largest there are.
+    c = fresh();
+    c->dram[0x200] = c->dram[0x202] = 0xFFFF;
+    for (unsigned i = 0; i < 32; ++i) c->dram[0x100 + i] = 0x7FFF, c->dram[0x180 + i] = 0x8000;
+    CHECK(c->run_rom_mixer(0x80E7));
+    for (const unsigned i : {0u, 31u}) {
+        CHECK_EQ(bus(*c, 0x300, i), 65533);
+        CHECK_EQ(bus(*c, 0x400, i), 0xFFFF0001);
+    }
+    CHECK_EQ(c->r.axl0, 0x7FFF);
+    CHECK_EQ(c->r.axh1, 0x8000);
+
+    // The accumulator keeps 24 bits of a bus: the largest and one more is the smallest. Volume 0x8000 is one.
+    c = fresh();
+    c->dram[0x200] = 0x8000, c->dram[0x100] = 1, set_bus(*c, 0x300, 0, 0x007FFFFF);
+    CHECK(c->run_rom_mixer(0x81F9));
+    CHECK_EQ(bus(*c, 0x300, 0), 0xFF800000);
+
+    // Two ramps: 256 at 0x8000 + 0x100 i gives 256 + 2 i; 0x4000 gives half the volume, which starts
+    // at 0xFFF0 and goes round to 0 on the second sample.
+    c = fresh();
+    c->r.ar3 = 0x500;
+    c->dram[0x200] = 0x8000, c->dram[0x201] = 0x100, c->dram[0x202] = 0xFFF0, c->dram[0x203] = 0x10;
+    for (unsigned i = 0; i < 32; ++i) c->dram[0x100 + i] = 256, c->dram[0x180 + i] = 0x4000;
+    CHECK(c->run_rom_mixer(0x8282));
+    for (unsigned i = 0; i < 32; ++i) {
+        CHECK_EQ(bus(*c, 0x300, i), 256 + 2 * i);
+        CHECK_EQ(bus(*c, 0x400, i), i == 0 ? 0x7FF8 : 8 * (i - 1));
+        CHECK_EQ(c->dram[0x500 + i], i == 0 ? 0xFFF0 : 16 * (i - 1));  // the work area: the last ramp's volumes
+    }
+    CHECK_EQ(c->r.axl0, 318);
+    CHECK_EQ(c->r.axh1, 240);
+    CHECK(c->dram[0x200] == 0xA000 && c->dram[0x201] == 0x100 && c->dram[0x202] == 0x01F0 && c->dram[0x203] == 0x10);
+    CHECK(c->r.ix0 == 0x180 && c->r.ar3 == 0x500);  // (a caller uses ix0 again as it is)
+
+    // A wrap register goes for the steps: the samples a ring of 32 words, begun in its middle.
+    c = fresh();
+    c->r.ar0 = 0x110, c->r.wr0 = 31;
+    c->dram[0x200] = 0x8000;
+    for (unsigned i = 0; i < 32; ++i) c->dram[0x100 + i] = static_cast<uint16_t>(i);
+    CHECK(c->run_rom_mixer(0x81F9));
+    for (unsigned i = 0; i < 32; ++i) CHECK_EQ(bus(*c, 0x300, i), (16 + i) % 32);
 }
 
 void sample_loop() {
@@ -855,11 +1129,15 @@ void pcm8() {
 
 int main() {
     arithmetic();
+    rounding();
+    address_rings();
+    accelerator_by_hand();
     program();
     register_moves();
     sample_loop();
     accelerator_runs();
     rom_mixer();
+    rom_mixer_as_called();
     ax_native();
     ax_loop_and_end(true);
     ax_loop_and_end(false);

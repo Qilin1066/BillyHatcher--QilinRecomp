@@ -497,7 +497,8 @@ QILIN_OUTLINE void lock_dma(Cpu& c, uint32_t pc, uint32_t value) {
 //
 // Gekko's floating-point results (Broadway's are the same), bit for bit, as Dolphin's interpreter
 // records them from hardware tests (Source/Core/Core/PowerPC/Interpreter/
-// Interpreter_FPUtils.h, Common/FloatUtils.cpp; written here from those rules).
+// Interpreter_FPUtils.h, Common/FloatUtils.cpp; written here from those rules). The estimates, round25,
+// madd_single, load_single_nan and the stores have other sources: docs/provenance.md.
 // Lifted arithmetic uses the GameCube SDK's normal settings unless the game changes them:
 // round to nearest, disabled FP exceptions, and non-IEEE denormal handling (OSInit calls
 // PPCSetFpNonIEEEMode). FPSCR access keeps the guest register; plain arithmetic leaves its
@@ -633,17 +634,22 @@ QILIN_INLINE double single(double v) {
     return static_cast<double>(static_cast<float>(v));
 }
 
-// frC of single-precision multiplies, rounded to 25 significant bits.
-QILIN_RARE double round25_subnormal(uint64_t i) {  // rounds as if normalised: at a lower bit
-    const unsigned shift = static_cast<unsigned>(std::countl_zero(i & kFrac)) - 11;
-    const uint64_t keep = static_cast<uint64_t>(static_cast<int64_t>(0xFFFFFFFFF8000000ull) >> shift), round = 0x8000000ull >> shift;
-    return from_bits((i & keep) + (i & round));
+// A single-precision multiply takes its frC operand at 25 significant bits: the bit after them says
+// whether the magnitude goes up, whatever FPSCR's rounding direction (Andrew Church's ppc750cl.s,
+// fmuls and fmadds). A subnormal's 25 count from its first one. NaNs and infinities are left alone.
+QILIN_RARE double round25_subnormal(uint64_t i) {  // any operand that is no normal number
+    const uint64_t sign = i & kSign, magnitude = i ^ sign;
+    const int spare = static_cast<int>(std::bit_width(magnitude)) - 25;
+    if (magnitude >= kExp || spare <= 0) return from_bits(i);
+    const uint64_t half = uint64_t{1} << (spare - 1);
+    return from_bits(sign | ((magnitude + half) & ~(2 * half - 1)));  // (a carry out of the fraction makes the smallest normal)
 }
 QILIN_INLINE double round25(double d) {
+    constexpr uint64_t kOne = uint64_t{1} << 52, kHalf = uint64_t{1} << 27;  // the exponent's unit; half of the last bit kept
     const uint64_t i = bits(d);
-    if ((i & kExp) == 0 && (i & kFrac) != 0) [[unlikely]] return round25_subnormal(i);
-    if ((i & kExp) == kExp) [[unlikely]] return d;  // a NaN's carry would run into the exponent
-    return from_bits((i & 0xFFFFFFFFF8000000ull) + (i & 0x8000000ull));
+    // One more in the exponent leaves 1 there for a zero or subnormal, 0 for an infinity or NaN.
+    if (((i + kOne) & kExp) <= kOne) [[unlikely]] return d == 0.0 ? d : round25_subnormal(i);
+    return from_bits((i + kHalf) & ~(2 * kHalf - 1));  // (the carry may run into the exponent, as it should)
 }
 
 // a * b + c with one rounding: the FMA instruction where the build has it
@@ -713,27 +719,41 @@ QILIN_INLINE double madd(double a, double c, double b, bool subtract) {
     const double r = fused(a, c, subtract ? -b : b);
     return is_nan(r) ? nan3(a, b, c) : r;
 }
-// The single-precision form: frC rounded to 25 bits, a double fma, and where
-// that lands exactly halfway between two singles, the fma's own rounding
-// error (found with an error-free transformation) decides the direction, so
-// the result is rounded to single only once, as Broadway does.
+// The single-precision a * c + b (or - b) is rounded once, to single; here it is rounded to double
+// and then (single()) to single. The two differ only where the double, `r`, lies half way between two
+// singles and isn't exact: then the side the exact value is on decides, and the second rounding can't
+// see it. This gives r if it is exact (a true tie, for single() to take to even), else its neighbour
+// on the exact value's side. `cr` is c at 25 bits, `bs` b with the sign it is added with.
 QILIN_RARE double madd_single_tie(double a, double cr, double bs, double r) {
-    const uint64_t rb = bits(r);
-    const double a1 = bs - r;  // -(a*cr) plus the fma's rounding error, rounded
-    const double b1 = r + a1;
-    double err = fused(a, cr, a1) + (bs - b1);
-    // A product below the smallest subnormal leaves r == bs with an error the
-    // transformation can't see (it underflows to zero): the error is then the
-    // product itself, and its sign is the product's.
-    if (err == 0.0 && r == bs && a != 0.0 && cr != 0.0 && std::isfinite(a) && std::isfinite(cr))
-        err = std::signbit(a) != std::signbit(cr) ? -1.0 : 1.0;
-    return err != 0.0 ? from_bits((err > 0.0) == (r > 0.0) ? rb + 1 : rb - 1) : r;
+    double error;  // of its sign: the exact value less r
+    if (r == bs) {
+        // The product was too small to count, and is the whole error; its own bits may be below a double's.
+        if (a == 0.0 || cr == 0.0) return r;
+        error = (a < 0.0) != (cr < 0.0) ? -1.0 : 1.0;
+    } else {
+        // Boldo and Muller, "Exact and approximated error of the FMA": the product as two doubles, and
+        // each sum with what its rounding lost. (volatile: the compiler may otherwise fuse the product
+        // into a sum below.)
+        const volatile double rounded_product = a * cr;
+        const double p = rounded_product, p_rest = fused(a, cr, -p);
+        const auto lost = [](double x, double y, double sum) {
+            const double y_in = sum - x;
+            return (x - (sum - y_in)) + (y - y_in);
+        };
+        const double low = bs + p_rest, low_rest = lost(bs, p_rest, low);
+        const double high = p + low, high_rest = lost(p, low, high);
+        error = ((high - r) + high_rest) + low_rest;
+    }
+    if (error > 0.0) return from_bits(r > 0.0 ? bits(r) + 1 : bits(r) - 1);
+    if (error < 0.0) return from_bits(r > 0.0 ? bits(r) - 1 : bits(r) + 1);
+    return r;
 }
+// For single() to round: fmadds, fmsubs and the paired singles' (NaNs as madd's).
 QILIN_INLINE double madd_single(double a, double c, double b, bool subtract) {
-    const double cr = round25(c), bs = subtract ? -b : b;
-    double r = fused(a, cr, bs);
-    if ((bits(r) & 0x1FFFFFFFull) == 0x10000000ull) [[unlikely]] r = madd_single_tie(a, cr, bs, r);
-    return is_nan(r) ? nan3(a, b, c) : r;
+    const double cr = round25(c), bs = subtract ? -b : b, r = fused(a, cr, bs);
+    if (is_nan(r)) [[unlikely]] return nan3(a, b, c);
+    if ((bits(r) & 0x1FFFFFFFu) == 0x10000000u) [[unlikely]] return madd_single_tie(a, cr, bs, r);  // half way between singles
+    return r;
 }
 QILIN_INLINE double neg_unless_nan(double d) { return is_nan(d) ? d : -d; }
 
@@ -782,13 +802,9 @@ QILIN_INLINE uint32_t compare(double a, double b) {
     return a < b ? 8u : a > b ? 4u : 2u;
 }
 
-// lfs and stfs: the PowerPC manual's conversions, bit by bit (no rounding,
-// signalling NaNs kept), not the host's float/double conversions.
-// A NaN: the bits move over, the exponent's top bit filling the three new ones
-// (out of line: rare).
+// lfs of a NaN: the same sign and fraction, with the fraction's new low bits zero.
 QILIN_RARE double load_single_nan(uint32_t x) {
-    const uint64_t v = x;
-    return from_bits(((v & 0xC0000000u) << 32) | uint64_t{7} << 59 | ((v & 0x3FFFFFFFu) << 29));
+    return from_bits(uint64_t{x & 0x80000000u} << 32 | kExp | uint64_t{x & 0x7FFFFFu} << 29);
 }
 // Any other value: the host's conversion, which is exact and gives the
 // manual's double (a denormal comes out normalised, as the manual has it).
@@ -798,77 +814,107 @@ QILIN_INLINE double load_single(uint32_t x) {
     if ((x & 0x7FFFFFFFu) > 0x7F800000u) [[unlikely]] return load_single_nan(x);
     return static_cast<double>(std::bit_cast<float>(x));
 }
+// stfs moves bits, it doesn't round (750CL User's Manual, table 2-44): the sign and the exponent's
+// top bit, then the exponent's low seven bits and the fraction's first 23, whatever the value: a NaN
+// stays signalling, and a number too large for a single isn't made an infinity. Only a value that is
+// a subnormal single (exponent field 874 to 896: 2^-149 up to 2^-126) has its fraction, with the one
+// before it, moved to its place. The manual doesn't say what a smaller one gives; here, the same bits
+// as a larger one.
+QILIN_INLINE uint32_t single_word(uint64_t i) {
+    return (static_cast<uint32_t>(i >> 32) & 0xC0000000u) | (static_cast<uint32_t>(i >> 29) & 0x3FFFFFFFu);
+}
 QILIN_INLINE uint32_t store_single(double d) {
-    const uint64_t x = bits(d);
-    const uint32_t e = static_cast<uint32_t>((x >> 52) & 0x7FF);
-    if (e > 896 || (x & ~kSign) == 0 || e < 874)  // below 874 the manual says undefined; this is what hardware does
-        return static_cast<uint32_t>(((x >> 32) & 0xC0000000u) | ((x >> 29) & 0x3FFFFFFFu));
-    uint32_t t = static_cast<uint32_t>(0x80000000u | ((x & kFrac) >> 21));
-    t >>= (905 - e);
-    return t | static_cast<uint32_t>((x >> 32) & 0x80000000u);
+    const uint64_t i = bits(d);
+    const uint32_t e = static_cast<uint32_t>(i >> 52) & 0x7FFu;
+    if (e - 874u <= 896u - 874u) [[unlikely]]
+        return (static_cast<uint32_t>(i >> 32) & 0x80000000u) | static_cast<uint32_t>(((i & kFrac) | (kFrac + 1)) >> (926u - e));
+    return single_word(i);
 }
 
-// fres and frsqrte: Broadway estimate tables and algorithms adapted from
-// Source/Core/Common/FloatUtils.cpp.
-// Copyright 2018 Dolphin Emulator Project (GPL-2.0-or-later).
-// Adapted for QilinRecomp. See docs/provenance.md.
-struct Estimate {
-    int32_t base, dec;
-};
-inline constexpr Estimate kResTable[32] = {
-    {0x7ff800, 0x3e1}, {0x783800, 0x3a7}, {0x70ea00, 0x371}, {0x6a0800, 0x340}, {0x638800, 0x313}, {0x5d6200, 0x2ea},
-    {0x579000, 0x2c4}, {0x520800, 0x2a0}, {0x4cc800, 0x27f}, {0x47ca00, 0x261}, {0x430800, 0x245}, {0x3e8000, 0x22a},
-    {0x3a2c00, 0x212}, {0x360800, 0x1fb}, {0x321400, 0x1e5}, {0x2e4a00, 0x1d1}, {0x2aa800, 0x1be}, {0x272c00, 0x1ac},
-    {0x23d600, 0x19b}, {0x209e00, 0x18b}, {0x1d8800, 0x17c}, {0x1a9000, 0x16e}, {0x17ae00, 0x15b}, {0x14f800, 0x15b},
-    {0x124400, 0x143}, {0x0fbe00, 0x143}, {0x0d3800, 0x12d}, {0x0ade00, 0x12d}, {0x088400, 0x11a}, {0x065000, 0x11a},
-    {0x041c00, 0x108}, {0x020c00, 0x106},
-};
-inline constexpr Estimate kRsqrtTable[32] = {
-    {0x1a7e800, -0x568}, {0x17cb800, -0x4f3}, {0x1552800, -0x48d}, {0x130c000, -0x435}, {0x10f2000, -0x3e7},
-    {0x0eff000, -0x3a2}, {0x0d2e000, -0x365}, {0x0b7c000, -0x32e}, {0x09e5000, -0x2fc}, {0x0867000, -0x2d0},
-    {0x06ff000, -0x2a8}, {0x05ab800, -0x283}, {0x046a000, -0x261}, {0x0339800, -0x243}, {0x0218800, -0x226},
-    {0x0105800, -0x20b}, {0x3ffa000, -0x7a4}, {0x3c29000, -0x700}, {0x38aa000, -0x670}, {0x3572000, -0x5f2},
-    {0x3279000, -0x584}, {0x2fb7000, -0x524}, {0x2d26000, -0x4cc}, {0x2ac0000, -0x47e}, {0x2881000, -0x43a},
-    {0x2665000, -0x3fa}, {0x2468000, -0x3c2}, {0x2287000, -0x38e}, {0x20c1000, -0x35e}, {0x1f12000, -0x332},
-    {0x1d79000, -0x30a}, {0x1bf4000, -0x2e6},
-};
+// ---- fres, frsqrte, ps_res and ps_rsqrte
+//
+// The console estimates 1/x and 1/sqrt(x) to one part in 4096 (750CL User's Manual, chapter 12):
+// the exponent by integer arithmetic, the fraction from a straight line over a short segment of x.
+// Its lines are the best fits of 2/x on [1, 2) and 2/sqrt(x) on [1, 4), a segment's chord lowered
+// by half of its largest gap, rounded to 14 or 15 bits; so they are worked out here, at compile
+// time. The unit test compares all 64 with the values Andrew Church published with tests validated
+// on a Wii U's processor (sources: docs/provenance.md).
+struct EstimateLine { uint32_t start, step; };  // the fraction where the segment begins, and what each step of x takes off it
+struct EstimateLines { EstimateLine res[32], rsqrt[32]; };
+
+consteval double estimate_root(double x) {  // Newton's method, for x in [1, 4]
+    double r = x;
+    for (int i = 0; i < 8; ++i) r = (r + x / r) / 2;
+    return r;
+}
+// The line for a convex function's values at a segment's ends and middle, in units of 1/scale; `lines` segments share it.
+consteval EstimateLine estimate_fit(double first, double middle, double last, double scale, int lines = 1) {
+    const double gap = (first + last) / 2 - middle;
+    return {static_cast<uint32_t>((first - 1 - gap / 2) * scale + 0.5), static_cast<uint32_t>((first - last) * scale / lines + 0.5)};
+}
+consteval EstimateLines estimate_lines() {
+    EstimateLines t{};
+    // 2/x: 32 segments of 1024 steps. From the 23rd on, one line serves two of them.
+    for (int i = 0; i < 32;) {
+        const int n = i < 22 ? 1 : 2;
+        const double a = 1 + i / 32.0, c = 1 + (i + n) / 32.0;
+        const EstimateLine whole = estimate_fit(2 / a, 4 / (a + c), 2 / c, 0x1p14, n);
+        uint32_t left = whole.start;
+        for (int k = 0; k < n; ++k, ++i) {
+            const uint32_t step = whole.step < left ? whole.step : left;  // the last line stops at 1.0
+            t.res[i] = {left << 10, step};
+            left -= step;
+        }
+    }
+    // 2/sqrt(x): 16 segments of 2048 steps an octave, [1, 2) to one bit less than [2, 4). They are
+    // kept in the order of a double's bits 48 to 52, where 1.0 (an odd exponent) comes second.
+    for (int i = 0; i < 32; ++i) {
+        const double octave = i < 16 ? 1 : 2, a = octave * (1 + i % 16 / 16.0), c = a + octave / 16;
+        const uint32_t unit = i < 16 ? 2 : 1;
+        const EstimateLine l = estimate_fit(2 / estimate_root(a), 2 / estimate_root((a + c) / 2), 2 / estimate_root(c), 0x1p15 / unit);
+        t.rsqrt[i ^ 16] = {(l.start * unit) << 11, (l.step < l.start ? l.step : l.start) * unit};
+    }
+    return t;
+}
+inline constexpr EstimateLines kEstimateLines = estimate_lines();
+
+// Operands whose reciprocal is no normal single: zero, infinity, NaN; below 2^-128 the largest
+// single; from 2^126 a zero (the result would be subnormal, and FPSCR[NI] is set).
+QILIN_RARE double estimate_reciprocal_special(uint64_t b) {
+    const uint64_t sign = b & kSign, magnitude = b ^ sign;
+    if (magnitude > kExp) return from_bits(b | kQuiet);
+    if (magnitude == 0) return from_bits(sign | kExp);
+    return from_bits(magnitude < 0x37F0000000000000ull ? sign | 0x47EFFFFFE0000000ull : sign);
+}
 inline double estimate_reciprocal(double v) {
-    const int64_t i = static_cast<int64_t>(bits(v));
-    const int64_t m = i & ((int64_t{1} << 52) - 1), s = static_cast<int64_t>(bits(v) & kSign);
-    int64_t e = i & static_cast<int64_t>(kExp);
-    if (m == 0 && e == 0) return std::copysign(std::numeric_limits<double>::infinity(), v);
-    if (e == static_cast<int64_t>(kExp)) return m == 0 ? std::copysign(0.0, v) : quiet(v);
-    if (e < (int64_t{895} << 52)) return std::copysign(static_cast<double>(std::numeric_limits<float>::max()), v);
-    if (e >= (int64_t{1149} << 52)) return std::copysign(0.0, v);
-    e = (int64_t{0x7FD} << 52) - e;
-    const int idx = static_cast<int>(m >> 37);
-    const Estimate& t = kResTable[idx / 1024];
-    return from_bits(static_cast<uint64_t>(s | e | (static_cast<int64_t>(t.base - (t.dec * (idx % 1024) + 1) / 2) << 29)));
+    const uint64_t b = bits(v);
+    const uint32_t e = static_cast<uint32_t>(b >> 52) & 0x7FFu;
+    if (e - 895u >= 254u) [[unlikely]] return estimate_reciprocal_special(b);
+    const EstimateLine& l = kEstimateLines.res[(b >> 47) & 31];
+    const uint32_t fraction = l.start - l.step * (static_cast<uint32_t>(b >> 37) & 1023u);  // 24 bits, the last one dropped
+    return from_bits((b & kSign) | uint64_t{2045u - e} << 52 | uint64_t{fraction >> 1} << 29);
+}
+
+// A positive number: its exponent field `e` (zero or less for a subnormal, normalised), and `b`
+// with the fraction and, in bit 52, the exponent's lowest bit.
+QILIN_INLINE double estimate_rsqrt_line(int32_t e, uint64_t b) {
+    const EstimateLine& l = kEstimateLines.rsqrt[(b >> 48) & 31];
+    const uint32_t fraction = l.start - l.step * (static_cast<uint32_t>(b >> 37) & 2047u);  // 26 bits
+    return from_bits(uint64_t{static_cast<uint32_t>(3068 - e) >> 1} << 52 | uint64_t{fraction} << 26);
+}
+QILIN_RARE double estimate_rsqrt_special(uint64_t b) {
+    const uint64_t magnitude = b & ~kSign;
+    if (magnitude > kExp) return from_bits(b | kQuiet);
+    if (magnitude == 0) return from_bits(b | kExp);
+    if (b & kSign) return from_bits(kDefaultNan);
+    if (b == kExp) return 0.0;
+    const int32_t shift = std::countl_zero(b) - 11, e = 1 - shift;
+    return estimate_rsqrt_line(e, ((b << shift) & kFrac) | uint64_t{static_cast<uint32_t>(e) & 1u} << 52);
 }
 inline double estimate_rsqrt(double v) {
-    const int64_t i = static_cast<int64_t>(bits(v));
-    int64_t m = i & ((int64_t{1} << 52) - 1);
-    const int64_t s = static_cast<int64_t>(bits(v) & kSign);
-    int64_t e = i & static_cast<int64_t>(kExp);
-    if (m == 0 && e == 0) return std::copysign(std::numeric_limits<double>::infinity(), v);
-    if (e == static_cast<int64_t>(kExp)) {
-        if (m == 0) return s ? std::numeric_limits<double>::quiet_NaN() : 0.0;
-        return quiet(v);
-    }
-    if (s) return std::numeric_limits<double>::quiet_NaN();
-    if (!e) {  // normalise a subnormal
-        do {
-            e -= int64_t{1} << 52;
-            m <<= 1;
-        } while (!(m & (int64_t{1} << 52)));
-        m &= (int64_t{1} << 52) - 1;
-        e += int64_t{1} << 52;
-    }
-    const int64_t lsb = e & (int64_t{1} << 52);
-    e = ((int64_t{0x3FF} << 52) - ((e - (int64_t{0x3FE} << 52)) / 2)) & static_cast<int64_t>(kExp);
-    const int idx = static_cast<int>((lsb | m) >> 37);
-    const Estimate& t = kRsqrtTable[idx / 2048];
-    return from_bits(static_cast<uint64_t>(s | e | (static_cast<int64_t>(t.base + t.dec * (idx % 2048)) << 26)));
+    const uint64_t b = bits(v);
+    if (b - (uint64_t{1} << 52) >= kExp - (uint64_t{1} << 52)) [[unlikely]] return estimate_rsqrt_special(b);  // not a positive normal number
+    return estimate_rsqrt_line(static_cast<int32_t>(b >> 52), b);
 }
 
 // ---- paired singles: GQR quantisation (psq_l / psq_st)
@@ -896,12 +942,11 @@ inline double dequantize(unsigned type, unsigned scale, uint32_t raw) {
     return static_cast<double>(v * pow2f(-signed_scale(scale)));
 }
 
-// stfs's conversion, but values in the single-subnormal range become signed zeros.
+// psq_st's float: as stfs, but what would be a subnormal single, or is smaller, is a zero of its sign.
 QILIN_INLINE uint32_t store_single_ftz(double d) {
-    const uint64_t x = bits(d);
-    const uint32_t e = static_cast<uint32_t>((x >> 52) & 0x7FF);
-    if (e > 896 || (x & ~kSign) == 0) return static_cast<uint32_t>(((x >> 32) & 0xC0000000u) | ((x >> 29) & 0x3FFFFFFFu));
-    return static_cast<uint32_t>((x >> 32) & 0x80000000u);
+    const uint64_t i = bits(d);
+    if ((i & kExp) <= uint64_t{896} << 52) return static_cast<uint32_t>(i >> 32) & 0x80000000u;
+    return single_word(i);
 }
 
 // One element to store: scaled in single precision, clamped, truncated toward

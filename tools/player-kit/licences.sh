@@ -10,7 +10,7 @@ lic=$3
 . "$(cd "$(dirname "$0")" && pwd)/game.sh"
 mkdir -p "$lic/$PACKAGE" "$lic/SDL3" "$lic/Dear ImGui" "$lic/Vulkan-Headers" "$lic/volk" "$lic/SMAA" "$lic/FidelityFX-FSR" \
          "$lic/FidelityFX-SDK" "$lic/Western font" "$lic/libchdr"
-if [ "${4:-}" = crlf ]; then sed 's/$/\r/' "$root/LICENSE" > "$lic/$PACKAGE/LICENSE.txt"; else cp "$root/LICENSE" "$lic/$PACKAGE/LICENSE.txt"; fi  # GPL-3.0
+if [ "${4:-}" = crlf ]; then sed 's/$/\r/' "$root/LICENSE" > "$lic/$PACKAGE/LICENSE.txt"; else cp "$root/LICENSE" "$lic/$PACKAGE/LICENSE.txt"; fi  # all rights reserved
 cp "$build/_deps/sdl3-src/LICENSE.txt" "$lic/SDL3/"
 imgui=$(sed -n 's/^FETCHCONTENT_SOURCE_DIR_IMGUI:PATH=//p' "$build/CMakeCache.txt")
 [ -n "$imgui" ] || imgui="$build/_deps/imgui-src"

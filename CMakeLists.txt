@@ -441,7 +441,7 @@ if(BUILD_TESTING)
 
     # The runtime's floating-point helpers against exact rational arithmetic
     # (recomp/tests/fp/fp_check.py): rounding, the NI flush, round25, the single multiply-add's one
-    # rounding, conversions, quantisation, and fres/frsqrte (with hardware results for frsqrte).
+    # rounding, conversions, quantisation, and fres/frsqrte (with exact results from Andrew Church's tests).
     # The differential tests' reference calls the same helpers as lifted code, so this is the check
     # of the arithmetic itself. Built with this compiler and run on this CPU, so each CI platform
     # checks its own FPU's part in the results. (From Punch-Out!! and Mario Kart: Double Dash!!

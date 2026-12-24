@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Floating point
+
+- The floating-point estimates (`fres`, `frsqrte`, `ps_res`, `ps_rsqrte`), `stfs` and `psq_st`'s conversions, `lfs` of a NaN, the 25-bit rounding and the single multiply-add's one rounding are now the author's own code, from AV-Flipper QilinRecomp, in place of code adapted from Dolphin (GPL-2.0-or-later); the `frsqrte` test values from Dolphin's unit tests are replaced by Andrew Church's, on which no copyright is claimed (`docs/provenance.md`). Compared bit for bit with the old code, everything gives the same results but one case, where the old one was wrong: a single multiply-add with a double operand whose terms nearly cancel and leave a result exactly half way between two singles was sometimes rounded to the wrong neighbour. Releases before this one contain the old code.
+
 ### Saves and captures
 
 - Settings, F9 captures and F12 screenshots are written on a thread of their own. F3, F11, closing the menu, the window's size at exit and the game changing its sound or video mode each wrote billy.ini with a disk sync on the thread that presents the picture; an F9 capture wrote its archive (megabytes) and F12 encoded and synced its PNG there too, so the game stopped for the write. Only the newest of several settings saves waiting is written. Failures are still said on screen. The writes are waited for when the program ends, restarts or stops on an error.
@@ -9,6 +13,12 @@
 
 ### Graphics
 
+- A copy of the frame buffer in RGB565 or RGB5A3 has exactly the colours of a texture with the same bits: the top bits repeated below, no longer the nearest fraction of 31 or 63 (one step of 255 in some values).
+- A half-size copy with the vertical filter on keeps each line it reads inside the copied area, so its first and last rows are filtered as the rest. The box of four pixels could reach a line too far there.
+- The graphics shaders, the recorder's lights, viewport, depth range and fog terms, and the table that makes logic operations by blending are now the author's own code, starting from AV-Flipper QilinRecomp's, in place of versions that may have been adapted from Dolphin's (GPL-2.0-or-later; `docs/provenance.md`). Releases before this one contain the old code. The render test checks them case by case: lights, texture coordinates, the texture environment, indirect textures, fog, Z textures, decals, lines and points, 16-bit colour and depth, and every copy format.
+- Half aspect (GXSetFieldMode) halves the height of lines only; points keep their size, as in the console's library.
+- A mirrored viewport (a negative width or height) lands exactly where the plain one does, no longer a sixth of a console pixel off, and a 16-bit depth copy is right in both of the formats games ask for it in.
+- On graphics cards without logic operations, the ones made by blending are right for black and white in all but two cases (or-reverse and nand).
 - Renderer: a vertex format written through one of the command processor's register aliases (0x58 for 0x50, 0x7B for 0x73, as the console decodes them) now takes effect, in the decoder and in the display-list copier alike; it was stored where nothing read it, and the next draw's vertices were misread.
 - Recording the game's frames takes less of the GPU thread's time: about 9-11% less in a captured stage frame (1165 draws, 65,000 vertices) and the title screen, the picture unchanged. The frame's vertices and indices grow without a call for every primitive, the vertex decoders skip their index checks where every array they read holds as many elements as an index can number, and the decode checks and the rare formats' reader no longer weigh on the usual path.
 - `--bench-record` also gives the recording thread's CPU time (median, lower quarter, fastest), which a busy machine moves less than the clock's times.
@@ -19,9 +29,9 @@
 - Fog that thickens toward the screen's sides (range fog) follows the game's own table instead of a guessed curve, measured from the right place on the screen. The table's factors (256 and up) multiply the fog's distance; they divided it, which thinned the fog at the sides instead.
 - The 16-bit depth mode keeps 16 bits of depth, as the console does; dithering comes after fog.
 - Textures preloaded into texture memory, palettes kept high in texture memory, decals drawn flat on the surface under them (co-planar drawing) and the indirect-texture LOD option are now handled; several things that stopped the game (a preload, an unknown texture format, a display list calling another, palettes past the end of texture memory) now draw on and are logged.
-- Indirect-texture effects that use the smaller offset formats or bump alpha use the console's bits, so distortion and bump effects no longer come out too strong or banded.
-- Models no longer show black or random-coloured specks where a normal is missing or a spot or specular light sits exactly on a vertex; embossed surfaces no longer get their coordinates transformed twice.
-- Point sprites show their whole texture across the point instead of one colour. Depth textures read the texture's swapped channels, as the console does.
+- Indirect-texture effects that use the smaller offset formats take the offset from the high bits of each byte and the bump alpha from the low ones, as the console's library documents them. The game uses neither.
+- Models no longer show black or random-coloured specks where a normal is missing or a spot or specular light sits exactly on a vertex.
+- Point sprites show their whole texture across the point instead of one colour. Depth textures take the last texture stage's texel.
 - Pictures drawn into a 16-bit (RGB565) frame buffer, and copies made from it, have the console's colour depth; screen clears store the frame buffer's reduced colour depth too, so cleared areas match drawn ones in effects that copy the screen.
 - Textures drawn smaller than their size use the game's own minifying filter. Drawing while the frame buffer is set up for a depth copy keeps its depth testing. With FSR 3 upscaling, lines and points keep their size.
 - A texture whose mipmaps would run past the end of memory no longer stops the game.
@@ -75,6 +85,7 @@
 
 ### Sound
 
+- The DSP's address registers, product rounding, sample reading and ROM mixers, and its boot and control, are now the author's own code in place of versions that may have been adapted from Dolphin's (GPL-2.0-or-later; `docs/provenance.md`). Releases before this one contain the old code. A new test drives the DSP's start, its loader, a switch of tasks and what must stop with a message.
 - After a hitch the sound fades out and back in instead of clicking, comes back about 40 ms sooner, and no longer stutters while catching up; dropping late sound crossfades instead of jumping.
 - Sound runs on the GameCube's own audio clock (32028 Hz rather than a round 32000), so music and effects keep time with the game instead of drifting 0.09% slow, and reach the speakers 5 ms sooner. After a long hitch no slice of sound is dropped.
 - Sounds that use the console's high-quality resampler, the audio interface's timed interrupt and several DSP register uses no longer stop the game.

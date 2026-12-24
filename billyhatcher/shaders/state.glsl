@@ -1,75 +1,129 @@
-// The per-draw GX state (gx.hpp's State: keep the two in step), as the frame keeps it: in
-// blocks of 256 bytes (sixteen vectors), a state sharing each block that is the same as the
-// state's before (gx.hpp's States). The buffer holds the frame's blocks; pc.blocks says where
-// each of the draw's state's twenty starts (in vectors). Every member is 16-byte vectors, so
-// none crosses a block.
+// What the GX shaders (gx.vert, gx.frag) and FSR 3's motion pass (fsr3_object_motion.vert) share: a
+// draw's push constants, its state in the states' buffer, and the arithmetic of a vertex's position.
 //
-// A picture between frames (renderer.cpp's draw_picture) draws with the frame's own commands
-// and push constants, so it can't change pc.blocks: for the blocks it may blend (BLENDED,
-// interp.hpp's kBlendedBlocks: keep the two in step) the vector at pc.table (0: none, a frame not
-// held for pictures) says whether a table after it gives each state's twenty instead (x: 1, a
-// picture's; 0, the frame's own drawing), five vectors a state, as numbers of blocks.
-struct Light {
-    vec4 color, cosatt, distatt, pos, dir;
-};
-layout(std430, set = 0, binding = 0) readonly buffer States {
-    uvec4 st[];
-};
-layout(push_constant) uniform Push {
-    uvec4 blocks[5];
-    uint state;  // the draw's state (its row of the table below)
-    uint has;    // gx::Has
-    uint flags;  // 1: the blend reads source alpha: the TEV's alpha is written (a constant
-                 // alpha then comes from a second pass, renderer.cpp), unless 0x200: the
-                 // constant is written and ocol1 carries the TEV's alpha (dual-source blending);
-                 // bits 4-5: a logic op's help (1 output 0, 2 output 1, 3 invert the output);
-                 // 0x100: true colour (eight bits a channel in an EFB with alpha or of RGB565, no dither);
-                 // 0x400: a point (its texture coordinates may be offset across it)
-    float scale; // EFB pixels to target pixels
-    float point_size;  // points: in target pixels
-    float scale_x;     // the same across: more than `scale` where the picture is shown wider than drawn for
-    uint table;        // the vector saying whether there is a table, then the table (0: none)
-} pc;
-const uint BLENDED = 0x1C3Fu;
+// First the project's part, the layout: it is the C++'s (renderer.cpp's Push, and gx.hpp's State and
+// States). From "the position" on it is the console's arithmetic, and the same for any project.
 
-// Whether the blended blocks come from a picture's table (vertex_main's two copies: gx.vert).
-bool g_table = false;
+// A state is 315 vectors of 16 bytes, cut into 20 blocks of 16; neighbouring blocks may lie anywhere,
+// so every vector is looked up by itself. The vectors where its members start:
+const uint AT_MATRICES = 0u;          // 64 rows: positions and texture coordinates
+const uint AT_NORMAL_MATRICES = 64u;  // 32 rows
+const uint AT_DUAL_MATRICES = 96u;    // 64 rows
+const uint AT_LIGHTS = 160u;          // 8 lights of 5: colour, cosine and distance attenuation, position, direction
+const uint AT_PROJECTION = 200u;      // 4 rows
+const uint AT_CLIP = 204u;
+const uint AT_MATERIALS = 205u;       // ambient 0 and 1, material 0 and 1
+const uint AT_XF = 209u;              // 8 vectors of XF registers
+const uint AT_BP = 217u;              // the 256 BP registers, four to a vector
+const uint AT_SIZES = 281u;           // map i's size in xy, coordinate i's scale in zw
+const uint AT_TEV = 289u;             // PREV, C0, C1, C2
+const uint AT_KONST = 293u;
+const uint AT_INDIRECT = 297u;        // 3 matrices of 2 rows
+const uint AT_FOG_B = 303u;
+const uint AT_FOG_COLOR = 304u;
+const uint AT_FOG = 307u;
+const uint AT_FOG_RANGE = 309u;
+const uint AT_FROZEN = 312u;         // a decal's reference triangle: 3 corners; the first's w, its matrix's row plus one, or 0
 
-// The state's vector v (State's members in order, 16 bytes each).
-uint block_at(uint b) {
-    return g_table && ((BLENDED >> b) & 1u) != 0u ? st[pc.table + 1u + pc.state * 5u + (b >> 2)][b & 3u] << 4 : pc.blocks[b >> 2][b & 3u];
+layout(set = 0, binding = 0, std430) readonly buffer States { uvec4 at[]; } states;
+
+layout(push_constant) uniform Draw {
+    uvec4 blocks[5];  // where each block of the state starts, in vectors
+    uint row;         // the state's number: its row of the table, below
+    uint has;         // the vertex's attributes (HAS_)
+    uint flags;       // (FLAG_)
+    float scale_y;    // target pixels a console pixel, down and across
+    float point_size; // of Vulkan's points; or a quad line's or point's half extents, as two half floats (gx.vert)
+    float scale_x;
+    uint table;       // the table's place, 0 for none
+} draw;
+
+const uint HAS_NORMAL = 0x2u, HAS_TANGENT = 0x4u, HAS_BINORMAL = 0x8u, HAS_COLOR0 = 0x10u, HAS_TEXCOORD0 = 0x40u;
+const uint FLAG_BLENDS_BY_ALPHA = 0x1u, FLAG_TRUE_COLOR = 0x100u, FLAG_DUAL_SOURCE = 0x200u;
+const uint FLAG_POINTS = 0x400u;                              // Vulkan's own points
+const uint FLAG_QUAD_LINES = 0x800u, FLAG_QUAD_POINTS = 0x1000u;  // GX's lines and points, made into quads
+
+// The table: for a picture between two frames (and for the motion pass's last frame) these blocks
+// come from other copies, whose numbers the state's row has, a component a block after a first
+// vector of its own. interp.hpp's kBlendedBlocks is the same set.
+const uint TABLE_BLOCKS = 0x1C3Fu;
+
+// Vector v of the draw's state. `tabled` says whose copy of the blended blocks; every caller passes a
+// constant, so the choice costs nothing. (A push constant vector is read whole and then picked from:
+// v may differ between vertices, and push constants may only be indexed by what a draw has in common.
+// For that reason too, `quarter`, the part of `blocks` v is in, is the caller's: a constant.)
+uvec4 state_in(const bool tabled, uint quarter, uint v) {
+    uint block = v >> 4u;
+    if (tabled && ((TABLE_BLOCKS >> block) & 1u) != 0u) {
+        uvec4 numbers = states.at[draw.table + 1u + 5u * draw.row + quarter];
+        return states.at[numbers[block & 3u] * 16u + (v & 15u)];
+    }
+    uvec4 starts = draw.blocks[quarter];
+    return states.at[starts[block & 3u] + (v & 15u)];
 }
-uvec4 state_u(uint v) { return st[block_at(v >> 4) + (v & 15u)]; }
-vec4 state_f(uint v) { return uintBitsToFloat(state_u(v)); }
-ivec4 state_i(uint v) { return ivec4(state_u(v)); }
-// The same for a member in no block of BLENDED (interp.cpp checks which those are): no table.
-uvec4 own_u(uint v) { return st[pc.blocks[v >> 6][(v >> 4) & 3u] + (v & 15u)]; }
-vec4 own_f(uint v) { return uintBitsToFloat(own_u(v)); }
-ivec4 own_i(uint v) { return ivec4(own_u(v)); }
-// Where each member starts, in vectors (gx.hpp's static_asserts check the same).
-vec4 st_posmtx(uint i) { return state_f(i); }               // 64
-vec4 st_nrmmtx(uint i) { return state_f(64u + i); }         // 32
-vec4 st_postmtx(uint i) { return own_f(96u + i); }          // 64
-Light st_light(uint i) {                                    // 8 of 5
-    uint v = 160u + i * 5u;
-    return Light(state_f(v), state_f(v + 1u), state_f(v + 2u), state_f(v + 3u), state_f(v + 4u));
-}
-vec4 st_projection(uint i) { return state_f(200u + i); }    // 4
-vec4 st_pixel_center() { return state_f(204u); }
-ivec4 st_materials(uint i) { return state_i(205u + i); }    // 4
-uvec4 st_xf(uint i) { return own_u(209u + i); }             // 8
-// bp: 217, 64
-ivec4 st_texdims(uint i) { return own_i(281u + i); }        // 8
-ivec4 st_tev_regs(uint i) { return own_i(289u + i); }       // 4
-ivec4 st_konst(uint i) { return own_i(293u + i); }          // 4
-ivec4 st_indmtx(uint i) { return own_i(297u + i); }         // 6
-ivec4 st_misc(uint i) { return own_i(303u + i); }           // 4
-vec4 st_fog(uint i) { return own_f(307u + i); }             // 2
-vec4 st_fog_range(uint i) { return own_f(309u + i); }       // 3
-vec4 st_zfreeze(uint i) { return own_f(312u + i); }         // 3
+// The same where v is one value for the whole draw.
+uvec4 state(const bool tabled, uint v) { return state_in(tabled, v >> 6u, v); }
 
-uint bp_dyn(uint i) { return own_u(217u + (i >> 2))[i & 3u]; }
-#ifndef BP_SPECIALIZED  // gx.frag reads the shape registers from specialisation constants
-uint bp(uint i) { return bp_dyn(i); }
-#endif
-uint bits(uint v, uint at, uint n) { return bitfieldExtract(v, int(at), int(n)); }
+// BP register `reg` of the draw. (The BP registers are no part of the table: always the draw's own.)
+uint bp(uint reg) { return state(false, AT_BP + (reg >> 2u))[reg & 3u]; }
+
+// How far a texture coordinate moves across a line or a point, by GXSetLineWidth's and GXSetPointSize's
+// code (libogc's GX_TO_*): nothing, then a sixteenth, an eighth .. one. (Past one: one; no source has it.)
+float across_amount(uint code) { return code == 0u ? 0.0 : exp2(float(min(code, 5u)) - 5.0); }
+// Whether coordinate i moves so: GXEnableTexOffsets's bits (BP 0x30 + 2i), 18 for lines and 19 for points.
+bool moves_across(uint i, uint bit) { return ((bp(0x30u + 2u * i) >> bit) & 1u) != 0u; }
+
+vec4 matrix_row(const bool tabled, uint row) { return uintBitsToFloat(state_in(tabled, 0u, AT_MATRICES + (row & 63u))); }
+
+// ---- the position
+//
+// gx.vert and the motion pass have to agree to the last bit: the second is tested against the first's
+// depth. Both come here, everything is `precise` (no sum may be fused in one shader and not in the
+// other), and the sums are written out, a dot product's order being the driver's to choose.
+float times_point(vec4 row, vec3 p) {
+    precise float sum = row.x * p.x + row.y * p.y + row.z * p.z + row.w;
+    return sum;
+}
+// The sizes of what it adds up, which its rounding goes by.
+float size_of_terms(vec4 row, vec3 p) {
+    precise float sum = abs(row.x * p.x) + abs(row.y * p.y) + abs(row.z * p.z) + abs(row.w);
+    return sum;
+}
+vec3 eye_position(const bool tabled, vec3 position, uint row) {
+    precise vec3 eye = vec3(times_point(matrix_row(tabled, row), position), times_point(matrix_row(tabled, row + 1u), position),
+                            times_point(matrix_row(tabled, row + 2u), position));
+    return eye;
+}
+vec4 clip_position(const bool tabled, vec3 eye) {
+    precise vec4 p;
+    p.x = times_point(uintBitsToFloat(state(tabled, AT_PROJECTION)), eye);
+    p.y = times_point(uintBitsToFloat(state(tabled, AT_PROJECTION + 1u)), eye);
+    vec4 depth_row = uintBitsToFloat(state(tabled, AT_PROJECTION + 2u));
+    p.z = times_point(depth_row, eye);
+    p.w = times_point(uintBitsToFloat(state(tabled, AT_PROJECTION + 3u)), eye);
+    // To Vulkan's clip space. GX's depth runs from -w (near) to 0 (far); z and w of `clip` turn that
+    // into w to 0, or into a part of it where the viewport can't. The signs of its x and y are those of
+    // the viewport's half sizes (Vulkan is given positive ones): a negative one mirrors the picture.
+    // Their sizes then move it, right and down to left and up, to where the console samples a pixel.
+    // That is a place on the screen, the same whichever way round the picture is: after the mirroring,
+    // and never turned round with it. Vulkan's y points down, as the console's screen does.
+    vec4 clip = uintBitsToFloat(state(tabled, AT_CLIP));
+    precise vec4 q;
+    q.x = (clip.x < 0.0 ? -p.x : p.x) - p.w * abs(clip.x);
+    q.y = (clip.y < 0.0 ? -p.y : p.y) - p.w * abs(clip.y);
+    q.z = p.w * clip.w - p.z * clip.z;
+    q.w = p.w;
+    // A depth outside by no more than rounding is on the plane: a flat picture drawn at the near or the
+    // far plane, a ten-millionth in front of it once transformed, would else be cut away whole.
+    // With a projection's two terms, z is rounded four times above (a product, a sum, and the same
+    // for `clip`), each by at most 2^-24 of the terms' size: 2^-22 in all. The terms are the measure,
+    // not w: far away in perspective they are much the smaller, and a share of w would let in what lies
+    // well past the far plane.
+    precise float slack = (size_of_terms(depth_row, eye) * abs(clip.z) + abs(p.w * clip.w)) * (1.0 / 4194304.0);
+    precise float past_near = q.z - q.w;
+    if (q.w > 0.0) {
+        if (past_near > 0.0 && past_near <= slack) q.z = q.w;
+        else if (q.z < 0.0 && -q.z <= slack) q.z = 0.0;
+    }
+    return q;
+}

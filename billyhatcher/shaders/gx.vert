@@ -1,291 +1,297 @@
-// GX's transform unit: position and normal matrices, the projection, the
-// two lighting channels and texture coordinate generation, as Dolphin's
-// vertex ubershader computes them (UberShaderVertex.cpp, UberShaderCommon.cpp).
 #version 450
 #extension GL_GOOGLE_include_directive : require
+// Every GX draw's vertices: what the console's transform unit (XF) does with one. The position, the
+// four colour channels with their lights, and up to eight texture coordinates, all from the XF
+// registers and memory in the draw's state (state.glsl). Then what the console's setup unit does with
+// the finished vertices of a line, a point or a co-planar decal.
+//
+// Sources: YAGCD 5.11.3-5.11.4 for the registers, US patents 6,639,595 (lighting) and 7,307,640
+// (emboss), and libogc's gx.h and gx.c. What no source says is marked "observed": this renderer has
+// always done so.
 #include "state.glsl"
 
-layout(location = 0) in vec3 a_pos;
-layout(location = 1) in vec3 a_normal;
-layout(location = 2) in vec3 a_tangent;
-layout(location = 3) in vec3 a_binormal;
-layout(location = 4) in vec4 a_color0;
-layout(location = 5) in vec4 a_color1;
-layout(location = 6) in vec2 a_uv[8];
-layout(location = 14) in uvec3 a_mtx;
+layout(location = 0) in vec3 position;
+layout(location = 1) in vec3 normal;
+layout(location = 2) in vec3 tangent;
+layout(location = 3) in vec3 binormal;
+layout(location = 4) in vec4 color0;
+layout(location = 5) in vec4 color1;
+layout(location = 6) in vec2 texcoord[8];
+layout(location = 14) in uvec3 matrix_rows;  // nine bytes: the position's row, then each texture coordinate's
 
-layout(location = 0) out vec4 colors_0;
-layout(location = 1) out vec4 colors_1;
-layout(location = 2) out vec3 tex[8];
-
-const uint HAS_COL0 = 16u;
-// pc.flags: the draw's lines (EXPAND_LINES) or points (EXPAND_POINTS) drawn as quads (gx.hpp's
-// Draw::expand): pc.point_size holds the half extents, as two halves (gx.hpp's expand_extents).
-const uint EXPAND_LINES = 0x800u, EXPAND_POINTS = 0x1000u;
-
-uint mtx_index(uint i) {  // 0: position, 1-8: texture matrices
-    return (a_mtx[i >> 2] >> ((i & 3u) * 8u)) & 0xFFu;
-}
-
-ivec4 lighting(uint index, uint attnfunc, uint diffusefunc, vec3 pos, vec3 normal) {
-    vec3 ldir, cosAttn, distAttn;
-    float dist, dist2, attn;
-    Light L = st_light(index);
-    switch (attnfunc) {
-    case 0u:  // none
-    case 2u:  // directional
-        ldir = L.pos.xyz - pos;
-        attn = 1.0;
-        ldir = dot(ldir, ldir) == 0.0 ? normal : normalize(ldir);  // (a light at the vertex: along the normal)
-        break;
-    case 1u:  // specular
-        ldir = L.pos.xyz - pos;
-        ldir = dot(ldir, ldir) == 0.0 ? normal : normalize(ldir);  // (as above: no NaN at the vertex)
-        attn = (dot(normal, ldir) >= 0.0) ? max(0.0, dot(normal, L.dir.xyz)) : 0.0;
-        cosAttn = L.cosatt.xyz;
-        distAttn = diffusefunc == 0u || dot(L.distatt.xyz, L.distatt.xyz) == 0.0 ? L.distatt.xyz : normalize(L.distatt.xyz);
-        attn = max(0.0, dot(cosAttn, vec3(1.0, attn, attn * attn))) / dot(distAttn, vec3(1.0, attn, attn * attn));
-        break;
-    case 3u:  // spot
-        ldir = L.pos.xyz - pos;
-        dist2 = dot(ldir, ldir);
-        dist = sqrt(dist2);
-        ldir = dist2 == 0.0 ? normal : ldir / dist;  // (a light at the vertex: along the normal, not 0/0)
-        attn = max(0.0, dot(ldir, L.dir.xyz));
-        attn = max(0.0, L.cosatt.x + L.cosatt.y * attn + L.cosatt.z * attn * attn) / dot(L.distatt.xyz, vec3(1.0, dist, dist2));
-        break;
-    default:
-        attn = 1.0;
-        ldir = normal;
-        break;
-    }
-    switch (diffusefunc) {
-    case 0u: return ivec4(round(attn * L.color));
-    case 1u: return ivec4(round(attn * dot(ldir, normal) * L.color));
-    case 2u: return ivec4(round(attn * max(0.0, dot(ldir, normal)) * L.color));
-    default: return ivec4(0);
-    }
-}
-
-// The same vertex must land at exactly the same depth in every pipeline: GX
-// games draw a surface again with the depth test EQUAL (multipass lighting,
-// shadows, decals), and a driver may otherwise compile the position's maths
-// differently per pipeline (fusing a multiply-add in one and not another),
-// so the second pass fails in bands and triangles.
+layout(location = 0) out vec4 lit0;
+layout(location = 1) out vec4 lit1;
+layout(location = 2) out vec3 coord[8];  // s, t, q: divided by q for each pixel
 invariant gl_Position;
 
-// Where a position lands, as vertex_main places it (x, y and w: a line's other end, for its direction).
-vec3 placed(vec3 raw, uint posidx) {
-    vec4 rawpos = vec4(raw, 1.0);
-    vec4 pos = vec4(dot(st_posmtx(posidx), rawpos), dot(st_posmtx(posidx + 1u), rawpos), dot(st_posmtx(posidx + 2u), rawpos), 1.0);
-    vec4 o = vec4(dot(st_projection(0), pos), dot(st_projection(1), pos), 0.0, dot(st_projection(3), pos));
-    o.xy *= sign(st_pixel_center().xy * vec2(1.0, -1.0));
-    o.xy = o.xy - o.w * st_pixel_center().xy;
-    return vec3(o.x, -o.y, o.w);
+float dot_self(vec3 v) { return dot(v, v); }
+// v at length one; a zero vector stays zero (no source says what the console makes of it).
+vec3 unit(vec3 v) {
+    float d = dot_self(v);
+    return d > 0.0 ? v * inversesqrt(d) : vec3(0.0);
 }
 
-// A line's or point's quad (gx.hpp's kExpandUv): this vertex moved out to its corner, as GX's setup
-// unit widens them. A line is widened across its minor axis: up and down where it runs more across
-// the screen than down it (in pixels), else left and right, half its width each way, its ends not
-// extended; a point is a square of its size about its vertex. With BP 0x22 bit 22 (GXSetFieldMode's
-// half aspect ratio: each EFB line shown twice) the height is halved. Texture coordinates whose
-// SU_SSIZE says so (bit 18 for lines, 19 for points) grow across the quad by BP 0x22's offset (bits
-// 16-18 for lines, 19-21 for points): a line's s on its far side, a point's s and t to its right and
-// bottom, as the hardware's point sprites.
-void expand(inout vec4 position, inout vec3 o_tex[8]) {
-    bool points = (pc.flags & EXPAND_POINTS) != 0u;
-    uint code = uint(a_uv[7].y);
-    uint corner = code >> 6;
-    vec2 ext = unpackHalf2x16(floatBitsToUint(pc.point_size));
-    uint lp = bp_dyn(0x22u);
-    float down = bits(lp, 22u, 1u) != 0u ? ext.y * 0.5 : ext.y;
-    vec2 offset, grow;
-    if (points) {
-        vec2 c = vec2(float(corner & 1u), float(corner >> 1));
-        offset = (c * 2.0 - 1.0) * vec2(ext.x, down);
-        grow = c;
-    } else {
-        vec3 other = placed(vec3(a_uv[6], a_uv[7].x), code & 63u);
-        // The direction in device coordinates, times both ends' w (the signs of the two agree; only
-        // the two components' sizes are compared, in pixels: ext is a pixel's share of each axis).
-        vec2 d = other.xy * position.w - position.xy * other.z;
-        float side = (corner & 1u) != 0u ? 1.0 : -1.0;
-        offset = abs(d.x) * ext.y >= abs(d.y) * ext.x ? vec2(0.0, side * down) : vec2(side * ext.x, 0.0);
-        grow = vec2(float(corner & 1u), 0.0);
-    }
-    position.xy += offset * position.w;
-    const float kOffsets[8] = float[8](0.0, 1.0 / 16.0, 1.0 / 8.0, 1.0 / 4.0, 1.0 / 2.0, 1.0, 1.0, 1.0);
-    float amount = kOffsets[points ? bits(lp, 19u, 3u) : bits(lp, 16u, 3u)];
-    uint enable = points ? 19u : 18u;
-    for (uint i = 0u; i < 8u; i++)
-        if (bits(bp_dyn(0x30u + 2u * i), enable, 1u) != 0u) o_tex[i].xy += grow * amount;
+// ---- normals
+
+struct Surface {
+    vec3 at;        // the vertex in eye space
+    vec3 normal;    // the unit normal there
+    uint row;       // the position matrix's row
+};
+
+// One index selects both matrices: the normal matrix's rows are 32 to memory, and wrap (observed).
+vec3 turned(const bool tabled, uint row, vec3 v) {
+    return vec3(dot(uintBitsToFloat(state_in(tabled, 1u, AT_NORMAL_MATRICES + (row & 31u))).xyz, v),
+                dot(uintBitsToFloat(state_in(tabled, 1u, AT_NORMAL_MATRICES + ((row + 1u) & 31u))).xyz, v),
+                dot(uintBitsToFloat(state_in(tabled, 1u, AT_NORMAL_MATRICES + ((row + 2u) & 31u))).xyz, v));
 }
 
-// A point of an object as vertex_main places it in clip space, under position matrix row `posidx`.
-vec4 clip_position(vec3 raw, uint posidx) {
-    vec4 rawpos = vec4(raw, 1.0);
-    vec4 pos = vec4(dot(st_posmtx(posidx), rawpos), dot(st_posmtx(posidx + 1u), rawpos), dot(st_posmtx(posidx + 2u), rawpos), 1.0);
-    vec4 o = vec4(dot(st_projection(0), pos), dot(st_projection(1), pos), dot(st_projection(2), pos), dot(st_projection(3), pos));
-    o.z = o.w * st_pixel_center().w - o.z * st_pixel_center().z;
-    o.xy *= sign(st_pixel_center().xy * vec2(1.0, -1.0));
-    o.xy = o.xy - o.w * st_pixel_center().xy;
-    return vec4(o.x, -o.y, o.z, o.w);
+// ---- lights
+
+// A channel's control register.
+const uint LIT = 0x2u, MATERIAL_VERTEX = 0x1u, AMBIENT_VERTEX = 0x40u;
+const uint ATTENUATED = 0x200u, SPOT = 0x400u;
+const uint LIGHT_BITS = 0x7FBCu;  // the lights and how they shine: all but the material's and ambient's sources
+uint lights_of(uint control) { return ((control >> 2u) & 0xFu) | ((control >> 7u) & 0xF0u); }
+
+vec4 light_vector(const bool tabled, uint light, uint k) { return uintBitsToFloat(state(tabled, AT_LIGHTS + 5u * light + k)); }
+
+// max(0, c0 + c1 x + c2 x^2) over a second polynomial, as a number whatever they are: a light's
+// share is a small integer in the end, so a limit far above any that shows is no loss.
+const float BRIGHTEST = 100000.0;
+float falloff(vec3 above, float x, vec3 below, float y) {
+    float top = max(0.0, above.x + x * (above.y + x * above.z));
+    float bottom = below.x + y * (below.y + y * below.z);
+    if (bottom == 0.0) return top > 0.0 ? BRIGHTEST : 0.0;
+    return clamp(top / bottom, -BRIGHTEST, BRIGHTEST);
 }
 
-// GXSetCoPlanar (BP 0x00 bit 19, zfreeze): the draw's depth is the reference triangle's, the last
-// drawn before it was set (state.glsl's st_zfreeze: its corners, in the object space of position
-// matrix row `row`), as the setup unit keeps that triangle's plane of depth for the decals after
-// it. Each vertex takes the plane's depth where it lands on the screen; the rasteriser interpolates
-// depth linearly across the screen, so every pixel between gets the plane's own. A reference behind
-// the eye or seen edge on has no plane: the draw keeps its own depth.
-void freeze_depth(inout vec4 position, uint row) {
-    vec4 a = clip_position(st_zfreeze(0u).xyz, row), b = clip_position(st_zfreeze(1u).xyz, row), c = clip_position(st_zfreeze(2u).xyz, row);
-    if (!(a.w > 0.0 && b.w > 0.0 && c.w > 0.0 && position.w > 0.0)) return;
-    vec3 A = a.xyz / a.w, B = b.xyz / b.w, C = c.xyz / c.w;
-    vec3 n = cross(B - A, C - A);
-    if (!(abs(n.z) > 1e-20)) return;
-    vec2 p = position.xy / position.w;
-    position.z = (A.z - (n.x * (p.x - A.x) + n.y * (p.y - A.y)) / n.z) * position.w;
-}
+// What one light adds to a channel, RGBA in 1/255ths.
+ivec4 shine(const bool tabled, uint light, uint control, Surface s) {
+    vec3 way = light_vector(tabled, light, 3u).xyz - s.at;
+    float squared = min(dot_self(way), 3e38);  // (never infinite: lights that only have a direction are put very far away)
+    bool attenuated = (control & ATTENUATED) != 0u;
+    // From the vertex to the light. With the light in the vertex there is no direction: the normal
+    // if nothing else asks for one (observed), else none.
+    vec3 toward = squared > 0.0 ? way * inversesqrt(squared) : attenuated ? vec3(0.0) : s.normal;
+    float facing = dot(s.normal, toward);
 
-void vertex_main() {
-    vec4 rawpos = vec4(a_pos, 1.0);
-    uint posidx = mtx_index(0u);
-    vec4 P0 = st_posmtx(posidx), P1 = st_posmtx(posidx + 1u), P2 = st_posmtx(posidx + 2u);
-    uint normidx = posidx >= 32u ? posidx - 32u : posidx;
-    vec3 N0 = st_nrmmtx(normidx).xyz, N1 = st_nrmmtx((normidx + 1u) & 31u).xyz, N2 = st_nrmmtx((normidx + 2u) & 31u).xyz;
+    uint diffuse = (control >> 7u) & 3u;
+    float strength = diffuse == 0u ? 1.0 : diffuse == 1u ? facing : diffuse == 2u ? max(0.0, facing) : 0.0;  // (3: observed)
 
-    vec4 pos = vec4(dot(P0, rawpos), dot(P1, rawpos), dot(P2, rawpos), 1.0);
-    vec4 o_pos = vec4(dot(st_projection(0), pos), dot(st_projection(1), pos), dot(st_projection(2), pos), dot(st_projection(3), pos));
-
-    vec3 _normal = vec3(dot(N0, a_normal), dot(N1, a_normal), dot(N2, a_normal));
-    if (dot(_normal, _normal) != 0.0) _normal = normalize(_normal);  // (a zero normal lights as zero, not as NaN)
-    vec3 _tangent = vec3(dot(N0, a_tangent), dot(N1, a_tangent), dot(N2, a_tangent));
-    vec3 _binormal = vec3(dot(N0, a_binormal), dot(N1, a_binormal), dot(N2, a_binormal));
-
-    // Lighting: two channels, colour and alpha each with its own control.
-    vec4 vertex_color[2] = vec4[2](a_color0, a_color1);
-    vec4 lit[2];
-    for (uint chan = 0u; chan < 2u; chan++) {
-        uint colorreg = chan == 0u ? st_xf(0).y : st_xf(0).z;
-        uint alphareg = chan == 0u ? st_xf(0).w : st_xf(1).x;
-        ivec4 mat = st_materials(chan + 2u);
-        ivec4 lacc = ivec4(255);
-        if (bits(colorreg, 0u, 1u) != 0u) mat.xyz = ivec3(round(vertex_color[chan].xyz * 255.0));
-        if (bits(alphareg, 0u, 1u) != 0u) mat.w = int(round(vertex_color[chan].w * 255.0));
-        else mat.w = st_materials(chan + 2u).w;
-        if (bits(colorreg, 1u, 1u) != 0u) {
-            if (bits(colorreg, 6u, 1u) != 0u) lacc.xyz = ivec3(round(vertex_color[chan].xyz * 255.0));
-            else lacc.xyz = st_materials(chan).xyz;
-            uint mask = bits(colorreg, 2u, 4u) | (bits(colorreg, 11u, 4u) << 4u);
-            uint attn = bits(colorreg, 9u, 2u), diffuse = bits(colorreg, 7u, 2u);
-            for (uint l = 0u; l < 8u; l++)
-                if ((mask & (1u << l)) != 0u) lacc.xyz += lighting(l, attn, diffuse, pos.xyz, _normal).xyz;
-        }
-        if (bits(alphareg, 1u, 1u) != 0u) {
-            if (bits(alphareg, 6u, 1u) != 0u) {
-                if ((pc.has & (HAS_COL0 << chan)) != 0u) lacc.w = int(round(vertex_color[chan].w * 255.0));
-                else if ((pc.has & HAS_COL0) != 0u) lacc.w = int(round(vertex_color[0].w * 255.0));
-                else lacc.w = 255;
-            } else {
-                lacc.w = st_materials(chan).w;
-            }
-            uint mask = bits(alphareg, 2u, 4u) | (bits(alphareg, 11u, 4u) << 4u);
-            uint attn = bits(alphareg, 9u, 2u), diffuse = bits(alphareg, 7u, 2u);
-            for (uint l = 0u; l < 8u; l++)
-                if ((mask & (1u << l)) != 0u) lacc.w += lighting(l, attn, diffuse, pos.xyz, _normal).w;
-        }
-        lacc = clamp(lacc, 0, 255);
-        lit[chan] = vec4((mat * (lacc + (lacc >> 7))) >> 8) / 255.0;
-    }
-    vec4 o_colors_0 = lit[0], o_colors_1 = lit[1];
-
-    // Texture coordinate generation.
-    vec3 o_tex[8];
-    for (uint i = 0u; i < 8u; i++) o_tex[i] = vec3(0.0);
-    uint num_texgen = st_xf(1).z;
-    for (uint texgen = 0u; texgen < num_texgen; texgen++) {
-        uint info = st_xf(2u + (texgen >> 2))[texgen & 3u];
-        vec4 coord = vec4(0.0, 0.0, 1.0, 1.0);
-        uint source = bits(info, 7u, 5u);
-        if (source == 0u) coord.xyz = rawpos.xyz;
-        else if (source == 1u) { if ((pc.has & 2u) != 0u) coord.xyz = a_normal; }
-        else if (source == 3u) { if ((pc.has & 4u) != 0u) coord.xyz = a_tangent; }
-        else if (source == 4u) { if ((pc.has & 8u) != 0u) coord.xyz = a_binormal; }
-        else if (source >= 5u && source <= 12u) {
-            uint t = source - 5u;
-            if ((pc.has & (64u << t)) != 0u) coord = vec4(a_uv[t], 1.0, 1.0);
-        }
-        if (bits(info, 2u, 1u) == 0u) coord.z = 1.0;  // AB11 input form
-        if (isnan(coord.x)) coord.x = 1.0;
-        if (isnan(coord.y)) coord.y = 1.0;
-        if (isnan(coord.z)) coord.z = 1.0;
-
-        uint type = bits(info, 4u, 3u);
-        vec3 out_tex;
-        if (type == 1u) {  // emboss
-            uint light = bits(info, 15u, 3u), src = bits(info, 12u, 3u);
-            out_tex = src < texgen ? o_tex[src] : vec3(0.0);
-            vec3 ldir = st_light(light).pos.xyz - pos.xyz;
-            if (dot(ldir, ldir) != 0.0) ldir = normalize(ldir);  // (a light at the vertex shifts nothing)
-            out_tex += vec3(dot(ldir, _tangent), dot(ldir, _binormal), 0.0);
-        } else if (type == 2u) {
-            out_tex = vec3(o_colors_0.x, o_colors_0.y, 1.0);
-        } else if (type == 3u) {
-            out_tex = vec3(o_colors_1.x, o_colors_1.y, 1.0);
+    if (attenuated) {
+        vec3 cosine = light_vector(tabled, light, 1u).xyz, distances = light_vector(tabled, light, 2u).xyz;
+        vec3 direction = light_vector(tabled, light, 4u).xyz;
+        if ((control & SPOT) != 0u) {
+            strength *= falloff(cosine, max(0.0, dot(toward, direction)), distances, sqrt(squared));
         } else {
-            uint m = mtx_index(1u + texgen);
-            if (bits(info, 1u, 1u) != 0u)  // STQ
-                out_tex = vec3(dot(coord, st_posmtx(m)), dot(coord, st_posmtx(m + 1u)), dot(coord, st_posmtx(m + 2u)));
-            else
-                out_tex = vec3(dot(coord, st_posmtx(m)), dot(coord, st_posmtx(m + 1u)), 1.0);
+            // Specular: `direction` is the half-angle vector, and both polynomials take the same cosine.
+            // (The patent's "faces the light" is a cosine above zero.)
+            float c = facing > 0.0 ? max(0.0, dot(s.normal, direction)) : 0.0;
+            // Observed, and in no source: with a diffuse function too, which libogc never sets, the
+            // second polynomial's coefficients are taken at length one.
+            if (diffuse != 0u) distances = unit(distances);
+            strength *= falloff(cosine, c, distances, c);
         }
-        if (type == 0u && st_xf(1).y != 0u) {  // dual texture transform (of regular texture coordinates only)
-            uint post = st_xf(4u + (texgen >> 2))[texgen & 3u];
-            uint base = bits(post, 0u, 6u);
-            vec4 Q0 = st_postmtx(base & 63u), Q1 = st_postmtx((base + 1u) & 63u), Q2 = st_postmtx((base + 2u) & 63u);
-            // (Normalised first if asked: a zero vector, an environment map's coordinate from a zero
-            // normal, stays zero rather than NaN, which sampled black or garbage.)
-            if (bits(post, 8u, 1u) != 0u && dot(out_tex, out_tex) != 0.0) out_tex = normalize(out_tex);
-            out_tex = vec3(dot(Q0.xyz, out_tex) + Q0.w, dot(Q1.xyz, out_tex) + Q1.w, dot(Q2.xyz, out_tex) + Q2.w);
-        }
-        if (type == 0u && out_tex.z == 0.0)
-            out_tex.xy = clamp(out_tex.xy / 2.0, vec2(-1.0), vec2(1.0));
-        o_tex[texgen] = out_tex;
     }
-
-    uint num_chans = st_xf(0).x;
-    if (num_chans == 0u) o_colors_0 = vec4(0.0);
-    if (num_chans <= 1u) o_colors_1 = vec4(0.0);
-
-    // Depth into Vulkan's range, the half-pixel offset, Vulkan's y.
-    o_pos.z = o_pos.w * st_pixel_center().w - o_pos.z * st_pixel_center().z;
-    o_pos.xy *= sign(st_pixel_center().xy * vec2(1.0, -1.0));
-    o_pos.xy = o_pos.xy - o_pos.w * st_pixel_center().xy;
-
-    vec4 position = vec4(o_pos.x, -o_pos.y, o_pos.z, o_pos.w);
-    if ((pc.flags & (EXPAND_LINES | EXPAND_POINTS)) != 0u) expand(position, o_tex);
-    else if (st_zfreeze(0u).w != 0.0) freeze_depth(position, uint(st_zfreeze(0u).w) - 1u);
-    colors_0 = o_colors_0;
-    colors_1 = o_colors_1;
-    tex = o_tex;
-    gl_Position = position;
-    gl_PointSize = pc.point_size;  // used only when drawing points
+    return ivec4(roundEven(strength * light_vector(tabled, light, 0u)));  // (to the nearest: observed)
 }
 
-// Two copies, each with g_table a constant once the driver inlines them: a frame drawn for itself
-// (pc.table 0, no pictures between) reads its blocks straight from the push constants, as fast as
-// before there were tables; a held frame's drawing and its pictures (renderer.cpp's segments) see
-// whether this is a picture.
-void main() {
-    if (pc.table == 0u) {
-        g_table = false;
-        vertex_main();
-    } else if (st[pc.table].x == 0u) {
-        g_table = false;
-        vertex_main();
-    } else {
-        g_table = true;
-        vertex_main();
+// a x b / 255 as the console has it (observed): b counts one more from 128 up, so 255 is one.
+ivec4 scaled(ivec4 a, ivec4 b) { return (a * (b + (b >> 7))) >> 8; }
+
+// The channels' colours, 0-255. Colour and alpha have a control register each, and mostly the same
+// lights: then the sum found for the one serves the other.
+void light_channels(const bool tabled, Surface s, uvec4 controls, uint channels, out ivec4 result[2]) {
+    uint summed = 0u;  // the light bits `sum` is for
+    ivec4 sum = ivec4(0);
+    for (uint n = 0u; n < 4u; ++n) {
+        uint c = n >> 1u;
+        bool alpha = (n & 1u) != 0u;
+        if (c >= channels) {
+            if (!alpha) result[c] = ivec4(0);
+            continue;
+        }
+        uint control = controls[n];
+        ivec4 vertex = ivec4(roundEven((c == 0u ? color0 : color1) * 255.0));
+        ivec4 material = (control & MATERIAL_VERTEX) != 0u ? vertex : ivec4(state(tabled, AT_MATERIALS + 2u + c));
+        ivec4 light = ivec4(255);
+        if ((control & LIT) != 0u) {
+            if ((control & LIGHT_BITS) != summed) {
+                summed = control & LIGHT_BITS;
+                sum = ivec4(0);
+                uint on = lights_of(control);
+                for (uint l = 0u; l < 8u; ++l)
+                    if (((on >> l) & 1u) != 0u) sum += shine(tabled, l, control, s);
+            }
+            ivec4 ambient;
+            if ((control & AMBIENT_VERTEX) != 0u) {
+                ambient = vertex;
+                // (Without a colour 0, location 4 holds colour 1: as an alpha it isn't asked for. Observed.)
+                if (c == 0u && (draw.has & HAS_COLOR0) == 0u) ambient.a = 255;
+            } else {
+                ambient = ivec4(state(tabled, AT_MATERIALS + c));
+            }
+            // Clamped once, at the end: lights that take away count.
+            light = clamp(ambient + sum, ivec4(0), ivec4(255));
+        }
+        ivec4 shaded = scaled(material, light);
+        if (alpha) result[c].a = shaded.a;
+        else result[c] = shaded;
     }
+}
+
+// ---- texture coordinates
+
+const uint TEXGEN_REGULAR = 0u, TEXGEN_EMBOSS = 1u, TEXGEN_COLOR0 = 2u, TEXGEN_COLOR1 = 3u;
+uint texgen_kind(uint reg) { return (reg >> 4u) & 7u; }
+
+float number(float x) { return (floatBitsToUint(x) & 0x7FFFFFFFu) > 0x7F800000u ? 1.0 : x; }  // a NaN is 1 (observed)
+
+// A texgen's input, from the attribute as the vertex has it; (0, 0, 1) where it has none (observed).
+vec3 texgen_input(uint reg) {
+    uint source = (reg >> 7u) & 31u;
+    vec3 v = vec3(0.0, 0.0, 1.0);
+    if (source == 0u) v = position;
+    else if (source == 1u) { if ((draw.has & HAS_NORMAL) != 0u) v = normal; }
+    else if (source == 3u) { if ((draw.has & HAS_TANGENT) != 0u) v = tangent; }
+    else if (source == 4u) { if ((draw.has & HAS_BINORMAL) != 0u) v = binormal; }
+    else if (source >= 5u && source < 13u && (draw.has & (HAS_TEXCOORD0 << (source - 5u))) != 0u) v = vec3(texcoord[source - 5u], 1.0);
+    if ((reg & 4u) == 0u) v.z = 1.0;
+    return vec3(number(v.x), number(v.y), number(v.z));
+}
+
+void make_coordinates(const bool tabled, Surface s, ivec4 lit[2]) {
+    uint count = state(tabled, AT_XF + 1u).z;
+    bool dual = (state(tabled, AT_XF + 1u).y & 1u) != 0u;
+    for (uint i = 0u; i < 8u; ++i) {
+        if (i >= count) {
+            coord[i] = vec3(0.0);
+            continue;
+        }
+        uint reg = state(tabled, AT_XF + 2u + (i >> 2u))[i & 3u];
+        uint kind = texgen_kind(reg);
+        vec3 c;
+        if (kind == TEXGEN_EMBOSS) {
+            // An earlier coordinate, moved along the surface towards the light.
+            uint from = (reg >> 12u) & 7u;
+            c = from < i ? coord[from] : vec3(0.0);  // (no earlier one: observed)
+            vec3 toward = unit(light_vector(tabled, (reg >> 15u) & 7u, 3u).xyz - s.at);
+            // (Tangent and binormal keep the length the matrix gives them: it is the effect's strength.)
+            c.xy += vec2(dot(toward, turned(tabled, s.row, tangent)), dot(toward, turned(tabled, s.row, binormal)));
+        } else if (kind == TEXGEN_COLOR0 || kind == TEXGEN_COLOR1) {
+            c = vec3(vec2(lit[kind - TEXGEN_COLOR0].rg) / 255.0, 1.0);
+        } else {
+            vec3 v = texgen_input(reg);
+            uint row = matrix_rows[(i + 1u) >> 2u] >> (8u * ((i + 1u) & 3u));
+            c = vec3(times_point(matrix_row(tabled, row), v), times_point(matrix_row(tabled, row + 1u), v), 1.0);
+            if ((reg & 2u) != 0u) c.z = times_point(matrix_row(tabled, row + 2u), v);
+        }
+        if (dual) {
+            uint second = state(tabled, AT_XF + 4u + (i >> 2u))[i & 3u];
+            if ((second & 0x100u) != 0u) c = unit(c);
+            c = vec3(times_point(uintBitsToFloat(state(tabled, AT_DUAL_MATRICES + (second & 63u))), c),
+                     times_point(uintBitsToFloat(state(tabled, AT_DUAL_MATRICES + ((second + 1u) & 63u))), c),
+                     times_point(uintBitsToFloat(state(tabled, AT_DUAL_MATRICES + ((second + 2u) & 63u))), c));
+        }
+        // Observed: a transformed coordinate that ends with no q.
+        if (kind == TEXGEN_REGULAR && c.z == 0.0) c.xy = clamp(c.xy * 0.5, vec2(-1.0), vec2(1.0));
+        coord[i] = c;
+    }
+}
+
+// ---- co-planar decals (GXSetCoPlanar, BP 0x00 bit 19): a part of its own, which only shade()'s end calls
+
+// The depth of the reference triangle's plane, in place of the vertex's own. The recorder left the
+// triangle's corners in the object space of the decal's matrix, so they are placed as the decal's
+// vertices are, and move with it in a picture between two frames. Depth after the divide by w is
+// interpolated straight across the screen, so vertices on the plane put every pixel on it. Where
+// that can't be worked out (behind the eye, a plane seen edge on) the vertex keeps its depth.
+void lay_on_reference(const bool tabled) {
+    vec4 first = uintBitsToFloat(state(tabled, AT_FROZEN));
+    if (first.w == 0.0) return;
+    uint row = uint(first.w) - 1u;
+    vec4 a = clip_position(tabled, eye_position(tabled, first.xyz, row));
+    vec4 b = clip_position(tabled, eye_position(tabled, uintBitsToFloat(state(tabled, AT_FROZEN + 1u)).xyz, row));
+    vec4 c = clip_position(tabled, eye_position(tabled, uintBitsToFloat(state(tabled, AT_FROZEN + 2u)).xyz, row));
+    vec4 here = gl_Position;
+    if (!all(greaterThan(vec4(a.w, b.w, c.w, here.w), vec4(0.0)))) return;
+    vec3 corner = a.xyz / a.w;
+    vec3 across = cross(b.xyz / b.w - corner, c.xyz / c.w - corner);  // the plane's normal
+    if (!(abs(across.z) > 1e-20)) return;
+    float depth = (corner.z - dot(across.xy, here.xy / here.w - corner.xy) / across.z) * here.w;
+    if ((floatBitsToUint(depth) & 0x7F800000u) != 0x7F800000u) gl_Position.z = depth;
+}
+
+// ---- lines and points made into quads: a part of its own too, for a recorder that makes them (FLAG_QUAD_)
+//
+// The recorder makes four vertices of each segment or point (gx.hpp's Draw::expand); each is moved to
+// its corner here. Coordinates 6 and 7 of such a vertex aren't texture coordinates: they hold the
+// segment's other end, then that end's matrix row plus 64 times the corner's number.
+
+void to_corner(const bool tabled) {
+    bool line = (draw.flags & FLAG_QUAD_LINES) != 0u;
+    uint word = uint(texcoord[7].y), corner = word >> 6u;
+    // Half the line's width, or the point's size, across and down, in Vulkan's -1 to 1.
+    vec2 extent = unpackHalf2x16(floatBitsToUint(draw.point_size));
+    uint sizes = bp(0x22u);
+    float second = (corner & 1u) != 0u ? 1.0 : -1.0;
+    vec2 to;
+    if (line) {
+        // A line is widened up and down if it runs at least as far across as down, in pixels, and
+        // left and right otherwise (observed); its ends aren't made longer. Both ends come to the
+        // same answer: neither is divided by its w, and the products aren't fused with the
+        // difference. (The extents are pixels over the viewport's size: each weighs the other axis.)
+        vec4 other = clip_position(tabled, eye_position(tabled, vec3(texcoord[6], texcoord[7].x), word & 63u));
+        precise vec2 run = gl_Position.xy * other.w - other.xy * gl_Position.w;
+        precise vec2 pixels = abs(run) * extent.yx;
+        // GXSetFieldMode's half aspect halves a line's height, not a point's (libogc); a pixel stays.
+        if ((sizes & 0x400000u) != 0u) extent.y = max(extent.y * 0.5, 6.0 * abs(uintBitsToFloat(state(tabled, AT_CLIP)).y) / draw.scale_y);
+        to = pixels.x >= pixels.y ? vec2(0.0, second * extent.y) : vec2(second * extent.x, 0.0);
+    } else {
+        to = vec2(second * extent.x, (corner & 2u) != 0u ? extent.y : -extent.y);
+    }
+    gl_Position.xy += to * gl_Position.w;
+
+    // Texture coordinates that move across it: a point's s to the right and t down (libogc), a
+    // line's s to its second side (observed).
+    float amount = across_amount((sizes >> (line ? 16u : 19u)) & 7u);
+    if (amount == 0.0) return;
+    vec2 moved = vec2((corner & 1u) != 0u ? amount : 0.0, !line && (corner & 2u) != 0u ? amount : 0.0);
+    for (uint i = 0u; i < 8u; ++i)
+        if (moves_across(i, line ? 18u : 19u)) coord[i].xy += moved;
+}
+
+void shade(const bool tabled) {
+    Surface s;
+    s.row = matrix_rows.x & 0xFFu;
+    s.at = eye_position(tabled, position, s.row);
+    gl_Position = clip_position(tabled, s.at);
+
+    uvec4 xf = state(tabled, AT_XF);
+    // Colour 0, alpha 0, colour 1, alpha 1: their control registers.
+    uvec4 controls = uvec4(xf.y, xf.w, xf.z, state(tabled, AT_XF + 1u).x);
+    // (The normal is for the lights alone.)
+    s.normal = ((controls.x | controls.y | controls.z | controls.w) & LIT) != 0u ? unit(turned(tabled, s.row, normal)) : vec3(0.0);
+
+    // A channel past those the game asks for is black, but a texture coordinate made from it isn't
+    // (observed): it is worked out if one is.
+    bvec4 low = equal(state(tabled, AT_XF + 2u) & 0x60u, uvec4(0x20u)), high = equal(state(tabled, AT_XF + 3u) & 0x60u, uvec4(0x20u));
+    ivec4 lit[2];
+    light_channels(tabled, s, controls, any(low) || any(high) ? 2u : min(xf.x, 2u), lit);
+    lit0 = xf.x > 0u ? vec4(lit[0]) / 255.0 : vec4(0.0);
+    lit1 = xf.x > 1u ? vec4(lit[1]) / 255.0 : vec4(0.0);
+
+    make_coordinates(tabled, s, lit);
+
+    // (Decals are triangles: never both.)
+    if ((draw.flags & (FLAG_QUAD_LINES | FLAG_QUAD_POINTS)) != 0u) to_corner(tabled);
+    else lay_on_reference(tabled);
+}
+
+void main() {
+    // One switch for the whole draw, looked at once: each side is compiled with a constant.
+    if (draw.table != 0u && states.at[draw.table].x != 0u) shade(true);
+    else shade(false);
+    gl_PointSize = draw.point_size;
 }

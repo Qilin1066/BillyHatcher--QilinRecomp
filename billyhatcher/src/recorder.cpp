@@ -9,8 +9,9 @@
 //
 // Formats, scales and the fixed-function rules are the hardware's, as
 // Dolphin documents them (VideoCommon: VertexLoader*.cpp, CPMemory.h,
-// XFMemory.h, BPMemory.h, VertexShaderManager.cpp, BPFunctions.cpp,
-// RenderState.cpp). Facts only; the code is ours.
+// XFMemory.h, BPMemory.h, RenderState.cpp). Facts only; the code is ours.
+// The lights, viewport, scissor, depth range and fog are from YAGCD, libogc and
+// Nintendo's patents instead (docs/provenance.md).
 #include "recorder.hpp"
 #include "os.hpp"
 #include "latency.hpp"
@@ -1185,23 +1186,28 @@ uint32_t build_changed(const Registers& r, State& s, uint32_t parts, uint32_t& m
     return known;
 }
 
+// The eight lights (XF 0x600, 16 words each): word 3 the colour, 4-6 the angle's coefficients, 7-9
+// the distance's, 10-12 the position, 13-15 the direction, or for specular the half-angle vector.
 void build_lights(const uint32_t* xf, State& s) {
-    for (int l = 0; l < 8; ++l) {
-        const uint32_t* L = xf + 0x600 + 16 * l;
-        auto& d = s.lights[l];
-        for (int k = 0; k < 4; ++k) d.color[k] = float((L[3] >> (24 - 8 * k)) & 255);
-        for (int k = 0; k < 3; ++k) d.cosatt[k] = as_float(L[4 + k]);
-        for (int k = 0; k < 3; ++k) d.distatt[k] = as_float(L[7 + k]);
-        if (std::fabs(d.distatt[0]) < 0.00001f && std::fabs(d.distatt[1]) < 0.00001f && std::fabs(d.distatt[2]) < 0.00001f)
-            d.distatt[0] = 0.00001f;
-        for (int k = 0; k < 3; ++k) d.pos[k] = as_float(L[10 + k]);
-        double n = 0;
-        for (int k = 0; k < 3; ++k) n += double(as_float(L[13 + k])) * as_float(L[13 + k]);
-        n = 1.0 / std::sqrt(n);
-        for (int k = 0; k < 3; ++k) {
-            const float x = static_cast<float>(as_float(L[13 + k]) * n);
-            d.dir[k] = std::isfinite(x) ? x : 0.0f;
+    for (unsigned l = 0; l < 8; ++l) {
+        const uint32_t* const words = xf + 0x600 + 16 * l;
+        State::Light& to = s.lights[l];
+        for (unsigned k = 0; k < 4; ++k) to.color[k] = float(uint8_t(words[3] >> (24 - 8 * k)));  // R highest
+        for (unsigned k = 0; k < 3; ++k) {
+            to.cosatt[k] = as_float(words[4 + k]);
+            to.distatt[k] = as_float(words[7 + k]);
+            to.pos[k] = as_float(words[10 + k]);
         }
+        // The shader divides by k0 + k1 d + k2 d^2: with all three left at 0 that is 0 at every distance.
+        // Such a light doesn't fade, so k0 becomes a number too small to dim anything (one 255th over it
+        // is past gx.vert's BRIGHTEST), whose square, for where the three are brought to length one,
+        // is still well inside a float's range.
+        if (to.distatt[0] == 0 && to.distatt[1] == 0 && to.distatt[2] == 0) to.distatt[0] = 0x1p-40f;
+        // The direction at length one; what can't be had so (a zero vector's) is 0 (observed).
+        const double x = as_float(words[13]), y = as_float(words[14]), z = as_float(words[15]);
+        const double length = std::sqrt(x * x + y * y + z * z);
+        const double unit[3] = {x / length, y / length, z / length};
+        for (unsigned k = 0; k < 3; ++k) to.dir[k] = std::isfinite(unit[k]) ? float(unit[k]) : 0.0f;
     }
 }
 
@@ -1215,17 +1221,27 @@ void build_xf_regs(const uint32_t* xf, State& s) {
         m[0] = p[0], m[3] = p[1], m[5] = p[2], m[7] = p[3], m[10] = p[4], m[11] = p[5], m[15] = 1.0f;
     }
     std::memcpy(s.projection, m, sizeof m);
-    // The viewport: half-pixel correction and the depth range.
-    const float wd = as_float(xf[0x101A]), ht = as_float(xf[0x101B]), z_range = as_float(xf[0x101C]), far_z = as_float(xf[0x101F]);
-    constexpr float kCenter = 7.0f / 12.0f - 0.5f;
-    s.pixel_center[0] = kCenter * (2.0f / (2.0f * wd));
-    s.pixel_center[1] = kCenter * (2.0f / (2.0f * ht));
-    s.pixel_center[2] = 1.0f;
-    s.pixel_center[3] = 0.0f;
-    if (z_range < 0.0f || z_range > far_z || std::fabs(z_range) > 16777215.0f || std::fabs(far_z) > 16777215.0f) {
-        // Out of the depth range Vulkan can express: the shader applies it.
-        s.pixel_center[2] = std::fabs(z_range) / 16777215.0f;
-        s.pixel_center[3] = z_range < 0.0f ? far_z / 16777215.0f : 1.0f - far_z / 16777215.0f;
+    // What the vertex shader does besides the host's viewport, from GXSetViewport's registers (libogc):
+    // half the width and height, and the depth range and its far end in 24 bits.
+    const float half_width = as_float(xf[0x101A]), half_height = as_float(xf[0x101B]);
+    const float range = as_float(xf[0x101C]), far_depth = as_float(xf[0x101F]);
+    // The console samples 7/12 into a pixel and the host 6/12, so the picture moves by 1/12, in clip
+    // units. (Observed. libogc and US 7,184,059 have the sample in the pixel's middle.) The sign is the
+    // half size's, and tells the shader to mirror; the move itself is the same way for either.
+    constexpr float kLate = 1.0f / 12.0f;
+    s.pixel_center[0] = kLate / half_width;
+    s.pixel_center[1] = kLate / half_height;
+    // The depth's scale and offset: none where the host's viewport can hold the range. Elsewhere (and
+    // for what isn't a number) that viewport is the whole of the depth, turned round for a negative
+    // range, and these place the range in it (observed).
+    constexpr float kDeepest = 16777215.0f;
+    if (range >= 0.0f && range <= far_depth && far_depth <= kDeepest) {
+        s.pixel_center[2] = 1.0f;
+        s.pixel_center[3] = 0.0f;
+    } else {
+        const float end = far_depth / kDeepest;
+        s.pixel_center[2] = std::fabs(range) / kDeepest;
+        s.pixel_center[3] = range < 0.0f ? end : 1.0f - end;
     }
     for (int c = 0; c < 2; ++c)
         for (int k = 0; k < 4; ++k) {
@@ -1247,7 +1263,7 @@ void build_bp(const Registers& r, State& s) {
     for (int i = 0; i < 256; ++i) s.bp[i / 4][i % 4] = r.bp[i];
     build_bp_derived(r, s);
 }
-// What the shaders take from BP registers worked out (and the fog's part of the viewport).
+// What the shaders take from BP registers worked out.
 void build_bp_derived(const Registers& r, State& s, uint32_t groups) {
     if (groups & kDerTexdims) {
         for (unsigned m2 = 0; m2 < 8; ++m2) {
@@ -1271,43 +1287,28 @@ void build_bp_derived(const Registers& r, State& s, uint32_t groups) {
             s.indmtx[2 * i][3] = 17 - scale;
         }
     }
-    // Fog: the shader's terms, as Dolphin's PixelShaderManager derives them.
+    // Fog (libogc's GX_SetFog and GX_SetFogRangeAdj, US 6,580,430).
     if (groups & kDerFog) {
-        const uint32_t f1 = r.bp[0xEE], f2 = r.bp[0xEF], f3 = r.bp[0xF0], f4 = r.bp[0xF1];
-        const auto fog_float = [](uint32_t v) {  // 1 sign, 8 exponent, 11 mantissa: a float's top bits
-            return std::bit_cast<float>(((v & 0xFFFFF) << 12));
-        };
-        const uint32_t b_mag = f2 & 0xFFFFFF;
-        const uint32_t b_shf = f3 & 31;
-        const float a = fog_float(f1);
-        const float c = fog_float(f4);
-        s.fog[0][0] = a;  // the shader: ze = a * 2^24 / (b_mag - (z >> b_shift)), then minus c
-        s.fog[0][1] = c;
-        s.misc[0][0] = int32_t(b_mag);
-        s.misc[0][1] = int32_t(b_shf);
-        for (int k = 0; k < 3; ++k) s.misc[1][k] = int32_t((r.bp[0xF2] >> (16 - 8 * k)) & 255);
-        // Fog's range adjustment (GXSetFogRangeAdj): its centre in EFB pixels (BP 0xE8 and the
-        // scissor's offset, BP 0x59, both carry GX's 342 of offset, which cancels), and the table of
-        // ten factors over 256 (GXInitFogAdjTable's: 256 times one over the cosine of the angle off the
-        // axis at 32, 64 ... 320 pixels from the centre, 256 and up), which gx.frag multiplies the eye's
-        // depth by.
-        const uint32_t range = r.bp[0xE8];
-        s.fog[0][2] = float(int(range & 0x3FF) - (int(r.bp[0x59] & 0x3FF) << 1));
+        // A and C: a sign, 8 bits of exponent and 11 of mantissa, a single's highest 20 bits.
+        const auto top20 = [&](uint32_t reg) { return as_float((r.bp[reg] & 0xFFFFF) << 12); };
+        s.fog[0][0] = top20(0xEE);
+        s.fog[0][1] = top20(0xF1);
+        s.misc[0][0] = int32_t(r.bp[0xEF] & 0xFFFFFF);  // B's magnitude
+        s.misc[0][1] = int32_t(r.bp[0xF0] & 31);        // and its shift
+        const uint32_t color = r.bp[0xF2];
+        for (unsigned i = 0; i < 3; ++i) s.misc[1][i] = int32_t((color >> (16 - 8 * i)) & 255);
+        // The range adjustment's centre column, in EFB pixels: the register's less the scissor box's
+        // offset, which holds half of what it means. (Each is 342 more, and those cancel.)
+        s.fog[0][2] = float(int32_t(r.bp[0xE8] & 0x3FF) - 2 * int32_t(r.bp[0x59] & 0x3FF));
         s.fog[0][3] = 0.0f;
-        for (int i = 0; i < 5; ++i) {
-            const uint32_t k = r.bp[0xE9 + i];
-            s.fog_range[(2 * i) / 4][(2 * i) % 4] = float(k & 0xFFF) / 256.0f;
-            s.fog_range[(2 * i + 1) / 4][(2 * i + 1) % 4] = float((k >> 12) & 0xFFF) / 256.0f;
-        }
-        if (range & (1u << 10)) {
-            static bool said = false;
-            if (!said) {
-                said = true;
-                rt::log("gx: range fog on: centre %d, factors %u %u %u %u %u %u %u %u %u %u (256 = 1)", int(s.fog[0][2]),
-                        r.bp[0xE9] & 0xFFF, (r.bp[0xE9] >> 12) & 0xFFF, r.bp[0xEA] & 0xFFF, (r.bp[0xEA] >> 12) & 0xFFF,
-                        r.bp[0xEB] & 0xFFF, (r.bp[0xEB] >> 12) & 0xFFF, r.bp[0xEC] & 0xFFF, (r.bp[0xEC] >> 12) & 0xFFF,
-                        r.bp[0xED] & 0xFFF, (r.bp[0xED] >> 12) & 0xFFF);
-            }
+        // Its table: ten factors in 4.8 fixed point (GX_InitFogAdjTable), two to a register, the low half first.
+        for (unsigned i = 0; i < 10; ++i)
+            s.fog_range[i / 4][i % 4] = float((r.bp[0xE9 + i / 2] >> (12 * (i % 2))) & 0xFFF) / 256.0f;
+        if (static bool said = false; !said && ((r.bp[0xE8] >> 10) & 1) && ((r.bp[0xF1] >> 21) & 7)) {
+            said = true;
+            const auto& t = s.fog_range;
+            rt::log("gx: range fog on: centre %g, factors %g %g %g %g %g %g %g %g %g %g", double(s.fog[0][2]), double(t[0][0]), double(t[0][1]),
+                    double(t[0][2]), double(t[0][3]), double(t[1][0]), double(t[1][1]), double(t[1][2]), double(t[1][3]), double(t[2][0]), double(t[2][1]));
         }
     }
     // Z texture bias.
@@ -1372,57 +1373,61 @@ constexpr bool alpha_test_passes(uint32_t test) {
 static_assert(alpha_test_passes((7u << 16) | (7u << 19)) && alpha_test_passes((1u << 22) | (7u << 16) | (4u << 19)) &&
               !alpha_test_passes((6u << 16) | (7u << 19)) && !alpha_test_passes((1u << 22) | (6u << 16) | (3u << 19)));
 
-void viewport_and_scissor(const Registers& r, Draw& d) {
-    const float wd = as_float(r.xf[0x101A]), ht = as_float(r.xf[0x101B]), z_range = as_float(r.xf[0x101C]);
-    const float x_orig = as_float(r.xf[0x101D]), y_orig = as_float(r.xf[0x101E]), far_z = as_float(r.xf[0x101F]);
-    const uint32_t tl = r.bp[0x20], br = r.bp[0x21], off = r.bp[0x59];
-    const int left = int((tl >> 12) & 0x7FF), top = int(tl & 0x7FF), right = int((br >> 12) & 0x7FF), bottom = int(br & 0x7FF);
-    const int x_off = int(off & 0x3FF) << 1, y_off = int((off >> 10) & 0x3FF) << 1;
-    // The hardware's coordinates wrap at 1024 (and carry 342 of offset): of
-    // the ways the scissor can be read, take the one that covers most of the viewport.
-    const float vl = std::min(x_orig - wd, x_orig + wd), vr = std::max(x_orig - wd, x_orig + wd);
-    const float vt = std::min(y_orig - ht, y_orig + ht), vb = std::max(y_orig - ht, y_orig + ht);
-    struct Range { int off, start, end; };
-    struct Ranges {  // (on the stack: this runs for every draw)
-        Range r[9];
-        unsigned n = 0;
-        const Range* begin() const { return r; }
-        const Range* end() const { return r + n; }
-    };
-    const auto ranges = [](int start, int end, int offset, int dim) {
-        Ranges out;
-        for (int extra = -4096; extra <= 4096; extra += 1024) {
-            const int o = offset + extra, s = std::clamp(start - o, 0, dim), e = std::clamp(end - o + 1, 0, dim);
-            if (s < e) out.r[out.n++] = {o, s, e};
+// One axis of the scissor and viewport, in EFB pixels: the registers' coordinates less the box offset
+// (each holds 342 more than it means, and those cancel).
+struct Axis {
+    int first = 0, last = 0;         // the scissor's part inside the picture, `last` just outside it
+    double corner = 0, length = 0;   // the viewport's lower edge, and how far it reaches from there
+};
+// `from`, `to`: the scissor's first and last pixels; `centre`, `half`: the viewport's registers.
+Axis place_axis(int from, int to, int offset, float centre, float half, int picture) {
+    Axis a;
+    a.length = 2.0 * std::fabs(double(half));
+    const double low = double(centre) - std::fabs(double(half));
+    int chosen = offset;
+    if (from <= to) {
+        // Positions repeat every 1024 pixels (observed), so the box can show in the picture at more
+        // than one place, a different offset each. The one drawn is that with most of the viewport in
+        // it, then the longest, then the lowest offset: the highest place, so they are tried from there.
+        const int size = to - from + 1;
+        double most = -1;
+        for (int at = (from - offset) & 1023; at + size > 0; at -= 1024) {
+            const int first = std::max(at, 0), last = std::min(at + size, picture);
+            if (first >= last) continue;
+            const double view = low - (from - at);
+            const double start = view > first ? view : first, stop = view + a.length < last ? view + a.length : last;
+            const double shared = stop > start ? stop - start : 0;
+            if (shared < most || (shared == most && last - first <= a.last - a.first)) continue;
+            most = shared, a.first = first, a.last = last, chosen = from - at;
         }
-        return out;
-    };
-    Range bx{x_off, 0, 0}, by{y_off, 0, 0};
-    long best = -1, best_area = -1;
-    if (left <= right && top <= bottom)
-        for (const Ranges xs = ranges(left, right, x_off, 640), ys = ranges(top, bottom, y_off, 528); const Range& x : xs)
-            for (const Range& y : ys) {
-                const float x0 = std::clamp(float(x.start + x.off), vl, vr), x1 = std::clamp(float(x.end + x.off), vl, vr);
-                const float y0 = std::clamp(float(y.start + y.off), vt, vb), y1 = std::clamp(float(y.end + y.off), vt, vb);
-                const long cover = long((x1 - x0) * (y1 - y0)), area = long(x.end - x.start) * (y.end - y.start);
-                if (cover > best || (cover == best && area > best_area)) best = cover, best_area = area, bx = x, by = y;
-            }
-    d.scissor[0] = bx.start;
-    d.scissor[1] = by.start;
-    d.scissor[2] = bx.end - bx.start;
-    d.scissor[3] = by.end - by.start;
-    float x = (x_orig - float(bx.off)) - wd, y = (y_orig - float(by.off)) + ht;
-    float w = 2.0f * wd, h = -2.0f * ht;
-    if (w < 0) x += w, w = -w;
-    if (h < 0) y += h, h = -h;
-    float min_depth = (far_z - z_range) / 16777216.0f, max_depth = far_z / 16777216.0f;
-    if (z_range < 0.0f || z_range > far_z || std::fabs(z_range) > 16777215.0f || std::fabs(far_z) > 16777215.0f) {
-        if (z_range < 0.0f) min_depth = 16777215.0f / 16777216.0f, max_depth = 0.0f;
-        else min_depth = 0.0f, max_depth = 16777215.0f / 16777216.0f;
     }
-    d.viewport[0] = x, d.viewport[1] = y, d.viewport[2] = w, d.viewport[3] = h;
-    d.viewport[4] = max_depth;  // Vulkan's minDepth: depth at the near plane (reversed range)
-    d.viewport[5] = min_depth;
+    a.corner = low - chosen;
+    return a;
+}
+void viewport_and_scissor(const Registers& r, Draw& d) {
+    const uint32_t first = r.bp[0x20], last = r.bp[0x21], box = r.bp[0x59];
+    const auto low11 = [](uint32_t v) { return int(v & 0x7FF); };
+    const auto xf = [&r](unsigned reg) { return as_float(r.xf[reg]); };
+    Axis x = place_axis(low11(first >> 12), low11(last >> 12), 2 * int(box & 0x3FF), xf(0x101D), xf(0x101A), 640);
+    Axis y = place_axis(low11(first), low11(last), 2 * int((box >> 10) & 0x3FF), xf(0x101E), xf(0x101B), 528);
+    if (x.first == x.last || y.first == y.last) {  // nothing to draw in: the viewport by the offset as it is
+        x = place_axis(1, 0, 2 * int(box & 0x3FF), xf(0x101D), xf(0x101A), 640);
+        y = place_axis(1, 0, 2 * int((box >> 10) & 0x3FF), xf(0x101E), xf(0x101B), 528);
+    }
+    const int32_t scissor[4] = {x.first, y.first, x.last - x.first, y.last - y.first};
+    std::copy_n(scissor, 4, d.scissor);
+
+    // Depth: the registers in 1/2^24ths. A range Vulkan can't have is the vertex shader's to map
+    // (pixel_center), over all of the host's; for a negative one the ends change places (observed).
+    const float range = xf(0x101C), far_plane = xf(0x101F);
+    constexpr float kFull = 16777215.0f, kUnit = 1.0f / 16777216.0f;
+    float at_near = far_plane * kUnit, at_far = (far_plane - range) * kUnit;
+    if (!(range >= 0 && range <= far_plane && far_plane <= kFull)) {  // (NaN too)
+        at_near = kFull * kUnit, at_far = 0;
+        if (range < 0) std::swap(at_near, at_far);
+    }
+    const float viewport[6] = {float(x.corner), float(y.corner), float(x.length), float(y.length), at_near, at_far};
+    std::copy_n(viewport, 6, d.viewport);
 }
 
 // ---- textures for a draw

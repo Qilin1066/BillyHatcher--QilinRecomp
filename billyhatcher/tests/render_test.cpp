@@ -6,8 +6,10 @@
 // Covers what the game's boot screens don't reach: logic ops (with the GPU's
 // own and with the blending approximation), line widths and point sizes (and
 // their one-pixel fallbacks), Z textures (late and early Z), EFB copies of
-// depth, and the RG8/GB8 copy formats. Exit 77 (skipped) without a Vulkan 1.3
+// depth, and the RG8/GB8 copy formats; and, case by case, the arithmetic of the
+// GX shaders (lights, texture coordinates, the TEV, fog, copies). Exit 77 (skipped) without a Vulkan 1.3
 // device.
+#include <algorithm>
 #include <algorithm>
 #include <atomic>
 #include <bit>
@@ -18,6 +20,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <map>
 #include <memory>
 #include <set>
@@ -45,6 +48,8 @@
 #include "renderer.hpp"
 #include "texture.hpp"
 #include "video.hpp"
+#include "fsr3/fsr3_inputs.hpp"
+#include "shaders.inc"
 #include "qilin/host/display.hpp"
 #include "qilin/host/image.hpp"
 #include "qilin/host/vulkan.hpp"
@@ -611,9 +616,10 @@ void indirect(Target& t, Gx& g) {
     // Exponent 46 (scale 63): everything shifted out of the 24 bits a coordinate keeps.
     const int top = run(1, kMtx0, 8, 63, false);
     check(top == 0, "indirect: a matrix scale of 2^46 leaves no offset in the coordinate's 24 bits (" + std::to_string(top) + ", want 0)");
-    // GX_ITF_5: the offset is a component's low 5 bits (0x21: 1), the bump alpha the 3 above; 0.5 * 1 * 2^4 = 8 texels.
-    const int five = run(0x21, kMtx0 | (1u << 2), 512, 21, false);
-    check(five == 0x80, "indirect: the 5-bit format offsets by the low 5 bits (" + std::to_string(five) + ", want 128)");
+    // GX_ITF_5: the offset is a component's high 5 bits (0x0D: 1), the bump alpha the 3 below (libogc); 0.5 * 1 * 2^4 = 8
+    // texels. (By the low 5 bits it would be 13 times that, and white.)
+    const int five = run(0x0D, kMtx0 | (1u << 2), 512, 21, false);
+    check(five == 0x80, "indirect: the 5-bit format offsets by the high 5 bits (" + std::to_string(five) + ", want 128)");
     // The S dynamic matrix (5) of matrix 0's scale 2^2: the coordinate plus about 4 times itself, the
     // level of detail about 2.3 (level 2, grey); with utc_lod (bit 19), from the unmodified coordinate (level 0, white).
     const int warped = run(0xFF, 5u << 9, 0, 19, true);
@@ -668,10 +674,10 @@ void logic_ops(Target& t, Gx& g, bool exact_only, const char* how) {
     static const char* names[16] = {"clear", "and", "and-reverse", "copy", "and-inverted", "no-op", "xor", "or", "nor",
                                     "equivalent", "invert", "or-reverse", "copy-inverted", "or-inverted", "nand", "set"};
     for (unsigned op = 0; op < 16; ++op) {
-        // The approximation is exact for these (Dolphin's list), and for xor, and and or on 0/255.
-        const bool exact = op == 0 || op == 3 || op == 5 || op == 10 || op == 12 || op == 15 || op == 1 || op == 6 || op == 7;
-        if (exact_only && !exact) continue;
+        // By blending, all are exact on black and white but or-reverse and nand (renderer.cpp's kLogicBlend).
+        if (exact_only && (op == 11 || op == 14)) continue;
         quad(g, 0, 0, 640, 528, -0.5f, 255, 0, 255);
+        quad(g, 0, 0, 100, 100, -0.5f, 0, 0, 0);
         g.BP(0x41, (1u << 1) | (1u << 3) | (op << 12));  // logic op on, colour updates
         quad(g, 0, 0, 640, 528, -0.5f, 255, 255, 0);
         g.BP(0x41, 1u << 3);
@@ -679,6 +685,8 @@ void logic_ops(Target& t, Gx& g, bool exact_only, const char* how) {
         const uint8_t* p = at(px, 320, 264);
         const int r = logic(op, 255, 255), gg = logic(op, 255, 0), b = logic(op, 0, 255);
         check(near(p, r, gg, b), std::string("logic op ") + names[op] + " (" + how + "): " + rgb(p));
+        const uint8_t* const black = at(px, 50, 50);  // the same source over black
+        check(near(black, gg, gg, logic(op, 0, 0)), std::string("logic op ") + names[op] + " (" + how + ") over black: " + rgb(black));
     }
 }
 
@@ -2008,6 +2016,1601 @@ void clip_off(Target& t, Stream& st, bool clamps) {
     }
     check(near(at(px, 350, 150), 0, 255, 0), "with clipping off, a quad nearer than the near plane is drawn: " + rgb(at(px, 350, 150)));
     check(near(at(px, 350, 350), 0, 0, 255), "with clipping off, a quad beyond the far plane is drawn: " + rgb(at(px, 350, 350)));
+}
+
+// The recorder alone: the viewport, scissor and depth range it gives a draw for registers written
+// here, and the lights in its state. Coordinates in the registers are 342 more than the pixel's,
+// the box offset (342 + offset) / 2 (libogc's GX_SetViewport, GX_SetScissor, GX_SetScissorBoxOffset).
+void recorded_places(Stream& st) {
+    const float nan = std::numeric_limits<float>::quiet_NaN(), inf = std::numeric_limits<float>::infinity();
+    constexpr float kFar = 16777215.0f, kOne = 16777215.0f / 16777216.0f;
+    struct Case {
+        const char* what;
+        float half_w, half_h, range, mid_x, mid_y, far_z;
+        uint32_t x0, y0, x1, y1;        // the scissor's first and last pixels, as registers
+        uint32_t box_x, box_y;          // its offset's fields
+        float viewport[6];
+        int32_t scissor[4];
+    };
+    const Case cases[] = {
+        {"the whole screen", 320, -240, kFar, 662, 582, kFar, 342, 342, 981, 821, 171, 171, {0, 0, 640, 480, kOne, 0}, {0, 0, 640, 480}},
+        {"a part, scissor smaller than the viewport", 50, -40, kFar, 492, 422, kFar, 452, 392, 461, 411, 171, 171, {100, 40, 100, 80, kOne, 0}, {110, 50, 10, 20}},
+        // A size turned over covers the same pixels.
+        {"negative sizes", -50, 40, kFar, 492, 422, kFar, 342, 342, 981, 869, 171, 171, {100, 40, 100, 80, kOne, 0}, {0, 0, 640, 528}},
+        {"a scissor past the picture on every side", 320, -264, kFar, 662, 606, kFar, 332, 322, 1041, 941, 171, 171, {0, 0, 640, 528, kOne, 0}, {0, 0, 640, 528}},
+        {"a scissor whose last pixel is before its first", 320, -264, kFar, 662, 606, kFar, 400, 342, 399, 869, 171, 171, {0, 0, 640, 528, kOne, 0}, {0, 0, 0, 0}},
+        {"a scissor off the picture", 320, -264, kFar, 662, 606, kFar, 342, 870, 981, 900, 171, 171, {0, 0, 640, 528, kOne, 0}, {0, 0, 0, 0}},
+        // An offset of 100, 60: fields 221 and 201. Both move back by it.
+        {"a box offset", 50, -40, kFar, 492, 422, kFar, 442, 402, 541, 481, 221, 201, {0, -20, 100, 80, kOne, 0}, {0, 0, 100, 80}},
+        // 0 to 99 less 974 is -974, and 1024 on 50.
+        {"a box a repeat away", 50, -264, kFar, 50, 606, kFar, 0, 342, 99, 869, 487, 171, {50, 0, 100, 528, kOne, 0}, {50, 0, 100, 528}},
+        // 1536 pixels from 0 show twice: 0 to 639, and from 1024 on 0 to 511. The viewport says which.
+        {"a box that shows twice, the viewport in the second", 50, -264, kFar, 1074, 606, kFar, 0, 342, 1535, 869, 0, 171, {0, 0, 100, 528, kOne, 0}, {0, 0, 512, 528}},
+        {"a box that shows twice, the viewport in the first", 50, -264, kFar, 60, 606, kFar, 0, 342, 1535, 869, 0, 171, {10, 0, 100, 528, kOne, 0}, {0, 0, 640, 528}},
+        {"a box that shows twice, the viewport in neither: the longer", 50, -264, kFar, 750, 606, kFar, 0, 342, 1535, 869, 0, 171, {700, 0, 100, 528, kOne, 0}, {0, 0, 640, 528}},
+        // Depth: 12582912 is three quarters of 2^24, less a half a quarter. Near comes first.
+        {"part of the depth", 320, -264, 8388608, 662, 606, 12582912, 342, 342, 981, 869, 171, 171, {0, 0, 640, 528, 0.75f, 0.25f}, {0, 0, 640, 528}},
+        {"no depth at all", 320, -264, 0, 662, 606, 0, 342, 342, 981, 869, 171, 171, {0, 0, 640, 528, 0, 0}, {0, 0, 640, 528}},
+        {"a range nearer than 0", 320, -264, 12582912, 662, 606, 8388608, 342, 342, 981, 869, 171, 171, {0, 0, 640, 528, kOne, 0}, {0, 0, 640, 528}},
+        {"a range past the farthest", 320, -264, 8388608, 662, 606, 16777216, 342, 342, 981, 869, 171, 171, {0, 0, 640, 528, kOne, 0}, {0, 0, 640, 528}},
+        {"a range turned round", 320, -264, -8388608, 662, 606, 4194304, 342, 342, 981, 869, 171, 171, {0, 0, 640, 528, 0, kOne}, {0, 0, 640, 528}},
+        {"a range that's no number", 320, -264, nan, 662, 606, kFar, 342, 342, 981, 869, 171, 171, {0, 0, 640, 528, kOne, 0}, {0, 0, 640, 528}},
+        {"a size that's no number: the scissor stands", nan, -264, kFar, 662, 606, kFar, 342, 342, 981, 869, 171, 171, {nan, 0, nan, 528, kOne, 0}, {0, 0, 640, 528}},
+    };
+    stream_begin(st);
+    for (const Case& c : cases) {
+        st.xff(0x101A, {c.half_w, c.half_h, c.range, c.mid_x, c.mid_y, c.far_z});
+        st.bp(0x20, c.y0 | (c.x0 << 12)), st.bp(0x21, c.y1 | (c.x1 << 12)), st.bp(0x59, c.box_x | (c.box_y << 10));
+        stream_quad(st, 0, 0, 8, 8, -0.5f, 0xFFFFFFFFu);
+    }
+    // Lights 0 to 3; the words not named are left as numbers that would show if they were taken.
+    st.port(0, 0, 640, 528);
+    const auto light = [&](uint32_t n, uint32_t rgba, std::initializer_list<float> rest) {
+        st.xff(0x0600 + 16 * n, {9e9f, 9e9f, 9e9f}), st.xf(0x0603 + 16 * n, {rgba}), st.xff(0x0604 + 16 * n, rest);
+    };
+    light(0, 0x10203040u, {1, 2, 3, 4, 5, 6, 7, 8, 9, 3, 0, -4});
+    light(1, 0xFF00FF00u, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0});
+    light(2, 0, {0, 0, 0, 0, 0, 0.25f, 0, 0, 0, inf, 1, 0});
+    light(7, 0, {0, 0, 0, 0, 0, 1e-12f, 0, 0, 0, 1e30f, 0, 0});  // (its square is past a float's)
+    stream_quad(st, 0, 0, 8, 8, -0.5f, 0xFFFFFFFFu);
+    st.end_frame(), st.send();
+    std::vector<std::unique_ptr<gx::Frame>> frames;
+    while (auto f = gx::next_frame(0)) frames.push_back(std::move(f));
+    if (frames.size() != 1 || frames[0]->draws.size() != std::size(cases) + 1)
+        return check(false, "recorded places: a frame of " + std::to_string(std::size(cases) + 1) + " draws (" +
+                                std::to_string(frames.empty() ? 0 : frames[0]->draws.size()) + ")");
+    const gx::Frame& f = *frames[0];
+    size_t right = 0;
+    for (size_t i = 0; i < std::size(cases); ++i) {
+        const Case& c = cases[i];
+        const gx::Draw& d = f.draws[i];
+        bool same = std::memcmp(d.scissor, c.scissor, sizeof d.scissor) == 0;
+        for (int k = 0; k < 6; ++k) same = same && (std::isnan(c.viewport[k]) ? std::isnan(d.viewport[k]) : d.viewport[k] == c.viewport[k]);
+        right += same;
+        if (same) continue;
+        std::string got;
+        for (float v : d.viewport) got += " " + std::to_string(v);
+        got += " |";
+        for (int32_t v : d.scissor) got += " " + std::to_string(v);
+        check(false, std::string("recorded places: ") + c.what + ":" + got);
+    }
+    check(right == std::size(cases), "viewports and scissors as recorded: " + std::to_string(right) + " of " + std::to_string(std::size(cases)));
+
+    const gx::State s = f.states[f.draws.back().state];
+    const auto is = [](const float* v, std::initializer_list<float> want) { return std::equal(want.begin(), want.end(), v); };
+    const auto& a = s.lights[0];
+    check(is(a.color, {16, 32, 48, 64}) && is(a.cosatt, {1, 2, 3}) && is(a.distatt, {4, 5, 6}) && is(a.pos, {7, 8, 9}) && is(a.dir, {0.6f, 0, -0.8f}),
+          "a light's words, its direction at length one");
+    const auto &none = s.lights[1], &odd = s.lights[2], &far_off = s.lights[7];
+    check(is(none.color, {255, 0, 255, 0}) && is(none.dir, {0, 0, 0}) && none.distatt[0] > 0 && 1.0f / 255 / none.distatt[0] > 100000.0f && none.distatt[0] * none.distatt[0] > 0 && none.distatt[1] == 0 && none.distatt[2] == 0,
+          "a light of zeros has no direction, and a small constant distance coefficient");
+    check(is(odd.distatt, {0, 0, 0.25f}) && is(odd.dir, {0, 0, 0}), "one distance coefficient is enough; an infinite direction is none");
+    check(is(far_off.distatt, {0, 0, 1e-12f}) && is(far_off.dir, {1, 0, 0}), "a tiny distance coefficient is kept as it is; a direction of 1e30 is one");
+    for (auto& g : frames) gx::recycle_frame(std::move(g));
+}
+
+// The swap tables on the rasterised colour and on a texture's, and the konstants: a whole one added
+// in the second stage, one component of one, and one of the fixed fractions.
+void konst_and_swap(Target& t, Stream& st) {
+    constexpr uint32_t kTex = 0x009F8000u;
+    for (uint32_t i = 0; i < 16; ++i) guest(kTex)[2 * i] = 0xC3, guest(kTex)[2 * i + 1] = 0x26;  // RGB565: 198, 101, 49
+    constexpr uint32_t kPass = (15u << 4) | (15u << 8) | (15u << 12) | (1u << 19), kPassAlpha = (7u << 7) | (7u << 10) | (7u << 13) | (1u << 19);
+    stream_begin(st);
+    st.bp(0xF8, 2u), st.bp(0xF9, 1u | (3u << 2));                           // table 1: blue, red, green, alpha
+    st.bp(0xE2, 0x800000u | 10u | (255u << 12)), st.bp(0xE3, 0x800000u | 30u | (20u << 12));  // K1: 10, 20, 30
+    st.bp(0xF6, (1u << 2) | (13u << 14));                                   // stage 1's konstant: K1
+    st.bp(0x00, (1u << 4) | (1u << 10));                                    // two stages
+    st.bp(0xC0, 10u | kPass), st.bp(0xC1, (5u << 4) | kPassAlpha | 1u);     // the rasterised colour through table 1
+    st.bp(0xC2, 0u | (15u << 4) | (15u << 8) | (14u << 12) | (1u << 19)), st.bp(0xC3, kPassAlpha);  // plus the konstant
+    stream_quad(st, 0, 0, 100, 100, -0.1f, 0xC86432FFu);                    // 200, 100, 50
+    st.bp(0x00, 1u << 4);
+    st.bp(0xC0, 14u | kPass), st.bp(0xC1, (5u << 4) | kPassAlpha);
+    st.bp(0xF6, (1u << 2) | (21u << 4));                                    // K1's green
+    stream_quad(st, 100, 0, 200, 100, -0.1f, 0xFFFFFFFFu);
+    st.bp(0xF6, (1u << 2) | (2u << 4));                                     // three quarters
+    stream_quad(st, 200, 0, 300, 100, -0.1f, 0xFFFFFFFFu);
+    st.bp(0xF6, 1u << 2);
+    st.texture(kTex, 4, 4, 4);
+    st.bp(0xC0, 8u | kPass), st.bp(0xC1, (5u << 4) | kPassAlpha | (1u << 2));  // the texture through table 1
+    stream_quad(st, 300, 0, 400, 100, -0.1f, 0xFFFFFFFFu, true);
+    st.end_frame();
+    st.send();
+    const auto px = t.shown();
+    const uint8_t *added = at(px, 50, 50), *component = at(px, 150, 50), *fraction = at(px, 250, 50), *texture = at(px, 350, 50);
+    check(near(added, 60, 220, 130, 1), "a swapped rasterised colour plus a konstant in the second stage (60,220,130): " + rgb(added));
+    check(near(component, 20, 20, 20, 1) && near(fraction, 191, 191, 191, 1), "one component of a konstant, and a fraction: " + rgb(component) + " | " + rgb(fraction));
+    check(near(texture, 49, 198, 101, 1), "a texture through a swap table (49,198,101): " + rgb(texture));
+}
+
+// ---- the graphics chip's arithmetic, case by case
+//
+// Many small tiles a picture, each one flat colour whose value is worked out by hand from the chip's
+// documentation (the working is beside it), not from the shaders. A tile's name says what it is.
+// "Observed", "as this renderer has it": no published source has it.
+struct Tiles {
+    static constexpr int kSize = 40, kAcross = 640 / kSize;
+    Target& t;
+    Stream& st;
+    struct Want {
+        std::string what;
+        int r, g, b, tolerance;
+    };
+    std::vector<Want> wants;
+    Tiles(Target& target, Stream& stream) : t(target), st(stream) { stream_begin(st); }
+    float x() const { return float(int(wants.size()) % kAcross * kSize); }
+    float y() const { return float(int(wants.size()) / kAcross * kSize); }
+    void want(std::string what, int r, int g, int b, int tolerance = 0) { wants.push_back({std::move(what), r, g, b, tolerance}); }
+    // The next tile, one colour and one texture coordinate all over it. `normal`: three floats, or nine
+    // with a tangent and a binormal (`normals` of them).
+    void tile(uint32_t rgba = 0xFFFFFFFFu, bool tex = false, float s = 0, float v = 0, const float* normal = nullptr, int normals = 0, float z = -0.1f) {
+        st.cp(0x50, (1u << 9) | (normal ? 1u << 11 : 0u) | (1u << 13)), st.cp(0x60, tex ? 1u : 0u);
+        st.cp(0x70, 1u | (4u << 1) | (normals == 9 ? 1u << 9 : 0u) | (4u << 10) | (5u << 14) | (1u << 21) | (4u << 22));
+        st.u8(0x80), st.u16(4);
+        const float x0 = x(), y0 = y(), n = float(kSize), xy[4][2] = {{x0, y0}, {x0 + n, y0}, {x0 + n, y0 + n}, {x0, y0 + n}};
+        for (const auto& p : xy) {
+            st.u32(f2u(p[0])), st.u32(f2u(p[1])), st.u32(f2u(z));
+            for (int i = 0; i < normals; ++i) st.u32(f2u(normal[i]));
+            st.u32(rgba);
+            if (tex) st.u32(f2u(s)), st.u32(f2u(v));
+        }
+    }
+    void finish(const char* group) {
+        st.end_frame();
+        st.send();
+        const auto px = t.shown();
+        int wrong = 0;
+        for (size_t i = 0; i < wants.size(); ++i) {
+            const Want& w = wants[i];
+            const int cx = int(i) % kAcross * kSize + kSize / 2, cy = int(i) / kAcross * kSize + kSize / 2;
+            const uint8_t* p = at(px, cx, cy);
+            if (near(p, w.r, w.g, w.b, w.tolerance)) continue;
+            ++wrong;
+            check(false, std::string(group) + ": " + w.what + ": " + rgb(p) + ", not " + std::to_string(w.r) + "," + std::to_string(w.g) + "," + std::to_string(w.b));
+        }
+        check(wrong == 0, std::string(group) + ": " + std::to_string(wants.size() - size_t(wrong)) + " of " + std::to_string(wants.size()) + " cases");
+        stream_begin(st);
+        wants.clear();
+    }
+};
+
+// The lights: XF's colour channels (US 6,639,595; YAGCD 0x100A-0x1011 and 0x0600). A material of 255
+// under light l shows (255 (l + (l > 127))) / 256: 80 gives 79, 200 gives 200.
+void lighting(Target& t, Stream& st) {
+    constexpr uint32_t kLit = 2, kVertex = 1, kAmbientVertex = 0x40, kSigned = 1u << 7, kClamped = 2u << 7, kSpecular = 1u << 9, kSpot = 3u << 9;
+    const auto on = [](uint32_t light) { return light < 4 ? 4u << light : 0x80u << light; };
+    const float up[3] = {0, 0, 1}, down[3] = {0, 0, -1};
+    Tiles c(t, st);
+    st.xff(0x0400, {1, 0, 0, 0, 1, 0, 0, 0, 1});  // normal matrix 0
+    const auto light = [&](uint32_t n, uint32_t rgba, float x, float y, float z, std::initializer_list<float> cosine = {1, 0, 0},
+                           std::initializer_list<float> distance = {1, 0, 0}, std::initializer_list<float> direction = {0, 0, 1}) {
+        st.xf(0x0603 + 16 * n, {rgba});
+        st.xff(0x0604 + 16 * n, cosine), st.xff(0x0607 + 16 * n, distance), st.xff(0x060A + 16 * n, {x, y, z}), st.xff(0x060D + 16 * n, direction);
+    };
+    // Straight above the tile's middle by 10: 30 from each corner (20, 20, 10), at a cosine of 1/3 to the vertical.
+    const auto above = [&](uint32_t n, uint32_t rgba, std::initializer_list<float> cosine = {1, 0, 0}, std::initializer_list<float> distance = {1, 0, 0}) {
+        light(n, rgba, c.x() + 20, c.y() + 20, 9.9f, cosine, distance);
+    };
+    const auto channel = [&](uint32_t control, uint32_t ambient, uint32_t material = 0xFFFFFFFFu) {
+        st.xf(0x100E, {control}), st.xf(0x100A, {ambient}), st.xf(0x100C, {material});
+    };
+    const auto tile = [&](const char* what, const float* normal, int r, int g, int b, uint32_t rgba = 0xFFFFFFFFu) {
+        c.tile(rgba, false, 0, 0, normal, normal ? 3 : 0), c.want(what, r, g, b, 1);
+    };
+
+    channel(0, 0, 0x40506070u);
+    tile("no lighting: the material's register", up, 0x40, 0x50, 0x60);
+    channel(kLit, 0x6496C8FFu, 0xFF8040FFu);  // 255 x 100 / 256, 128 x 151 / 256, 64 x 201 / 256
+    tile("ambient light alone", up, 99, 75, 50);
+    light(0, 0x643219FFu, 0, 0, 1000);
+    channel(kLit | on(0), 0x0A0A0AFFu);  // 110, 60, 35
+    tile("a light with no diffuse function adds its colour", down, 109, 59, 34);
+    above(0, 0xF0783CFFu);  // a third: 80, 40, 20
+    channel(kLit | on(0) | kSigned, 0);
+    tile("signed diffuse, facing", up, 79, 39, 19);
+    above(0, 0xF0783CFFu);  // 100 less them: 20, 60, 80
+    channel(kLit | on(0) | kSigned, 0x646464FFu);
+    tile("signed diffuse, turned away: light is taken off", down, 19, 59, 79);
+    above(0, 0xF0783CFFu);
+    channel(kLit | on(0) | kClamped, 0x646464FFu);
+    tile("clamped diffuse, turned away: nothing", down, 99, 99, 99);
+    above(0, 0xF0783CFFu);
+    channel(kLit | on(0) | kClamped, 0x646464FFu);  // 180, 140, 120
+    tile("clamped diffuse, facing", up, 180, 140, 119);
+    light(0, 0xC8C8C8FFu, 0, 0, 1e6f), light(5, 0xC8C8C8FFu, 0, 0, 1e6f), light(7, 0xC8C8C8FFu, 0, 0, -1e6f);
+    channel(kLit | on(0) | on(5) | on(7) | kSigned, 0);  // 200 + 200 - 200 (clamped light by light: 55)
+    tile("two lights and one that takes away, clamped at the end", up, 200, 200, 200);
+    channel(kLit | on(0) | on(5) | kSigned, 0);
+    tile("two lights past white", up, 255, 255, 255);
+    // Spot: the cosine to the light's direction is a third, the distance 30.
+    above(0, 0xC8C8C8FFu, {0, 0, 9}, {1, 0.1f, 0});  // 9 / 9 over 1 + 3: 50
+    channel(kLit | on(0) | kSpot, 0);
+    tile("spot: an angle's square, and distance", up, 49, 49, 49);
+    above(0, 0xC8C8C8FFu, {0.5f, 0.75f, 0}, {0, 0, 1.0f / 450.0f});  // 0.75 over 2: 75
+    tile("spot: an angle, and distance squared", up, 74, 74, 74);
+    above(0, 0xF0F0F0FFu, {1, 0, 0}, {0.5f, 0, 0});  // a third of 240, doubled: 160
+    channel(kLit | on(0) | kSpot | kClamped, 0);
+    tile("spot with a diffuse function", up, 160, 160, 160);
+    above(0, 0xC8C8C8FFu, {-1, 0, 0}, {1, 0, 0});
+    channel(kLit | on(0) | kSpot, 0x202020FFu);
+    tile("spot: outside the cone nothing, not less", up, 31, 31, 31);
+    // Specular: the half-angle's cosine is 0.8, in both polynomials.
+    light(0, 0xC8C8C8FFu, 0, 0, 1e6f, {0, 0, 1}, {0, 2, 0}, {0, 0.6f, 0.8f});  // 0.64 / 1.6: 80
+    channel(kLit | on(0) | kSpecular, 0);
+    tile("specular", up, 79, 79, 79);
+    light(0, 0xC8C8C8FFu, 0, 0, 1e6f, {0.25f, 1, 0}, {1, 0, 0}, {0, 0.6f, 0.8f});  // turned away the cosine is 0: a0 over k0, 50
+    tile("specular, turned away", down, 49, 49, 49);
+    light(0, 0xC8C8C8FFu, 0, 0, 1e6f, {0, 0, 1}, {0, 2, 0}, {0, 0.6f, 0.8f});  // k at length one is 0, 1, 0: 0.64 / 0.8, 160
+    channel(kLit | on(0) | kSpecular | kClamped, 0);
+    tile("specular with a diffuse function (as this renderer has it: no source)", up, 160, 160, 160);
+
+    channel(kLit | kVertex, 0x646464FFu);  // half the light's 100 of 200: 200 x 100 / 256
+    tile("the vertex's colour as material", up, 78, 39, 19, 0xC86432FFu);
+    channel(kLit | kAmbientVertex, 0);
+    tile("the vertex's colour as ambient", up, 200, 99, 49, 0xC86432FFu);
+    // Alpha, shown as grey, has a control of its own.
+    st.bp(0xC0, 11u | (15u << 4) | (15u << 8) | (15u << 12) | (1u << 19));
+    light(0, 0x000000C8u, 0, 0, 1e6f);
+    channel(kLit | on(0) | kSigned, 0, 0xFFFFFFFFu), st.xf(0x1010, {kVertex});
+    tile("alpha from the vertex, colour lit", up, 0x81, 0x81, 0x81, 0xFFFFFF81u);
+    st.xf(0x1010, {kLit | on(0) | kSigned});
+    tile("alpha lit by the light's alpha", up, 200, 200, 200);
+    st.xf(0x1010, {kLit}), st.xf(0x100A, {0x00000050u});
+    tile("alpha lit by its ambient alone", up, 79, 79, 79);
+    st.bp(0xC0, 10u | (15u << 4) | (15u << 8) | (15u << 12) | (1u << 19));
+    channel(kVertex, 0), st.xf(0x1010, {1}), st.xf(0x1009, {0});
+    tile("no colour channels: black", up, 0, 0, 0);
+    st.xf(0x1009, {1}), st.xf(0x100F, {0}), st.xf(0x100D, {0xFFFFFFFFu});
+    st.bp(0x28, 1u << 7);
+    tile("one colour channel: the second is black", up, 0, 0, 0);
+    st.xf(0x1009, {2});
+    tile("two colour channels", up, 255, 255, 255);
+    st.xf(0x1009, {1});
+    c.finish("lighting");
+}
+
+constexpr uint32_t combiner_bits(uint32_t bias, uint32_t minus, uint32_t scale, uint32_t clamped, uint32_t to = 0) {
+    return bias << 16 | minus << 18 | clamped << 19 | scale << 20 | to << 22;
+}
+// A TEV register's four components; `konst`: a constant's.
+void tev_register(Stream& st, uint32_t n, int r, int g, int b, int a, bool konst = false) {
+    const uint32_t k = konst ? 0x800000u : 0u;
+    st.bp(0xE0 + 2 * n, k | (uint32_t(r) & 0x7FFu) | (uint32_t(a) & 0x7FFu) << 12);
+    st.bp(0xE1 + 2 * n, k | (uint32_t(b) & 0x7FFu) | (uint32_t(g) & 0x7FFu) << 12);
+}
+
+// The TEV's sums (US 7,034,828): (d + bias +- lerp(a, b, c)) x scale, in whole numbers.
+void tev_sums(Target& t, Stream& st) {
+    constexpr uint32_t kZero = 15u << 4 | 15u << 8 | 15u << 12, kZeroAlpha = 7u << 7 | 7u << 10 | 7u << 13, kClamp = 1u << 19;
+    // a, b, c, d from C0, C1, C2, PREV; and what is to come out. In 256ths the lerp is 256 a + (b - a) c', c' one more
+    // than c from 128 up; the sum of a scale of one, two or four rounds it with 128 (127 to take it off), a half's not at all.
+    // Alpha is the other way about: a half's is rounded so, and at the other scales its fraction is dropped (observed, no public source).
+    struct Case { int a, b, c, d; uint32_t bias, minus, scale; int want; const char* what; int alpha = -1; };  // alpha: where it differs
+    static constexpr Case kCases[] = {
+        {0, 1, 128, 0, 0, 0, 0, 1, "129/256 rounds up", 0},
+        {0, 1, 127, 0, 0, 0, 0, 0, "127/256 rounds down"},
+        {0, 2, 64, 0, 0, 0, 0, 1, "a half, added, rounds up", 0},
+        {0, 2, 64, 10, 0, 1, 0, 10, "a half, taken off, rounds down"},
+        {0, 1, 128, 10, 0, 1, 0, 9, "129/256 taken off", 10},
+        {100, 200, 128, 0, 0, 0, 0, 150, "halfway"},              // 25600 + 12900 = 38500, 150.4
+        {100, 200, 255, 0, 0, 0, 0, 200, "c of 255 is all of b"},
+        {200, 100, 0, 0, 0, 0, 0, 200, "c of 0 is all of a"},
+        {255, 0, 64, 0, 0, 0, 0, 191, "downwards"},               // 65280 - 16320 = 48960, 191.25
+        {0, 0, 0, 10, 1, 0, 0, 138, "bias of a half"},
+        {0, 0, 0, 200, 2, 0, 0, 72, "bias of a half off"},
+        {0, 0, 0, 200, 2, 0, 1, 144, "the bias is scaled too"},
+        {0, 1, 128, 10, 0, 0, 1, 21, "twice: 258/256"},
+        {0, 1, 64, 10, 0, 0, 1, 21, "twice: 128/256, up", 20},
+        {0, 1, 64, 10, 0, 1, 1, 20, "twice: 128/256 off, down"},
+        {0, 1, 128, 10, 0, 0, 2, 42, "four times: 516/256"},
+        {0, 1, 160, 10, 0, 0, 2, 43, "four times: 644/256", 42},
+        {0, 1, 160, 10, 0, 1, 2, 37, "four times: 644/256 off", 38},
+        {0, 3, 128, 10, 0, 0, 3, 5, "half: 387/256 isn't rounded, but for alpha", 6},  // (10 + 1) / 2; alpha (10 + 2) / 2
+        {0, 3, 128, 10, 0, 1, 3, 4, "half: 387/256 off"},            // (10 - 1) / 2; alpha (10 - 2) / 2
+        {0, 3, 128, 11, 0, 1, 3, 5, "half: 387/256 off 11", 4},      // (11 - 1) / 2; alpha (11 - 2) / 2
+        {0, 2, 64, 10, 0, 1, 3, 5, "half: 128/256 off, down"},       // (with 128 alpha would be (10 - 1) / 2)
+        {200, 200, 0, 55, 0, 0, 3, 127, "half of 255"},
+        {200, 200, 0, 100, 0, 0, 0, 255, "over white is white"},
+        {200, 200, 0, 100, 0, 1, 0, 0, "under black is black"},
+        {-1, -1, 0, 0, 0, 0, 0, 255, "a of -1 is 255"},
+        {256, 256, 0, 7, 0, 0, 0, 7, "a of 256 is 0"},
+        {0, 100, 511, 0, 0, 0, 0, 100, "c of 511 is 255"},
+        {50, 50, 0, -20, 0, 0, 0, 30, "d keeps its sign"},
+        {50, 50, 0, 300, 0, 1, 0, 250, "d keeps what is over 255"},
+    };
+    Tiles c(t, st);
+    for (const Case& k : kCases) {
+        const uint32_t how = combiner_bits(k.bias, k.minus, k.scale, 1);
+        tev_register(st, 0, k.d, k.d, k.d, k.d), tev_register(st, 1, k.a, k.a, k.a, k.a);
+        tev_register(st, 2, k.b, k.b, k.b, k.b), tev_register(st, 3, k.c, k.c, k.c, k.c);
+        st.bp(0xC0, 2u << 12 | 4u << 8 | 6u << 4 | 0u | how), st.bp(0xC1, kZeroAlpha | 7u << 4 | kClamp);
+        st.bp(0x00, 1u << 4);
+        c.tile(), c.want(std::string("colour, ") + k.what, k.want, k.want, k.want);
+        // Alpha, through a second stage that shows it.
+        st.bp(0xC0, kZero | 15u | kClamp), st.bp(0xC1, 1u << 13 | 2u << 10 | 3u << 7 | 0u << 4 | how);
+        st.bp(0xC2, kZero | 1u | kClamp), st.bp(0xC3, kZeroAlpha | kClamp);
+        st.bp(0x00, 1u << 4 | 1u << 10);
+        const int alpha = k.alpha < 0 ? k.want : k.alpha;
+        c.tile(), c.want(std::string("alpha, ") + k.what, alpha, alpha, alpha);
+    }
+    c.finish("TEV sums");
+
+    // Results left unclamped: eleven bits and a sign, read back whole as d and as a byte as a.
+    // Each case is a row of stages: d is PREV, a (and so the lerp) as given, added or taken off.
+    struct Step { uint32_t a; bool minus, clamped; };  // a: 2 C0, 12 one (255), 0 PREV, 15 zero
+    struct Chain { const char* what; int prev, c0; std::vector<Step> steps; int want; bool d_zero_last; };
+    const std::vector<Chain> chains = {
+        {"-10 read as a is 246", 10, 20, {{2, true, false}, {0, false, true}}, 246, true},
+        {"-10 read as d is under black", 10, 20, {{2, true, false}, {15, false, true}}, 0, false},
+        {"-10 read as d, and 20", 10, 20, {{2, true, false}, {2, false, true}}, 10, false},
+        {"400 read as a is 144", 200, 200, {{2, false, false}, {0, false, true}}, 144, true},
+        {"400 read as d, less 255", 200, 200, {{2, false, false}, {12, true, true}}, 145, false},
+        {"no higher than 1023", 1000, 20, {{12, false, false}, {12, true, false}, {12, true, false}, {12, true, false}, {2, true, true}}, 238, false},
+        {"no lower than -1024", -1000, 20, {{12, true, false}, {12, false, false}, {12, false, false}, {12, false, false}, {12, false, false}, {2, false, true}}, 16, false},
+        {"a last result of -10 is shown as its byte", 10, 20, {{2, true, false}}, 246, false},
+        {"a last result of 400 is shown as its byte", 200, 200, {{2, false, false}}, 144, false},
+    };
+    for (const Chain& k : chains) {
+        tev_register(st, 0, k.prev, k.prev, k.prev, k.prev), tev_register(st, 1, k.c0, k.c0, k.c0, k.c0);
+        for (uint32_t i = 0; i < k.steps.size(); ++i) {
+            const Step& s = k.steps[i];
+            const uint32_t d = k.d_zero_last && i + 1 == k.steps.size() ? 15u : 0u;
+            st.bp(0xC0 + 2 * i, s.a << 12 | s.a << 8 | 15u << 4 | d | combiner_bits(0, s.minus, 0, s.clamped)), st.bp(0xC1 + 2 * i, kZeroAlpha | kClamp);
+        }
+        st.bp(0x00, 1u << 4 | uint32_t(k.steps.size() - 1) << 10);
+        c.tile(), c.want(k.what, k.want, k.want, k.want);
+    }
+    // The registers a stage writes, colour and alpha apart: C1's colour and C2's alpha, added up by the next.
+    tev_register(st, 1, 10, 20, 30, 40);
+    st.bp(0xC0, kZero | 2u | combiner_bits(0, 0, 0, 1, 2)), st.bp(0xC1, kZeroAlpha | 1u << 4 | combiner_bits(0, 0, 0, 1, 3));
+    st.bp(0xC2, 7u << 12 | 7u << 8 | 15u << 4 | 4u | kClamp), st.bp(0xC3, kZeroAlpha | kClamp);
+    st.bp(0x00, 1u << 4 | 1u << 10);
+    c.tile(), c.want("results to C1 and to C2's alpha", 50, 60, 70);
+    c.finish("TEV registers");
+}
+
+// Compare mode: d, and c where a is above (or equal to) b, by one byte, two, three, or each its own.
+void tev_compares(Target& t, Stream& st) {
+    constexpr uint32_t kZero = 15u << 4 | 15u << 8 | 15u << 12, kZeroAlpha = 7u << 7 | 7u << 10 | 7u << 13, kClamp = 1u << 19;
+    struct Colors { int a[3], b[3]; };
+    static constexpr Colors kColors[3] = {{{10, 20, 30}, {10, 21, 29}}, {{0, 22, 30}, {255, 21, 30}}, {{9, 8, 7}, {9, 8, 7}}};
+    // Which components pass, red in bit 0. First: red equal, green below, blue above. Second: red below,
+    // green above, blue equal, so as two bytes and as three a is above. Third: all equal.
+    static constexpr int kPass[3][8] = {{0, 7, 0, 0, 7, 0, 4, 1}, {0, 0, 7, 0, 7, 0, 2, 4}, {0, 7, 0, 7, 0, 7, 0, 7}};
+    static const char* const kNames[8] = {"red above", "red equal", "green and red above", "green and red equal", "all above", "all equal", "each above", "each equal"};
+    Tiles c(t, st);
+    tev_register(st, 0, 5, 5, 5, 5), tev_register(st, 3, 128, 128, 128, 128);  // d; c (which stays 128, not 129)
+    for (int set = 0; set < 3; ++set) {
+        const Colors& k = kColors[set];
+        const bool alpha_above = set == 0, alpha_equal = set == 1;
+        tev_register(st, 1, k.a[0], k.a[1], k.a[2], 50), tev_register(st, 2, k.b[0], k.b[1], k.b[2], alpha_above ? 40 : alpha_equal ? 50 : 60);
+        for (uint32_t op = 0; op < 8; ++op) {
+            const uint32_t how = combiner_bits(3, op & 1, op >> 1, 1);
+            const std::string name = std::string(kNames[op]) + ", colours " + std::to_string(set + 1);
+            const int pass = kPass[set][op];
+            st.bp(0xC0, 2u << 12 | 4u << 8 | 6u << 4 | 0u | how), st.bp(0xC1, kZeroAlpha | 7u << 4 | kClamp);
+            st.bp(0x00, 1u << 4);
+            c.tile(), c.want("colour, " + name, pass & 1 ? 133 : 5, pass & 2 ? 133 : 5, pass & 4 ? 133 : 5);
+            // Alpha compares the colours' a and b, but for the last two: its own.
+            const bool passes = op == 6 ? alpha_above : op == 7 ? alpha_equal : pass != 0;
+            st.bp(0xC0, 2u << 12 | 4u << 8 | 15u << 4 | 15u | kClamp), st.bp(0xC1, 1u << 13 | 2u << 10 | 3u << 7 | 0u << 4 | how);
+            st.bp(0xC2, kZero | 1u | kClamp), st.bp(0xC3, kZeroAlpha | kClamp);
+            st.bp(0x00, 1u << 4 | 1u << 10);
+            c.tile(), c.want("alpha, " + name, passes ? 133 : 5, passes ? 133 : 5, passes ? 133 : 5);
+        }
+    }
+    c.finish("TEV compares");
+}
+
+// One stage to sixteen, each adding ten and each reading a constant of its own choosing.
+void stage_counts(Target& t, Stream& st) {
+    Tiles c(t, st);
+    for (uint32_t k = 0; k < 4; ++k) tev_register(st, k, int(k) + 9, int(k) + 9, int(k) + 9, 255, true);  // K0-K3: 9 to 12
+    for (uint32_t i = 0; i < 8; ++i) {  // stage n's constant: K(n mod 4), whole
+        const uint32_t even = 12 + 2 * i % 4, odd = 12 + (2 * i + 1) % 4;
+        st.bp(0xF6 + i, (i % 2 ? 2u | 3u << 2 : 0u | 1u << 2) | even << 4 | odd << 14);
+    }
+    int sum = 0;
+    for (uint32_t n = 0; n < 16; ++n) {
+        st.bp(0xC0 + 2 * n, 14u << 12 | 14u << 8 | 15u << 4 | (n ? 0u : 15u) | 1u << 19), st.bp(0xC1 + 2 * n, 7u << 4 | 7u << 7 | 7u << 10 | 7u << 13 | 1u << 19);
+        st.bp(0x00, 1u << 4 | n << 10);
+        sum += int(n % 4) + 9;
+        c.tile(), c.want(std::to_string(n + 1) + " stages", sum, sum, sum);
+    }
+    c.finish("TEV stages");
+}
+
+// A 16x16 texture whose texel in column x of row y is 16 y + x.
+constexpr uint32_t kNumbers = 0x009C0000u;
+void numbered_texture(Stream& st) {
+    for (uint32_t y = 0; y < 16; ++y)
+        for (uint32_t x = 0; x < 16; ++x) guest(kNumbers)[(y / 4 * 2 + x / 8) * 32 + y % 4 * 8 + x % 8] = uint8_t(16 * y + x);
+    st.texture(kNumbers, 16, 16, 1);
+    st.bp(0xC0, 8u | 15u << 4 | 15u << 8 | 15u << 12 | 1u << 19);
+}
+constexpr float texels(float n) { return n / 16.0f; }
+
+// Texture coordinates made from the vertex (YAGCD 0x1040-0x1057). Each case ends on texel (5, 2), number 37, unless it says otherwise.
+void texture_coordinates(Target& t, Stream& st) {
+    Tiles c(t, st);
+    numbered_texture(st);
+    const auto rows = [&](std::initializer_list<float> twelve) { st.xff(30 * 4, twelve); };
+    const auto identity = [&] { rows({1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0}); };
+    const auto tile = [&](const char* what, float s, float v, int want = 37) { c.tile(0xFFFFFFFFu, true, texels(s), texels(v)), c.want(what, want, want, want); };
+    constexpr uint32_t kThree = 2, kABC = 4, kUv0 = 5u << 7;
+    tile("two rows", 5.5f, 2.5f);
+    rows({1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 2});
+    tile("two rows leave the third alone", 5.5f, 2.5f);
+    st.xf(0x1040, {kThree | kUv0});
+    tile("three rows: divided by q", 11, 5);
+    rows({1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0});
+    tile("no q: halved, not divided", 11, 5);
+    st.bp(0x80, 1u | 1u << 2);  // repeat
+    tile("no q: halved, and no further than one", 43, 5, 32);  // 21.5 texels would be column 5; 16 is column 0
+    st.bp(0x80, 0);
+    rows({0, 0, texels(5.5f), 0, 0, 0, texels(2.5f), 0, 0, 0, 1, 0});
+    st.xf(0x1040, {kABC | kUv0});
+    tile("a texture coordinate's third component is one", 1, 1);
+    st.xf(0x1040, {kABC | 0u << 7});  // z is -0.1
+    rows({0, 0, texels(-55), 0, 0, 0, texels(-25), 0, 0, 0, 1, 0});
+    tile("from the position", 0, 0);
+    st.xf(0x1040, {0u << 7});
+    rows({0, 0, texels(5.5f), 0, 0, 0, texels(2.5f), 0, 0, 0, 1, 0});
+    tile("from the position's first two components", 0, 0);
+    st.xf(0x1040, {kABC | 8u << 7});  // texture coordinate 3, which the vertex hasn't: (0, 0, 1, 1)
+    rows({9, 9, texels(5), texels(0.5f), 9, 9, texels(2), texels(0.5f), 0, 0, 1, 0});
+    tile("from an attribute the vertex hasn't", 3, 3);
+    st.xf(0x1040, {kABC | 1u << 7});
+    rows({texels(5.5f), 0, 0, 0, 0, texels(2.5f), 0, 0, 0, 0, 1, 0});
+    const float ones[3] = {1, 1, 1};
+    c.tile(0xFFFFFFFFu, true, 0, 0, ones, 3), c.want("from the normal, as the vertex has it", 37, 37, 37);
+    identity();
+
+    // Transformed twice.
+    st.xf(0x1040, {kUv0}), st.xf(0x1012, {1}), st.xf(0x1050, {61});
+    st.xff(0x0500 + 61 * 4, {0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0});
+    tile("a second matrix: s and t changed over", 2.5f, 5.5f);
+    st.xff(0x0500 + 61 * 4, {0, 0, texels(5), texels(0.5f), 0, 0, texels(2), texels(0.5f), 0, 0, 0, 1});
+    tile("a second matrix has q and one to work with", 1, 1);
+    rows({3 * 16, 0, 0, 0, 0, 4 * 16, 0, 0, 0, 0, 0, 0});  // from (1, 1) texels: (3, 4, 0), at length one (0.6, 0.8, 0)
+    st.xf(0x1040, {kThree | kUv0}), st.xf(0x1050, {61u | 0x100u});
+    st.xff(0x0500 + 61 * 4, {texels(5.5f) / 0.6f, 0, 0, 0, 0, texels(2.5f) / 0.8f, 0, 0, 0, 0, 0, 1});
+    tile("made unit length before the second matrix", 1, 1);
+    st.xf(0x1012, {0});
+    identity();
+
+    // From the colours: 88/255 is 5.5 texels, 40/255 2.5.
+    st.xf(0x1040, {2u << 4});
+    c.tile(0x582863FFu, true, 0, 0), c.want("from colour 0's red and green", 37, 37, 37);
+    st.xf(0x1040, {3u << 4}), st.xf(0x100F, {0}), st.xf(0x100D, {0x582863FFu});
+    tile("from colour 1, of one channel", 0, 0);
+
+    // Emboss: coordinate 1 is coordinate 0 moved along tangent and binormal by the light's direction, (0.6, 0.8, 0) here.
+    st.xf(0x103F, {2}), st.xf(0x1040, {kUv0, 1u << 4 | 0u << 12 | 3u << 15});
+    st.bp(0x32, 15), st.bp(0x33, 15), st.bp(0x28, 1u << 6 | 1u << 3);
+    st.xff(0x0400, {1, 0, 0, 0, 1, 0, 0, 0, 1});
+    st.xff(0x060A + 16 * 3, {6e6f, 8e6f, 0});
+    const float nbt[9] = {0, 0, 1, texels(5), 0, 0, 0, texels(2.5f), 0};  // 5 x 0.6 is 3 texels, 2.5 x 0.8 is 2
+    c.tile(0xFFFFFFFFu, true, texels(2.5f), texels(0.5f), nbt, 9), c.want("emboss", 37, 37, 37);
+    c.finish("texture coordinates");
+}
+
+// Indirect textures (US 7,002,591): the texel of map 1 (alpha, blue and green are s, t and u) moves the
+// coordinate stage 0 samples the numbered texture at. A matrix element of 512 is a half.
+void indirect_cases(Target& t, Stream& st) {
+    constexpr uint32_t kMoves = 0x009C2000u;
+    uint32_t textures = 0;
+    Tiles c(t, st);
+    numbered_texture(st);
+    st.bp(0x00, 1u | 1u << 4 | 1u << 16), st.bp(0x27, 1u), st.bp(0x25, 0);
+    st.bp(0x81, 0), st.bp(0x85, 0), st.bp(0x89, 3u | 3u << 10 | 6u << 20);  // map 1: RGBA8, 4x4
+    const auto moves = [&](uint32_t s, uint32_t tt, uint32_t u) {
+        const uint32_t where = kMoves + 64 * textures++;
+        for (uint32_t i = 0; i < 16; ++i) guest(where)[2 * i] = uint8_t(s), guest(where)[2 * i + 1] = 0, guest(where)[32 + 2 * i] = uint8_t(u), guest(where)[33 + 2 * i] = uint8_t(tt);
+        st.bp(0x95, where >> 5);
+    };
+    // Matrix 0: its two rows and the stored scale (17 more than the exponent).
+    const auto matrix = [&](std::initializer_list<int> six, uint32_t scale) {
+        const int* m = six.begin();
+        for (uint32_t k = 0; k < 3; ++k) st.bp(0x06 + k, (uint32_t(m[k]) & 0x7FFu) | (uint32_t(m[3 + k]) & 0x7FFu) << 11 | (scale >> (2 * k) & 3u) << 22);
+    };
+    const auto tile = [&](const std::string& what, uint32_t word, float s, float v, int want = 37) {
+        st.bp(0x10, word), c.tile(0xFFFFFFFFu, true, texels(s), texels(v)), c.want(what, want, want, want);
+    };
+    constexpr uint32_t kMatrix0 = 1u << 9, kBiasS = 1u << 4, kBiasT = 2u << 4;
+    // A half, times 1/8 (the seven bits of fraction, less the matrix's ten), times 2: 128, a texel.
+    matrix({512, 0, 0, 0, 512, 0}, 18);
+    moves(3, 1, 200), tile("8-bit offsets", kMatrix0, 2.5f, 1.5f);
+    tile("no matrix, no offset", 1u << 7, 5.5f, 2.5f);
+    moves(131, 129, 0), tile("8-bit offsets less 128", kMatrix0 | kBiasS | kBiasT, 2.5f, 1.5f);
+    moves(2 << 3 | 7, 1 << 3 | 7, 0), tile("5-bit offsets, s one more", 1u << 2 | kMatrix0 | kBiasS, 2.5f, 1.5f);
+    moves(2 << 4 | 15, 1 << 4 | 15, 0), tile("4-bit offsets, s one more", 2u << 2 | kMatrix0 | kBiasS, 2.5f, 1.5f);
+    moves(2 << 5 | 31, 1 << 5 | 31, 0), tile("3-bit offsets, s one more", 3u << 2 | kMatrix0 | kBiasS, 2.5f, 1.5f);
+    matrix({0, 0, 512, 512, 0, 0}, 18);
+    moves(1, 9, 3), tile("s from u, t from s", kMatrix0, 2.5f, 1.5f);
+    matrix({-512, 0, 0, 0, 512, 0}, 18);
+    moves(3, 1, 0), tile("a negative element", kMatrix0, 8.5f, 1.5f);
+    matrix({512, 0, 0, 0, 512, 0}, 16);
+    moves(12, 4, 0), tile("a smaller scale", kMatrix0, 2.5f, 1.5f);
+    matrix({32, 0, 0, 0, 32, 0}, 22);  // 1/32, times 32: a texel
+    moves(3, 1, 0), tile("a larger scale", kMatrix0, 2.5f, 1.5f);
+    // The matrices made of the coordinate: it, times an offset's 256ths. 2.5 and 1.5 times 1.5 are 3.75 and 2.25.
+    matrix({0, 0, 0, 0, 0, 0}, 17);
+    moves(128, 0, 0), tile("the S matrix", kMatrix0 | 1u << 11, 2.5f, 1.5f, 35);
+    moves(0, 128, 0), tile("the T matrix", kMatrix0 | 2u << 11, 2.5f, 1.5f, 35);
+    // The direct coordinate's wrap, where the sampler would clamp.
+    for (uint32_t mode = 1; mode <= 5; ++mode) {
+        const float size = float(512 >> mode);
+        tile("s wrapped at " + std::to_string(512 >> mode), mode << 13, size + 5.5f, 2.5f);
+        tile("t wrapped at " + std::to_string(512 >> mode), mode << 16, 5.5f, size + 2.5f);
+    }
+    matrix({512, 0, 0, 0, 512, 0}, 18);
+    moves(5, 2, 0), tile("the direct coordinate dropped", kMatrix0 | 6u << 13 | 6u << 16, 9.5f, 9.5f);
+    // The lookup's own coordinate, halved: texel (5, 1) of the numbers, 21, where unhalved it is (10, 2), 42.
+    // Offsets of 21/16 texel from 10.5 and 2.5: 11.8 and 3.8.
+    st.bp(0x27, 0), st.bp(0x25, 0x11), matrix({64, 0, 0, 0, 64, 0}, 17);
+    tile("the lookup's coordinate halved", kMatrix0, 10.5f, 2.5f, 3 * 16 + 11);
+    // Two lookups, the second (map 2) used.
+    st.bp(0x25, 0), st.bp(0x27, 1u | 2u << 6), st.bp(0x00, 1u | 1u << 4 | 2u << 16), matrix({512, 0, 0, 0, 512, 0}, 18);
+    moves(3, 1, 0), st.bp(0x82, 0), st.bp(0x86, 0), st.bp(0x8A, 3u | 3u << 10 | 6u << 20), st.bp(0x96, (kMoves + 64 * (textures - 1)) >> 5);
+    moves(9, 9, 9), tile("the second lookup", 1u | kMatrix0, 2.5f, 1.5f);
+    tile("a lookup that isn't there moves nothing", 2u | kMatrix0, 5.5f, 2.5f);
+    // Bump alpha, as a stage's rasterised colour, and with its top bits repeated below.
+    st.bp(0x27, 1u);
+    struct Bump { uint32_t format, byte; int plain, whole; };
+    for (const Bump& b : {Bump{0, 0xFF, 0xF8, 0xFF}, Bump{1, 0x05, 0xA0, 0xA5}, Bump{2, 0x3A, 0xA0, 0xA5}, Bump{3, 0xF5, 0xA8, 0xAD}}) {
+        st.bp(0xC0, 10u | 15u << 4 | 15u << 8 | 15u << 12 | 1u << 19);
+        moves(b.byte, 0, 0), st.bp(0x28, 1u << 6 | 5u << 7), tile("bump alpha of format " + std::to_string(b.format), b.format << 2 | 1u << 7, 0, 0, b.plain);
+        st.bp(0x28, 1u << 6 | 6u << 7), tile("bump alpha, normalised, of format " + std::to_string(b.format), b.format << 2 | 1u << 7, 0, 0, b.whole);
+    }
+    moves(0, 0x80, 0), st.bp(0x28, 1u << 6 | 5u << 7), tile("bump alpha from t", 2u << 7, 0, 0, 0x80);
+    moves(0, 0, 0x40), tile("bump alpha from u", 3u << 7, 0, 0, 0x40);
+    // A second stage that adds the first's coordinate to its own: twice (2.75, 1.25), and with its own dropped, once.
+    st.bp(0x28, 1u << 6 | 1u << 18), st.bp(0x00, 1u | 1u << 4 | 1u << 10);
+    st.bp(0xC2, 8u | 15u << 4 | 15u << 8 | 15u << 12 | 1u << 19), st.bp(0xC3, 7u << 4 | 7u << 7 | 7u << 10 | 7u << 13 | 1u << 19);
+    st.bp(0x11, 1u << 20), tile("the stage before's coordinate added", 0, 2.75f, 1.25f);
+    st.bp(0x11, 1u << 20 | 6u << 13 | 6u << 16), tile("the stage before's coordinate alone", 0, 5.5f, 2.5f);
+    st.bp(0x10, 0), st.bp(0x11, 0), st.bp(0x00, 1u << 4);
+    c.finish("indirect textures");
+}
+
+// Fog (US 6,580,430) in perspective: A / (B - z), z shifted, less C. Here z is a half, halved again: 1/4 over 3/4 - 1/4
+// is a half, less 1/8: 3/8. Then the five curves of 3/8, and red mixed with blue in 256ths.
+void fog_curves(Target& t, Stream& st) {
+    Tiles c(t, st);
+    const auto top20 = [](float v) { return f2u(v) >> 12; };
+    st.bp(0xEE, top20(0.25f)), st.bp(0xEF, 0xC00000), st.bp(0xF0, 1), st.bp(0xF2, 0x0000FF);
+    struct Curve { uint32_t kind; int part; const char* what; };
+    static constexpr Curve kCurves[] = {{0, 0, "none"}, {2, 96, "linear"}, {4, 224, "exponential"},  // 1 - 2^-3
+                                        {5, 139, "exponential squared"},                                // 1 - 2^-1.125 = 0.5415
+                                        {6, 8, "backward exponential"},                                 // 2^-5
+                                        {7, 29, "backward exponential squared"}};                       // 2^-3.125 = 0.1146
+    for (const Curve& k : kCurves) {
+        st.bp(0xF1, top20(0.125f) | k.kind << 21);
+        c.tile(0xFF0000FFu, false, 0, 0, nullptr, 0, -0.5f), c.want(std::string("perspective, ") + k.what, 255 * (256 - k.part) / 256, 0, 255 * k.part / 256, 1);
+    }
+    st.bp(0xEF, 0x800000), st.bp(0xF0, 0), st.bp(0xEE, top20(1.0f)), st.bp(0xF1, 2u << 21);
+    c.tile(0xFF0000FFu, false, 0, 0, nullptr, 0, -0.9f), c.want("past B: below nothing, so none", 255, 0, 0, 1);
+    st.bp(0xF1, 0);
+    c.finish("fog");
+}
+
+// Z textures (US 6,664,958): the depth a green tile writes, by whether a red one at a half then hides it.
+void ztexture_cases(Target& t, Stream& st) {
+    constexpr uint32_t kI8 = 0x009C4000u, kIA8 = 0x009C4040u, kColor = 0x009C4080u;
+    Tiles c(t, st);
+    std::memset(guest(kI8), 0x10, 32);
+    for (uint32_t i = 0; i < 16; ++i) {
+        guest(kIA8)[2 * i] = 0x01, guest(kIA8)[2 * i + 1] = 0xFF;                              // alpha 1, intensity FF: 01FF
+        guest(kColor)[2 * i] = 0xFF, guest(kColor)[2 * i + 1] = 0x7F, guest(kColor)[32 + 2 * i] = 0x80, guest(kColor)[33 + 2 * i] = 0x90;  // 7F8090
+    }
+    struct Case { const char* what; uint32_t texture, format, kind, how, bias; float z; bool nearer; };
+    static constexpr Case kCases[] = {
+        {"8 bits in place of the depth", kI8, 1, 0, 2, 0x7FFFE0, -0.9f, true},          // 7FFFF0
+        {"8 bits in place, behind", kI8, 1, 0, 2, 0x800000, -0.1f, false},              // 800010
+        {"8 bits added to the depth", kI8, 1, 0, 1, 0x300000, -0.25f, true},            // 700010
+        {"8 bits added, behind", kI8, 1, 0, 1, 0x500000, -0.25f, false},                // 900010 (in place: 500010)
+        {"a sum past 24 bits starts again", kI8, 1, 0, 1, 0xF00000, -0.25f, true},      // 300010
+        {"16 bits: alpha is the high byte", kIA8, 3, 1, 2, 0x7FFD00, -0.9f, true},      // 7FFEFF (the other way 80FC01)
+        {"24 bits: red is the high byte", kColor, 6, 2, 2, 0, -0.9f, true},             // 7F8090
+        {"24 bits, behind", kColor, 6, 2, 2, 0x010000, -0.1f, false},                   // 808090
+    };
+    for (const Case& k : kCases) {
+        st.texture(k.texture, k.format == 1 ? 8 : 4, 4, k.format);
+        st.bp(0xC0, 10u | 15u << 4 | 15u << 8 | 15u << 12 | 1u << 19);
+        st.bp(0xF4, k.bias), st.bp(0xF5, k.kind | k.how << 2);
+        c.tile(0x00FF00FFu, true, 0.5f, 0.5f, nullptr, 0, k.z);
+        st.bp(0xF5, 0), st.xf(0x103F, {0}), st.bp(0x28, 0);
+        c.tile(0xFF0000FFu, false, 0, 0, nullptr, 0, -0.5f);
+        c.want(k.what, k.nearer ? 0 : 255, k.nearer ? 255 : 0, 0);
+    }
+    c.finish("Z textures");
+}
+
+// What becomes of the TEV's result: an alpha of one, six bits a channel, the dither.
+void pixel_output(Target& t, Stream& st) {
+    {
+        Tiles c(t, st);
+        const auto added = [&](uint32_t alpha, int want, const char* what) {
+            st.bp(0x41, 1u << 3), c.tile(0x646464FFu);
+            st.bp(0x41, 1u | 1u << 3 | 1u << 5 | 4u << 8);  // the source by its alpha, added
+            c.tile(0xFFFFFF00u | alpha), c.want(what, want, want, want);
+            st.bp(0x41, 1u << 3);
+        };
+        added(0, 100, "an alpha of 0 adds nothing");
+        added(1, 100, "an alpha of 1 adds nothing (as this renderer has it: no source)");
+        added(2, 102, "an alpha of 2 adds two");
+        c.finish("alpha to the blend");
+    }
+    {
+        Tiles c(t, st);
+        st.bp(0x43, 1);
+        c.tile(0x818181FFu), c.want("129 at six bits", 130, 130, 130, 1);  // 32/63, stored in eight bits
+        c.tile(0x7F0304FFu), c.want("127, 3 and 4 at six bits", 125, 0, 4, 1);
+        c.tile(0xFFFFFFFFu), c.want("white at six bits", 255, 255, 255);
+        // Dithered: 122 less its top two bits' 1, with 0, 2, 3 and 1 added by the pixel: only 124 is a step up, at
+        // even columns of odd lines.
+        st.bp(0x41, 1u << 2 | 1u << 3);
+        stream_quad(st, 0, 480, 640, 528, -0.1f, 0x7A7A7AFFu);
+        st.end_frame(), st.send();
+        const auto px = t.shown();
+        bool ok = true;
+        for (int y = 500; y < 504; ++y)
+            for (int x = 300; x < 304; ++x) ok = ok && (at(px, x, y)[0] >= 124) == (x % 2 == 0 && y % 2 == 1);
+        check(ok, "the dither's four pixels: " + rgb(at(px, 300, 500)) + " | " + rgb(at(px, 301, 500)) + " | " + rgb(at(px, 300, 501)) + " | " + rgb(at(px, 301, 501)));
+        for (size_t i = 0; i < c.wants.size(); ++i)
+            check(near(at(px, int(i) * Tiles::kSize + 20, 20), c.wants[i].r, c.wants[i].g, c.wants[i].b, c.wants[i].tolerance), c.wants[i].what + ": " + rgb(at(px, int(i) * Tiles::kSize + 20, 20)));
+        stream_begin(st);
+        st.bp(0x43, 0), st.bp(0x41, 1u << 3);
+    }
+}
+
+// The alpha test by sample at 2x and 8x too: along the test's edge the pixels take as many values
+// between as there are samples to a pixel, no more, and elsewhere none.
+void cover_counts(Target& t, Gx& g) {
+    const unsigned before = t.renderer.msaa();
+    for (const unsigned n : {2u, 8u}) {
+        t.renderer.set_msaa(n);
+        if (t.renderer.msaa() != n) continue;  // (the device hasn't it)
+        g.BP(0xF3, 128u | (4u << 16) | (7u << 19));
+        draw(g, 0x80, {{100, 200, -0.5f, 255, 255, 255, 0}, {600, 200, -0.5f, 255, 255, 255, 40}, {600, 220, -0.5f, 255, 255, 255, 255},
+                       {100, 220, -0.5f, 255, 255, 255, 215}});
+        g.BP(0xF3, (7u << 16) | (7u << 19));
+        const auto px = t.finish(g);
+        int mixed = 0, odd = 0;
+        for (int y = 201; y < 219; ++y)
+            for (int x = 110; x < 590; ++x) {
+                const int v = at(px, x, y)[0];
+                mixed += v > 0 && v < 255;
+                const double samples = v * double(n) / 255.0;
+                odd += std::abs(samples - std::round(samples)) > 0.05 * n / 8.0 + 0.02;
+            }
+        check(mixed >= 100 && mixed <= 1500 && odd == 0, "the alpha test by sample at " + std::to_string(n) + "x: " + std::to_string(mixed) + " pixels mixed, " +
+                                                             std::to_string(odd) + " of them by no whole number of samples");
+    }
+    t.renderer.set_msaa(before);
+}
+
+// A cut-out whose alpha rises steeply to 255 under a test of "greater than 79 and at most 255", as games
+// write a one-sided test. The second half can't fail, alpha having eight bits; but a sample's alpha is
+// reckoned from the pixel's and its slope, and may come out past 255. Every pixel at 255 has all its samples: beside
+// one at 0 the least of them is at 255 - 255 x 7/16 = 143. So it is white, not grey.
+void steep_cutout(Target& t, Gx& g) {
+    const unsigned before = t.renderer.msaa();
+    for (const unsigned n : {2u, 4u, 8u}) {
+        t.renderer.set_msaa(n);
+        if (t.renderer.msaa() != n) continue;  // (the device hasn't it)
+        g.BP(0xF3, 0x1CFF4Fu);
+        g.BP(0xC1, (5u << 4) | (7u << 7) | (7u << 10) | (7u << 13) | (1u << 19) | (2u << 20));  // four times the vertices' alpha, limited
+        // Eight pixels long, the vertices' alpha rising by 10 to 31 a pixel; rightwards from even and odd columns, then downwards.
+        constexpr int kLong = 8, kWide = 20;
+        const auto step = [](int i) { return 10 + 3 * i; };
+        const auto across = [](int i) { return 100 + 50 * i + (i & 1); };
+        const auto down = [](int i) { return 300 + (i & 1); };
+        for (int i = 0; i < 8; ++i) {
+            const uint8_t top = uint8_t(step(i) * kLong);
+            const float x = float(across(i)), y = float(down(i));
+            draw(g, 0x80, {{x, 200, -0.5f, 255, 255, 255, 0}, {x + kLong, 200, -0.5f, 255, 255, 255, top}, {x + kLong, 200 + kWide, -0.5f, 255, 255, 255, top},
+                           {x, 200 + kWide, -0.5f, 255, 255, 255, 0}});
+            draw(g, 0x80, {{x, y, -0.5f, 255, 255, 255, 0}, {x + kWide, y, -0.5f, 255, 255, 255, 0}, {x + kWide, y + kLong, -0.5f, 255, 255, 255, top},
+                           {x, y + kLong, -0.5f, 255, 255, 255, top}});
+        }
+        g.BP(0xF3, (7u << 16) | (7u << 19));
+        g.color_from(10, 5);
+        const auto px = t.finish(g);
+        int full = 0, lost = 0;
+        for (int i = 0; i < 8; ++i)
+            for (int k = 0; k < kLong - 1; ++k) {  // (not the last: the console's sample, 1/12 on, leaves an 8x one outside the edge)
+                if (4 * step(i) * (2 * k + 1) / 2 < 255 + 4) continue;  // (the pixel's middle is short of 255, or nearly)
+                for (int w = 1; w < kWide - 1; ++w)
+                    for (const uint8_t* p : {at(px, across(i) + k, 200 + w), at(px, across(i) + w, down(i) + k)}) ++full, lost += p[0] != 255;
+            }
+        check(full > 0 && lost == 0, "a steep cut-out tested \"at most 255\" loses no sample at " + std::to_string(n) + "x: " + std::to_string(lost) + " of " +
+                                         std::to_string(full) + " pixels lack some");
+    }
+    t.renderer.set_msaa(before);
+}
+
+// FSR 3's motion pass draws the scene's triangles over the scene's own depth, by another vertex shader:
+// its positions must be gx.vert's to the last bit. Here gx.vert writes the depth of a few hundred
+// overlapping triangles under matrices with no round numbers, and the motion pass must then find
+// every pixel of them at exactly that depth ("equal", harder than the renderer's "less or equal").
+// The table names the same blocks, so the scene stands still: the motion is zero wherever it drew.
+// With the table's switch on, gx.vert takes its own blocks through the table, and must still agree.
+void motion_pass(host::Gpu& gpu) {
+    constexpr uint32_t kSize = 512;
+    const VkDevice dev = gpu.device;
+    struct Push {
+        uint32_t blocks[20], state = 0, has = 0, flags = 0;
+        float scale_y = 1, point_size = 1, scale_x = 1;
+        uint32_t table = 0, unused = 0;
+        float half[2] = {kSize / 2.0f, kSize / 2.0f};
+    } push;
+    static_assert(sizeof(Push) == 120);
+    // A state (its blocks in reverse order), then the table and its one row.
+    constexpr uint32_t kTable = 320;
+    host::Buffer states = host::Buffer::host_visible(gpu, (kTable + 6) * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    std::memset(states.mapped, 0, (kTable + 6) * 16);
+    for (uint32_t b = 0; b < 20; ++b) push.blocks[b] = (19 - b) * 16;
+    push.table = kTable;
+    const auto put = [&](uint32_t vector, std::initializer_list<float> v) {
+        std::memcpy(static_cast<uint8_t*>(states.mapped) + (push.blocks[vector / 16] + vector % 16) * 16, v.begin(), v.size() * 4);
+    };
+    put(14, {0.8137f, -0.5711f, 0.1093f, 0.3171f}), put(15, {0.5533f, 0.8019f, 0.2251f, -0.2113f});  // the position matrix, across two blocks
+    put(16, {-0.2163f, -0.1229f, 0.9687f, -7.3177f});
+    put(200, {1.7321f, 0, 0.0131f, 0}), put(201, {0, 1.7321f, -0.0177f, 0}), put(202, {0, 0, -0.0010011f, -0.100091f}), put(203, {0, 0, -1, 0});
+    put(204, {0.000325f, -0.000325f, 1, 0});
+    uint32_t* const table = static_cast<uint32_t*>(states.mapped) + size_t(kTable) * 4;
+    for (uint32_t b = 0; b < 20; ++b) table[4 + b] = 19 - b;
+
+    std::vector<gx::Vertex> vertices(3 * 300);
+    uint32_t seed = 12345;
+    const auto random = [&] { return seed = seed * 1664525u + 1013904223u, float(seed >> 8) / float(1 << 24); };
+    for (gx::Vertex& v : vertices) {
+        v = {};
+        for (float& p : v.pos) p = random() * 7.0f - 3.5f;
+        v.matrices[0] = 14;
+    }
+    host::Buffer vb = host::Buffer::host_visible(gpu, vertices.size() * sizeof(gx::Vertex), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+    std::memcpy(vb.mapped, vertices.data(), vertices.size() * sizeof(gx::Vertex));
+    host::Buffer out = host::Buffer::host_visible(gpu, kSize * kSize * 8, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    host::Image color = host::Image::create(gpu, kSize, kSize, VK_FORMAT_R32G32_SFLOAT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    host::Image depth = host::Image::create(gpu, kSize, kSize, VK_FORMAT_D32_SFLOAT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
+
+    const VkShaderStageFlags stages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+    const VkDescriptorSetLayoutBinding binding{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, stages, nullptr};
+    VkDescriptorSetLayoutCreateInfo dl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    dl.bindingCount = 1, dl.pBindings = &binding;
+    VkDescriptorSetLayout set_layout;
+    vkCreateDescriptorSetLayout(dev, &dl, nullptr, &set_layout);
+    const VkPushConstantRange range{stages, 0, sizeof(Push)};
+    VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    pl.setLayoutCount = 1, pl.pSetLayouts = &set_layout, pl.pushConstantRangeCount = 1, pl.pPushConstantRanges = &range;
+    VkPipelineLayout layout;
+    vkCreatePipelineLayout(dev, &pl, nullptr, &layout);
+    const VkDescriptorPoolSize pool_size{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1};
+    VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    dp.maxSets = 1, dp.poolSizeCount = 1, dp.pPoolSizes = &pool_size;
+    VkDescriptorPool sets;
+    vkCreateDescriptorPool(dev, &dp, nullptr, &sets);
+    VkDescriptorSetAllocateInfo da{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    da.descriptorPool = sets, da.descriptorSetCount = 1, da.pSetLayouts = &set_layout;
+    VkDescriptorSet set;
+    vkAllocateDescriptorSets(dev, &da, &set);
+    const VkDescriptorBufferInfo info{states.buffer, 0, VK_WHOLE_SIZE};
+    VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    write.dstSet = set, write.descriptorCount = 1, write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, write.pBufferInfo = &info;
+    vkUpdateDescriptorSets(dev, 1, &write, 0, nullptr);
+
+    const auto module = [&](const uint32_t* code, size_t bytes) {
+        VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        ci.codeSize = bytes, ci.pCode = code;
+        VkShaderModule m;
+        vkCreateShaderModule(dev, &ci, nullptr, &m);
+        return m;
+    };
+    size_t vs_bytes = 0, fs_bytes = 0;
+    const uint32_t* const vs_code = qilin::gfx::fsr3::object_motion_vertex_shader(&vs_bytes);
+    const uint32_t* const fs_code = qilin::gfx::fsr3::object_motion_shader(&fs_bytes);
+    const VkShaderModule scene_vs = module(kGxVert, sizeof kGxVert), motion_vs = module(vs_code, vs_bytes), motion_fs = module(fs_code, fs_bytes);
+    // Two pipelines: gx.vert for the depth alone, and the motion pass, at an equal depth.
+    const auto pipeline = [&](bool motion) {
+        const VkPipelineShaderStageCreateInfo ss[2] = {
+            {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, motion ? motion_vs : scene_vs, "main", nullptr},
+            {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, motion_fs, "main", nullptr}};
+        const VkVertexInputBindingDescription bind{0, sizeof(gx::Vertex), VK_VERTEX_INPUT_RATE_VERTEX};
+        std::vector<VkVertexInputAttributeDescription> attrs = {{0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(gx::Vertex, pos)},
+                                                                {14, 0, VK_FORMAT_R32G32B32_UINT, offsetof(gx::Vertex, matrices)}};
+        if (!motion) {  // (what else gx.vert reads)
+            for (uint32_t i = 1; i < 4; ++i) attrs.push_back({i, 0, VK_FORMAT_R32G32B32_SFLOAT, uint32_t(offsetof(gx::Vertex, normal)) + 12 * (i - 1)});
+            for (uint32_t i = 0; i < 2; ++i) attrs.push_back({4 + i, 0, VK_FORMAT_R8G8B8A8_UNORM, uint32_t(offsetof(gx::Vertex, color0)) + 4 * i});
+            for (uint32_t i = 0; i < 8; ++i) attrs.push_back({6 + i, 0, VK_FORMAT_R32G32_SFLOAT, uint32_t(offsetof(gx::Vertex, uv)) + 8 * i});
+        }
+        VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+        vi.vertexBindingDescriptionCount = 1, vi.pVertexBindingDescriptions = &bind;
+        vi.vertexAttributeDescriptionCount = uint32_t(attrs.size()), vi.pVertexAttributeDescriptions = attrs.data();
+        VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+        ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        const VkViewport viewport{0, 0, float(kSize), float(kSize), 0, 1};
+        const VkRect2D scissor{{0, 0}, {kSize, kSize}};
+        VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+        vp.viewportCount = vp.scissorCount = 1, vp.pViewports = &viewport, vp.pScissors = &scissor;
+        VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+        rs.lineWidth = 1.0f;
+        VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+        ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+        VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+        ds.depthTestEnable = VK_TRUE, ds.depthWriteEnable = !motion, ds.depthCompareOp = motion ? VK_COMPARE_OP_EQUAL : VK_COMPARE_OP_LESS;
+        VkPipelineColorBlendAttachmentState blend{};
+        blend.colorWriteMask = motion ? VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT : 0u;
+        VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+        cb.attachmentCount = 1, cb.pAttachments = &blend;
+        VkPipelineRenderingCreateInfo rc{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+        rc.colorAttachmentCount = 1, rc.pColorAttachmentFormats = &color.format, rc.depthAttachmentFormat = depth.format;
+        VkGraphicsPipelineCreateInfo ci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+        ci.pNext = &rc, ci.stageCount = 2, ci.pStages = ss, ci.pVertexInputState = &vi, ci.pInputAssemblyState = &ia, ci.pViewportState = &vp;
+        ci.pRasterizationState = &rs, ci.pMultisampleState = &ms, ci.pDepthStencilState = &ds, ci.pColorBlendState = &cb, ci.layout = layout;
+        VkPipeline p = VK_NULL_HANDLE;
+        vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &ci, nullptr, &p);
+        return p;
+    };
+    const VkPipeline scene_pipeline = pipeline(false), motion_pipeline = pipeline(true);
+
+    VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    pci.queueFamilyIndex = gpu.family;
+    VkCommandPool pool;
+    vkCreateCommandPool(dev, &pci, nullptr, &pool);
+    for (const uint32_t tabled : {0u, 1u}) {
+        table[0] = tabled;
+        VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        cai.commandPool = pool, cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, cai.commandBufferCount = 1;
+        VkCommandBuffer cmd;
+        vkAllocateCommandBuffers(dev, &cai, &cmd);
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        vkBeginCommandBuffer(cmd, &bi);
+        host::transition(cmd, color.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        host::transition(cmd, depth.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, VK_IMAGE_ASPECT_DEPTH_BIT);
+        VkRenderingAttachmentInfo ca{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO}, za{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+        ca.imageView = color.view, ca.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        ca.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        ca.clearValue.color.float32[0] = ca.clearValue.color.float32[1] = 99.0f;
+        za.imageView = depth.view, za.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+        za.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, za.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        za.clearValue.depthStencil.depth = 1.0f;
+        VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+        ri.renderArea.extent = {kSize, kSize}, ri.layerCount = 1, ri.colorAttachmentCount = 1, ri.pColorAttachments = &ca, ri.pDepthAttachment = &za;
+        vkCmdBeginRendering(cmd, &ri);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, nullptr);
+        vkCmdPushConstants(cmd, layout, stages, 0, sizeof push, &push);
+        const VkDeviceSize zero = 0;
+        vkCmdBindVertexBuffers(cmd, 0, 1, &vb.buffer, &zero);
+        for (const VkPipeline p : {scene_pipeline, motion_pipeline}) {
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+            vkCmdDraw(cmd, uint32_t(vertices.size()), 1, 0, 0);
+        }
+        vkCmdEndRendering(cmd);
+        host::transition(cmd, color.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        VkBufferImageCopy r{};
+        r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, r.imageExtent = {kSize, kSize, 1};
+        vkCmdCopyImageToBuffer(cmd, color.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, out.buffer, 1, &r);
+        vkEndCommandBuffer(cmd);
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        si.commandBufferCount = 1, si.pCommandBuffers = &cmd;
+        vkQueueSubmit(gpu.queue, 1, &si, VK_NULL_HANDLE);
+        vkQueueWaitIdle(gpu.queue);
+        // The triangles overlap to cover the middle of the picture whole: no pixel there may be left out.
+        const float* const m = static_cast<const float*>(out.mapped);
+        int drawn = 0, missing = 0;
+        float moved = 0;  // the most, in pixels (the division, fused, may leave a last bit)
+        for (uint32_t y = 0; y < kSize; ++y)
+            for (uint32_t x = 0; x < kSize; ++x) {
+                const float mx = m[(y * kSize + x) * 2], my = m[(y * kSize + x) * 2 + 1];
+                const bool here = mx != 99.0f;
+                drawn += here;
+                if (here) moved = std::max({moved, std::fabs(mx), std::fabs(my)});
+                const float dx = float(x) - kSize / 2.0f, dy = float(y) - kSize / 2.0f;
+                missing += !here && dx * dx + dy * dy < 80.0f * 80.0f;
+            }
+        check(drawn > 20000 && missing == 0 && moved < 0.001f,
+              std::string("FSR 3's motion pass draws at exactly the scene's depth") + (tabled ? ", the scene's through the table" : "") + ": " + std::to_string(drawn) +
+                  " pixels, " + std::to_string(missing) + " missing in the middle, moved by " + std::to_string(moved * 1e6f) + " millionths of a pixel");
+    }
+    vkDestroyCommandPool(dev, pool, nullptr);
+    for (const VkPipeline p : {scene_pipeline, motion_pipeline}) vkDestroyPipeline(dev, p, nullptr);
+    for (const VkShaderModule s : {scene_vs, motion_vs, motion_fs}) vkDestroyShaderModule(dev, s, nullptr);
+    vkDestroyDescriptorPool(dev, sets, nullptr);
+    vkDestroyPipelineLayout(dev, layout, nullptr);
+    vkDestroyDescriptorSetLayout(dev, set_layout, nullptr);
+    for (host::Buffer* b : {&states, &vb, &out}) b->destroy(gpu);
+    color.destroy(gpu), depth.destroy(gpu);
+}
+
+// ---- copies out of the EFB, value by value (US 7,184,059; libogc's GX_TF_* and GX_CTF_*), and what becomes of the
+// viewport's terms. "Observed": no published source has it.
+
+// One frame paints patches of the EFB and copies 32x32 pixels out of them; a second shows a texel of each copy as
+// two tiles, its colour and its alpha.
+struct CopyCases {
+    static constexpr uint32_t kBase = 0x00E00000u, kPatch = 40, kSide = 32;
+    static constexpr uint32_t kHalf = 1u << 9, kIntensity = 1u << 15, kGamma17 = 1u << 7, kGamma22 = 2u << 7, kClampTop = 1, kClampBottom = 2;  // the command's bits
+    Target& t;
+    Stream& st;
+    uint32_t pixels;  // the EFB's format: 0 RGB8, 1 RGBA6
+    bool of_depth = false;
+    uint32_t patches = 0, copies = 0;
+    struct Look {
+        std::string what;
+        uint32_t address, side, format;
+        float s, v;
+        int r, g, b, a, tolerance;
+    };
+    std::vector<Look> looks;
+    Look last{};  // the copy made last
+    CopyCases(Target& target, Stream& stream, uint32_t pixel_format) : t(target), st(stream), pixels(pixel_format) {
+        stream_begin(st);
+        st.bp(0x43, pixels), st.bp(0x41, 1u << 3 | 1u << 4), st.bp(0x40, 1u | 7u << 1 | 1u << 4);  // alpha written too, Z always
+    }
+    // The copied square's corner is 4 pixels into its patch, so that there is something around it.
+    uint32_t left() const { return (patches - 1) % 16 * kPatch + 4; }
+    uint32_t top() const { return (patches - 1) / 16 * kPatch + 4; }
+    void paint(int dx, int dy, int w, int h, uint32_t rgba, float z = -0.5f) {
+        const float x0 = float(int(left()) + dx), y0 = float(int(top()) + dy);
+        stream_quad(st, x0, y0, x0 + float(w), y0 + float(h), z, rgba);
+    }
+    void patch(uint32_t rgba, float z = -0.5f) { ++patches, paint(-4, -4, int(kPatch), int(kPatch), rgba, z); }
+    // Copy format `kind` (0-12), sampled as the texture format with its layout.
+    void copy(uint32_t kind, uint32_t more = 0) {
+        static constexpr uint32_t kSampled[13] = {0, 1, 2, 3, 4, 5, 6, 1, 1, 1, 1, 3, 3};
+        last = {};
+        last.address = kBase + 0x1000 * copies++, last.side = (more & kHalf) ? kSide / 2 : kSide, last.format = kSampled[kind];
+        const uint32_t across = last.format <= 2 ? last.side / 8 : last.format == 6 ? last.side / 2 : last.side / 4;  // 32 bytes each
+        if (of_depth) st.bp(0x43, 3);
+        st.bp(0x49, left() | top() << 10), st.bp(0x4A, (kSide - 1) | (kSide - 1) << 10), st.bp(0x4B, last.address >> 5), st.bp(0x4D, across);
+        st.bp(0x52, (kind < 8 ? 2 * kind : 2 * (kind - 8) + 1) << 3 | more);
+        if (of_depth) st.bp(0x43, pixels);
+    }
+    // What texel (x, y) of the last copy reads as.
+    void look(const std::string& what, int r, int g, int b, int a, uint32_t x = 4, uint32_t y = 4, int tolerance = 0) {
+        Look l = last;
+        l.what = what, l.r = r, l.g = g, l.b = b, l.a = a, l.tolerance = tolerance;
+        l.s = (float(x) + 0.5f) / float(l.side), l.v = (float(y) + 0.5f) / float(l.side);
+        looks.push_back(l);
+    }
+    // The copy filter: the weights of the line above, the line and the line below, over its seven taps (2, 3, 2).
+    void weights(uint32_t above, uint32_t line, uint32_t below) {
+        uint32_t tap[7] = {};
+        const auto share = [&](uint32_t from, uint32_t to, uint32_t weight) {
+            for (uint32_t i = from; i < to; ++i) tap[i] = std::min(weight, 63u), weight -= tap[i];
+        };
+        share(0, 2, above), share(2, 5, line), share(5, 7, below);
+        st.bp(0x53, tap[0] | tap[1] << 6 | tap[2] << 12 | tap[3] << 18), st.bp(0x54, tap[4] | tap[5] << 6 | tap[6] << 12);
+    }
+    void finish(const char* group) {
+        weights(0, 64, 0);
+        st.end_frame();
+        st.send();
+        t.shown();
+        Tiles c(t, st);
+        for (const Look& l : looks) {
+            st.texture(l.address, l.side, l.side, l.format);
+            st.bp(0xC0, 8u | 15u << 4 | 15u << 8 | 15u << 12 | 1u << 19);  // the texture's colour
+            c.tile(0xFFFFFFFFu, true, l.s, l.v), c.want(l.what, l.r, l.g, l.b, l.tolerance);
+            st.bp(0xC0, 9u | 15u << 4 | 15u << 8 | 15u << 12 | 1u << 19);  // and its alpha
+            c.tile(0xFFFFFFFFu, true, l.s, l.v), c.want(l.what + " (alpha)", l.a, l.a, l.a, l.tolerance);
+        }
+        c.finish(group);
+    }
+};
+
+// Every copy format. A narrower channel keeps its top bits, and those again below them.
+void copy_formats(Target& t, Stream& st) {
+    {
+        // 183, 109, 42 = B7 6D 2A. Four bits: 11, 6, 2 -> 187, 102, 34. Five: 22, 13, 5 -> 180.97, 106.9, 41.1. Six: G 27 -> 109.3.
+        CopyCases c(t, st, 0);
+        c.patch(0xB76D2AFFu);
+        c.copy(0), c.look("I4: red's four bits", 187, 187, 187, 187);
+        c.copy(1), c.look("R8", 183, 183, 183, 183);
+        c.copy(2), c.look("IA4, no alpha in the EFB", 187, 187, 187, 255);
+        c.copy(3), c.look("IA8, no alpha in the EFB", 183, 183, 183, 255);
+        c.copy(4), c.look("RGB565", 181, 109, 41, 255);
+        c.copy(5), c.look("RGB5A3, opaque", 181, 107, 41, 255);
+        c.copy(6), c.look("RGBA8", 183, 109, 42, 255);
+        c.copy(7), c.look("A8, no alpha in the EFB", 255, 255, 255, 255);
+        c.copy(8), c.look("I8", 183, 183, 183, 183);
+        c.copy(9), c.look("G8", 109, 109, 109, 109);
+        c.copy(10), c.look("B8", 42, 42, 42, 42);
+        c.copy(11), c.look("RG8", 183, 183, 183, 109);
+        c.copy(12), c.look("GB8", 109, 109, 109, 42);
+        c.finish("copies of RGB8");
+    }
+    {
+        // Six bits a channel: 45, 27, 10, 36, whose top two bits are repeated below: 182, 109, 40, 146.
+        CopyCases c(t, st, 1);
+        c.patch(0xB46C2890u);
+        c.copy(0), c.look("I4", 187, 187, 187, 187);
+        c.copy(1), c.look("R8", 182, 182, 182, 182);
+        c.copy(2), c.look("IA4", 187, 187, 187, 153);         // alpha 9 of 15
+        c.copy(3), c.look("IA8", 182, 182, 182, 146);
+        c.copy(4), c.look("RGB565 has no alpha", 181, 109, 41, 255);
+        c.copy(5), c.look("RGB5A3, by its alpha", 187, 102, 34, 146);  // 11, 6, 2 of 15 and 4 of 7: 145.7
+        c.copy(6), c.look("RGBA8", 182, 109, 40, 146);
+        c.copy(7), c.look("A8", 146, 146, 146, 146);
+        c.copy(11), c.look("RG8", 182, 182, 182, 109);
+        c.copy(12), c.look("GB8", 109, 109, 109, 40);
+        c.patch(0xB46C28DCu);                                  // 55 of 63: 220 + 3 = 223, whose top three bits are 6 of 7: 218.6
+        c.copy(5), c.look("RGB5A3, alpha 223", 187, 102, 34, 219);
+        c.patch(0xB46C28E0u);                                  // 56: 224 + 3 = 227, all three set
+        c.copy(5), c.look("RGB5A3, alpha 227: opaque, in fives (observed)", 181, 107, 41, 255);
+        c.finish("copies of RGBA6");
+    }
+}
+
+// A copy in sixteen bits reads as a texture of the game's own with the same bits does, in every value of every channel:
+// 32 x 32 pixels a format, each its own colour, the copy and the texture beside each other.
+void copies_as_textures(Target& t, Stream& st) {
+    constexpr uint32_t kSide = 32, kCopies = 0x00E40000u, kOwn = 0x00E50000u;
+    struct Case { const char* what; uint32_t format, pixels; };  // (pixels: the EFB's format, 0 RGB8, 1 RGBA6)
+    static constexpr Case kCases[] = {{"RGB565", 4, 0}, {"RGB5A3, opaque", 5, 0}, {"RGB5A3, seen through", 5, 1}};
+    const auto top = [](uint32_t value, uint32_t bits) { return value << (8 - bits); };
+    uint32_t number = 0;
+    for (const Case& k : kCases) {
+        const uint32_t copied = kCopies + 0x1000 * number, own = kOwn + 0x1000 * number;
+        ++number;
+        stream_begin(st);
+        st.bp(0x43, k.pixels), st.bp(0x41, 1u << 3 | 1u << 4), st.bp(0x40, 1u | 7u << 1 | 1u << 4);  // alpha written too, Z always
+        for (uint32_t y = 0; y < kSide; ++y)
+            for (uint32_t x = 0; x < kSide; ++x) {
+                uint32_t rgba, bits;
+                if (k.format == 4) {
+                    const uint32_t r = x, g = 2 * y + x % 2, b = 31 - x;
+                    rgba = top(r, 5) << 24 | top(g, 6) << 16 | top(b, 5) << 8 | 255u, bits = r << 11 | g << 5 | b;
+                } else if (!k.pixels) {
+                    const uint32_t r = x, g = y, b = 31 - x;
+                    rgba = top(r, 5) << 24 | top(g, 5) << 16 | top(b, 5) << 8 | 255u, bits = 0x8000u | r << 10 | g << 5 | b;
+                } else {
+                    const uint32_t r = x % 16, g = y % 16, b = 15 - r, a = (x / 16 + 2 * (y / 16) + y) % 7;  // (an alpha of 7 is opaque)
+                    rgba = top(r, 4) << 24 | top(g, 4) << 16 | top(b, 4) << 8 | top(a, 3), bits = a << 12 | r << 8 | g << 4 | b;
+                }
+                stream_quad(st, float(x), float(y), float(x + 1), float(y + 1), -0.5f, rgba);
+                uint8_t* const p = guest(own + 32 * (y / 4 * (kSide / 4) + x / 4)) + 2 * (y % 4 * 4 + x % 4);  // tiles of 4 x 4
+                p[0] = uint8_t(bits >> 8), p[1] = uint8_t(bits);
+            }
+        st.bp(0x49, 0), st.bp(0x4A, (kSide - 1) | (kSide - 1) << 10), st.bp(0x4B, copied >> 5), st.bp(0x4D, kSide / 4);
+        st.bp(0x52, 2 * k.format << 3);
+        st.end_frame(), st.send();
+        t.shown();
+        stream_begin(st);
+        for (uint32_t i = 0; i < 4; ++i) {  // the copy and the texture: their colours, then their alphas
+            st.texture(i % 2 ? own : copied, kSide, kSide, k.format);
+            st.bp(0xC0, (i < 2 ? 8u : 9u) | 15u << 4 | 15u << 8 | 15u << 12 | 1u << 19);
+            stream_quad(st, float(100 * i), 0, float(100 * i + kSide), float(kSide), -0.5f, 0xFFFFFFFFu, true);
+        }
+        st.end_frame(), st.send();
+        const auto px = t.shown();
+        int wrong = 0;
+        std::string first;
+        for (int y = 0; y < int(kSide); ++y)
+            for (int x = 0; x < int(kSide); ++x)
+                for (int i = 0; i < 4; i += 2) {
+                    const uint8_t *copy = at(px, 100 * i + x, y), *texture = at(px, 100 * i + 100 + x, y);
+                    if (near(copy, texture[0], texture[1], texture[2], 0)) continue;
+                    if (!wrong++) first = ": " + rgb(copy) + ", not " + rgb(texture);
+                }
+        const uint8_t* const last = at(px, 131, 31);  // (something was drawn)
+        check(wrong == 0 && last[0] + last[1] > 200, std::string("a copy in ") + k.what + " reads as a texture of the same bits: " + std::to_string(wrong) + " texels differ" + first);
+    }
+    stream_begin(st);
+}
+
+// Luma in red's place: (66 R + 129 G + 25 B) / 256 + 16, to the nearest (the rounding observed).
+void copy_intensity(Target& t, Stream& st) {
+    constexpr uint32_t kY = CopyCases::kIntensity;
+    {
+        CopyCases c(t, st, 0);
+        c.patch(0xB76D2AFFu);                                  // 12078 + 14061 + 1050 = 27189: 106.2 + 16
+        c.copy(0, kY), c.look("I4", 119, 119, 119, 119);       // 122 is 7 of 15
+        c.copy(1, kY), c.look("I8", 122, 122, 122, 122);
+        c.copy(3, kY), c.look("IA8", 122, 122, 122, 255);
+        c.patch(0xC86432FFu), c.copy(1, kY);                   // 13200 + 12900 + 1250 = 27350: 106.8 + 16
+        c.look("I8, rounded up", 123, 123, 123, 123);
+        c.patch(0xFFFFFFFFu), c.copy(1, kY);                   // 220 x 255 = 56100: 219.1 + 16
+        c.look("I8 of white", 235, 235, 235, 235);
+        c.patch(0x000000FFu), c.copy(1, kY);
+        c.look("I8 of black", 16, 16, 16, 16);
+        c.finish("intensity copies of RGB8");
+    }
+    {
+        CopyCases c(t, st, 1);
+        c.patch(0xB46C2890u);                                  // 182, 109, 40, 146: 12012 + 14061 + 1000 = 27073: 105.75 + 16
+        c.copy(2, kY), c.look("IA4", 119, 119, 119, 153);
+        c.copy(3, kY), c.look("IA8: alpha as it was", 122, 122, 122, 146);
+        c.finish("intensity copies of RGBA6");
+    }
+}
+
+// Half scale: the average of two pixels by two, its fraction dropped (observed).
+void copy_half_scale(Target& t, Stream& st) {
+    constexpr uint32_t kHalf = CopyCases::kHalf;
+    const auto four = [](CopyCases& c, uint32_t a, uint32_t b, uint32_t d, uint32_t e) {  // the first box's
+        c.paint(0, 0, 1, 1, a), c.paint(1, 0, 1, 1, b), c.paint(0, 1, 1, 1, d), c.paint(1, 1, 1, 1, e);
+    };
+    {
+        CopyCases c(t, st, 0);
+        c.patch(0xC86432FFu);
+        four(c, 0x0AFF00FFu, 0x14FF00FFu, 0x1EFF00FFu, 0x29FE03FFu);
+        c.copy(6, kHalf);
+        c.look("four pixels: 101 / 4, 1019 / 4, 3 / 4", 25, 254, 0, 255, 0, 0);
+        c.look("four alike", 200, 100, 50, 255);
+        c.look("the box beside them", 200, 100, 50, 255, 1, 0), c.look("the last", 200, 100, 50, 255, 15, 15);
+        c.finish("half scale copies of RGB8");
+    }
+    {
+        // In sixes the four are added and the sum's top two bits added to it. R 1 + 2 + 3 + 4 = 10, G 4 x 63 = 252 + 3,
+        // B 3 x 32 + 33 = 129 + 2, A 3 x 16 + 17 = 65 + 1.
+        CopyCases c(t, st, 1);
+        c.patch(0xFCFCFCFCu);
+        four(c, 0x04FC8040u, 0x08FC8040u, 0x0CFC8040u, 0x10FC8444u);
+        c.copy(6, kHalf);
+        c.look("four pixels in sixes", 10, 255, 131, 66, 0, 0);
+        c.look("full stays full", 255, 255, 255, 255);
+        c.finish("half scale copies of RGBA6");
+    }
+}
+
+constexpr float depth_z(uint32_t depth) { return -float(depth) / 16777215.0f; }  // (the vertex's z that gives it, here)
+
+// Copies of depth: its 24 bits as three bytes, R the highest. The low byte may be off by the floats' last bits.
+void copy_depths(Target& t, Stream& st) {
+    CopyCases c(t, st, 0);
+    c.of_depth = true;
+    c.patch(0x000000FFu, depth_z(0x4C8030));
+    c.copy(0), c.look("Z4", 68, 68, 68, 68);                   // 4 of 15
+    c.copy(1), c.look("R8 of depth", 0x4C, 0x4C, 0x4C, 0x4C);
+    c.copy(3), c.look("Z16: the high byte is alpha (observed)", 0x80, 0x80, 0x80, 0x4C);
+    c.copy(11), c.look("Z16 as format 11, the SDK's: the same", 0x80, 0x80, 0x80, 0x4C);
+    c.copy(6), c.look("Z24X8", 0x4C, 0x80, 0x30, 255, 4, 4, 4);
+    c.copy(8), c.look("Z8", 0x4C, 0x4C, 0x4C, 0x4C);
+    c.copy(9), c.look("Z8M", 0x80, 0x80, 0x80, 0x80);
+    c.copy(10), c.look("Z8L", 0x30, 0x30, 0x30, 0x30, 4, 4, 4);
+    c.copy(12), c.look("Z16L: the middle byte is alpha (observed)", 0x30, 0x30, 0x30, 0x80, 4, 4, 4);
+    // At half scale the numbers are averaged, not their bytes (observed): 40F080 and 411080 are 410080 (by bytes 408080).
+    c.patch(0x000000FFu, depth_z(0x40F080));
+    c.paint(0, 0, 1, 2, 0x000000FFu, depth_z(0x411080));
+    c.copy(8, CopyCases::kHalf), c.look("Z8 at half scale", 0x41, 0x41, 0x41, 0x41, 0, 0);
+    c.copy(6, CopyCases::kHalf), c.look("Z24X8 at half scale", 0x41, 0x00, 0x80, 255, 0, 0, 4);
+    c.look("Z24X8 at half scale, four alike", 0x40, 0xF0, 0x80, 255, 4, 4, 4);
+    c.finish("copies of depth");
+}
+
+// The vertical filter: 64ths of the line above, the line and the line below, the fraction dropped (observed).
+void copy_filters(Target& t, Stream& st) {
+    {
+        CopyCases c(t, st, 0);
+        c.patch(0x000000FFu);
+        c.paint(-4, 10, 40, 1, 0x6400FFFFu), c.paint(-4, 11, 40, 1, 0xC800FFFFu), c.paint(-4, 12, 40, 1, 0x3900FFFFu);  // red 100, 200, 57
+        c.weights(20, 30, 14), c.copy(6);
+        c.look("the first of three lines", 90, 0, 175, 255, 4, 10);   // 3000 + 2800 = 5800 / 64 = 90.6; 255 x 44 / 64 = 175.3
+        c.look("the middle one", 137, 0, 255, 255, 4, 11);            // 2000 + 6000 + 798 = 8798 / 64 = 137.5
+        c.look("the last", 89, 0, 199, 255, 4, 12);                   // 4000 + 1710 = 5710 / 64 = 89.2; 255 x 50 / 64 = 199.2
+        c.look("the line after them", 17, 0, 79, 255, 4, 13);         // 1140 / 64 = 17.8; 255 x 20 / 64 = 79.7
+        c.weights(0, 32, 0), c.copy(6);
+        c.look("the line alone, by a half", 100, 0, 127, 255, 4, 11);  // 200 x 32 / 64, 255 x 32 / 64 = 127.5
+        c.patch(0xFFFFFFFFu);
+        c.weights(40, 40, 20), c.copy(6), c.look("100 of 64: limited", 255, 255, 255, 255);  // 398
+        c.weights(40, 60, 40), c.copy(6), c.look("140 of 64: nine bits kept (observed)", 45, 45, 45, 255);  // 35700 / 64 = 557 - 512
+        // 240 around a black square: a quarter of it reaches the first and the last line, unless they are the limit.
+        c.patch(0xF0F0F0FFu), c.paint(0, 0, 32, 32, 0x000000FFu);
+        c.weights(16, 32, 16);
+        struct Limit { uint32_t bits; int first, last; const char* what; };
+        for (const Limit& l : {Limit{0, 60, 60, "no limits"}, Limit{CopyCases::kClampTop, 0, 60, "limited above"},
+                               Limit{CopyCases::kClampBottom, 60, 0, "limited below"}, Limit{3, 0, 0, "limited both ways"}}) {
+            c.copy(6, l.bits);
+            c.look(std::string(l.what) + ", first line", l.first, l.first, l.first, 255, 4, 0);
+            c.look(std::string(l.what) + ", second line", 0, 0, 0, 255, 4, 1);
+            c.look(std::string(l.what) + ", last line", l.last, l.last, l.last, 255, 4, 31);
+        }
+        // At half scale the lines are the console's still: a texel's box of lines 0 and 1 is mixed with those of -1 and 0 and of
+        // 1 and 2. Here 240 above the square, then 80, 160 and black: (80 + 160) / 2 = 120 by 32, (160 + 0) / 2 = 80 by 16, and
+        // above (240 + 80) / 2 = 160 by 16. Limited, line 0 stands for line -1 (read so: the limit is each line's): 80 by 16.
+        c.patch(0xF0F0F0FFu), c.paint(-4, 0, 40, 36, 0x000000FFu), c.paint(-4, 0, 40, 1, 0x505050FFu), c.paint(-4, 1, 40, 1, 0xA0A0A0FFu);
+        c.copy(6, CopyCases::kHalf);
+        c.look("half scale", 120, 120, 120, 255, 4, 0);          // 2560 + 3840 + 1280 = 7680 / 64
+        c.look("half scale, the next", 20, 20, 20, 255, 4, 1);   // 80 x 16 / 64
+        c.copy(6, CopyCases::kHalf | CopyCases::kClampTop);
+        c.look("half scale, limited above", 100, 100, 100, 255, 4, 0);  // 1280 + 3840 + 1280 = 6400 / 64
+        // Limited both ways, nothing outside the square is read: one colour in it is the copy's, to the edge lines. (The last
+        // texel's lines are 30 and 31, and below them 31 and 32, which is read as 31.) Without limits the edges take a quarter
+        // of a box half outside: 144 x 16 + 48 x 48 = 4608, by 64 is 72; 160 x 16 + 80 x 48 = 6400, 100; 128 x 16 + 16 x 48 = 2816, 44.
+        c.patch(0xF0F0F0FFu), c.paint(0, 0, 32, 32, 0x305010FFu);
+        c.copy(6, CopyCases::kHalf | CopyCases::kClampTop | CopyCases::kClampBottom);
+        for (uint32_t y = 0; y < 16; ++y) c.look("half scale, limited both ways, line " + std::to_string(y), 48, 80, 16, 255, y % 2 ? 15 : 0, y);
+        c.copy(6, CopyCases::kHalf);
+        for (uint32_t y : {0u, 15u}) c.look("half scale, no limits, line " + std::to_string(y), 72, 100, 44, 255, 4, y);
+        c.finish("the copy filter");
+    }
+    {
+        // In sixes: 25 and 50 read 101 and 203 before they are mixed; alpha 40, read 162, isn't mixed with 10 (observed).
+        CopyCases c(t, st, 1);
+        c.patch(0x64646428u), c.paint(-4, 11, 40, 1, 0xC8C8C8A0u);
+        c.weights(32, 32, 0), c.copy(6), c.look("six bits a channel", 152, 152, 152, 162, 4, 11);  // 304 / 2
+        c.finish("the copy filter on RGBA6");
+    }
+}
+
+// Gamma: the shader's curve, seen in copies to the frame buffer; a texture copy's command has the same bits, which the recorder
+// leaves out.
+void copy_gamma(Target& t, Stream& st) {
+    {
+        CopyCases c(t, st, 0);
+        c.patch(0x1E64C8FFu);
+        c.copy(6), c.look("1.0", 30, 100, 200, 255);
+        c.copy(6, CopyCases::kGamma17), c.look("1.7's bits", 30, 100, 200, 255);
+        c.copy(6, CopyCases::kGamma22), c.look("2.2's bits", 30, 100, 200, 255);
+        c.finish("texture copies, which have no gamma");
+    }
+    struct Case { const char* what; uint32_t bits; int r, g, b, mixed; };
+    for (const Case& k : {Case{"1.0", 0, 30, 100, 200, 100}, Case{"1.7", CopyCases::kGamma17, 72, 147, 221, 147}, Case{"2.2", CopyCases::kGamma22, 96, 167, 228, 167}}) {
+        CopyCases c(t, st, 0);
+        stream_quad(st, 0, 0, 100, 100, -0.5f, 0x1E64C8FFu), stream_quad(st, 100, 0, 200, 100, -0.5f, 0x00FF00FFu);
+        // After the filter: 200 and black by halves is 100, then 167 at 2.2 (the other way 114).
+        stream_quad(st, 200, 50, 300, 51, -0.5f, 0xC8C8C8FFu), c.weights(32, 32, 0);
+        st.bp(0x49, 0), st.bp(0x4A, 639u | (527u << 10)), st.bp(0x4B, kXfb >> 5), st.bp(0x4D, 640 / 16), st.bp(0x4E, 256);
+        st.bp(0x52, 1u << 14 | 1u << 11 | k.bits);
+        c.weights(0, 64, 0);
+        st.send();
+        const auto px = t.shown();
+        check(near(at(px, 50, 50), k.r, k.g, k.b, 0) && near(at(px, 150, 50), 0, 255, 0, 0) && near(at(px, 250, 50), k.mixed, k.mixed, k.mixed, 0),
+              std::string("a frame buffer copy with gamma ") + k.what + ": " + rgb(at(px, 50, 50)) + ", nothing and all " + rgb(at(px, 150, 50)) +
+                  ", after the filter " + rgb(at(px, 250, 50)));
+    }
+    stream_begin(st);
+}
+
+// True colour (Renderer::set_true_color): RGBA6 keeps eight bits, and the copies in 16 bits aren't narrowed.
+void copy_true_color(Target& t, Stream& st) {
+    t.renderer.set_true_color(true);
+    CopyCases c(t, st, 1);
+    c.patch(0xB76D2A93u);
+    c.copy(6), c.look("RGBA8", 183, 109, 42, 147);
+    c.copy(4), c.look("RGB565", 183, 109, 42, 255);
+    c.copy(5), c.look("RGB5A3", 183, 109, 42, 147);
+    c.copy(3), c.look("IA8", 183, 183, 183, 147);
+    c.copy(0), c.look("I4 is four bits all the same", 187, 187, 187, 187);
+    c.paint(0, 0, 1, 1, 0x0AFF0001u), c.paint(1, 0, 1, 1, 0x14FF0002u), c.paint(0, 1, 1, 1, 0x1EFF0003u), c.paint(1, 1, 1, 1, 0x29FE0305u);
+    c.copy(6, CopyCases::kHalf), c.look("half scale, in eight bits", 25, 254, 0, 2, 0, 0);  // alpha 11 / 4
+    c.finish("copies in true colour");
+    t.renderer.set_true_color(false);
+}
+
+// The EFB's pixel format changed with a picture in it: the same 24 bits a pixel, read the other way (the order observed).
+// 12 34 56 is 000100 100011 010001 010110: 4, 35, 17, 22 of 63, which a copy reads as 16, 142, 69, 89.
+void pixel_formats(Target& t, Stream& st) {
+    {
+        CopyCases c(t, st, 0);
+        c.patch(0x123456FFu), c.patch(0xFFFFFFFFu);
+        st.bp(0x43, c.pixels = 1);
+        c.copy(6), c.look("white", 255, 255, 255, 255);
+        c.patches = 1, c.copy(6), c.look("123456", 16, 142, 69, 89);
+        c.finish("RGB8 read as RGBA6");
+    }
+    {
+        CopyCases c(t, st, 1);
+        c.patch(0x108C4458u), c.patch(0xFCFCFC00u);            // 63, 63, 63, 0: FF FF C0
+        st.bp(0x43, c.pixels = 0);
+        c.copy(6), c.look("white, alpha 0", 255, 255, 192, 255);
+        c.patches = 1, c.copy(6), c.look("4, 35, 17, 22", 0x12, 0x34, 0x56, 255);
+        c.finish("RGBA6 read as RGB8");
+    }
+}
+
+// The depth is far + range x clip z, whatever GXSetViewport's registers make of the range (libogc): inside 0..1 it is the host's
+// viewport's doing, elsewhere the vertex shader's. Clip z is -1 at a vertex z of 0 and 0 at -1. Each is read by a Z24X8 copy.
+void depth_ranges(Target& t, Stream& st) {
+    CopyCases c(t, st, 0);
+    c.of_depth = true;
+    const auto range = [&](const char* what, float size, float far_end, float z, int r, int g, int b) {
+        st.xff(0x101C, {size}), st.xff(0x101F, {far_end});
+        c.patch(0x000000FFu, z), c.copy(6), c.look(what, r, g, b, 255, 4, 4, 4);
+        st.port(0, 0, 640, 528);
+    };
+    range("a part of the depth", float(0x404040), float(0x90A0C0), -0.5f, 0x70, 0x80, 0xA0);              // 90A0C0 - 202020
+    range("a range larger than its far end", float(0x808080), float(0x40A0C0), -0.75f, 0x20, 0x80, 0xA0);  // 40A0C0 - 202020
+    range("a range turned round", -float(0x404040), float(0x40A0C0), -0.5f, 0x60, 0xC0, 0xE0);            // 40A0C0 + 202020
+    range("both past 24 bits", float(0x1004040), float(0x120A0C0), -0.5f, 0xA0, 0x80, 0xA0);              // 120A0C0 - 802020
+    c.finish("depth ranges");
+}
+
+// The console samples 7/12 = 0.583 into a pixel (observed), the host half way: a quad from 0.54 covers its first pixel, one from
+// 0.62 doesn't. In a small view as in a large one: the shift is in pixels.
+void pixel_centre(Target& t, Stream& st) {
+    if (t.renderer.msaa() > 1) return;  // (many samples a pixel: no yes or no)
+    stream_begin(st);
+    stream_quad(st, 400.54f, 100.54f, 450, 200, -0.5f, 0xFFFFFFFFu);
+    stream_quad(st, 500.62f, 100.62f, 550, 200, -0.5f, 0xFFFFFFFFu);
+    st.port(340, 300, 200, 100);
+    stream_quad(st, 10.54f, 10.54f, 50, 50, -0.5f, 0xFFFFFFFFu);
+    stream_quad(st, 110.62f, 10.62f, 150, 50, -0.5f, 0xFFFFFFFFu);
+    // The same view with its width, its height or both negative and the projection turned round to match: the same places.
+    // (Screen x is mid + half * ndc: mirrored twice it is the same, and the sample's place doesn't mirror. A correction that
+    // did would be 2/12 out, and take the corner at .54 as past .58 or that at .62 as before it.)
+    for (uint32_t m = 1; m < 4; ++m) {
+        const float across = m & 1 ? -1.0f : 1.0f, down = m & 2 ? -1.0f : 1.0f, y = 100.0f * float(m);
+        st.port(0, y - 100, 200, 100);
+        st.xff(0x101A, {across * 100, down * -50}), st.xff(0x1020, {across * 2.0f / 200, -across, down * -2.0f / 100, down});
+        stream_quad(st, 10.54f, 10.54f, 50, 50, -0.5f, 0xFFFFFFFFu);
+        stream_quad(st, 60.62f, 10.62f, 95, 50, -0.5f, 0xFFFFFFFFu);
+        stream_quad(st, 10.46f, 60.46f, 50, 95, -0.5f, 0xFFFFFFFFu);
+    }
+    st.end_frame();
+    st.send();
+    const auto px = t.shown();
+    const auto on = [&](int x, int y) { return at(px, x, y)[0] > 128; };
+    const auto corner = [&](int x, int y, bool covered) {  // the pixel the quad's corner is in, along both of its edges
+        return on(x, y + 20) == covered && on(x + 20, y) == covered && on(x + 1, y + 1) && !on(x - 1, y + 20) && !on(x + 20, y - 1);
+    };
+    check(corner(400, 100, true) && corner(500, 100, false), "a pixel is sampled 7/12 into it each way");
+    check(corner(350, 310, true) && corner(450, 310, false), "... in a small view too");
+    const char* const mirrored[] = {"width", "height", "width and height"};
+    for (int m = 0; m < 3; ++m)
+        check(corner(10, 100 * m + 10, true) && corner(60, 100 * m + 10, false) && corner(10, 100 * m + 60, true),
+              std::string("... and in one with a negative ") + mirrored[m]);
+}
+
+// Clipping at the planes themselves (state.glsl's clip_position): a depth past one by no more than
+// the arithmetic's rounding is on it, anything further is cut away.
+void clip_rounding(Target& t, Stream& st) {
+    Tiles c(t, st);
+    st.bp(0x40, 0);  // no depth test: only the clipping decides
+    const auto tile = [&](const char* what, float z, bool shown) { c.tile(0xFFFFFFFFu, false, 0, 0, nullptr, 0, z), c.want(what, shown * 255, shown * 255, shown * 255); };
+    // A flat picture's projection: z' = -0.001 z - 1 and w = 1, so near is at 0 and far at -1000. A float step
+    // past 1 is 0.00000012; near, the terms add up to 1 and the slack is 0.00000024; far, to 2, and
+    // it is 0.00000048.
+    st.xff(0x1024, {-0.001f, -1.0f});
+    tile("on the near plane", 0.0f, true);
+    tile("0.0001 in front of it: one step", 0.0001f, true);
+    tile("0.001 in front of it: eight steps, outside", 0.001f, false);
+    tile("on the far plane", -1000.0f, true);
+    tile("0.0001 behind it", -1000.0001f, true);
+    tile("0.001 behind it, outside", -1000.001f, false);
+    // Perspective, near 1 and far 100000, the quad `e` away and as large as it has to be there.
+    const auto away = [&](float e) {
+        st.xff(0x1020, {2 * e / 640, 1, -2 * e / 528, -1, -1.0f / 99999.0f, -100000.0f / 99999.0f}), st.xf(0x1026, {0});
+    };
+    away(100000), tile("perspective, on the far plane", -100000, true);
+    away(101000), tile("perspective, a hundredth past the far plane", -101000, false);
+    away(1), tile("perspective, on the near plane", -1, true);
+    away(0.9999f), tile("perspective, a ten-thousandth in front of the near plane", -0.9999f, false);
+    c.finish("clipping at the planes");
+}
+
+// The Z texture is the last stage's texel, whatever the stages before it sampled: 10 and 90 over 7FFF80 are in front
+// of a red tile at a half and behind it; a last stage without a texture counts as FF, behind.
+void last_ztexture(Target& t, Stream& st) {
+    constexpr uint32_t kNear = 0x009C4100u, kFar = 0x009C4120u;
+    std::memset(guest(kNear), 0x10, 32), std::memset(guest(kFar), 0x90, 32);
+    Tiles c(t, st);
+    struct Case { const char* what; uint32_t first, last; bool nearer; };  // (last: 0 for none)
+    for (const Case& k : {Case{"the second of two stages, behind", kNear, kFar, false}, Case{"the second of two stages, in front", kFar, kNear, true},
+                          Case{"a last stage with no texture", kNear, 0, false}}) {
+        st.texture(k.first, 8, 4, 1);
+        st.bp(0x81, 0), st.bp(0x85, 0), st.bp(0x89, 7u | 3u << 10 | 1u << 20), st.bp(0x95, (k.last ? k.last : kNear) >> 5);  // map 1
+        st.bp(0x28, 1u << 6 | (k.last ? 1u | 1u << 6 : 0u) << 12);
+        st.bp(0x00, 1u | 1u << 4 | 1u << 10);
+        for (uint32_t stage = 0; stage < 2; ++stage)
+            st.bp(0xC0 + 2 * stage, 10u | 15u << 4 | 15u << 8 | 15u << 12 | 1u << 19), st.bp(0xC1 + 2 * stage, 5u << 4 | 7u << 7 | 7u << 10 | 7u << 13 | 1u << 19);
+        st.bp(0xF4, 0x7FFF80), st.bp(0xF5, 0u | 2u << 2);
+        c.tile(0x00FF00FFu, true, 0.5f, 0.5f, nullptr, 0, k.nearer ? -0.9f : -0.1f);
+        st.bp(0xF5, 0), st.bp(0x00, 1u << 4), st.xf(0x103F, {0}), st.bp(0x28, 0);
+        c.tile(0xFF0000FFu, false, 0, 0, nullptr, 0, -0.5f);
+        c.want(k.what, k.nearer ? 0 : 255, k.nearer ? 255 : 0, 0);
+    }
+    c.finish("the last stage's Z texture");
+}
+
+// Dither comes after the fog (as this renderer has it): a black quad wholly in fog of 122 shows the pattern of
+// pixel_output's 122, 124 at even columns of odd lines. Dithered first, the fog would cover it.
+void fog_then_dither(Target& t, Stream& st) {
+    stream_begin(st);
+    const auto top20 = [](float v) { return f2u(v) >> 12; };
+    st.bp(0xEE, top20(4.0f)), st.bp(0xF1, 1u << 20 | 2u << 21), st.bp(0xF2, 0x7A7A7A);  // orthographic, linear: 4 x 0.5
+    st.bp(0x43, 1), st.bp(0x41, 1u << 2 | 1u << 3);
+    stream_quad(st, 0, 0, 640, 528, -0.5f, 0x000000FFu);
+    st.end_frame(), st.send();
+    const auto px = t.shown();
+    bool ok = true;
+    for (int y = 300; y < 304; ++y)
+        for (int x = 300; x < 304; ++x) ok = ok && near(at(px, x, y), x % 2 == 0 && y % 2 == 1 ? 125 : 121, x % 2 == 0 && y % 2 == 1 ? 125 : 121, x % 2 == 0 && y % 2 == 1 ? 125 : 121, 1);
+    check(ok, "fog is dithered: " + rgb(at(px, 300, 300)) + " | " + rgb(at(px, 301, 300)) + " | " + rgb(at(px, 300, 301)) + " | " + rgb(at(px, 301, 301)));
+    st.bp(0xF1, 0);
+    stream_begin(st);
+}
+
+// An EFB in RGB565_Z16 (GX_PF_RGB565_Z16): five, six and five bits a channel, read back with their top bits repeated
+// below them; and sixteen of depth.
+void rgb565_drawn(Target& t, Stream& st) {
+    {
+        // 183, 109, 42: 22, 27 and 5, which read 176 + 5, 108 + 1 and 40 + 1.
+        CopyCases c(t, st, 2);
+        c.patch(0xB76D2A40u);
+        c.copy(6), c.look("RGBA8, no alpha in the EFB", 181, 109, 41, 255);
+        c.copy(4), c.look("RGB565", 181, 109, 41, 255);
+        c.copy(1), c.look("R8", 181, 181, 181, 181);
+        c.patch(0xFFFFFFFFu), c.copy(6), c.look("white", 255, 255, 255, 255);
+        // Half scale: red 1, 2, 3, 4 of 31 read 8, 16, 24, 33: 81 / 4. Green 1, 1, 1, 2 of 63 read 4, 4, 4, 8: 20 / 4.
+        c.paint(0, 0, 1, 1, 0x0807FFFFu), c.paint(1, 0, 1, 1, 0x1007FFFFu), c.paint(0, 1, 1, 1, 0x1807FFFFu), c.paint(1, 1, 1, 1, 0x200BFFFFu);
+        c.copy(6, CopyCases::kHalf), c.look("half scale: widened, then averaged (observed)", 20, 5, 255, 255, 0, 0);
+        // Dithered: red and blue 122 less 3, with twice 0, 2, 3 and 1 added by the pixel: 119, 123, 125, 121, so 14 of 31
+        // and then 15. Green 122 less 1, with them once: 121, 123, 124, 122: 30 of 63, and 31 on the third.
+        st.bp(0x41, 1u << 2 | 1u << 3);
+        c.patch(0x7A7A7AFFu), c.copy(6);
+        c.look("dithered, the first pixel", 115, 121, 115, 255, 4, 4), c.look("dithered, beside it", 123, 121, 123, 255, 5, 4);
+        c.look("dithered, below it", 123, 125, 123, 255, 4, 5), c.look("dithered, across", 123, 121, 123, 255, 5, 5);
+        c.patch(0xFFFFFFFFu), c.copy(6);
+        for (uint32_t i = 0; i < 4; ++i) c.look("dithered, white stays white", 255, 255, 255, 255, 4 + i % 2, 4 + i / 2);
+        c.finish("an RGB565 EFB");
+    }
+    {
+        CopyCases c(t, st, 2);
+        c.of_depth = true;
+        c.patch(0x000000FFu, depth_z(0x4C80A0)), c.copy(6), c.look("sixteen bits of depth", 0x4C, 0x80, 0, 255);
+        c.patch(0x000000FFu, depth_z(0x4C80F0)), c.copy(6), c.look("... cut, not rounded (observed)", 0x4C, 0x80, 0, 255);
+        c.finish("an RGB565 EFB's depth");
+    }
+    t.renderer.set_true_color(true);
+    CopyCases c(t, st, 2);
+    c.patch(0xB76D2AFFu), c.copy(6), c.look("eight bits a channel kept", 183, 109, 42, 255);
+    c.finish("an RGB565 EFB in true colour");
+    t.renderer.set_true_color(false);
+}
+
+// GXSetCoPlanar (BP 0x00 bit 19): what is drawn with it takes the depth plane of the last triangle before it, whatever its own
+// depth: in front of the sloping quad under it or behind. Read by copies of the depth, seen flat on and in perspective.
+void frozen_decals(Target& t, Stream& st) {
+    for (const bool perspective : {false, true}) {
+        CopyCases c(t, st, 0);
+        c.of_depth = true;
+        if (perspective) st.xff(0x1020, {2.0f / 64, 1, -2.0f / 52.8f, -1, -1.0f / 99.0f, -100.0f / 99.0f}), st.xf(0x1026, {0});  // near 1, far 100; a pixel is a pixel at 10
+        // A quad over the patch: in perspective at the distances `left` and `right` from the eye, else at those depths.
+        const auto over = [&](float left, float right, uint32_t rgba) {
+            stream_format(st, false);
+            st.u8(0x80), st.u16(4);
+            const float x0 = float(c.left()) - 4, y0 = float(c.top()) - 4, x1 = x0 + float(CopyCases::kPatch), y1 = y0 + float(CopyCases::kPatch);
+            const float corners[4][3] = {{x0, y0, left}, {x1, y0, right}, {x1, y1, right}, {x0, y1, left}};
+            for (const auto& p : corners) {
+                const float far_off = perspective ? p[2] / 10 : 1;
+                st.u32(f2u(perspective ? p[0] * far_off : p[0])), st.u32(f2u(p[1] * far_off)), st.u32(f2u(-p[2])), st.u32(rgba);
+            }
+        };
+        const float left = perspective ? 4.0f : 0.3f, right = perspective ? 8.0f : 0.6f;
+        struct Decal { bool drawn, frozen; float depth; };
+        for (const Decal& d : {Decal{false, false, 0}, Decal{true, true, perspective ? 2.0f : 0.05f}, Decal{true, true, perspective ? 50.0f : 0.95f},
+                               Decal{true, false, perspective ? 2.0f : 0.05f}}) {
+            ++c.patches;
+            over(left, right, 0xFF0000FFu);
+            if (d.frozen) st.bp(0x00, 1u << 4 | 1u << 19);
+            if (d.drawn) over(d.depth, d.depth, 0x00FF00FFu);
+            st.bp(0x00, 1u << 4);
+            c.copy(6);
+        }
+        st.end_frame(), st.send();
+        t.shown();
+        // Two texels of each copy, their colours a depth.
+        Tiles tiles(t, st);
+        for (uint32_t i = 0; i < 4; ++i)
+            for (const float x : {4.5f, 27.5f}) {
+                st.texture(CopyCases::kBase + 0x1000 * i, CopyCases::kSide, CopyCases::kSide, 6);
+                st.bp(0xC0, 8u | 15u << 4 | 15u << 8 | 15u << 12 | 1u << 19);
+                tiles.tile(0xFFFFFFFFu, true, x / 32, 16.5f / 32), tiles.want("", 0, 0, 0);
+            }
+        st.end_frame(), st.send();
+        const auto px = t.shown();
+        int depth[4][2];
+        for (int i = 0; i < 8; ++i) {
+            const uint8_t* const p = at(px, i * Tiles::kSize + 20, 20);
+            depth[i / 2][i % 2] = p[0] << 16 | p[1] << 8 | p[2];
+        }
+        const auto same = [&](int i) { return std::abs(depth[i][0] - depth[0][0]) <= 32 && std::abs(depth[i][1] - depth[0][1]) <= 32; };
+        const std::string how = perspective ? " in perspective" : " seen flat on";
+        const auto say = [&](int i) { return std::to_string(depth[i][0]) + " and " + std::to_string(depth[i][1]); };
+        check(depth[0][1] - depth[0][0] > 0x10000, "the quad under the decals slopes" + how + ": " + say(0));
+        check(same(1), "a co-planar decal in front has the depth under it" + how + ": " + say(1));
+        check(same(2), "a co-planar decal behind has it too" + how + ": " + say(2));
+        check(!same(3), "without GXSetCoPlanar it has its own" + how + ": " + say(3));
+        stream_begin(st);
+        st.port(0, 0, 640, 528);
+    }
+}
+
+struct Place { float x, y; };
+// A line or a point of the stream's: position, colour and texture coordinate 0; with `seventh` a texture coordinate 7 too, which
+// the renderer draws with Vulkan's own lines and points.
+void stream_ends(Stream& st, uint8_t opcode, std::initializer_list<Place> places, bool seventh = false) {
+    stream_format(st, true);
+    if (seventh) st.cp(0x60, 1u | 1u << 14), st.cp(0x90, 1u << 23 | 4u << 24);
+    st.u8(opcode), st.u16(uint32_t(places.size()));
+    for (const auto& [x, y] : places) {
+        st.u32(f2u(x)), st.u32(f2u(y)), st.u32(f2u(-0.5f)), st.u32(0xFFFFFFFFu), st.u32(0), st.u32(0);
+        if (seventh) st.u32(0), st.u32(0);
+    }
+}
+
+// GXSetFieldMode's half aspect (BP 0x22 bit 22) makes a line half as high, so that one across the screen is half as thick and one
+// down it as wide as ever; a point keeps its size (libogc).
+void half_aspect(Target& t, Stream& st) {
+    double across[2], down[2], length[2], point[2], thin = 0;
+    for (const uint32_t half : {0u, 1u}) {
+        stream_begin(st);
+        st.bp(0x22, 72u | 120u << 8 | half << 22);  // 12 and 20 pixels
+        stream_ends(st, 0xA8, {{100, 100}, {300, 100}, {100, 200}, {100, 400}});
+        stream_ends(st, 0xB8, {{500, 300}});
+        st.bp(0x22, 6u | 6u << 8 | half << 22);
+        stream_ends(st, 0xA8, {{350, 100}, {450, 100}});
+        st.bp(0x22, 6u | 6u << 8);
+        st.end_frame(), st.send();
+        const auto px = t.shown();
+        across[half] = light(px, 200, 80, 201, 120), down[half] = light(px, 80, 300, 120, 301), length[half] = light(px, 100, 150, 101, 450);
+        point[half] = light(px, 470, 270, 530, 330), thin = light(px, 400, 90, 401, 110);
+    }
+    const auto both = [](const double* v) { return std::to_string(v[0]) + ", with half aspect " + std::to_string(v[1]); };
+    check(std::fabs(across[0] - 12) <= 1 && std::fabs(across[1] - 6) <= 1, "a line 12 pixels wide across the screen: " + both(across));
+    check(std::fabs(down[0] - 12) <= 1 && std::fabs(down[1] - 12) <= 1, "... and down it: " + both(down));
+    check(std::fabs(length[0] - 200) <= 1 && std::fabs(length[1] - 200) <= 1, "... and its length: " + both(length));
+    check(std::fabs(point[0] - 400) <= 41 && std::fabs(point[1] - 400) <= 41, "a point 20 pixels across covers: " + both(point));
+    check(std::fabs(thin - 1) <= 0.2, "a line a pixel wide stays one with half aspect: " + std::to_string(thin));
+}
+
+// GXSetLineWidth's and GXSetPointSize's texture offsets (BP 0x22 bits 16-21) with GXEnableTexOffsets (BP 0x30 bits 18, 19), over the
+// numbered texture (16 y + x at texel x, y), every vertex at its corner: sixteen pixels of a point or across a line are its
+// sixteen texels with an offset of one, eight of them with a half, and none without the coordinate's bit.
+void coordinates_across(Target& t, Stream& st, bool large_points) {
+    struct Case { const char* what; uint32_t code, enabled; int step; };  // step: texels, in halves, a pixel
+    for (const Case& k : {Case{"by one", 5, 1, 2}, Case{"by a half", 4, 1, 1}, Case{"not enabled", 5, 0, 0}}) {
+        stream_begin(st);
+        numbered_texture(st);
+        st.bp(0x00, 1u | 1u << 4);
+        st.bp(0x30, 15u | k.enabled << 18 | k.enabled << 19);
+        st.bp(0x22, 96u | 96u << 8 | k.code << 16 | k.code << 19);  // both 16 pixels
+        stream_ends(st, 0xB8, {{100, 100}});
+        stream_ends(st, 0xB8, {{200, 100}}, true);
+        stream_ends(st, 0xA8, {{300, 100}, {400, 100}, {500, 50}, {500, 150}});
+        st.cp(0x60, 0), st.bp(0x22, 6u | 6u << 8), st.bp(0x30, 15);
+        st.end_frame(), st.send();
+        const auto px = t.shown();
+        int wrong[4] = {};
+        for (int i = 1; i < 15; ++i) {
+            const int n = i * k.step / 2;
+            const auto is = [&](int x, int y, int want) { return at(px, x, y)[0] == want; };
+            for (int j = 1; j < 15; ++j) wrong[0] += !is(92 + i, 92 + j, n + 16 * (j * k.step / 2)), wrong[1] += !is(192 + i, 92 + j, n + 16 * (j * k.step / 2));
+            wrong[2] += !is(350, 92 + i, n), wrong[3] += !is(492 + i, 100, n);
+        }
+        const auto tell = [&](const char* thing, int i, int x, int y) {
+            check(wrong[i] == 0, std::string("a texture coordinate across ") + thing + ", " + k.what + ": " + std::to_string(wrong[i]) + " pixels wrong (" +
+                                     rgb(at(px, x, y)) + " near the end)");
+        };
+        tell("a point", 0, 106, 106);
+        if (large_points) tell("one of Vulkan's points", 1, 206, 106);
+        tell("a line across the screen", 2, 350, 106), tell("a line down it", 3, 506, 100);
+    }
+    stream_begin(st);
 }
 
 // billy_render_test --bench [players] [frames] [vertices a strip] [pictures between]: what such a frame costs to decode and record,
@@ -4013,6 +5616,38 @@ int main(int argc, char** argv) {
         widened(t, st);
         marks_follow(t, st);
         clip_off(t, st, gpu.depth_clamp);
+        recorded_places(st);
+        konst_and_swap(t, st);
+        lighting(t, st);
+        tev_sums(t, st);
+        tev_compares(t, st);
+        stage_counts(t, st);
+        texture_coordinates(t, st);
+        indirect_cases(t, st);
+        fog_curves(t, st);
+        ztexture_cases(t, st);
+        last_ztexture(t, st);
+        pixel_output(t, st);
+        fog_then_dither(t, st);
+        copy_formats(t, st);
+        copies_as_textures(t, st);
+        copy_intensity(t, st);
+        copy_half_scale(t, st);
+        copy_depths(t, st);
+        copy_filters(t, st);
+        copy_gamma(t, st);
+        copy_true_color(t, st);
+        pixel_formats(t, st);
+        rgb565_drawn(t, st);
+        depth_ranges(t, st);
+        pixel_centre(t, st);
+        clip_rounding(t, st);
+        frozen_decals(t, st);
+        half_aspect(t, st);
+        coordinates_across(t, st, gpu.large_points && gpu.max_point_size >= 16.0f);
+        cover_counts(t, g);
+        steep_cutout(t, g);
+        motion_pass(gpu);
         stream_begin(st), st.end_frame(), st.send();
         t.shown();
     }

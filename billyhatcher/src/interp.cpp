@@ -848,7 +848,7 @@ constexpr uint32_t kSceneBlocks = blocks_over(offsetof(gx::State, lights), sizeo
 constexpr unsigned kSceneFirst = unsigned(std::countr_zero(kSceneBlocks));  // (three blocks from it: place's scene groups)
 static_assert(kSceneBlocks == 7u << kSceneFirst);
 static_assert((kMatrixBlocks & kSceneBlocks) == 0 && ((kSceneBlocks >> (kFlatAt / kBlock)) & 1) != 0);
-static_assert((kMatrixBlocks | kSceneBlocks) == kBlendedBlocks, "interp.hpp's kBlendedBlocks (and state.glsl's BLENDED)");
+static_assert((kMatrixBlocks | kSceneBlocks) == kBlendedBlocks, "interp.hpp's kBlendedBlocks (and state.glsl's TABLE_BLOCKS)");
 // state.glsl reads the post-transform matrices and everything from the XF registers on without a
 // picture's table: none of them may be blended.
 static_assert((kBlendedBlocks & (blocks_over(offsetof(gx::State, postmtx), sizeof(gx::State::postmtx)) |
