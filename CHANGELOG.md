@@ -36,6 +36,7 @@
 
 ### Display and controls
 
+- The mouse cursor hides after three seconds without the mouse over the game's window, and comes back when it moves, clicks or scrolls, or leaves the window.
 - Press F12 to save a screenshot to the `screenshots` folder in the data folder. Screenshots and capture pictures are tagged as sRGB.
 - The window opens at the size you last left it, and is kept inside the screen, also when moved to a smaller monitor.
 - With integer scaling and automatic resolution, the game is drawn at exactly the size it is shown: sharper and cheaper. A render resolution above the window's is downsampled properly instead of shimmering.

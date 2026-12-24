@@ -221,6 +221,9 @@ void Menu::new_frame() {
     follow_scale(static_cast<SDL_Window*>(display_.sdl_window()), dpi_);
     ImGui_ImplVulkan_NewFrame();
     if (sdl_backend_) {
+        // SDL's ImGui backend shows the cursor again at every NewFrame: not while it is hidden for resting.
+        if (display_.cursor_hidden()) ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
+        else ImGui::GetIO().ConfigFlags &= ~ImGuiConfigFlags_NoMouseCursorChange;
         ImGui_ImplSDL3_NewFrame();
     } else {
         ImGuiIO& io = ImGui::GetIO();
