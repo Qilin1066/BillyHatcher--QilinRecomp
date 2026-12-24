@@ -4,6 +4,7 @@
 
 ### Graphics
 
+- Pipelines: the ones first met in the last 20 s before the program ended (the window closed, the game's own end, a reset) are written to `pipelines.keys` as it ends; they were lost, and compiled again at the next start. The end's save and the periodic one now take turns, so the two can't write the file at once.
 - The TEV fragment shaders' SPIR-V is valid: the four TEV registers had the state block's array type, whose ArrayStride SPIR-V allows only in blocks, so the Vulkan validation layers rejected the per-stage-count shader modules (VUID-StandaloneSpirv-None-10684) and a strict driver could refuse them. The render test now runs with 0 validation errors.
 - An indirect texture matrix's scale (GXSetIndTexMtx) is read in all six of its bits. The top bit was dropped, so a scale of 2^15 or more drew as about 2^-17 (no offset) and the largest scales wrapped; scales of 2^24 and up now leave no offset in the coordinate's 24 bits, as on the console. The first use of each indirect set-up is logged ("gx: indirect: ..."). `billyhatcher_render_test` checks it.
 - Each display list is copied as the game sends the call to it, and the GPU thread draws the copy, as the console's GPU reads it just after the call. The GPU thread can trail the game, and a list the game freed or rebuilt meanwhile was read as it was by then (cleared, it stopped the game with "unknown command"). `BILLY_GPU_COPY_LISTS=0` reads lists from memory as before.

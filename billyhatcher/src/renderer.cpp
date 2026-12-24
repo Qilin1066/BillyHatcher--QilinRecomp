@@ -977,7 +977,11 @@ struct Renderer::Impl {
     bool writer_stop = false;
     // pipelines.keys: what the game used, appended to as new ones appear.
     std::filesystem::path keys_path;
-    std::vector<uint8_t> keys_new;  // records not yet written (main thread)
+    // Records not yet handed to the saver (under spec_lock: the main thread adds them; the program
+    // ending, on whichever thread, writes them with Renderer::save_now). keys_waiting: some are.
+    std::vector<uint8_t> keys_new;
+    std::atomic<bool> keys_waiting{false};
+    std::mutex save_io;  // one writer of the files at a time (the saver, or the program ending)
     // Writing the cache and the keys: a thread of its own, at most every 20 s
     // (and at the end), never the drawing thread.
     std::thread saver;
@@ -1635,6 +1639,8 @@ struct Renderer::Impl {
     static constexpr size_t kKeysHeader = sizeof kKeysMagic + 8;
     void remember(bool uber, const gx::PipelineKey& k, uint32_t shape, uint32_t flags = 0) {
         if (keys_path.empty()) return;
+        std::lock_guard lock(spec_lock);
+        keys_waiting.store(true, std::memory_order_relaxed);
         keys_new.push_back(uber ? 0 : 1);
         const auto* kb = reinterpret_cast<const uint8_t*>(&k);
         keys_new.insert(keys_new.end(), kb, kb + sizeof k);
@@ -1707,6 +1713,8 @@ struct Renderer::Impl {
         } else {  // none yet, or from another build: start it again
             std::error_code ec;
             std::filesystem::remove(keys_path, ec);
+            std::lock_guard lock(spec_lock);
+            keys_waiting.store(true, std::memory_order_relaxed);
             keys_new.assign(kKeysMagic, kKeysMagic + sizeof kKeysMagic);
             const uint32_t key_size = sizeof(gx::PipelineKey), words = gx::kShapeWords;
             keys_new.insert(keys_new.end(), reinterpret_cast<const uint8_t*>(&key_size), reinterpret_cast<const uint8_t*>(&key_size) + 4);
@@ -1887,12 +1895,13 @@ struct Renderer::Impl {
         take_done();
         const size_t have = specialized.size() + pipelines.size();
         const auto now = std::chrono::steady_clock::now();
-        if (!cache_path.empty() && !saves_off.load(std::memory_order_relaxed) && (have > cache_saved_at || !keys_new.empty() || save_retry.load(std::memory_order_relaxed)) && now - last_save > std::chrono::seconds(20)) {
+        if (!cache_path.empty() && !saves_off.load(std::memory_order_relaxed) && (have > cache_saved_at || keys_waiting.load(std::memory_order_relaxed) || save_retry.load(std::memory_order_relaxed)) && now - last_save > std::chrono::seconds(20)) {
             last_save = now;
             cache_saved_at = have;
             std::lock_guard lock(spec_lock);
             keys_to_write.insert(keys_to_write.end(), keys_new.begin(), keys_new.end());
             keys_new.clear();
+            keys_waiting.store(false, std::memory_order_relaxed);
             save_wanted = true;
             save_wake.notify_all();
         }
@@ -1913,11 +1922,18 @@ struct Renderer::Impl {
     void save_loop() {
         set_this_thread_priority(Priority::background);  // never ahead of a frame
         for (;;) {
-            std::vector<uint8_t> keys;
-            bool quit;
             {
                 std::unique_lock lock(spec_lock);
                 save_wake.wait(lock, [&] { return save_wanted || save_quit; });
+            }
+            // The keys are taken and written under save_io, as Renderer::save_now does at the end:
+            // pipelines.keys is rewritten whole with the records added, so two writers at once lost
+            // one's batch, or put the header after records (a file the next start throws away).
+            const std::lock_guard io(save_io);
+            std::vector<uint8_t> keys;
+            bool quit;
+            {
+                std::lock_guard lock(spec_lock);
                 quit = save_quit;
                 keys.swap(keys_to_write);
                 save_wanted = false;
@@ -1938,7 +1954,7 @@ struct Renderer::Impl {
             if (quit) return;
         }
     }
-    std::pair<bool, bool> save_now(const std::vector<uint8_t>& keys) {
+    std::pair<bool, bool> save_now(const std::vector<uint8_t>& keys) {  // (under save_io)
         const bool keys_written = keys.empty() || keys_path.empty() ||
             host::cache_file::append(keys_path, {reinterpret_cast<const char*>(keys.data()), keys.size()});
         if (cache_path.empty()) return {keys_written, true};
@@ -1992,6 +2008,7 @@ struct Renderer::Impl {
             spec_queue.clear(), spec_urgent.clear();
             keys_to_write.insert(keys_to_write.end(), keys_new.begin(), keys_new.end());
             keys_new.clear();
+            keys_waiting.store(false, std::memory_order_relaxed);
         }
         spec_wake.notify_all();
         for (std::thread& t : spec_workers) t.join();
@@ -3785,10 +3802,17 @@ unsigned Renderer::msaa() const { return impl_->wanted_samples; }
 unsigned Renderer::max_msaa() const { return impl_->max_samples; }
 void Renderer::save_now() {
     if (impl_->saves_off.load(std::memory_order_relaxed)) return;
+    // The records the saver hasn't taken, and those the drawing thread hasn't handed it yet (the
+    // pipelines first met in the last 20 s: they were lost when the game ended itself, and were
+    // compiled again at the next start). Under save_io: a periodic save under way finishes first.
+    const std::lock_guard io(impl_->save_io);
     std::vector<uint8_t> keys;
     {
         std::lock_guard lock(impl_->spec_lock);
         keys.swap(impl_->keys_to_write);
+        keys.insert(keys.end(), impl_->keys_new.begin(), impl_->keys_new.end());
+        impl_->keys_new.clear();
+        impl_->keys_waiting.store(false, std::memory_order_relaxed);
     }
     impl_->save_now(keys);
 }
