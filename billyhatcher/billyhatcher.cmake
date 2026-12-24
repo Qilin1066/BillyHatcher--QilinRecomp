@@ -415,6 +415,13 @@ if(BUILD_TESTING)
     target_link_libraries(billyhatcher_save_history_test PRIVATE qilin_rt qilin_warnings)
     add_test(NAME billyhatcher_save_history_test COMMAND billyhatcher_save_history_test)
 
+    # The GPU command stream's scan (the display lists copied as called): in pieces as a byte at a time.
+    add_executable(billyhatcher_command_scan_test billyhatcher/tests/command_scan_test.cpp)
+    target_include_directories(billyhatcher_command_scan_test PRIVATE ${billy_src})
+    target_link_libraries(billyhatcher_command_scan_test PRIVATE qilin_warnings)
+    add_test(NAME billyhatcher_command_scan_test COMMAND billyhatcher_command_scan_test)
+    set_tests_properties(billyhatcher_command_scan_test PROPERTIES TIMEOUT 30)
+
     add_executable(billyhatcher_guest_clock_test billyhatcher/tests/guest_clock_test.cpp)
     target_include_directories(billyhatcher_guest_clock_test PRIVATE ${billy_src})
     target_link_libraries(billyhatcher_guest_clock_test PRIVATE qilin_warnings Threads::Threads)

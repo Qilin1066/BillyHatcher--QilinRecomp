@@ -17,6 +17,7 @@
 // The command formats and register layouts are the hardware's, as documented
 // by YAGCD and Dolphin (VideoCommon: OpcodeDecoding.h, CPMemory.h,
 // VertexLoader_*.h, PixelEngine.h; GPL-2.0-or-later; facts only, our code).
+#include "command_scan.hpp"
 #include "gpu.hpp"
 #include "hw.hpp"
 #include "priority.hpp"
@@ -930,22 +931,11 @@ Stats g_stats_seen;  // g_stats as of the last batch, for other threads
 // guest's side follows the commands it sends, only as far as their lengths (the vertex formats,
 // as the FIFO and the lists set them), and copies each list called as the call goes; the decoder
 // reads the copy. BILLY_GPU_COPY_LISTS=0 reads them from memory as before.
-unsigned head_size(uint8_t op) {  // a command's first bytes, enough to know its length (0: unknown)
-    if (op == 0x00 || op == 0x44 || op == 0x48) return 1;
-    if (op == 0x08) return 6;
-    if (op == 0x10 || op == 0x20 || op == 0x28 || op == 0x30 || op == 0x38 || op == 0x61) return 5;
-    if (op == 0x40) return 9;
-    if (op >= 0x80 && op <= 0xBF) return 3;
-    return 0;
-}
-struct ListScan {
+// (The lengths as command_scan.hpp has them; `at` counts as g_forwarded does. The scan takes a
+// command from the burst where it lies, and gathers only one cut off at a burst's end.)
+struct ListScan : CommandScan<ListScan> {
     std::array<uint32_t, 256> cp{};  // the CP registers as the commands sent so far set them
-    uint8_t head[9] = {};            // the first bytes of the command being read
-    unsigned have = 0, need = 0;
-    uint64_t skip = 0;        // the rest of its bytes, still to pass
-    uint64_t at = 0;          // the stream offset of the next byte (g_forwarded's count)
-    uint64_t command_at = 0;  // and of the command being read
-    bool lost = false;        // an unknown command: the decoder stops there, so this does too
+    void set_cp(uint8_t written, uint32_t value) { cp[written] = value; }
     struct Known {
         uint32_t lo, hi, a, b, c;
         unsigned size;
@@ -957,7 +947,6 @@ struct ListScan {
         if (!(k.valid && k.lo == lo && k.hi == hi && k.a == a && k.b == b && k.c == c)) k = {lo, hi, a, b, c, vertex_size_of(cp, vat), true};
         return k.size;
     }
-    void feed(const uint8_t* p, size_t n);
     void walk_list(const uint8_t* d, size_t size);
     void called(uint64_t call_at, uint32_t address, uint32_t size);
 };
@@ -971,32 +960,6 @@ std::vector<ListCopy> g_lists_out;  // copies made since the last hand_over
 std::vector<uint8_t> g_list_bytes_out;
 std::vector<ListCopy> g_lists_in;   // handed over with the bursts, not yet taken (under g_gpu_lock)
 std::vector<uint8_t> g_list_bytes_in;
-
-void ListScan::feed(const uint8_t* p, size_t n) {
-    for (size_t i = 0; i < n && !lost;) {
-        if (skip) {
-            const size_t k = static_cast<size_t>(std::min<uint64_t>(skip, n - i));
-            skip -= k, i += k;
-            continue;
-        }
-        if (have == 0) {
-            command_at = at + i;
-            if ((need = head_size(p[i])) == 0) {
-                lost = true;
-                break;
-            }
-        }
-        head[have++] = p[i++];
-        if (have < need) continue;
-        have = 0;
-        const uint8_t op = head[0];
-        if (op == 0x08) cp[head[1]] = be32(head + 2);
-        else if (op == 0x10) skip = 4u * ((head[2] & 0xFu) + 1);
-        else if (op == 0x40) called(command_at, be32(head + 1), be32(head + 5));
-        else if (op >= 0x80) skip = uint64_t{static_cast<uint32_t>(head[1] << 8 | head[2])} * vertex(op & 7);
-    }
-    at += n;
-}
 
 // A list's commands, as the decoder takes them: a command cut off at its end ends it, and a call
 // in it is passed over.
