@@ -3245,7 +3245,10 @@ struct Renderer::Impl {
         wanted_scale = 0;
         // Across: enough whole columns for the widened picture (16:9 on the game's 4:3 is 1.33 times: 2 at 1x, 3 at 2x).
         const unsigned to_x = columns(to);
-        if (to == scale && to_x == xscale && wanted_samples == samples) return;
+        if (to == scale && to_x == xscale && wanted_samples == samples) {
+            refused = {};  // (what is asked for now fits: one refused before is tried again when it is asked for again)
+            return;
+        }
         if (refused == Refused{to, to_x, wanted_samples}) return;
         vkDeviceWaitIdle(gpu.device);
         poll_readbacks();  // (made at the old scale: finished with it)

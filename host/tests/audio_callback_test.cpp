@@ -217,17 +217,20 @@ int main() {
         std::atomic<bool> stop{false};
         std::thread producer([&] { play(out, stop); });
         SDL_Delay(300);
-        const double own = out.device_period_ms(), own_target = out.target_ms();
+        // (Without the cushion, which grows by itself where a busy machine lets the queue run dry.)
+        const auto target = [&] { return out.target_ms() - out.cushion_ms(); };
+        const auto same = [](double a, double b) { return std::fabs(a - b) < 1e-6; };
+        const double own = out.device_period_ms(), own_target = target();
         out.set_device_period_for_test(21.3);
-        const bool followed = out.device_period_ms() == 21.3 && out.target_ms() == qilin::host::audio_limits(10, 21.3).target_ms;
+        const bool followed = out.device_period_ms() == 21.3 && same(target(), qilin::host::audio_limits(10, 21.3).target_ms);
         std::string note;
         for (int i = 0; i < 120 && note.empty(); ++i) note = out.keep_playing(), SDL_Delay(10);
         stop.store(true);
         producer.join();
         if (own <= 0 || own > 10 || !followed || note.find("period is now") == std::string::npos || out.device_period_ms() != own ||
-            out.target_ms() != own_target) {
+            !same(target(), own_target)) {
             std::printf("FAIL the device's period isn't followed: %.1f ms (target %.1f), then %s, %.1f ms (target %.1f)\n", own, own_target,
-                        followed ? "followed" : "not followed", out.device_period_ms(), out.target_ms());
+                        followed ? "followed" : "not followed", out.device_period_ms(), target());
             return 1;
         }
         std::printf("a device's period read again: %s\n", note.c_str());

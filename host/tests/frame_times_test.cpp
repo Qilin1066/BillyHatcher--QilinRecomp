@@ -28,9 +28,10 @@ int main() {
     t.add(std::nan(""));
     t.add(0);
     t.add(-1);
-    t.add(std::numeric_limits<double>::denorm_min());
-    t.add(std::numeric_limits<double>::infinity());
-    t.add(std::numeric_limits<double>::max());
+    // (Read at run time: Visual Studio 2026 warns of the overflow where it sees the constants.)
+    const volatile double extremes[] = {std::numeric_limits<double>::denorm_min(), std::numeric_limits<double>::infinity(),
+                                        std::numeric_limits<double>::max()};
+    for (const volatile double& ms : extremes) t.add(ms);
     check(t.size() == 0, "invalid frame times cannot poison the summary");
 
     // 990 frames at 16 ms and 10 at 50 ms: the 1% low is exactly the 50 ms frames.
