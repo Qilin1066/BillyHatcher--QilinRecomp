@@ -5,6 +5,7 @@
 // arithmetic, as NEON's is with FPCR's defaults (round to nearest, no flush to zero).
 #pragma once
 
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstdint>
@@ -41,6 +42,11 @@ inline uint64x1_t vcreate_u64(uint64_t a) { return {{a}}; }
 inline float32x2_t vreinterpret_f32_u64(uint64x1_t q) {
     return vreinterpret_f32_u32({{static_cast<uint32_t>(q.v[0]), static_cast<uint32_t>(q.v[0] >> 32)}});
 }
+inline int32x2_t vreinterpret_s32_f32(float32x2_t q) { return {{std::bit_cast<int32_t>(q.v[0]), std::bit_cast<int32_t>(q.v[1])}}; }
+inline float32x2_t vreinterpret_f32_s32(int32x2_t q) { return {{std::bit_cast<float>(q.v[0]), std::bit_cast<float>(q.v[1])}}; }
+inline int32x2_t vmin_s32(int32x2_t a, int32x2_t b) { return {{std::min(a.v[0], b.v[0]), std::min(a.v[1], b.v[1])}}; }
+// fmaxnm: where one operand is a quiet NaN, the other.
+inline float32x2_t vmaxnm_f32(float32x2_t a, float32x2_t b) { return {{std::fmax(a.v[0], b.v[0]), std::fmax(a.v[1], b.v[1])}}; }
 template <typename F>
 inline uint32x2_t each_u32(uint32x2_t a, uint32x2_t b, F f) { return {{f(a.v[0], b.v[0]), f(a.v[1], b.v[1])}}; }
 inline uint32x2_t vsub_u32(uint32x2_t a, uint32x2_t b) { return each_u32(a, b, [](uint32_t x, uint32_t y) { return x - y; }); }

@@ -1153,7 +1153,9 @@ void test_fp() {
     CHECK(fp::quantize(6, 0, -200.0) == 0x80 && fp::quantize(4, 0, -3.0) == 0 && fp::quantize(5, 0, 70000.0) == 0xFFFF);
     CHECK(fp::quantize(6, 0, 2.9) == 2 && fp::quantize(6, 0, -2.9) == 0xFE);                     // toward zero
     CHECK(fp::quantize(4, 1, 3.0) == 6 && fp::quantize(7, 63, 9.0) == 4);                         // 2^1, 2^-1 (4.5 → 4)
-    CHECK(fp::quantize(7, 0, std::numeric_limits<double>::quiet_NaN()) == 0);
+    // A NaN counts as an infinity of its sign (750CL User's Manual, paired-single stores).
+    CHECK(fp::quantize(7, 0, d(0x7FF8000000000000ull)) == 0x7FFF && fp::quantize(7, 0, d(0xFFF8000000000000ull)) == 0x8000);
+    CHECK(fp::quantize(4, 0, d(0x7FF8000000000000ull)) == 0xFF && fp::quantize(4, 0, d(0xFFF8000000000000ull)) == 0);
     CHECK(fp::quantize(0, 0, 1.0) == 0x3F800000u && fp::quantize(0, 0, -0.0) == 0x80000000u);
     CHECK(fp::quantize(0, 0, d(0x3800000000000000ull)) == 0 && fp::quantize(0, 0, -d(0x3800000000000000ull)) == 0x80000000u);  // 2^-127: single subnormal → signed zero
     CHECK(fp::quantize(0, 0, d(0x3810000000000000ull)) == 0x00800000u);                          // 2^-126: smallest normal kept
@@ -1314,7 +1316,7 @@ void test_fp() {
     CHECK(b(fp::add(1.0, d(0xFFF8000000000005ull))) == 0xFFF8000000000005ull);
     CHECK(b(fp::sub(std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity())) == fp::kDefaultNan);
     CHECK(b(fp::madd(1.0, d(0x7FF8000000000003ull), d(0x7FF8000000000002ull), true)) == 0x7FF8000000000002ull);  // b before c, unnegated
-    // A NaN's payload (Broadway, as Dolphin's hardware-tested interpreter has it): fres and ps_res
+    // A NaN's payload: fres and ps_res
     // give the operand made quiet, the double's whole fraction, in both halves (no rounding to
     // single); frsqrte the same in ps0. Everything rounded to single (the "s" arithmetic, frsp,
     // ps_rsqrte, stfs) keeps the fraction's top 23 bits: the payload below them is lost. The

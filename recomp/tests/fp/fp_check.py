@@ -14,8 +14,8 @@ instruction's own rules:
   - Double results (fadd ... fmsub): a subnormal result becomes a signed zero.
   - Single results: anything below the smallest normal single before rounding
     becomes a signed zero, then round to single (fadds etc. round the double
-    result: the double rounding Broadway's single ops are modelled with, as in
-    Dolphin; fmadds/fmsubs round the exact result to single only once).
+    result, which gives the same as rounding once; fmadds/fmsubs round the
+    exact result to single only once).
   - fmuls and the single multiply-adds round frC to 25 significant bits first
     (24 fraction bits), ties away from zero.
   - fctiw rounds to nearest-even, fctiwz truncates; both saturate.
@@ -24,7 +24,8 @@ instruction's own rules:
     750CL User's Manual, plus exact results from Andrew Church's PowerPC
     750CL tests, validated on a real Espresso (ESTIMATES below).
   - Paired-single quantisation: dequantise exactly; quantise rounds to single,
-    scales, clamps and truncates toward zero; NaN stores 0.
+    scales, clamps and truncates toward zero; a NaN counts as an
+    infinity of its sign.
 
   fp_check.py <fp_eval> [--cases N] [--seed S]
 """
@@ -268,9 +269,8 @@ def quant(t, sc, x):
         e = (x >> 52) & 0x7FF
         if e > 896 or (x & ~SIGN) == 0: return bit_map32(x) if not (is_nan(x) or is_inf(x)) or True else 0
         return (x >> 32) & 0x80000000
-    if is_nan(x): return 0
     lo, hi = {4: (0, 255), 5: (0, 65535), 6: (-128, 127), 7: (-32768, 32767)}[t]
-    if is_inf(x): v = hi if not neg(x) else lo
+    if is_inf(x) or is_nan(x): v = hi if not neg(x) else lo
     else:
         f = single_ieee(value(x))
         if f == INF: v = hi if not neg(x) else lo

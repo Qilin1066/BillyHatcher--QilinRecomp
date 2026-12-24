@@ -26,7 +26,7 @@
 #include <cpuid.h>      // fused(): is the FMA instruction there?
 #endif
 #if defined(__x86_64__) || defined(_M_X64)
-#include <emmintrin.h>  // fp::to_int: fctiw by the current rounding direction (cvtsd2si)
+#include <emmintrin.h>  // SSE2
 #endif
 // Single mode's paired singles as vectors (ps::V, at the end): which implementation.
 #if defined(QILIN_PS_SCALAR)
@@ -434,15 +434,19 @@ QILIN_INLINE uint32_t rotl32(uint32_t v, uint32_t n) { return (v << (n & 31)) | 
 QILIN_INLINE uint32_t slw(uint32_t s, uint32_t n) { return (n & 32) ? 0 : s << (n & 31); }
 QILIN_INLINE uint32_t srw(uint32_t s, uint32_t n) { return (n & 32) ? 0 : s >> (n & 31); }
 
-// divw and divwu where the architecture leaves the result undefined (division
-// by zero, INT_MIN / -1): all ones for a negative dividend, else zero, as
-// Dolphin's interpreter has it (Interpreter_Integer.cpp, divwx; PR #6943).
+// divw and divwu (750CL User's Manual): the quotient cut toward zero. The manual leaves a division by
+// zero and 0x80000000 / -1 undefined; the results for them here: observed, no public source.
 QILIN_INLINE uint32_t divw(uint32_t a, uint32_t b) {
-    const int32_t x = static_cast<int32_t>(a), y = static_cast<int32_t>(b);
-    if (y == 0 || (x == INT32_MIN && y == -1)) return x < 0 ? 0xFFFFFFFFu : 0;
-    return static_cast<uint32_t>(x / y);
+    if (b + 1u <= 1u) [[unlikely]] {  // 0 or -1: the only divisors that can trap the host
+        if (b != 0 && a != 0x80000000u) return 0u - a;
+        return (a >> 31) ? 0xFFFFFFFFu : 0u;
+    }
+    return static_cast<uint32_t>(static_cast<int32_t>(a) / static_cast<int32_t>(b));
 }
-QILIN_INLINE uint32_t divwu(uint32_t a, uint32_t b) { return b ? a / b : 0; }
+QILIN_INLINE uint32_t divwu(uint32_t a, uint32_t b) {
+    if (b == 0) [[unlikely]] return 0;
+    return a / b;
+}
 QILIN_INLINE uint32_t mulhw(uint32_t a, uint32_t b) {
     return static_cast<uint32_t>(static_cast<uint64_t>(int64_t{static_cast<int32_t>(a)} * static_cast<int32_t>(b)) >> 32);
 }
@@ -495,23 +499,13 @@ QILIN_OUTLINE void lock_dma(Cpu& c, uint32_t pc, uint32_t value) {
 
 // ---------------------------------------------------------------- floating point
 //
-// Gekko's floating-point results (Broadway's are the same), bit for bit, as Dolphin's interpreter
-// records them from hardware tests (Source/Core/Core/PowerPC/Interpreter/
-// Interpreter_FPUtils.h, Common/FloatUtils.cpp; written here from those rules). The estimates, round25,
-// madd_single, load_single_nan and the stores have other sources: docs/provenance.md.
-// Lifted arithmetic uses the GameCube SDK's normal settings unless the game changes them:
-// round to nearest, disabled FP exceptions, and non-IEEE denormal handling (OSInit calls
-// PPCSetFpNonIEEEMode). FPSCR access keeps the guest register; plain arithmetic leaves its
-// exception flags alone, while the record forms and unordered compares set them (merge_fpscr,
-// below), and so does all arithmetic in a function that reads the FPSCR back (lift.cpp).
-//
-// The rounding direction (FPSCR[RN]) is the host's own, set when the guest writes the FPSCR:
-// every operation then rounds as Broadway does (directed rounding to a double and then to a
-// single is the single rounding of the exact value), and fctiw converts by it. FPSCR[NI] is
-// looked at only on the rare paths, where a result is subnormal: clear, the result is kept
-// (IEEE gradual underflow) instead of becoming a signed zero. Both are kept per host thread
-// (t_mode), each guest thread running on a host thread of its own; the round-to-nearest
-// fast paths are the same as before.
+// The FPU's results, bit for bit, on doubles (each half of an FPR): arithmetic, rounding to single,
+// conversions to integers, compares, the estimates, and the quantised paired-single moves.
+// Gekko, Broadway and the 750CL agree on all of it. The games run in non-IEEE mode (FPSCR[NI]
+// = 1) with every floating-point exception disabled; NI and the rounding direction can change
+// (t_mode, below), and the host's own direction is always the guest's.
+// Sources: IBM's PowerPC 750CL User's Manual and The Programming Environments (the architecture),
+// IEEE 754, and Andrew Church's ppc750cl.s; "observed" marks what none of them says.
 namespace fp {
 
 constexpr uint64_t kSign = 0x8000000000000000ull, kExp = 0x7FF0000000000000ull, kFrac = 0x000FFFFFFFFFFFFFull;
@@ -613,24 +607,40 @@ inline uint32_t move_fpscr_field(Cpu& cpu, unsigned field) {
 QILIN_INLINE bool is_nan(double d) { return d != d; }
 QILIN_INLINE double quiet(double d) { return from_bits(bits(d) | kQuiet); }
 
-// A NaN result: the first NaN operand, made quiet, else the default NaN.
-inline double nan2(double a, double b) { return is_nan(a) ? quiet(a) : is_nan(b) ? quiet(b) : from_bits(kDefaultNan); }
-inline double nan3(double a, double b, double c) { return is_nan(a) || is_nan(b) ? nan2(a, b) : is_nan(c) ? quiet(c) : from_bits(kDefaultNan); }
+// An operation's NaN result: its first NaN operand in the order frA, frB, frC, made quiet (The
+// Programming Environments, chapter 3); with none, an invalid operation's default NaN, which is
+// positive (the host's own may not be: x86's is negative).
+inline double nan2(double a, double b) {
+    if (is_nan(a)) return quiet(a);
+    if (is_nan(b)) return quiet(b);
+    return from_bits(kDefaultNan);
+}
+inline double nan3(double a, double b, double c) {
+    if (is_nan(a)) return quiet(a);
+    return nan2(b, c);
+}
+// The same as calls, for the arithmetic below: small where they are used, and nearly never taken.
+QILIN_RARE double nan2_rare(double a, double b) { return nan2(a, b); }
+QILIN_RARE double nan3_rare(double a, double b, double c) { return nan3(a, b, c); }
 
-// FPSCR[NI]: a subnormal double result is a signed zero (d * 0.0: a zero of d's sign). With NI
-// clear it stays (the rare path: a subnormal result; a zero is itself either way).
-QILIN_RARE double flush_tiny(double d) { return (t_mode & kModeNi) ? d * 0.0 : d; }
-QILIN_INLINE double flush(double d) { return std::fabs(d) < 0x1p-1022 && d != 0.0 ? flush_tiny(d) : d; }
+// A double-precision result: under NI a subnormal becomes zero (750CL User's Manual, table 2-25), of
+// its own sign (observed, no public source); with NI clear it stays, as IEEE 754 has it.
+QILIN_RARE double flush_tiny(double d) { return (t_mode & kModeNi) ? from_bits(bits(d) & kSign) : d; }
+QILIN_INLINE double flush(double d) {
+    if (std::fabs(d) < 0x1p-1022 && d != 0.0) [[unlikely]] return flush_tiny(d);
+    return d;
+}
 
-// Rounding to single precision under NI: anything below the smallest normal
-// single before rounding becomes a signed zero. With NI clear, the host's
-// rounding to a subnormal single (gradual underflow, by the rounding direction).
+// Rounding to single: frsp, and every single-precision result. Under NI what is below the smallest
+// normal single before rounding becomes zero (750CL User's Manual, table 2-25, note 1), of its own
+// sign (observed, no public source). The rest is the host's conversion: IEEE 754's rounding, in the
+// host's direction, and for a NaN what frsp gives as well (x86 and ARM64 both make it quiet and keep
+// the fraction's top 23 bits).
 QILIN_RARE double single_tiny(double v) {
-    if (t_mode & kModeNi) return v * 0.0;  // (a zero of v's sign)
-    return static_cast<double>(static_cast<float>(v));
+    return (t_mode & kModeNi) ? from_bits(bits(v) & kSign) : static_cast<double>(static_cast<float>(v));
 }
 QILIN_INLINE double single(double v) {
-    if (std::fabs(v) < 0x1p-126) [[unlikely]] return v == 0.0 ? v : single_tiny(v);
+    if (std::fabs(v) < 0x1p-126 && v != 0.0) [[unlikely]] return single_tiny(v);
     return static_cast<double>(static_cast<float>(v));
 }
 
@@ -697,27 +707,33 @@ QILIN_INLINE double fused(double a, double b, double c) {
 #endif
 }
 
+// IEEE 754's operations, rounded to double; the caller applies flush() or single(). A NaN result is
+// chosen as nan2 and nan3 say, whichever operand the host would have taken.
 QILIN_INLINE double add(double a, double b) {
     const double r = a + b;
-    return is_nan(r) ? nan2(a, b) : r;
+    if (is_nan(r)) [[unlikely]] return nan2_rare(a, b);
+    return r;
 }
 QILIN_INLINE double sub(double a, double b) {
     const double r = a - b;
-    return is_nan(r) ? nan2(a, b) : r;
+    if (is_nan(r)) [[unlikely]] return nan2_rare(a, b);
+    return r;
 }
-QILIN_INLINE double mul(double a, double b) {
+QILIN_INLINE double mul(double a, double b) {  // (b is frC, through round25 already for single precision)
     const double r = a * b;
-    return is_nan(r) ? nan2(a, b) : r;
+    if (is_nan(r)) [[unlikely]] return nan2_rare(a, b);
+    return r;
 }
 QILIN_INLINE double div(double a, double b) {
     const double r = a / b;
-    return is_nan(r) ? nan2(a, b) : r;
+    if (is_nan(r)) [[unlikely]] return nan2_rare(a, b);
+    return r;
 }
-// a * c + b (or - b) with one rounding; NaNs looked at in the order a, b, c,
-// with b as it was before any negation.
+// a * c + b (or - b), rounded once. A NaN operand's order is frA, frB, frC, and frB's keeps its sign.
 QILIN_INLINE double madd(double a, double c, double b, bool subtract) {
     const double r = fused(a, c, subtract ? -b : b);
-    return is_nan(r) ? nan3(a, b, c) : r;
+    if (is_nan(r)) [[unlikely]] return nan3_rare(a, b, c);
+    return r;
 }
 // The single-precision a * c + b (or - b) is rounded once, to single; here it is rounded to double
 // and then (single()) to single. The two differ only where the double, `r`, lies half way between two
@@ -755,63 +771,65 @@ QILIN_INLINE double madd_single(double a, double c, double b, bool subtract) {
     if ((bits(r) & 0x1FFFFFFFu) == 0x10000000u) [[unlikely]] return madd_single_tie(a, cr, bs, r);  // half way between singles
     return r;
 }
+// fnmadd, fnmsub and the paired ones negate the rounded result, but a NaN keeps its sign (750CL
+// User's Manual, fnmadd).
 QILIN_INLINE double neg_unless_nan(double d) { return is_nan(d) ? d : -d; }
 
-// fctiw / fctiwz: the integer in the low word, 0xFFF80000 above it (and the
-// next bit up set for a negative value that converts to zero). The whole rule here;
-// to_int, below, takes fctiwz of a value in range inline.
-QILIN_COLD_OUTLINE double to_int_any(double b, bool truncate) {
-    uint32_t v;
-    const double r = truncate ? std::trunc(b) : std::nearbyint(b);
-    if (is_nan(b)) v = 0x80000000u;
-    else if (r >= 2147483648.0) v = 0x7FFFFFFFu;
-    else if (r < -2147483648.0) v = 0x80000000u;
-    else v = static_cast<uint32_t>(static_cast<int32_t>(r));
-    uint64_t out = 0xFFF8000000000000ull | v;
-    if (v == 0 && std::signbit(b)) out |= 0x100000000ull;
-    return from_bits(out);
+// fctiw and fctiwz: the integer in the low word; NaNs and what is below the range give 0x80000000,
+// what is above it 0x7FFFFFFF, both judged after rounding (The Programming Environments). The high
+// word, which the manuals leave undefined, is 0xFFF80000, with its lowest bit set for -0 (Andrew
+// Church's ppc750cl.s); set too for a negative number that becomes 0: observed, no public source.
+QILIN_INLINE double int_pattern(uint32_t n, double b) {
+    const uint64_t low = n;  // (low - 1 has its top bit only for 0)
+    return from_bits(0xFFF8000000000000ull | ((low - 1) & bits(b)) >> 63 << 32 | low);
 }
-// fctiwz (truncate, the compiler's float-to-int: a thousand places in a game) of a value that
-// truncates into range is the host's truncating conversion, one instruction, where std::trunc
-// is a library call. fctiw of a value inside the int range is the host's conversion by the
-// current rounding direction (FPSCR[RN], the host's own: cvtsd2si on x86, which std::nearbyint
-// is a library call for without SSE4.1; FRINTI on ARM64). Anything else (NaNs, out of range)
-// the whole rule.
-QILIN_INLINE uint32_t round_to_int(double b) {  // b inside the int range
-#if defined(__x86_64__) || defined(_M_X64)
-    return static_cast<uint32_t>(_mm_cvtsd_si32(_mm_set_sd(b)));
+QILIN_INLINE double int_pattern_clamped(int64_t n, double b) {
+    return int_pattern(n > INT32_MAX ? 0x7FFFFFFFu : n < INT32_MIN ? 0x80000000u : static_cast<uint32_t>(n), b);
+}
+// A number below 2^51 rounded to an integer in the FPU's own direction: from 2^52 a double's last bit
+// is worth 1, so adding 2^52, of the number's sign, rounds, and taking it off again is exact.
+QILIN_INLINE double round_to_integer(double b) {
+#if defined(__aarch64__)
+    return std::nearbyint(b);  // (one instruction)
 #else
-    return static_cast<uint32_t>(static_cast<int32_t>(std::nearbyint(b)));
+    const double unit = b < 0.0 ? -0x1p52 : 0x1p52;
+    return (b + unit) - unit;
 #endif
 }
+QILIN_COLD_OUTLINE double to_int_any(double b, bool truncate) {
+    int64_t n;
+    if (std::fabs(b) < 0x1p32) n = static_cast<int64_t>(truncate ? b : round_to_integer(b));
+    else n = b > 0.0 ? INT64_MAX : INT64_MIN;  // (a NaN goes low)
+    return int_pattern_clamped(n, b);
+}
+// (In range: the low word by the FPU's direction.)
+QILIN_INLINE uint32_t round_to_int(double b) { return static_cast<uint32_t>(static_cast<int32_t>(round_to_integer(b))); }
 QILIN_INLINE double to_int(double b, bool truncate) {
-    if (truncate) {
-        if (b > -2147483649.0 && b < 2147483648.0) [[likely]] {
-            const uint32_t v = static_cast<uint32_t>(static_cast<int32_t>(b));
-            return from_bits(0xFFF8000000000000ull | v | (v == 0 && std::signbit(b) ? 0x100000000ull : 0));
-        }
-    } else if (b >= -2147483648.0 && b <= 2147483647.0) [[likely]] {  // (rounds into range whichever the direction)
-        const uint32_t v = round_to_int(b);
-        return from_bits(0xFFF8000000000000ull | v | (v == 0 && std::signbit(b) ? 0x100000000ull : 0));
-    }
-    return to_int_any(b, truncate);
+    // Up to here no rounding leaves the range. One comparison, and it is false for a NaN.
+    if (!(std::fabs(b) < 2147483647.0)) [[unlikely]] return to_int_any(b, truncate);
+#if QILIN_PS_IMPL == 1
+    // int_pattern without leaving the vector registers (MSVC would go through memory, twice).
+    const __m128d v = _mm_set_sd(b);
+    const __m128i n = truncate ? _mm_cvttpd_epi32(v) : _mm_cvtpd_epi32(v);  // (by MXCSR's direction)
+    const __m128i is_zero = _mm_cmpeq_epi32(n, _mm_setzero_si128()), sign = _mm_srli_epi64(_mm_castpd_si128(v), 63);
+    const __m128i high = _mm_or_si128(_mm_slli_epi64(_mm_and_si128(is_zero, sign), 32), _mm_set1_epi64x(static_cast<long long>(0xFFF8000000000000ull)));
+    return _mm_cvtsd_f64(_mm_castsi128_pd(_mm_or_si128(n, high)));
+#else
+    return int_pattern(truncate ? static_cast<uint32_t>(static_cast<int32_t>(b)) : round_to_int(b), b);
+#endif
 }
 
-QILIN_INLINE uint32_t compare(double a, double b) {
-    if (is_nan(a) || is_nan(b)) return 1;  // unordered
-    return a < b ? 8u : a > b ? 4u : 2u;
-}
+// fcmpu, fcmpo and the paired compares: the CR field, less, greater, equal or (a NaN) unordered.
+QILIN_INLINE uint32_t compare(double a, double b) { return a < b ? 8u : a > b ? 4u : a == b ? 2u : 1u; }
 
 // lfs of a NaN: the same sign and fraction, with the fraction's new low bits zero.
 QILIN_RARE double load_single_nan(uint32_t x) {
     return from_bits(uint64_t{x & 0x80000000u} << 32 | kExp | uint64_t{x & 0x7FFFFFu} << 29);
 }
-// Any other value: the host's conversion, which is exact and gives the
-// manual's double (a denormal comes out normalised, as the manual has it).
-// Only a NaN must keep its bits, where the host would quiet a signalling one.
+// lfs: the same number as a double. A NaN is found by its bits and moved as bits: the host's
+// conversion would make a signalling one quiet.
 QILIN_INLINE double load_single(uint32_t x) {
-    // Floating-point comparison of a signaling NaN can raise host FE_INVALID.
-    if ((x & 0x7FFFFFFFu) > 0x7F800000u) [[unlikely]] return load_single_nan(x);
+    if ((x << 1) > 0xFF000000u) [[unlikely]] return load_single_nan(x);
     return static_cast<double>(std::bit_cast<float>(x));
 }
 // stfs moves bits, it doesn't round (750CL User's Manual, table 2-44): the sign and the exponent's
@@ -923,23 +941,24 @@ inline double estimate_rsqrt(double v) {
 // invalid. The 6-bit scale s is a power of two: loads multiply by 2^-s and
 // stores by 2^s, with s read as signed (32-63 mean -32..-1).
 enum class Quant : unsigned { kFloat = 0, kU8 = 4, kU16 = 5, kS8 = 6, kS16 = 7 };
-inline bool quant_valid(unsigned type) { return type == 0 || type >= 4; }
-inline unsigned quant_size(unsigned type) { return type == 0 ? 4 : (type == 4 || type == 6) ? 1 : 2; }
-// 2^e as a float, for a scale's -32..32: the exponent field, no library call.
-QILIN_INLINE float pow2f(int e) { return std::bit_cast<float>(static_cast<uint32_t>(127 + e) << 23); }
-QILIN_INLINE int signed_scale(unsigned s) { return s < 32 ? static_cast<int>(s) : static_cast<int>(s) - 64; }
+inline bool quant_valid(unsigned type) { return type == 0 || type - 4u < 4u; }
+// An element's bytes (a reserved type is taken as a float, should its trap ever return).
+inline unsigned quant_size(unsigned type) { return type < 4 ? 4u : 1u + (type & 1u); }
+QILIN_INLINE float pow2f(int e) { return std::bit_cast<float>(static_cast<uint32_t>(127 + e) << 23); }  // 2^e, for a normal single
+QILIN_INLINE int signed_scale(unsigned s) { return static_cast<int>((s & 63u) ^ 32u) - 32; }
 
-// One loaded element (raw is the big-endian value read, zero-extended) to its double.
+// psq_l's element: the integer times 2^-scale, always exact; a float as lfs, without the scale
+// (750CL User's Manual, table 2-47).
 inline double dequantize(unsigned type, unsigned scale, uint32_t raw) {
-    float v;
+    int32_t n;
     switch (type) {
-    case 4: v = static_cast<float>(static_cast<uint8_t>(raw)); break;
-    case 5: v = static_cast<float>(static_cast<uint16_t>(raw)); break;
-    case 6: v = static_cast<float>(static_cast<int8_t>(static_cast<uint8_t>(raw))); break;
-    case 7: v = static_cast<float>(static_cast<int16_t>(static_cast<uint16_t>(raw))); break;
+    case 4: n = static_cast<uint8_t>(raw); break;
+    case 5: n = static_cast<uint16_t>(raw); break;
+    case 6: n = static_cast<int8_t>(raw); break;
+    case 7: n = static_cast<int16_t>(raw); break;
     default: return load_single(raw);
     }
-    return static_cast<double>(v * pow2f(-signed_scale(scale)));
+    return static_cast<double>(n) * static_cast<double>(pow2f(-signed_scale(scale)));
 }
 
 // psq_st's float: as stfs, but what would be a subnormal single, or is smaller, is a zero of its sign.
@@ -949,22 +968,39 @@ QILIN_INLINE uint32_t store_single_ftz(double d) {
     return single_word(i);
 }
 
-// One element to store: scaled in single precision, clamped, truncated toward
-// zero. A NaN stores as 0 (Dolphin leaves this to the host; unverified).
+// psq_st's integers: the single times k = 2^scale, clamped to the type's range and cut toward zero;
+// an infinity or a NaN gives the end its sign points to (750CL User's Manual, "Paired-Single Load and
+// Store Instructions"; Andrew Church's ppc750cl.s). Without branches: as signed integers, a positive
+// float's bits (a NaN's above infinity's) are in order and a negative one's are all below them, so an
+// integer minimum with `hi` is right for everything positive and leaves the rest alone; then of the
+// floats' maximum with `lo` a NaN, by now a negative one, is the operand not chosen.
+#if QILIN_PS_IMPL == 1
+QILIN_INLINE int32_t scale_and_clamp(float value, float k, float lo, float hi) {
+    const __m128i x = _mm_castps_si128(_mm_mul_ss(_mm_set_ss(value), _mm_set_ss(k))), top = _mm_castps_si128(_mm_set_ss(hi));
+#if defined(QILIN_PS_SSE41)
+    const __m128i low = _mm_min_epi32(x, top);
+#else
+    const __m128i over = _mm_cmpgt_epi32(x, top);
+    const __m128i low = _mm_or_si128(_mm_and_si128(over, top), _mm_andnot_si128(over, x));
+#endif
+    return _mm_cvttss_si32(_mm_max_ss(_mm_castsi128_ps(low), _mm_set_ss(lo)));  // (maxss gives its second operand for a NaN)
+}
+#else
+QILIN_INLINE int32_t scale_and_clamp(float value, float k, float lo, float hi) {
+    const int32_t x = std::bit_cast<int32_t>(value * k), top = std::bit_cast<int32_t>(hi);
+    const float low = std::bit_cast<float>(x < top ? x : top);
+    return static_cast<int32_t>(low > lo ? low : lo);
+}
+#endif
 inline uint32_t quantize(unsigned type, unsigned scale, double value) {
-    if (type == 0) return store_single_ftz(value);
-    const float v = static_cast<float>(value) * pow2f(signed_scale(scale));
-    float lo, hi;
+    if (type < 4) return store_single_ftz(value);  // a float: the scale doesn't count
+    const float v = static_cast<float>(value), k = pow2f(signed_scale(scale));
     switch (type) {
-    case 4: lo = 0.0f, hi = 255.0f; break;
-    case 5: lo = 0.0f, hi = 65535.0f; break;
-    case 6: lo = -128.0f, hi = 127.0f; break;
-    default: lo = -32768.0f, hi = 32767.0f; break;
+    case 4: return static_cast<uint32_t>(scale_and_clamp(v, k, 0.0f, 255.0f));
+    case 5: return static_cast<uint32_t>(scale_and_clamp(v, k, 0.0f, 65535.0f));
+    case 6: return static_cast<uint32_t>(scale_and_clamp(v, k, -128.0f, 127.0f)) & 0xFFu;
+    default: return static_cast<uint32_t>(scale_and_clamp(v, k, -32768.0f, 32767.0f)) & 0xFFFFu;
     }
-    if (v != v) return 0;
-    const float c = v < lo ? lo : v > hi ? hi : v;
-    const int32_t i = static_cast<int32_t>(c);
-    return static_cast<uint32_t>(i) & (quant_size(type) == 1 ? 0xFFu : 0xFFFFu);
 }
 
 // ---- single mode: an FPR half kept as a float.
@@ -1123,7 +1159,7 @@ QILIN_INLINE float madd_s(float a, float c, float b, bool subtract) {
 QILIN_INLINE float neg_s(float f) { return ffrom(fbits(f) ^ 0x80000000u); }
 QILIN_INLINE float abs_s(float f) { return ffrom(fbits(f) & 0x7FFFFFFFu); }
 QILIN_INLINE float nabs_s(float f) { return ffrom(fbits(f) | 0x80000000u); }
-QILIN_INLINE float neg_unless_nan_s(float f) { return f != f ? f : neg_s(f); }
+QILIN_INLINE float neg_unless_nan_s(float f) { return f != f ? f : -f; }
 // frsp on a single (and ps_sum's moved half): itself, but a denormal becomes a signed zero and a signalling NaN quiet.
 QILIN_INLINE float single_s(float f) {
     const uint32_t m = fbits(f) & 0x7FFFFFFFu;
@@ -1131,10 +1167,7 @@ QILIN_INLINE float single_s(float f) {
 }
 QILIN_INLINE float res_s(float f) { return to_f(estimate_reciprocal(to_d(f))); }
 QILIN_INLINE float rsqrte_s(float f) { return to_f(single(estimate_rsqrt(to_d(f)))); }
-QILIN_INLINE uint32_t compare_s(float a, float b) {
-    if (a != a || b != b) return 1;  // unordered
-    return a < b ? 8u : a > b ? 4u : 2u;
-}
+QILIN_INLINE uint32_t compare_s(float a, float b) { return a < b ? 8u : a > b ? 4u : a == b ? 2u : 1u; }
 
 // ---- the FPSCR's exception bits where an instruction sets them
 //
@@ -1180,12 +1213,14 @@ QILIN_COLD_OUTLINE uint32_t compare_unordered(uint32_t& fpscr, double a, double 
     return 1;
 }
 QILIN_INLINE uint32_t compare(uint32_t& fpscr, double a, double b, bool ordered) {
-    if (is_nan(a) || is_nan(b)) [[unlikely]] return compare_unordered(fpscr, a, b, ordered);
-    return a < b ? 8u : a > b ? 4u : 2u;
+    const uint32_t r = compare(a, b);
+    if (r == 1u) [[unlikely]] return compare_unordered(fpscr, a, b, ordered);
+    return r;
 }
 QILIN_INLINE uint32_t compare_s(uint32_t& fpscr, float a, float b, bool ordered) {
-    if (a != a || b != b) [[unlikely]] return compare_unordered(fpscr, to_d(a), to_d(b), ordered);  // (to_d keeps a signalling NaN)
-    return a < b ? 8u : a > b ? 4u : 2u;
+    const uint32_t r = compare_s(a, b);
+    if (r == 1u) [[unlikely]] return compare_unordered(fpscr, to_d(a), to_d(b), ordered);
+    return r;
 }
 // A compare also writes its result to FPSCR[FPCC] (FPRF but its C bit). Kept only where the
 // function reads the FPSCR back (mffs, mcrfs, a record form: lift.cpp), where the store costs nothing.
@@ -1374,30 +1409,31 @@ QILIN_COLD_OUTLINE uint32_t record_pair(uint32_t& fpscr, Rec op0, double a0, dou
 
 }  // namespace fp
 
-// psq_l / psq_st over guest memory, with GQR i. w: one element (ps1 = 1.0 on load).
-// The inline forms below take the GQR's value too, `g` (c.gqr[i]): lifted code keeps the GQRs
-// it uses in locals, so that a store's possible write to the Cpu doesn't make the compiler load
-// the GQR again at every psq_l and psq_st, and the tests of its type fold together.
-// The quantised types, and invalid GQRs (out of line: the float type is the common one).
+// psq_l and psq_st by GQR i, any type, through read and write (hardware included). Types 1 to 3 are
+// reserved (750CL User's Manual) and trap. psq_l of one element makes ps1 1.0.
 QILIN_OUTLINE void psq_load_quantized(Cpu& c, uint32_t ea, unsigned i, bool w, double& ps0, double& ps1) {
     const uint32_t g = c.gqr[i];
     const unsigned type = (g >> 16) & 7, scale = (g >> 24) & 63;
-    if (!fp::quant_valid(type)) c.hooks->trap(c, ea, "psq_l with an invalid GQR load type");
-    const unsigned n = fp::quant_size(type);
-    auto read = [&](uint32_t a) { return n == 1 ? read8(c, a) : n == 2 ? read16(c, a) : read32(c, a); };
-    const double v0 = fp::dequantize(type, scale, read(ea));
-    const double v1 = w ? 1.0 : fp::dequantize(type, scale, read(ea + n));
+    if (!fp::quant_valid(type)) [[unlikely]] c.hooks->trap(c, ea, "psq_l with an invalid GQR load type");
+    const unsigned size = fp::quant_size(type);
+    const auto element = [&](uint32_t a) { return fp::dequantize(type, scale, size == 1 ? read8(c, a) : size == 2 ? read16(c, a) : read32(c, a)); };
+    const double v0 = element(ea), v1 = w ? 1.0 : element(ea + size);
     ps0 = v0;
     ps1 = v1;
 }
 QILIN_OUTLINE void psq_store_quantized(Cpu& c, uint32_t ea, unsigned i, bool w, double ps0, double ps1) {
     const uint32_t g = c.gqr[i];
     const unsigned type = g & 7, scale = (g >> 8) & 63;
-    if (!fp::quant_valid(type)) c.hooks->trap(c, ea, "psq_st with an invalid GQR store type");
-    const unsigned n = fp::quant_size(type);
-    auto write = [&](uint32_t a, uint32_t v) { n == 1 ? write8(c, a, v) : n == 2 ? write16(c, a, v) : write32(c, a, v); };
-    write(ea, fp::quantize(type, scale, ps0));
-    if (!w) write(ea + n, fp::quantize(type, scale, ps1));
+    if (!fp::quant_valid(type)) [[unlikely]] c.hooks->trap(c, ea, "psq_st with an invalid GQR store type");
+    const unsigned size = fp::quant_size(type);
+    const auto element = [&](uint32_t a, double value) {
+        const uint32_t v = fp::quantize(type, scale, value);
+        if (size == 1) write8(c, a, v);
+        else if (size == 2) write16(c, a, v);
+        else write32(c, a, v);
+    };
+    element(ea, ps0);
+    if (!w) element(ea + size, ps1);
 }
 QILIN_INLINE void psq_load(Mem m, uint32_t ea, unsigned i, uint32_t g, bool w, double& ps0, double& ps1) {
     if (((g >> 16) & 7) == 0) [[likely]] {  // floats: lfs's conversion, two at a time
@@ -1496,16 +1532,9 @@ QILIN_INLINE void psq_load_s(Mem m, uint32_t ea, unsigned i, uint32_t g, bool w,
     }
     psq_load_quantized_s(m.c, ea, i, w, ps0, ps1);
 }
-// One float to store as a quantised integer: scaled, clamped, truncated (fp::quantize's rule:
-// a NaN stores as 0). Selects, not branches (a maximum and a minimum where the host has them):
-// a NaN fails the first comparison into `lo`, which is 0 for the unsigned types; the signed
-// ones choose 0 for it after (the test folds away for a constant `lo` of 0).
+// One element of an integer type for psq_st: k is 2^scale, lo and hi the type's ends.
 QILIN_INLINE uint32_t quantize_s(float value, float k, float lo, float hi) {
-    const float v = value * k;
-    float x = v > lo ? v : lo;
-    x = x < hi ? x : hi;
-    if (lo != 0.0f) x = v == v ? x : 0.0f;
-    return static_cast<uint32_t>(static_cast<int32_t>(x));
+    return static_cast<uint32_t>(fp::scale_and_clamp(value, k, lo, hi));
 }
 QILIN_OUTLINE void psq_store_quantized_s(Cpu& c, uint32_t ea, unsigned i, bool w, float ps0, float ps1) {
     const uint32_t g = c.gqr[i];
@@ -1806,37 +1835,34 @@ QILIN_INLINE V load_ints(const uint8_t* p, bool w, float k) {
     const V r = _mm_mul_ps(_mm_cvtepi32_ps(n), _mm_set1_ps(k));
     return w ? set_hi(r, 1.0f) : r;
 }
-// psq_st of integers: quantize_s on both lanes (the product, then maxps and minps, which are
-// exactly its `v > lo ? v : lo` and `x < hi ? x : hi`, a NaN taking the second operand; for the
-// signed types a NaN then 0; truncated), then each lane's low byte or big-endian half to p.
+// psq_st of integers, both lanes as fp::scale_and_clamp gives them. The conversion makes 0x80000000 of
+// every lane outside an int32's range and of every NaN: right for the negative ones, and one less,
+// 0x7FFFFFFF, is right for the positive ones (whose bits are above those of the last float below 2^31).
+// The packs then clamp to the type.
 template <typename T>
 QILIN_INLINE void store_ints(uint8_t* p, V q, float k, bool w) {
-    const V v = _mm_mul_ps(q, _mm_set1_ps(k));
-    V x = _mm_min_ps(_mm_max_ps(v, _mm_set1_ps(kIntLo<T>)), _mm_set1_ps(kIntHi<T>));
-    if constexpr (std::is_signed_v<T>) x = _mm_and_ps(x, _mm_cmpord_ps(v, v));
-    const __m128i n = _mm_cvttps_epi32(x);
+    const V x = _mm_mul_ps(q, _mm_set1_ps(k));
+    const __m128i over = _mm_cmpgt_epi32(ibits(x), _mm_set1_epi32(0x4EFFFFFF));
+    const __m128i n = _mm_add_epi32(_mm_cvttps_epi32(x), over);
     if constexpr (sizeof(T) == 1) {
-#if defined(QILIN_PS_SSE41)
-        const __m128i b = _mm_shuffle_epi8(n, _mm_setr_epi8(0, 4, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1));
-#else
-        const __m128i h = _mm_packs_epi32(n, n);  // (in range: the values themselves)
-        const __m128i b = std::is_signed_v<T> ? _mm_packs_epi16(h, h) : _mm_packus_epi16(h, h);
-#endif
-        const uint32_t v2 = static_cast<uint32_t>(_mm_cvtsi128_si32(b));
-        if (w) p[0] = static_cast<uint8_t>(v2);
-        else {
-            const uint16_t v16 = static_cast<uint16_t>(v2);
-            std::memcpy(p, &v16, 2);
-        }
+        const __m128i h = _mm_packs_epi32(n, n);
+        const uint32_t v = static_cast<uint32_t>(_mm_cvtsi128_si32(std::is_same_v<T, uint8_t> ? _mm_packus_epi16(h, h) : _mm_packs_epi16(h, h)));
+        std::memcpy(p, &v, w ? 1 : 2);
     } else {
+        __m128i h;
+        if constexpr (std::is_same_v<T, int16_t>) {
+            h = _mm_packs_epi32(n, n);
+        } else {
 #if defined(QILIN_PS_SSE41)
-        const __m128i b = _mm_shuffle_epi8(n, _mm_setr_epi8(1, 0, 5, 4, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1));
+            h = _mm_packus_epi32(n, n);
 #else
-        const __m128i h = _mm_shufflelo_epi16(n, _MM_SHUFFLE(0, 0, 2, 0));  // each lane's low half
-        const __m128i b = _mm_or_si128(_mm_slli_epi16(h, 8), _mm_srli_epi16(h, 8));
+            // (SSE2 packs signed halves only: negative lanes to 0, then through the signed range and back.)
+            const __m128i m = _mm_sub_epi32(_mm_andnot_si128(_mm_srai_epi32(n, 31), n), _mm_set1_epi32(0x8000));
+            h = _mm_xor_si128(_mm_packs_epi32(m, m), _mm_set1_epi16(-0x8000));
 #endif
-        const uint32_t v4 = static_cast<uint32_t>(_mm_cvtsi128_si32(b));
-        std::memcpy(p, &v4, w ? 2 : 4);
+        }
+        const uint32_t v = static_cast<uint32_t>(_mm_cvtsi128_si32(_mm_or_si128(_mm_slli_epi16(h, 8), _mm_srli_epi16(h, 8))));
+        std::memcpy(p, &v, w ? 2 : 4);
     }
 }
 
@@ -1897,15 +1923,13 @@ QILIN_INLINE V load_ints(const uint8_t* p, bool w, float k) {
     const V r = vmul_f32(vcvt_f32_s32(vreinterpret_s32_u64(vcreate_u64(uint64_t{b} << 32 | a))), vdup_n_f32(k));
     return w ? set_hi(r, 1.0f) : r;
 }
-// psq_st of integers: quantize_s on both lanes, its comparisons as compares and selects (not
-// FMAX/FMIN, which would pass a NaN on), truncated (FCVTZS), then the bytes one by one.
+// psq_st of integers, both lanes as fp::scale_and_clamp: the integer minimum, then the maximum that
+// gives the number where the other operand is a NaN.
 template <typename T>
 QILIN_INLINE void store_ints(uint8_t* p, V q, float k, bool w) {
-    const V v = vmul_f32(q, vdup_n_f32(k)), lo = vdup_n_f32(kIntLo<T>), hi = vdup_n_f32(kIntHi<T>);
-    V x = vbsl_f32(vcgt_f32(v, lo), v, lo);
-    x = vbsl_f32(vclt_f32(x, hi), x, hi);
-    if constexpr (std::is_signed_v<T>) x = vbsl_f32(vceq_f32(v, v), x, vdup_n_f32(0.0f));
-    const uint64_t n = vget_lane_u64(vreinterpret_u64_s32(vcvt_s32_f32(x)), 0);
+    const int32x2_t x = vreinterpret_s32_f32(vmul_f32(q, vdup_n_f32(k)));
+    const V low = vreinterpret_f32_s32(vmin_s32(x, vreinterpret_s32_f32(vdup_n_f32(kIntHi<T>))));
+    const uint64_t n = vget_lane_u64(vreinterpret_u64_s32(vcvt_s32_f32(vmaxnm_f32(low, vdup_n_f32(kIntLo<T>)))), 0);
     put_ints<T>(p, static_cast<uint32_t>(n), static_cast<uint32_t>(n >> 32), w);
 }
 
