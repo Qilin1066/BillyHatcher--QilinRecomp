@@ -15,7 +15,7 @@ jobs:
   # files, lifted code, or a binary nobody listed. The history is checked too, as a file deleted
   # by a later commit is still published.
   no-game-data:
-    runs-on: avrea-ubuntu-24.04-2-vcpu
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
@@ -26,7 +26,7 @@ jobs:
   # The committed SPIR-V (billyhatcher/src/shaders.inc, host/src/*shaders.inc) made from the GLSL as it is:
   # tools/build_shaders.py --check compares the sources' hashes and compiles every shader.
   shaders:
-    runs-on: avrea-ubuntu-24.04-2-vcpu
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
@@ -41,26 +41,18 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: linux-x64-gcc14,     os: avrea-ubuntu-24.04-2-vcpu,     cc: gcc-14,   cxx: g++-14,     werror: OFF, sweep: true }
-          - { name: linux-x64-clang19,   os: avrea-ubuntu-24.04-2-vcpu,     cc: clang-19, cxx: clang++-19, werror: ON }
-          - { name: linux-arm64-gcc14,   os: avrea-ubuntu-24.04-arm-2-vcpu, cc: gcc-14,   cxx: g++-14,     werror: OFF }
-          - { name: linux-arm64-clang19, os: avrea-ubuntu-24.04-arm-2-vcpu, cc: clang-19, cxx: clang++-19, werror: ON }
-          - { name: macos-arm64,         os: avrea-macos-latest-8-vcpu,                                        werror: ON }
-          - { name: macos-x64,           os: avrea-macos-latest-8-vcpu,                                  werror: ON }
-          - { name: windows-x64,         os: avrea-windows-2025-8-vcpu,                                    werror: ON }
+          - { name: linux-x64-gcc14,     os: ubuntu-24.04,     cc: gcc-14,   cxx: g++-14,     werror: OFF, sweep: true }
+          - { name: linux-x64-clang19,   os: ubuntu-24.04,     cc: clang-19, cxx: clang++-19, werror: ON }
+          - { name: linux-arm64-gcc14,   os: ubuntu-24.04-arm, cc: gcc-14,   cxx: g++-14,     werror: OFF }
+          - { name: linux-arm64-clang19, os: ubuntu-24.04-arm, cc: clang-19, cxx: clang++-19, werror: ON }
+          - { name: macos-arm64,         os: macos-15,                                        werror: ON }
+          - { name: macos-x64,           os: macos-15-intel,                                  werror: ON }
+          - { name: windows-x64,         os: windows-2022,                                    werror: ON }
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
-      # Avrea has Apple-silicon Macs only: the Intel build runs there through Rosetta 2, and
-      # CMake (this build's and the tests' own) takes the processor for an Intel one.
-      - name: Intel code through Rosetta
-        if: matrix.name == 'macos-x64'
-        run: |
-          arch -x86_64 /usr/bin/true 2> /dev/null || sudo softwareupdate --install-rosetta --agree-to-license
-          arch -x86_64 /usr/bin/uname -m
-          echo "CMAKE_APPLE_SILICON_PROCESSOR=x86_64" >> "$GITHUB_ENV"
       # GCC's, Clang's and Visual Studio's errors and warnings as annotations on the commit.
       - name: Annotate compiler messages
         shell: bash
@@ -161,7 +153,7 @@ jobs:
   # exit is suppressed (tools/check/lsan.supp). (As Mario Kart: Double Dash!! QilinRecomp's.)
   sanitize:
     name: linux-x64-asan-ubsan
-    runs-on: avrea-ubuntu-24.04-2-vcpu
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v5
@@ -210,7 +202,7 @@ jobs:
   # more bits than TSan's memory layout allows: lowered for the run.
   tsan:
     name: linux-x64-tsan
-    runs-on: avrea-ubuntu-24.04-2-vcpu
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
@@ -246,7 +238,7 @@ jobs:
       matrix:
         opt: [O2, O3]
     name: lifted-avx2-clang19-${{ matrix.opt }}
-    runs-on: avrea-ubuntu-24.04-2-vcpu
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
@@ -270,7 +262,7 @@ jobs:
   # programs linked statically, QILIN_NATIVE off. Everything that needs no disc, then the tests
   # (qilin_padtest opens a window).
   windows-x64-llvm-mingw:
-    runs-on: avrea-windows-2025-8-vcpu
+    runs-on: windows-2022
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
