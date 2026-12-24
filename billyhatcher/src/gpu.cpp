@@ -857,8 +857,7 @@ void decode(Cpu& c, const uint8_t* data, size_t size, size_t& used, bool in_disp
                                   static_cast<unsigned long long>(g_dff->bytes.size()), static_cast<unsigned long long>(3 + bytes));
                 g_dff->prims += line;
             }
-            gx::set_primitive_serial(g_primitive_serial);
-            gx::record_primitive(regs(), op, p + 3, count);
+            gx::record_primitive(regs(), op, p + 3, count, g_primitive_serial);
             ++g_stats.draws;
             g_stats.vertices += count;
             n = 3 + bytes;

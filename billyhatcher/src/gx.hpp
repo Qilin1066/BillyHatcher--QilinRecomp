@@ -16,6 +16,7 @@
 #include <cstring>
 #include <memory>
 #include <new>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -427,6 +428,97 @@ struct Unfilled : std::allocator<T> {
     void construct(U* p, A&& a, More&&... more) { ::new (static_cast<void*>(p)) U(std::forward<A>(a), std::forward<More>(more)...); }
 };
 
+// A growable array of trivially copyable elements that leaves new elements as they are instead of
+// zeroing them, for the frame's vertices and indices, each wholly written by the recorder straight
+// after resize() made room for it. (A std::vector with Unfilled still called its out-of-line resize,
+// a loop over the new elements, for every primitive. Here making room is a compare and an add.)
+template <class T>
+class PodBuffer {
+    static_assert(std::is_trivially_copyable_v<T>);
+
+public:
+    PodBuffer() = default;
+    PodBuffer(const PodBuffer& o) { append(o.data_, o.size_); }
+    PodBuffer(PodBuffer&& o) noexcept : data_(o.data_), size_(o.size_), capacity_(o.capacity_) { o.data_ = nullptr, o.size_ = o.capacity_ = 0; }
+    PodBuffer& operator=(const PodBuffer& o) {
+        if (this != &o) size_ = 0, append(o.data_, o.size_);
+        return *this;
+    }
+    PodBuffer& operator=(PodBuffer&& o) noexcept {
+        std::swap(data_, o.data_), std::swap(size_, o.size_), std::swap(capacity_, o.capacity_);
+        return *this;
+    }
+    ~PodBuffer() { release(data_); }
+
+    size_t size() const { return size_; }
+    size_t capacity() const { return capacity_; }
+    bool empty() const { return size_ == 0; }
+    T* data() { return data_; }
+    const T* data() const { return data_; }
+    T* begin() { return data_; }
+    T* end() { return data_ + size_; }
+    const T* begin() const { return data_; }
+    const T* end() const { return data_ + size_; }
+    T& operator[](size_t i) { return data_[i]; }
+    const T& operator[](size_t i) const { return data_[i]; }
+    T& back() { return data_[size_ - 1]; }
+    const T& back() const { return data_[size_ - 1]; }
+    void clear() { size_ = 0; }  // (keeping the room)
+    void reserve(size_t n) {
+        if (n > capacity_) reallocate(n);
+    }
+    // n elements; those new are left unwritten. (Forced inline: MSVC kept both as calls in the recorder's
+    // per-primitive path.)
+#if defined(_MSC_VER) && !defined(__clang__)
+    __forceinline
+#else
+    [[gnu::always_inline]] inline
+#endif
+    void resize(size_t n) {
+        if (n > capacity_) [[unlikely]] reallocate(std::max(n, 2 * capacity_));
+        size_ = n;
+    }
+    // n more elements at the end, unwritten: where they begin.
+#if defined(_MSC_VER) && !defined(__clang__)
+    __forceinline
+#else
+    [[gnu::always_inline]] inline
+#endif
+    T* grow(size_t n) {
+        const size_t at = size_;
+        resize(at + n);
+        return data_ + at;
+    }
+    T& emplace_back() { return *grow(1); }  // (unwritten)
+    void push_back(const T& v) {
+        const T copy = v;  // (v may be one of ours, moved by the growth)
+        *grow(1) = copy;
+    }
+    // n elements copied from elsewhere (not from this buffer: growing may move its elements).
+    void append(const T* from, size_t n) {
+        if (n) std::memcpy(grow(n), from, n * sizeof(T));
+    }
+
+private:
+    static void release(T* p) {
+        if (p) ::operator delete(p, std::align_val_t{alignof(T)});
+    }
+    // (Out of line, so that making room inlines as a compare and an add.)
+#if defined(_MSC_VER) && !defined(__clang__)
+    __declspec(noinline)
+#else
+    [[gnu::noinline]]
+#endif
+    void reallocate(size_t n) {
+        T* to = static_cast<T*>(::operator new(n * sizeof(T), std::align_val_t{alignof(T)}));
+        if (size_) std::memcpy(to, data_, size_ * sizeof(T));
+        release(data_);
+        data_ = to, capacity_ = n;
+    }
+    T* data_ = nullptr;
+    size_t size_ = 0, capacity_ = 0;
+};
+
 // A frame's states, kept as blocks of 256 bytes: a state shares each block whose bytes are the same as
 // the state before's (a draw mostly changes a matrix or a colour of the 5 KB; a stage-1 frame has 1,165
 // states in 572 KB of blocks where whole they would take 5.8 MB). The renderer hands the GPU the blocks
@@ -508,8 +600,8 @@ private:
     struct Block {
         alignas(16) uint8_t bytes[kBlock];
     };
-    std::vector<Block, Unfilled<Block>> blocks_;  // (each written as it is made)
-    std::vector<uint32_t, Unfilled<uint32_t>> index_;  // kBlocks a state (each written as it is made)
+    PodBuffer<Block> blocks_;  // (each written as it is made)
+    PodBuffer<uint32_t> index_;  // kBlocks a state (each written as it is made)
 };
 static_assert(States::kBlocks <= 32, "a block mask is 32 bits");
 
@@ -540,12 +632,12 @@ inline void draw_constants(const States& states, size_t i, DrawConstants& out) {
 // One frame: everything from one XFB copy to the next.
 struct Frame {
     // (The recorder writes every byte of each vertex and index it makes room for.)
-    std::vector<Vertex, Unfilled<Vertex>> vertices;
-    std::vector<SmallVertex, Unfilled<SmallVertex>> small;  // draws with PipelineKey::small_vertices kLayoutSmall index these
-    std::vector<TinyVertex, Unfilled<TinyVertex>> tiny;     // ... kLayoutTiny
-    std::vector<GroundVertex, Unfilled<GroundVertex>> ground;  // ... kLayoutGround
-    std::vector<LitVertex, Unfilled<LitVertex>> lit;           // ... kLayoutLit
-    std::vector<uint32_t, Unfilled<uint32_t>> indices;
+    PodBuffer<Vertex> vertices;
+    PodBuffer<SmallVertex> small;  // draws with PipelineKey::small_vertices kLayoutSmall index these
+    PodBuffer<TinyVertex> tiny;     // ... kLayoutTiny
+    PodBuffer<GroundVertex> ground;  // ... kLayoutGround
+    PodBuffer<LitVertex> lit;           // ... kLayoutLit
+    PodBuffer<uint32_t> indices;
     States states;
     std::vector<StateInfo> state_info;  // one for each state
     std::vector<Load> loads;

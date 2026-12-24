@@ -4,6 +4,7 @@
 
 ### Graphics
 
+- Recording the game's frames takes less of the GPU thread's time: about 9-11% less in a captured stage frame (1165 draws, 65,000 vertices) and the title screen, the picture unchanged. The frame's vertices and indices grow without a call for every primitive, the vertex decoders skip their index checks where every array they read holds as many elements as an index can number, and the decode checks and the rare formats' reader no longer weigh on the usual path.
 - `--bench-record` also gives the recording thread's CPU time (median, lower quarter, fastest), which a busy machine moves less than the clock's times.
 - Pipelines: the ones first met in the last 20 s before the program ended (the window closed, the game's own end, a reset) are written to `pipelines.keys` as it ends; they were lost, and compiled again at the next start. The end's save and the periodic one now take turns, so the two can't write the file at once.
 - The TEV fragment shaders' SPIR-V is valid: the four TEV registers had the state block's array type, whose ArrayStride SPIR-V allows only in blocks, so the Vulkan validation layers rejected the per-stage-count shader modules (VUID-StandaloneSpirv-None-10684) and a strict driver could refuse them. The render test now runs with 0 validation errors.
