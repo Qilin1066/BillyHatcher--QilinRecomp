@@ -1677,12 +1677,13 @@ void set_ticket_wait(TicketWait wait, void* context) {
         g_cpu_cv.notify_all();
     }
 }
-bool await_cpu_copy(uint32_t dest) {
+bool await_cpu_copy(uint32_t dest, uint64_t timeout_ns) {
     std::unique_lock l(g_cpu_lock);
     const uint32_t key = cpu_key(dest);
     if (!g_cpu_outstanding.contains(key)) return true;
     // (Deterministic runs wait as long as it takes: the memory's old contents would differ from run to run.)
-    const uint64_t t0 = now_ns(), deadline = t0 + (deterministic() ? 30'000'000'000ull : 250'000'000ull);
+    if (!timeout_ns) timeout_ns = deterministic() ? 30'000'000'000ull : 250'000'000ull;
+    const uint64_t t0 = now_ns(), deadline = t0 + timeout_ns;
     const DetHostWait drawing;
     bool ok = true;
     while (g_cpu_outstanding.contains(key)) {
@@ -1711,7 +1712,9 @@ bool await_cpu_copy(uint32_t dest) {
     ++g_cpu_waits, g_cpu_wait_ns += now_ns() - t0;
     if (!ok) {
         static unsigned said = 0;
-        if (++said <= 5) rt::log("render: a copy the CPU reads (to %08X) wasn't drawn within 250 ms: the game reads what memory held", dest);
+        if (++said <= 5)
+            rt::log("render: a copy the CPU reads (to %08X) wasn't drawn within %llu ms: the game reads what memory held", dest,
+                    static_cast<unsigned long long>(timeout_ns / 1'000'000));
     }
     return ok;
 }

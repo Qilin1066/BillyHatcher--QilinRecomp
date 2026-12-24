@@ -1180,13 +1180,18 @@ void depth_copies(Target& t, Stream& st) {
 // The Z the CPU reads, on time (ZCaptureNode::getZValue, texture.hpp's await_cpu_copy): the
 // renderer runs on a thread of its own, as in the game, and starts late; the game's read,
 // made straight after the frame is handed over, waits until the copy is in memory, and finds
-// the frame's own depth there, not what the memory held.
+// the frame's own depth there, not what the memory held. The order is what's checked: the
+// renderer is held until the frame has been handed over and memory still holds the old bytes,
+// then let go; the read's limit is a hang guard of 30 s, not the game's quarter second, so a
+// loaded or slow machine (validation layers, a software GPU) can't fail it.
 void z_on_time(Target& t, Stream& st) {
     constexpr uint32_t kZTile = 0x00990000u;
+    constexpr uint64_t kHangGuard = 30'000'000'000ull;
     std::memset(guest(kZTile), 0xFF, 64);
-    std::atomic<bool> stop{false};
+    std::atomic<bool> stop{false}, go{false};
     std::thread drawer([&] {
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        while (!go.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));  // (late: the read is waiting by then)
         while (!stop.load())
             if (auto f = gx::next_frame(1)) {
                 t.renderer.render(*f);
@@ -1201,15 +1206,18 @@ void z_on_time(Target& t, Stream& st) {
     st.bp(0x43, 0);
     stream_quad(st, 0, 0, 640, 528, -0.6f, 0x000000FFu);           // after the copy: not in it
     st.end_frame();
-    const uint64_t t0 = gx::now_ns();
     st.send();
-    const bool answered = gx::await_cpu_copy(kZTile);
-    const double waited = double(gx::now_ns() - t0) / 1e6;
     const uint8_t* m = guest(kZTile);
+    const bool untouched = m[1] == 0xFF && m[32] == 0xFF && m[33] == 0xFF;  // (nothing draws yet)
+    const uint64_t t0 = gx::now_ns();
+    go.store(true);
+    const bool answered = gx::await_cpu_copy(kZTile, kHangGuard);
+    const double waited = double(gx::now_ns() - t0) / 1e6;
     char got[64];
     std::snprintf(got, sizeof got, "%02X %02X %02X after %.0f ms", m[1], m[32], m[33], waited);
-    check(answered && m[1] == 0x4C && m[32] == 0xCC && std::abs(int(m[33]) - 0xCC) <= 1,
-          std::string("the game's read of a 2x2 Z copy waits for it and finds the frame's depth (4C CC CC): ") + got);
+    check(untouched && answered && m[1] == 0x4C && m[32] == 0xCC && std::abs(int(m[33]) - 0xCC) <= 1,
+          std::string("the game's read of a 2x2 Z copy waits for it and finds the frame's depth (4C CC CC): ") + got +
+              (untouched ? "" : " (memory changed before the renderer ran)"));
     stop.store(true);
     drawer.join();
     check(gx::await_cpu_copy(kZTile), "... and a read with nothing on its way doesn't wait");

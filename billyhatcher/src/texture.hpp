@@ -72,8 +72,10 @@ void cpu_copies_reached(uint64_t ticket);
 using TicketWait = bool (*)(void* context, uint64_t ticket, uint64_t timeout_ns);
 void set_ticket_wait(TicketWait wait, void* context);
 // The game's thread: every copy to `dest` handed to the renderer is in guest memory on
-// return (false: not within a quarter of a second, logged; or nothing renders).
-bool await_cpu_copy(uint32_t dest);
+// return (false: not within a quarter of a second, logged; or nothing renders). `timeout_ns`:
+// how long at most instead (0: that quarter second, or 30 s in a deterministic run), e.g. a
+// test's hang guard, so a slow or loaded machine doesn't fail a check of the order alone.
+bool await_cpu_copy(uint32_t dest, uint64_t timeout_ns = 0);
 // Waits that found a copy not yet in memory, and their time in all (for the log).
 void cpu_copy_waits(uint64_t& waits, uint64_t& ns);
 
