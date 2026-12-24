@@ -55,6 +55,8 @@ jobs:
   windows:
     runs-on: avrea-ubuntu-24.04-2-vcpu
     timeout-minutes: 45
+    outputs:
+      version: ${{ steps.package.outputs.version }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -75,6 +77,7 @@ jobs:
           echo "LLVM_MINGW_CROSS=$PWD/cross/llvm-mingw-$LLVM_MINGW-ucrt-ubuntu-22.04-x86_64" >> "$GITHUB_ENV"
           echo "LLVM_MINGW_WINDOWS=$PWD/windows/llvm-mingw-$LLVM_MINGW-ucrt-x86_64" >> "$GITHUB_ENV"
       - name: Package
+        id: package
         run: |
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             # A tag that isn't CMakeLists.txt's version would ship a kit whose VERSION differs from
@@ -84,6 +87,7 @@ jobs:
             [[ "$version" == "$cmake_version" ]] || { echo "Tag $GITHUB_REF_NAME and CMakeLists.txt's version ($cmake_version) disagree" >&2; exit 1; }
           else version="$(git describe --tags --always --match 'v*')"; version="${version#v}"; fi
           echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
           tools/player-kit/package.sh "$version" "$PWD/$PACKAGE-$version-windows-x64.zip"
       # The download as a player unzips it: one folder, the launcher, the kit, the licences,
       # and files.txt naming exactly what is there (the launcher removes anything else).
@@ -111,7 +115,7 @@ jobs:
             { echo "The kit's VERSION does not match the ZIP version $VERSION" >&2; exit 1; }
           tr -d '\r' < "$top/kit/game.txt" | grep -qx "release_asset_prefix=$PACKAGE-"
           tr -d '\r' < "$top/kit/game.txt" | grep -qx 'release_tag_prefix=v'
-          tr -d '\r' < "$top/kit/game.txt" | grep -qx 'input_extensions=iso;gcm;ciso;gcz;rvz;wia'
+          tr -d '\r' < "$top/kit/game.txt" | grep -qx 'input_extensions=iso;gcm;ciso;gcz;rvz;wia;zip;7z;tgc;gz;xz;zst;bz2;001'
           (cd "$top" && find . -type f | sed 's|^\./||' | LC_ALL=C sort) > "$check/present.txt"
           tr -d '\r' < "$top/kit/files.txt" | LC_ALL=C sort > "$check/listed.txt"
           diff "$check/listed.txt" "$check/present.txt"
@@ -120,6 +124,25 @@ jobs:
           name: ${{ env.PACKAGE }}-${{ env.VERSION }}-windows-x64
           path: ${{ env.PACKAGE }}-${{ env.VERSION }}-windows-x64.zip
           retention-days: 14
+
+  # The download tried on Windows, from a folder with a space and an accent in its name: the bundled
+  # compiler starts and links the kit, and what it makes starts.
+  windows-check:
+    needs: windows
+    runs-on: avrea-windows-2025-8-vcpu
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ env.PACKAGE }}-${{ needs.windows.outputs.version }}-windows-x64
+          path: download
+      - name: Compile, link and start the kit's stand-in game
+        shell: bash
+        run: |
+          set -- download/*.zip
+          [ $# -eq 1 ] && [ -f "$1" ] || { echo "Expected one zip, not: $*" >&2; exit 1; }
+          bash tools/player-kit/smoke-windows.sh "$1"
 
   linux:
     strategy:
@@ -155,7 +178,7 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/tools" && cd "$RUNNER_TEMP/tools"
           name="zig-$ZIG_ARCH-linux-$ZIG_VERSION"
-          curl -sSfL --retry 3 -o zig.tar.xz "https://ziglang.org/download/$ZIG_VERSION/$name.tar.xz"
+          curl -sSfL --retry 3 --retry-all-errors -o zig.tar.xz "https://ziglang.org/download/$ZIG_VERSION/$name.tar.xz"
           if [ "$ZIG_ARCH" = x86_64 ]; then sum=$ZIG_X86_64_SHA256; else sum=$ZIG_AARCH64_SHA256; fi
           echo "$sum  zig.tar.xz" | sha256sum -c
           tar xJf zig.tar.xz
@@ -193,7 +216,7 @@ jobs:
   # Build and test the iPad kit, then package the universal Mac app on the
   # same Apple silicon runner.
   macos:
-    runs-on: ${{ startsWith(github.ref, 'refs/tags/') && 'macos-26' || 'macos-15' }} # Apple silicon
+    runs-on: ${{ startsWith(github.ref, 'refs/tags/') && 'macos-26' || 'avrea-macos-latest-8-vcpu' }} # Apple silicon
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v5
@@ -286,7 +309,7 @@ jobs:
   # are attached, and this job still fails, naming what is missing, for a rerun of that job.
   release:
     if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') }}
-    needs: [windows, linux, macos, macos-intel]
+    needs: [windows, windows-check, linux, macos, macos-intel]
     runs-on: avrea-ubuntu-24.04-2-vcpu
     timeout-minutes: 15
     steps:
@@ -298,7 +321,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          WINDOWS_RESULT: ${{ needs.windows.result }}
+          WINDOWS_RESULT: ${{ needs.windows.result == 'success' && needs.windows-check.result || needs.windows.result }}
           LINUX_RESULT: ${{ needs.linux.result }}
           MACOS_RESULT: ${{ needs.macos.result == 'success' && needs.macos-intel.result || needs.macos.result }}
         run: |
@@ -317,7 +340,7 @@ jobs:
           [ -n "$files" ] || { echo "::error::No download passed its checks:$missing"; exit 1; }
           notes="The game boots and reaches the start of the first stage (see the README).
 
-          You need your own disc: Billy Hatcher and the Giant Egg for the USA, GEZE8P, revision 0, as an .iso, .gcm, .ciso, .gcz, .rvz or .wia image (read by the download itself: no Dolphin needed). The European (GEZP8P) and Japanese (GEZJ8P) releases are taken too, untested: the README says how. Choose it in the launcher (or drag it onto the window); the first start builds the game from it in a few minutes. Nothing from the game is in these downloads.
+          You need your own disc: Billy Hatcher and the Giant Egg for the USA, GEZE8P, revision 0, as an .iso, .gcm, .ciso, .gcz, .rvz or .wia image, also in a .zip or .7z (read by the download itself: no Dolphin needed). The European (GEZP8P) and Japanese (GEZJ8P) releases are taken too, untested: the README says how. Choose it in the launcher (or drag it onto the window); the first start builds the game from it in a few minutes. Nothing from the game is in these downloads.
 
           - Windows: $PACKAGE-$version-windows-x64.zip. Unzip it, open the folder and double-click Play Billy Hatcher.exe.
           - Linux: $PACKAGE-$version-linux-x86_64.tar.gz, or -linux-arm64.tar.gz for ARM computers such as a Raspberry Pi 4 or 5 (64-bit Raspberry Pi OS only). Unpack it and double-click Play Billy Hatcher.

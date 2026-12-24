@@ -97,7 +97,7 @@ std::expected<std::string, std::string> git(const Kit& kit, std::vector<std::str
 }  // namespace
 
 // The checkout's commit: a new one means a new build.
-std::expected<std::string, std::string> build_identity(const Kit& kit) {
+std::expected<std::string, std::string> build_identity(const Kit& kit, const std::atomic<bool>*) {
     if (line(kit.disc_file()).empty()) {
         const fs::path disc = remembered_disc(kit);
         std::error_code ec;
@@ -108,11 +108,21 @@ std::expected<std::string, std::string> build_identity(const Kit& kit) {
 }
 
 // Built from the remembered disc, at this commit (a build made by the script alone counts).
-bool up_to_date(const Kit& kit, const std::string& identity, const fs::path& input) {
+bool up_to_date(const Kit& kit, const std::string& identity, const fs::path& input, const std::atomic<bool>*) {
     const fs::path disc = input.empty() ? remembered_disc(kit) : input;
     const auto recorded = read_file(kit.work / "source-revision.txt");
     return !disc.empty() && !built_game(disc).empty() && (!recorded || trim(*recorded) == identity);
 }
+
+// The game built last from this disc, whatever commit it was built at.
+bool built_from(const Kit&, const fs::path& input) { return !built_game(input).empty(); }
+
+// The script's build says nothing of how far it is.
+std::optional<double> BuildProgress::time_left() const { return std::nullopt; }
+
+std::string failure_report(const Kit&, const std::string& error, const BuildProgress&) { return error; }
+
+std::string_view launcher_version() { return QILIN_LAUNCHER_VERSION; }
 
 std::expected<void, std::string> build_game(const Kit& kit, const fs::path& input, BuildProgress& progress,
                                             const std::atomic<bool>& cancel, const BuildOptions& options) {
@@ -145,6 +155,17 @@ std::expected<Command, std::string> game_command(const Kit& kit, const fs::path&
     return command;
 }
 
+std::uintmax_t folder_size(const fs::path& root) {
+    std::uintmax_t size = 0;
+    std::error_code ec;
+    for (fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code file;
+        const auto bytes = it->is_regular_file(file) ? it->file_size(file) : 0;
+        if (!file) size += bytes;
+    }
+    return size;
+}
+
 std::string show_bytes(std::uintmax_t bytes) {
     return std::to_string(bytes / (1024 * 1024)) + " MB";
 }
@@ -152,11 +173,23 @@ std::string show_bytes(std::uintmax_t bytes) {
 // A disc image's identity, for disc_image.cpp's extraction (from launcher 20 on): its contents'
 // digest, as launcher/build.cpp's for an image file. Defined here, or that build.cpp would come
 // into the link with it and clash with the definitions above.
-std::expected<std::string, std::string> build_input_identity(const fs::path& input, const std::atomic<bool>* cancel, FileDigests*) {
-    return sha256_file(input, cancel);
+std::expected<std::string, std::string> build_input_identity(const fs::path& input, const std::atomic<bool>* cancel, FileDigests*,
+                                                             std::atomic<std::uint64_t>* read, std::string_view) {
+    auto digest = sha256_file(input, cancel);
+    std::error_code ec;
+    if (const auto size = fs::file_size(input, ec); read && !ec) *read += size;
+    return digest;
 }
 
-std::expected<UpdateCheck, std::string> check_for_update(const Kit& kit) {
+// Digests of the files read: nothing is remembered from one start to the next here.
+FileDigests::FileDigests(fs::path file, bool reuse) : file_(std::move(file)), reuse_(reuse) {}
+std::expected<std::string, std::string> FileDigests::digest(const fs::path& path, const std::atomic<bool>* cancel,
+                                                            std::atomic<std::uint64_t>* read) {
+    return build_input_identity(path, cancel, nullptr, read, {});
+}
+void FileDigests::save() const { (void)reuse_; }
+
+std::expected<UpdateCheck, std::string> check_for_update(const Kit& kit, const std::atomic<bool>*) {
     if (const auto fetched = git(kit, {"fetch", "--quiet"}); !fetched) return std::unexpected(fetched.error());
     const auto head = git(kit, {"rev-parse", "HEAD"});
     if (!head) return std::unexpected(head.error());
@@ -177,8 +210,10 @@ std::expected<UpdateCheck, std::string> check_for_update(const Kit& kit) {
     return UpdateCheck{next, "Newer code is on GitHub. The launcher builds the game again after taking it."};
 }
 
-// A source checkout is updated with Git, whoever started the launcher.
-bool updates_managed() { return false; }
+// Git has the earlier versions, and this one.
+std::expected<Release, std::string> find_release(const Kit&, OtherRelease, const std::atomic<bool>*) {
+    return std::unexpected("This is the source checkout: go to another version with Git (git checkout v<version>), then open this again.");
+}
 
 std::expected<fs::path, std::string> install_update(const Kit& kit, const Release& release, UpdateProgress& progress,
                                                    const std::atomic<bool>& cancel) {
@@ -194,6 +229,7 @@ std::expected<fs::path, std::string> install_update(const Kit& kit, const Releas
 }
 
 void clean_after_update(const Kit&) {}
+bool restore_cut_off_update(const fs::path&) { return false; }  // (nothing is swapped here)
 
 // The relaunch after an update: build-billy.ps1 waits for this launcher to
 // close, builds the launcher again from the new code and opens it.

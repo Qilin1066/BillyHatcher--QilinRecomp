@@ -65,13 +65,13 @@ wrap() {
     printf '#!/bin/sh\nexec %s %s "$@"\n' "'$zig_program'" "$2" > "$tools/$1"
     chmod 755 "$tools/$1"
 }
-wrap zig-cc "cc -mcpu=baseline"
-wrap zig-c++ "c++ -mcpu=baseline"
+wrap zig-cc "cc -mcpu=baseline -g0"      # (-g0: zig writes debug information by default)
+wrap zig-c++ "c++ -mcpu=baseline -g0"
 wrap zig-ar ar
 wrap zig-ranlib ranlib
 
 # shellcheck disable=SC2086
-cmake $fresh -S "$root" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+sh "$root/tools/check/retry.sh" cmake $fresh -S "$root" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
       -DCMAKE_C_COMPILER="$tools/zig-cc" -DCMAKE_CXX_COMPILER="$tools/zig-c++" \
       -DCMAKE_AR="$tools/zig-ar" -DCMAKE_RANLIB="$tools/zig-ranlib" \
       -DQILIN_PLAYER_KIT=ON -DQILIN_WERROR=ON ${CMAKE_EXTRA:-}
@@ -92,7 +92,7 @@ mkdir -p "$pkg/kit/toolchain"
 # Links resolved (-L): a zig installed through links (a package manager's, a shared lib
 # folder) was copied as links, so the pruning below deleted the installation's own files, and
 # the download held links to this machine's folders.
-cp -RL "$zig_dir" "$pkg/kit/toolchain/zig"
+cp -RLp "$zig_dir" "$pkg/kit/toolchain/zig"
 z="$pkg/kit/toolchain/zig"
 rm -rf "$z/doc" "$z/lib/libc/mingw" "$z/lib/libc/darwin" "$z/lib/libc/wasi" \
        "$z/lib/libc/freebsd" "$z/lib/libc/netbsd" "$z/lib/libc/openbsd"

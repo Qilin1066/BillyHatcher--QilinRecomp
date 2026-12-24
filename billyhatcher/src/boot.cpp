@@ -91,7 +91,13 @@ qilin::FoundBuild g_found;
 }  // namespace
 
 void load_game(const std::filesystem::path& path) {
-    auto disc = qilin::disc::Disc::open(path);
+    // (An archive that can't be read in place is unpacked once, and kept: said as it goes.)
+    qilin::disc::OpenOptions options;
+    options.progress = [said = -1](uint64_t bytes, uint64_t all) mutable {
+        const int percent = all ? static_cast<int>(bytes * 100 / all) : 0;
+        if (percent / 10 != said) said = percent / 10, rt::log("the disc image is unpacked from its archive: %d%%", percent);
+    };
+    auto disc = qilin::disc::Disc::open(path, options);
     if (!disc) rt::fatal(nullptr, "%s", disc.error().c_str());
     g_disc.emplace(std::move(*disc));
     const qilin::disc::Header& header = g_disc->header();

@@ -99,6 +99,10 @@ public final class ImportCopyTest {
 
         check(ImportCopy.progressText(120L << 20, 1400L << 20).equals("Preparing your game… 120 of 1400 MB copied"), "progress, size known");
         check(ImportCopy.progressText(3L << 20, -1).equals("Preparing your game… 3 MB copied"), "progress, size unknown");
+        // The build's own tools: a full storage, a compiler Android ended, an error of theirs.
+        check(ImportCopy.buildProblem(new IOException(ImportCopy.toolProblem("Compiling a", 1, 5 << 20, ""))).contains("ran out of space"), "a tool on a full storage");
+        check(ImportCopy.killed(137) && !ImportCopy.killed(1) && ImportCopy.toolProblem("Compiling a", 137, 1L << 30, "").contains("memory"), "a tool Android ended");
+        check(ImportCopy.toolProblem("Compiling a", 1, -1, "").equals("Compiling a failed (1). See the build log."), "a tool's own error");
         System.out.println("Disc image copy: " + checks + " checks passed");
     }
 }

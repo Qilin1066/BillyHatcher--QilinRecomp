@@ -4,7 +4,7 @@
 
 A static recompilation of **Billy Hatcher and the Giant Egg** (SEGA, GameCube, 2003) into portable C++23 with a Vulkan 1.3 renderer, for 64-bit Windows, Linux and macOS on x86-64 or ARM64, and for the iPad through the Mac download. The game's own PowerPC code is translated ahead of time; there is no interpreter, JIT or emulator underneath.
 
-> **No game data is included, and none ever will be.** You need your own copy of the game: the USA release, disc `GEZE8P`, revision 0, as an `.iso`, `.gcm`, `.ciso`, `.gcz`, `.rvz` or `.wia` image or a folder extracted from one. The game's code is generated from it on your own computer and stays in your build folder.
+> **No game data is included, and none ever will be.** You need your own copy of the game: the USA release, disc `GEZE8P`, revision 0, as an `.iso`, `.gcm`, `.ciso`, `.gcz`, `.rvz`, `.wia` or `.tgc` image, one in a `.zip` or `.7z`, or a folder extracted from one. The game's code is generated from it on your own computer and stays in your build folder.
 
 ## Your disc
 
@@ -24,8 +24,8 @@ The USA release is the one this port is made from and played on. There is no map
 - **The European release:** the settings menu shows a **60 Hz (EuRGB60)** switch instead of the progressive-scan note, and five languages (English, German, French, Spanish, Italian). `billy.ini` has `[console] language = english|german|french|spanish|italian` and `pal60 = true|false`; the USA and Japanese discs read any language as their own.
 - **The Japanese release** uses a bundled Shift JIS replacement font for the console's memory card messages. The disc remains untested.
 
-- **File types:** a disc image, `.iso`, `.gcm`, `.ciso`, `.gcz`, `.rvz` or `.wia`, read by this download itself (GameCube discs aren't encrypted): no Dolphin or anything else to install, and nothing is uploaded.
-- **Not read:** an NKit image (convert it back to a full ISO with NKit), and a `.wbfs`, which holds a Wii game.
+- **File types:** a disc image, `.iso`, `.gcm`, `.ciso`, `.gcz`, `.rvz`, `.wia` or `.tgc` (trimmed, scrubbed and NKit images too), one in an archive (`.zip`, `.7z`, `.gz`, `.xz`, `.zst`, `.bz2`) or in parts (`.001`, `.part1`, `.z01`), read by this download itself (GameCube discs aren't encrypted): no Dolphin or anything else to install, and nothing is uploaded.
+- **Not read:** a `.rar` (unpack it first), a `.chd` (turn it back into an ISO first), and a `.wbfs`, which holds a Wii game. An image in a `.7z`, `.xz` or the like is unpacked once, into the system's cache folder.
 - **From your own console:** dump your disc as in [Dolphin's guide to ripping games](https://dolphin-emu.org/docs/guides/ripping-games/) (Dolphin's Properties, Info tab, shows the disc's ID and revision).
 - **Checking a dump:** the launcher checks it when you choose it, and so can you, in the download folder: `kit\qilin.exe identify <image> --json --build "Billy Hatcher and the Giant Egg (USA)"` (`kit/qilin` on Linux and macOS). It checks the disc header and `main.dol`'s SHA-256 (above). The right disc says `This is Billy Hatcher and the Giant Egg (USA), disc GEZE8P revision 0: the right disc.`; an untested revision whose places are all found says `This is Billy Hatcher and the Giant Egg (Europe), disc GEZP8P revision 0: untested. This port has no map of it: every place it needs was found in its main.dol by the shape of GEZE8P's code, ...` with its SHA-256; if matching fails, the message gives the disc ID, revision, executable hash and which checks failed. `qilin sdk main.dol --game GEZP8P` lists the places found in a `main.dol` copied out of the disc (`kit/qilin-disc dol <image> main.dol`) or names what is missing.
 
@@ -75,7 +75,7 @@ CI builds and tests everything except the game's own code (which needs the disc)
 
 The game's code is built on your own computer from your own disc, and never distributed. There are two ways: a download with a launcher, which builds the game for you, or the source.
 
-Your disc must be an image: `.iso`, `.gcm`, `.ciso`, `.gcz`, `.rvz` or `.wia` (GameCube discs aren't encrypted, so nothing has to be extracted first, and the download reads each itself). The build reads two files from it, `main.dol` and the movie module, and the game reads the rest as it runs. WIA and RVZ also support bzip2 compression. Convert NKit images back to full images with NKit. The launcher says which it is and what to do.
+Your disc must be an image: `.iso`, `.gcm`, `.ciso`, `.gcz`, `.rvz`, `.wia` or `.tgc`, an NKit image of the first version, or one of them in an archive or in parts (GameCube discs aren't encrypted, so nothing has to be extracted first, and the download reads each itself). The build reads two files from it, `main.dol` and the movie module, and the game reads the rest as it runs. WIA and RVZ also support bzip2 compression. The launcher says which it is and what to do.
 
 ### Downloads
 
@@ -94,7 +94,7 @@ The launcher accepts your disc image, extracted folder, or the `sys/main.dol` in
 
 ### Android (experimental)
 
-Each release has an APK, `BillyHatcher--QilinRecomp-<version>-android.apk`, that builds the game on the phone, with no PC step. Copy it to the phone (or download it there) and open it to install it; Android asks you to allow installs from your browser or file manager the first time. In the app, **Choose game image** copies in your own USA disc image (`.iso`, `.gcm`, `.ciso`, `.gcz`, `.rvz` or `.wia`, read as on the desktop; the phone needs free space for the copy, which the app checks first), and **Build game** recompiles it on the phone with the compiler the app carries; that takes a while, with the screen kept on, and after it **Play** starts the game at once. The APK holds nothing made from the game.
+Each release has an APK, `BillyHatcher--QilinRecomp-<version>-android.apk`, that builds the game on the phone, with no PC step. Copy it to the phone (or download it there) and open it to install it; Android asks you to allow installs from your browser or file manager the first time. In the app, **Choose game image** copies in your own USA disc image (the same kinds of file as on the desktop; the phone needs free space for the copy, which the app checks first), and **Build game** recompiles it on the phone with the compiler the app carries; that takes a while, with the screen kept on, and after it **Play** starts the game at once. **Export saves** puts the memory cards, the previous saves and the settings into a zip where you choose, and **Import saves** brings one back: do it before uninstalling the app, which deletes them. The APK holds nothing made from the game.
 
 The APK is signed with the project's own release key, the same for every release, so a newer release installs over an older one and keeps the built game and saves. The earlier on-device preview APK (`android-on-device-preview.1`) was signed with a different key: uninstall it before installing a release's APK. The APK is built by `.github/workflows/android-apk.yml` (`tools/player-kit/build-android-apk.sh`), which first runs the APK's toolchain on a test program in an Android emulator.
 
@@ -226,6 +226,6 @@ build/qilin-dsp lift path/to/main.dol -o dsp_ucode.cpp            # the DSP micr
 
 ## Licence
 
-All rights reserved. No license is granted for this project's own code or documentation. Previously released versions remain subject to the licenses under which they were distributed. [`docs/provenance.md`](docs/provenance.md) says what came from where, and the licences of the dependencies CMake fetches.
+All rights reserved. No license is granted for this project's own code or documentation: nobody may use, copy, change or distribute it without the owner's explicit written permission ([LICENSE](LICENSE)). Previously released versions remain subject to the licenses under which they were distributed. [`docs/provenance.md`](docs/provenance.md) says what came from where, and the licences of the dependencies CMake fetches.
 
 This is an independent project with no affiliation with or endorsement from SEGA or Nintendo. Billy Hatcher and the Giant Egg itself, its code and data, belong to SEGA and are not covered by anything here: you need your own copy, and nothing built from it may be shared.

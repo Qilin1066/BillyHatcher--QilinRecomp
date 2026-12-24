@@ -36,6 +36,10 @@ public final class GameActivity extends SDLActivity {
         }
     };
     @Override protected void onCreate(Bundle state) {
+        // (Where a disc image in a .7z and the like is unpacked: disc/src/container.hpp. Before the game's code runs.)
+        try {
+            android.system.Os.setenv("BILLY_DISC_CACHE", new java.io.File(getCacheDir(), "discs").getPath(), true);
+        } catch (android.system.ErrnoException ignored) {}
         super.onCreate(state);
         if (mLayout == null) return;
         boolean enabled = getSharedPreferences("controls", MODE_PRIVATE).getBoolean("touch", true);

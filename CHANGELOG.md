@@ -2,6 +2,43 @@
 
 ## [Unreleased]
 
+### Brought over from the other QilinRecomp games
+
+- Closing the window, quitting, Ctrl+C and logging off let a save being written finish; on a phone or an iPad, so does leaving the app.
+- The drive's messages are the right ones: with the disc image gone, another disc in its place or a read error, the game shows its own "no disc", "wrong disc" or "couldn't be read" screen and carries on when the image is back. The numbers were in the wrong order.
+- Running short of graphics memory no longer ends the game: a resolution or anti-aliasing setting that doesn't fit is put back, with a message.
+- Running short of memory, or a thread the system refuses, is waited out instead of ending the game.
+- A sound device chosen by name and unplugged no longer leaves the game silent, and a device that refuses is asked ever more rarely instead of several times a second.
+- When the computer can't keep up, a little more sound is held so it stops crackling, and less again once it is well.
+- A Bluetooth headset waking up no longer stops the picture.
+- The controller works in the settings menu every time it is opened, not just the first.
+- Back + Start opens the menu without the game seeing either button. The hint about it shows at the first start only.
+- The game can pause when its window loses the focus, when the computer slept, or when a controller disconnects: `pause_unfocused`, `pause_asleep` and `pause_on_disconnect`, all off until you tick them in the menu.
+- The game goes on while its window is moved or resized on Windows, and the window comes back where it was, at its size, or maximised.
+- After a start that never showed a picture, the next one leaves other programs' Vulkan overlays out, the usual cause of a black window. The log names the overlays it finds.
+- If the best graphics card's driver won't start, the next card is tried; a software renderer comes last; and a card below Vulkan 1.3 is told what it has and what it lacks. The menu says why a chosen card isn't used, and tells two cards of one name apart.
+- FSR 3 is off, with the reason, on graphics hardware its passes don't fit, and turning it on no longer waits at the first 3D scene.
+- FSR 1 upscaling has clean edges at the border of the picture.
+- New textures and pictures are made ahead of time and share memory, so fewer first appearances cost a frame.
+- A frame in which nothing moved is shown again instead of drawn again when pictures are made between frames.
+- With pictures between frames, a texture that turns in place (a rotor, a spinning mark) turns smoothly instead of shrinking and wandering a little.
+- The pipeline cache is checked before a driver sees it, and leftovers of an interrupted write are cleaned up.
+- A window surface that is gone for a while (a phone call, a locked screen, a driver update) is waited for.
+- Disc images can be in a `.zip`, `.7z`, `.gz`, `.xz`, `.zst` or `.bz2`, in parts (`.001`, `.part1`, `.z01`), or be `.tgc` or NKit images. Damaged ones are refused with the reason, never with a hang.
+- Android: the game builds faster, several files at once where the phone's memory allows it. What is compiled is kept, so a stopped or failed build, or an update, goes on from there.
+- Android: the build goes on with the screen off or another app in front, with a notification that shows how far it is, and **Stop build** stops it.
+- Android: a build stopped for want of memory goes on one file at a time, or says so; the app checks the room as Android counts it.
+- Android: the app says why the game ended if it didn't end by itself, and which Vulkan version the phone has when that isn't enough.
+- Android: **Export saves** and **Import saves** in the app put the memory cards, previous saves and settings into a zip and bring them back.
+- The launcher is new (40): the big files can go to another folder or drive, split disc images are joined, the window speaks German, French, Spanish and Italian, and a stopped download goes on where it was. The first start after this update compiles the game once in full.
+- The downloads' README covers the Steam Deck, USB sticks and Windows 11's Smart App Control, and the downloads leave out debug information nobody needs.
+- The menu has **Open the data folder** and **Copy details for a report**.
+- On Linux, a controller that is there but may not be read by this account is named, with what to do.
+- Two sound devices of one name are listed apart; Alt+Enter works with the keypad's Enter too.
+- `billy.ini` isn't written when nothing changed, and an edit made while the game runs is kept as `billy.ini.edited`.
+- A crash says what happened and where, in a message on screen and in the log, also when memory ran out or the program aborted. The log also says what the computer is, which settings differ from the defaults, when the graphics card hangs, and when no frame reaches the window; it never holds the game up, and the game survives its log's reader going away.
+- The game's code is generated a little better: more waiting loops are recognised by proof, so they rest the processor, and more of the compiler's jump tables are read. The first start after this update builds the game again.
+
 ### Floating point
 
 - The floating-point estimates (`fres`, `frsqrte`, `ps_res`, `ps_rsqrte`), `stfs` and `psq_st`'s conversions, `lfs` of a NaN, the 25-bit rounding and the single multiply-add's one rounding are now the author's own code, from AV-Flipper QilinRecomp, in place of code adapted from Dolphin (GPL-2.0-or-later); the `frsqrte` test values from Dolphin's unit tests are replaced by Andrew Church's, on which no copyright is claimed (`docs/provenance.md`). Compared bit for bit with the old code, everything gives the same results but one case, where the old one was wrong: a single multiply-add with a double operand whose terms nearly cancel and leave a result exactly half way between two singles was sometimes rounded to the wrong neighbour. Releases before this one contain the old code.

@@ -779,6 +779,8 @@ void OSInitThreadQueue(Cpu& c) {
     const uint32_t queue = object_address(c.r[3], kThreadQueueSize);
     rt::poke32(queue, 0);
     rt::poke32(queue + 4, 0);
+    // A queue made again where an old one was (a stack object): its sleepers aren't this one's.
+    g_waiters.erase(queue);
 }
 
 void set_priority(Thread* t, int priority) {
@@ -948,14 +950,17 @@ void run_on_host_thread(void (*fn)(void*), void* arg) {
     };
     auto* s = new Start{fn, arg};
 #if defined(_WIN32)
-    HANDLE h = CreateThread(nullptr, kHostStack, [](LPVOID p) -> DWORD {
+    const auto start = [](LPVOID p) -> DWORD {
         std::unique_ptr<Start> st(static_cast<Start*>(p));
         set_this_thread_priority(Priority::high);  // the game's threads pace its frames
         rt::prepare_crash_stack();                 // lifted calls nest deep: an overflow is reported too
         st->fn(st->arg);
         return 0;
-    }, s, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
-    if (!h) rt::fatal(nullptr, "cannot start a host thread");
+    };
+    // (Refused, asked for again for five seconds: a PC short of memory often has some a moment later.)
+    HANDLE h = nullptr;
+    for (int tries = 0; tries < 100 && !(h = CreateThread(nullptr, kHostStack, start, s, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr)); ++tries) Sleep(50);
+    if (!h) rt::fatal(nullptr, "the system can't start a thread for the game (error %lu), usually for want of memory: close other programs, then start the game again", GetLastError());
     CloseHandle(h);
 #else
     pthread_attr_t a;
@@ -963,14 +968,18 @@ void run_on_host_thread(void (*fn)(void*), void* arg) {
     pthread_attr_setstacksize(&a, kHostStack);
     pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
     pthread_t id;
-    if (pthread_create(&id, &a, [](void* p) -> void* {
-            std::unique_ptr<Start> st(static_cast<Start*>(p));
-            set_this_thread_priority(Priority::high);  // the game's threads pace its frames
-            rt::prepare_crash_stack();                 // lifted calls nest deep: an overflow is reported too
-            st->fn(st->arg);
-            return nullptr;
-        }, s) != 0)
-        rt::fatal(nullptr, "cannot start a host thread");
+    const auto start = [](void* p) -> void* {
+        std::unique_ptr<Start> st(static_cast<Start*>(p));
+        set_this_thread_priority(Priority::high);  // the game's threads pace its frames
+        rt::prepare_crash_stack();                 // lifted calls nest deep: an overflow is reported too
+        st->fn(st->arg);
+        return nullptr;
+    };
+    int error = 0;
+    for (int tries = 0; tries < 100 && (error = pthread_create(&id, &a, start, s)) != 0; ++tries)  // (as above)
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    if (error)
+        rt::fatal(nullptr, "the system can't start a thread for the game (error %d), usually for want of memory: close other programs, then start the game again", error);
     pthread_attr_destroy(&a);
 #endif
 }

@@ -21,6 +21,10 @@ public final class DiscCheckTest {
         check(DiscCheck.message("{\"message\": \"bad \\u12\"}") == null, "a bad escape says nothing");
         check(DiscCheck.message("{\"ok\": false, \"message\": \"\"}") == null, "an empty message says nothing");
         check(DiscCheck.message("error: \"message\": \"not JSON\"") == null, "only identify's object counts");
+        String out = "unpacking /d/disc.importing into /d/disc.importing.image, this once\nqilin-disc: /d/disc.importing: ";
+        check("This is a RAR archive, which isn't read here.".equals(DiscCheck.unpackProblem(out + "a RAR archive, which isn't read here\n", "/d/disc.importing", 1)), "not an image");
+        check("This archive can't be used: it can't be unpacked: why.".equals(DiscCheck.unpackProblem(out + "it can't be unpacked: why\r\n", "/d/disc.importing", 1)), "a damaged archive");
+        check(DiscCheck.unpackProblem("", "/d/disc.importing", 137).contains("(137)"), "a tool that said nothing");
         System.out.println("Disc check message: " + checks + " checks passed");
     }
 }

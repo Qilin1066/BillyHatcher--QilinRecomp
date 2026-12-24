@@ -9,6 +9,7 @@
 // Runtime code: no std::format (macOS 10.15).
 #pragma once
 
+#include <climits>
 #include <array>
 #include <cstdint>
 #include <memory>
@@ -100,6 +101,12 @@ struct Settings {
     std::string monitor;              // the display's name (empty: the main one)
     // The window's size as last left, in the system's units (not full screen); 0, 0: the default.
     unsigned window_w = 0, window_h = 0;
+    // Where it was (the top left corner, on the desktop of all displays), and whether maximized.
+    static constexpr int kWindowCentered = INT_MIN;
+    int window_x = kWindowCentered, window_y = kWindowCentered;
+    bool window_maximized = false;
+    bool pause_unfocused = false;     // the game paused while another window has the focus
+    bool pause_asleep = false;        // the settings menu opens (pausing) once the computer has slept
     // The picture's shape, width:height: 4:3 the original, wider ones show more
     // at the sides (up to 4:1); 0:0 is "auto", the screen's own shape. Frames
     // without a 3D scene stay 4:3 (enhance.hpp).
@@ -152,6 +159,7 @@ struct Settings {
     unsigned stick_threshold = 50;    // a stick's direction bound to a button presses it past this, 5-95
     unsigned trigger_threshold = 50;  // L and R click (their digital press) past this much of a trigger's travel, 5-95
     unsigned rumble_strength = 100;   // 0-100
+    bool pause_on_disconnect = false; // the settings menu opens (pausing) when a playing controller is unplugged
     // The console's reset button, held while one of these is (a pad's input on any controller).
     // None by default: a stray press throws away anything not yet saved.
     std::vector<Binding> reset;
@@ -162,6 +170,7 @@ struct Settings {
     unsigned language = 0;            // OS_LANG_*: 0 English to 4 Italian (kLanguageNames); a disc without it reads its own
     unsigned sound = 1;               // OSGetSoundMode: 0 mono, 1 stereo
     bool eu_rgb60 = false;            // OSGetEuRgb60Mode ("pal60"): the European disc's 60 Hz; NTSC discs ignore it
+    bool first_start = false;         // this run made the file: not a setting (the hint shown once, menu.cpp)
 };
 
 Settings default_settings();
@@ -193,6 +202,10 @@ unsigned fsr3_min_scale(Fsr3 mode);
 // minimum (the anti-aliasing chosen besides, MSAA, is used then).
 Fsr3 fsr3_in_effect(const Settings& s, unsigned scale);
 
+// What `s` has otherwise than the defaults, as the file's lines ("display.vsync = false, ..."; "none"), for
+// the log. Devices are only said to be set: their names and identities are the player's own.
+std::string settings_changed_text(const Settings& s);
+
 // Read settings from text. On a problem: false, with `error` saying what
 // and where ("line 12: ...").
 bool parse_settings(const std::string& text, Settings& out, std::string& error);
@@ -214,7 +227,8 @@ Settings load_settings(const std::filesystem::path& folder, std::vector<std::str
 // editor's) or CR LF made LF. Others as they are.
 std::string settings_text_from_file(const std::string& bytes);
 // Write it back (through a temporary file, so a failure leaves the old one);
-// false if it can't be written.
+// false if it can't be written. A file that already says the same isn't written again, and one changed
+// by someone else since it was read or written here is kept as billy.ini.edited first.
 bool save_settings(const std::filesystem::path& folder, const Settings& s);
 // The same on the file thread (qilin/host/file_worker.hpp), for a save asked for in play (F3, F11,
 // closing the menu, the game's own console settings): a copy of `s` now; of several waiting, only

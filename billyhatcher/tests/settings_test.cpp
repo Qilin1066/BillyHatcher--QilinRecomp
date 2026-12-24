@@ -29,7 +29,9 @@ void check(bool ok, const char* what) {
 }
 
 bool same(const billy::Settings& a, const billy::Settings& b) {
-    if ( a.fullscreen != b.fullscreen || a.window_w != b.window_w || a.window_h != b.window_h || a.monitor != b.monitor || a.aspect_w != b.aspect_w ||
+    if ( a.fullscreen != b.fullscreen || a.window_w != b.window_w || a.window_h != b.window_h || a.window_x != b.window_x || a.window_y != b.window_y ||
+        a.window_maximized != b.window_maximized || a.pause_unfocused != b.pause_unfocused || a.pause_asleep != b.pause_asleep ||
+        a.pause_on_disconnect != b.pause_on_disconnect || a.monitor != b.monitor || a.aspect_w != b.aspect_w ||
         a.aspect_h != b.aspect_h || a.hud != b.hud || a.hud_placement != b.hud_placement || a.hud_inset_x != b.hud_inset_x ||
         a.hud_inset_y != b.hud_inset_y || a.scaling != b.scaling || a.smooth != b.smooth || a.smaa != b.smaa ||
         a.fsr != b.fsr || a.sharpness != b.sharpness || a.fsr3 != b.fsr3 || a.fsr3_frame_generation != b.fsr3_frame_generation || a.look != b.look || a.scanlines != b.scanlines || a.mask != b.mask ||
@@ -241,6 +243,10 @@ int main(int argc, char** argv) {
     {
         billy::Settings s;
         std::string e;
+        check(billy::parse_settings("[display]\nwindow_x = -32767\nwindow_y = center\n", s, e) && s.window_x == -32767 &&
+                  s.window_y == billy::Settings::kWindowCentered && error_has("[display]\nwindow_x = 40000\n", "center or a whole number") &&
+                  error_has("[display]\nwindow_y = -\n", "center or a whole number"),
+              "where the window was");
         check(billy::parse_settings("[display]\nwindow = 1600x1200\n", s, e) && s.window_w == 1600 && s.window_h == 1200, "a window size");
         billy::Settings back;
         check(billy::parse_settings(billy::settings_text(s), back, e) && back.window_w == 1600 && back.window_h == 1200,
@@ -555,7 +561,8 @@ int main(int argc, char** argv) {
     check(error_has("[display]\nfullscreen\n", "expected name = value"), "a line that isn't a setting");
     {
         billy::Settings s = d;
-        s.window_w = 1280, s.window_h = 800;
+        s.window_w = 1280, s.window_h = 800, s.window_x = -1200, s.window_y = 40, s.window_maximized = true;
+        s.pause_unfocused = true, s.pause_asleep = true, s.pause_on_disconnect = true;
         s.fullscreen = true, s.monitor = "\"Odd\" #1 monitor ", s.aspect_w = 64, s.aspect_h = 27, s.hud = billy::Hud::stretched;
         s.hud_placement = billy::HudPlacement::custom, s.hud_inset_x = 7, s.hud_inset_y = 9;
         s.scaling = host::Scaling::integer, s.smooth = false, s.smaa = true, s.fsr = true, s.sharpness = 35, s.look = host::Look::crt;
@@ -636,6 +643,19 @@ int main(int argc, char** argv) {
         const billy::Settings again = billy::save_settings(dir, changed) ? billy::load_settings(dir) : s;
         check(again.look == host::Look::crt && same(again, changed), "saving, then loading, keeps a change");
         check(!std::filesystem::exists(dir / "billy.ini.tmp"), "the temporary file is gone");
+        check(s.first_start && !again.first_start, "the start that writes the file is the first, the next isn't");
+        check(billy::settings_changed_text(d) == "none" && billy::settings_changed_text(changed).find("look = crt") != std::string::npos,
+              "what a player changed is named for a report, and nothing else");
+        {
+            // Edited by the player while the game runs, then saved by the game: the edit is kept beside it.
+            const auto aside = dir / "billy.ini.edited";
+            check(!std::filesystem::exists(aside), "the game's own saves leave no copy");
+            { std::ofstream(dir / "billy.ini", std::ios::binary | std::ios::app) << "# mine\n"; }
+            check(billy::save_settings(dir, changed), "saved over an edited file");
+            std::ifstream kept(aside, std::ios::binary);
+            const std::string bytes{std::istreambuf_iterator<char>(kept), {}};
+            check(bytes.ends_with("# mine\n"), "the edited file is kept as billy.ini.edited");
+        }
         {
             const auto legacy_stage = dir / "billy.ini.tmp";
             { std::ofstream(legacy_stage, std::ios::binary) << "another writer"; }

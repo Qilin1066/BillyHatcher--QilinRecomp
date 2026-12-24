@@ -2,6 +2,8 @@ package io.github.qilin1066.billy;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.ApplicationExitInfo;
+import android.content.ActivityNotFoundException;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.FeatureInfo;
@@ -26,13 +28,18 @@ import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
 
 public final class LauncherActivity extends Activity {
-    private static final int IMPORT = 1, EXPORT_LOG = 2;
-    private Button play, choose, log, stop;
+    private static final int IMPORT = 1, EXPORT_LOG = 2, EXPORT_SAVES = 3, IMPORT_SAVES = 4;
+    private Button play, choose, log, stop, saves, restore;
     // A disc image being copied in, by this process (the copy's thread outlives the activity when
     // the player goes back and opens the app again meanwhile).
     private static final java.util.concurrent.atomic.AtomicBoolean importing = new java.util.concurrent.atomic.AtomicBoolean();
     // The player's Cancel for that copy: it stops at its next block and its partial file is removed.
     private static final java.util.concurrent.atomic.AtomicBoolean stopImport = new java.util.concurrent.atomic.AtomicBoolean();
+    // The build's thread while one runs, and whether the player has stopped it (main thread sets both).
+    private static Thread building;
+    private static volatile boolean stopBuild;
+    private static boolean shown;
+    private boolean resumed;
     private TextView status;
     // A copy, build or self-test runs on its own thread and can outlast this screen (Android
     // re-creates it for a change it doesn't take in place, or the player leaves and comes back):
@@ -47,13 +54,20 @@ public final class LauncherActivity extends Activity {
     private static void progress(String text) {
         main.post(() -> {
             busyStatus = text;
+            WorkService.say(text);
             if (current != null && busy) current.status.setText(text);
         });
     }
     private static void finished(String title, String text) {
         main.post(() -> {
+            String done = building != null ? "Ready to play" : "Finished";
             busy = false;
             busyStatus = "";
+            building = null;
+            WorkService.end();
+            // Built, or stopped by an error, while the player was in another app: said there too.
+            if (!shown && !stopBuild && !stopImport.get() && context != null)
+                WorkService.done(context, title != null ? title : "Billy Hatcher", title != null ? text : done);
             if (current == null) {
                 if (title != null) pendingMessage = new String[] {title, text};
                 return;
@@ -62,10 +76,26 @@ public final class LauncherActivity extends Activity {
             if (title != null) current.message(title, text);
         });
     }
+    private static Context context;  // the application's (never this screen's), once work has begun
     private void start(String text) {
+        context = getApplicationContext();
         busy = true;
         busyStatus = text;
         update();
+    }
+    // A copy or a build goes on while the player is in another app or the screen is off (WorkService), and says so.
+    private void keepGoing(String text) {
+        if (checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
+            requestPermissions(new String[] {android.Manifest.permission.POST_NOTIFICATIONS}, 1);
+        WorkService.begin(getApplicationContext(), text);
+    }
+    // Android's own screens for choosing a file: a few devices have none.
+    private void pick(Intent intent, int request) {
+        try {
+            startActivityForResult(intent, request);
+        } catch (ActivityNotFoundException e) {
+            message("No file picker", "This device has no app to choose files with. Install a file manager that can, then try again.");
+        }
     }
     // The game's reset (or a save restore) ends the game's process after writing this file
     // (billyhatcher/src/restart.cpp): the launcher opens the game again when it is in front again.
@@ -74,10 +104,16 @@ public final class LauncherActivity extends Activity {
         File dir = c.getExternalFilesDir(null);
         return new File(dir != null ? dir : c.getFilesDir(), "disc.iso");
     }
-    private boolean hasVulkan13() {
+    // An image being copied in (disc.importing), and what unpacking it left when it was stopped.
+    private static void clearIncoming(Context c) {
+        File[] left = discFile(c).getParentFile().listFiles((folder, name) -> name.startsWith("disc.importing"));
+        if (left != null) for (File file : left) file.delete();
+    }
+    private int vulkanVersion() {
+        int best = 0;
         for (FeatureInfo f : getPackageManager().getSystemAvailableFeatures())
-            if (PackageManager.FEATURE_VULKAN_HARDWARE_VERSION.equals(f.name) && f.version >= 0x00403000) return true;
-        return false;
+            if (PackageManager.FEATURE_VULKAN_HARDWARE_VERSION.equals(f.name)) best = Math.max(best, f.version);
+        return best;
     }
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
@@ -102,13 +138,16 @@ public final class LauncherActivity extends Activity {
         choose = new Button(this); choose.setAllCaps(false); view.addView(choose);
         choose.setOnClickListener(v -> {
             Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE);
-            startActivityForResult(i, IMPORT);
+            pick(i, IMPORT);
         });
         // A copy of a large image from a slow drive takes minutes: it can be stopped, and nothing changes.
         stop = new Button(this); stop.setText("Cancel copy"); stop.setAllCaps(false); view.addView(stop);
         stop.setOnClickListener(v -> {
-            if (!importing.get()) return;
-            stopImport.set(true);
+            if (importing.get()) stopImport.set(true);
+            else if (building != null) {
+                stopBuild = true;
+                building.interrupt();  // (its compilers are ended; what is compiled is kept)
+            } else return;
             stop.setEnabled(false);
             progress("Stopping…");
         });
@@ -124,7 +163,7 @@ public final class LauncherActivity extends Activity {
         Button help = new Button(this); help.setText("Controls & setup help"); help.setAllCaps(false); view.addView(help);
         help.setOnClickListener(v -> message("Playing Billy Hatcher",
             (DeviceBuild.installed(this)
-              ? "Game image: choose your own GEZE8P, GEZP8P or GEZJ8P image (ISO, GCM, CISO, GCZ, RVZ or WIA) and tap Build game. USA revision 0 is verified. The app copies it, so it needs that much free space. Keep the app open during the build: the screen stays on meanwhile.\n\n"
+              ? "Game image: choose your own GEZE8P, GEZP8P or GEZJ8P image (ISO, GCM, CISO, GCZ, RVZ or WIA, or a ZIP or 7Z with one in it) and tap Build game. USA revision 0 is verified. The app copies it, so it needs that much free space. The build goes on while you use another app or the screen is off, and a notification says when it is done; stopped halfway, it goes on from there.\n\n"
               : "Game image: choose the disc image used to create this app (ISO, GCM, CISO, GCZ, RVZ or WIA).\n\n")
             + "Touch controls: the stick at the bottom left moves Billy. A, B, X and Y sit as on a GameCube controller at the bottom right, with Z above them; L and R are at the sides and Start at the top. Drag anywhere else on the right half to turn the camera (the C-stick).\n\n"
             + "Tap Settings in-game for the touch-operated settings menu.\n\n"
@@ -133,14 +172,30 @@ public final class LauncherActivity extends Activity {
         log = new Button(this); log.setText("Save troubleshooting log"); log.setAllCaps(false); view.addView(log);
         log.setOnClickListener(v -> {
             if (!logFile().isFile()) { message("No log yet", "Build or start the game first."); return; }
-            startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("text/plain")
+            pick(new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("text/plain")
                 .addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_TITLE, logFile().getName()), EXPORT_LOG);
         });
+        // The saves (the memory cards, the previous saves and the settings) in one zip the player keeps:
+        // uninstalling the app, or a new phone, lost them all.
+        saves = new Button(this); saves.setText("Export saves"); saves.setAllCaps(false); view.addView(saves);
+        saves.setOnClickListener(v -> {
+            if (!saveFolder(this).isDirectory()) { message("No saves yet", "Play the game first."); return; }
+            pick(new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("application/zip")
+                .addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_TITLE, "billy-hatcher-saves.zip"), EXPORT_SAVES);
+        });
+        restore = new Button(this); restore.setText("Import saves"); restore.setAllCaps(false); view.addView(restore);
+        restore.setOnClickListener(v -> new AlertDialog.Builder(this).setTitle("Import saves")
+            .setMessage("Replace this phone's saves with those in a saves zip exported by this app? Saves the zip doesn't hold are kept. "
+                + "Quit the game first if it is open (Settings, Quit).")
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Choose the zip", (dialog, which) -> pick(new Intent(Intent.ACTION_OPEN_DOCUMENT)
+                .setType("application/zip").addCategory(Intent.CATEGORY_OPENABLE), IMPORT_SAVES))
+            .show());
         android.widget.ScrollView scroll = new android.widget.ScrollView(this);
         scroll.addView(view); setContentView(scroll);
         // A copy cut short by the app being closed or killed leaves its partial file, as large as the
         // disc image: deleted, unless this process is still copying.
-        if (!importing.get()) new File(discFile(this).getParentFile(), "disc.importing").delete();
+        if (!importing.get()) clearIncoming(this);
         update();
         if (pendingMessage != null) {
             String[] m = pendingMessage;
@@ -151,9 +206,36 @@ public final class LauncherActivity extends Activity {
         // Once per launch: not again when the activity is recreated (a rotation, say).
         if (BuildConfig.DEBUG && state == null && getIntent().getBooleanExtra("qilin.selftest", false)) selfTest();
     }
+    @Override protected void onStart() {
+        super.onStart();
+        shown = true;
+        WorkService.seen(this);
+    }
+    @Override protected void onStop() {
+        if (current == this) shown = false;
+        super.onStop();
+    }
+    @Override protected void onPause() {
+        resumed = false;
+        super.onPause();
+    }
+    // A game that has just stopped by itself, said once.
+    private void tellGameExit() {
+        if (!resumed) return;
+        java.util.List<ApplicationExitInfo> runs = GameExit.last(this);
+        if (runs.isEmpty()) return;
+        ApplicationExitInfo run = runs.get(0);
+        android.content.SharedPreferences seen = getSharedPreferences("launcher", MODE_PRIVATE);
+        if (run.getTimestamp() <= seen.getLong("exit", 0)) return;
+        seen.edit().putLong("exit", run.getTimestamp()).apply();
+        String text = GameExit.text(run.getReason(), run.getStatus(), run.getImportance());
+        if (!text.isEmpty() && System.currentTimeMillis() - run.getTimestamp() < 10 * 60 * 1000) message("The game stopped", text);
+    }
     @Override protected void onResume() {
         super.onResume();
         current = this;
+        resumed = true;
+        main.postDelayed(this::tellGameExit, 1000);  // (Android notes a process's end a moment after it)
         // Back from the game's process after its reset: the game again, not this screen.
         if (!busy && restartMarker(this).delete() && DeviceBuild.ready(this) && discFile(this).isFile())
             startActivity(new Intent(this, GameActivity.class));
@@ -183,24 +265,28 @@ public final class LauncherActivity extends Activity {
             main.post(() -> { busy = false; busyStatus = ""; if (current != null) { current.update(); current.status.setText(shown); } });
         }, "self-test").start();
     }
+    private static File saveFolder(Context c) { return new File(c.getFilesDir(), "qilin"); }
     private File logFile() {
         File game = new File(getFilesDir(), "qilin/billy/billy.log");
         return !DeviceBuild.installed(this) || game.isFile() && DeviceBuild.ready(this)
             ? game : DeviceBuild.log(this);
     }
     private void update() {
-        // The screen stays on while a copy or build runs: a phone that goes to sleep stops the
-        // app's work, and Android may close it in the background, losing the build.
+        // The screen stays on while a copy or build runs in front of the player; behind another app, or
+        // with the screen switched off, WorkService keeps it going.
         if (busy) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        choose.setEnabled(!busy); log.setEnabled(!busy);
-        stop.setVisibility(busy && importing.get() ? android.view.View.VISIBLE : android.view.View.GONE);
-        stop.setEnabled(busy && importing.get() && !stopImport.get());
+        choose.setEnabled(!busy); log.setEnabled(!busy); saves.setEnabled(!busy); restore.setEnabled(!busy);
+        boolean copying = busy && importing.get(), builds = busy && building != null;
+        stop.setText(builds ? "Stop build" : "Cancel copy");
+        stop.setVisibility(copying || builds ? android.view.View.VISIBLE : android.view.View.GONE);
+        stop.setEnabled(copying && !stopImport.get() || builds && !stopBuild);
         if (busy) { play.setEnabled(false); status.setText(busyStatus); return; }
-        boolean supported = hasVulkan13();
+        int vulkan = vulkanVersion();
+        boolean supported = VulkanSupport.enough(vulkan);
         boolean imported = discFile(this).isFile();
         boolean ready = imported && DeviceBuild.ready(this);
-        status.setText(!supported ? "This device needs a Vulkan 1.3 driver to play."
+        status.setText(!supported ? VulkanSupport.status(vulkan)
             : ready ? "Ready to play" : imported ? "Ready to build your game" : "Choose your game to get started");
         choose.setText(discFile(this).isFile() ? "Change game image" : "Choose game image");
         play.setText(DeviceBuild.installed(this) && !ready ? "Build game" : "Play");
@@ -208,20 +294,42 @@ public final class LauncherActivity extends Activity {
     }
     private void buildGame() {
         if (busy) return;
-        start("Starting the build…");
         Context app = getApplicationContext();
-        new Thread(() -> {
+        stopBuild = false;
+        stopImport.set(false);
+        building = new Thread(() -> {
             try {
                 DeviceBuild.build(app, LauncherActivity::progress);
                 finished(null, null);
             } catch (Exception e) {
-                finished("Could not build the game", ImportCopy.buildProblem(e));
+                if (stopBuild) finished("Build stopped", "What is already compiled is kept: tap Build game to go on from there.");
+                else finished("Could not build the game", ImportCopy.buildProblem(e));
             }
-        }, "device-build").start();
+        }, "device-build");
+        start("Starting the build…");
+        keepGoing("Starting the build…");
+        building.start();
     }
     // An exception's own words ("This is ..., another game.") rather than "java.io.IOException: ...".
     private static String said(Exception e) {
         return e.getMessage() != null && !e.getMessage().isEmpty() ? e.getMessage() : e.toString();
+    }
+    // The bytes a copy may take: Android also gives an app what it can clear of other apps' caches.
+    private static long freeSpace(Context context, File folder) {
+        long now = folder.getUsableSpace();
+        try {
+            android.os.storage.StorageManager storage = context.getSystemService(android.os.storage.StorageManager.class);
+            return Math.max(now, storage.getAllocatableBytes(storage.getUuidForPath(folder)));
+        } catch (java.io.IOException | RuntimeException e) {
+            return now;
+        }
+    }
+    private static void makeRoom(Context context, File folder, long bytes) {
+        if (bytes <= folder.getUsableSpace()) return;
+        try {
+            android.os.storage.StorageManager storage = context.getSystemService(android.os.storage.StorageManager.class);
+            storage.allocateBytes(storage.getUuidForPath(folder), bytes);
+        } catch (java.io.IOException | RuntimeException ignored) {}  // (the copy says so if it doesn't fit)
     }
     // The picked file's size, as its provider tells it (-1: not told).
     private static long selectedSize(Context context, Uri uri) {
@@ -238,25 +346,29 @@ public final class LauncherActivity extends Activity {
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
         if (result != RESULT_OK || data == null || data.getData() == null) return;
-        if (busy || (request != IMPORT && request != EXPORT_LOG)) return;
+        if (busy || request < IMPORT || request > IMPORT_SAVES) return;
         if (request == IMPORT && !importing.compareAndSet(false, true)) {
             message("A copy is under way", "The game image chosen before is still being copied. Wait for it to finish, then choose again.");
             return;
         }
         Uri uri = data.getData();
         if (request == IMPORT) stopImport.set(false);
-        start(request == IMPORT ? "Copying disc image…" : "Exporting log…");
+        start(request == IMPORT ? "Copying disc image…" : request == EXPORT_SAVES ? "Exporting saves…"
+              : request == IMPORT_SAVES ? "Importing saves…" : "Exporting log…");
+        if (request == IMPORT) keepGoing("Copying disc image…");
         Context app = getApplicationContext();
         File log = logFile();
         new Thread(() -> {
             File temporary = new File(discFile(app).getParentFile(), "disc.importing");
+            String done = null;
             try {
                 if (request == IMPORT) {
                     // The whole image is copied before the old one goes: it must fit beside it.
                     // Said before the copy rather than after filling the phone (and ending in "ENOSPC").
-                    long size = selectedSize(app, uri), free = temporary.getParentFile().getUsableSpace();
+                    long size = selectedSize(app, uri), free = freeSpace(app, temporary.getParentFile());
                     String space = ImportCopy.spaceProblem(size, free);
                     if (space != null) throw new java.io.IOException(space);
+                    makeRoom(app, temporary.getParentFile(), size);
                     try (InputStream in = app.getContentResolver().openInputStream(uri);
                          FileOutputStream out = new FileOutputStream(temporary)) {
                         if (in == null) throw new java.io.IOException("Cannot open the selected file.");
@@ -266,6 +378,8 @@ public final class LauncherActivity extends Activity {
                         out.getFD().sync();
                     }
                     if (DeviceBuild.installed(app)) {
+                        progress("Unpacking the disc image…");
+                        DeviceBuild.unpackDisc(app, temporary, stopImport);
                         progress("Checking your game image…");
                         // Cancel stops the check too (identify reads the whole image), at once.
                         DeviceBuild.checkDisc(app, temporary, stopImport);
@@ -273,6 +387,17 @@ public final class LauncherActivity extends Activity {
                     // Cancel pressed during the check: the old image stays, as for one during the copy.
                     if (stopImport.get()) throw new ImportCopy.Cancelled();
                     Files.move(temporary.toPath(), discFile(app).toPath(), StandardCopyOption.REPLACE_EXISTING);
+                } else if (request == EXPORT_SAVES) {
+                    try (OutputStream out = app.getContentResolver().openOutputStream(uri, "wt")) {
+                        if (out == null) throw new java.io.IOException("Cannot write the saves' file.");
+                        SaveArchive.write(saveFolder(app), out);
+                    }
+                } else if (request == IMPORT_SAVES) {
+                    try (InputStream in = app.getContentResolver().openInputStream(uri)) {
+                        if (in == null) throw new java.io.IOException("Cannot read the saves' file.");
+                        int restored = SaveArchive.restore(in, app.getFilesDir().toPath());
+                        done = restored + (restored == 1 ? " file" : " files") + " restored. The game uses them the next time it starts.";
+                    }
                 } else {
                     try (InputStream in = new FileInputStream(log);
                          // "wt": some providers open "w" without truncating, so a shorter log over a
@@ -284,12 +409,13 @@ public final class LauncherActivity extends Activity {
                     }
                 }
                 if (request == IMPORT) importing.set(false);
-                finished(null, null);
+                finished(done != null ? "Saves imported" : null, done);
             } catch (Exception e) {
-                if (request == IMPORT) temporary.delete();
+                if (request == IMPORT) clearIncoming(app);
                 if (request == IMPORT) importing.set(false);
                 if (e instanceof ImportCopy.Cancelled) finished("Copy stopped", e.getMessage());
-                else finished(request == IMPORT ? "Could not use this game image" : "Could not save the log",
+                else finished(request == IMPORT ? "Could not use this game image" : request == EXPORT_SAVES ? "Could not export the saves"
+                              : request == IMPORT_SAVES ? "Could not import the saves" : "Could not save the log",
                               request == IMPORT ? ImportCopy.explain(e) : said(e));
             }
         }, "disc-copy").start();

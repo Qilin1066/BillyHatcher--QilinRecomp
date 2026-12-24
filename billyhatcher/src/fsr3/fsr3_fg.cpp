@@ -19,10 +19,13 @@
 #include <cstdio>
 #include <cstring>
 #include <iterator>
+#include <span>
+#include <string>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
 
+#include "compute_limits.hpp"
 #include "fsr3_spirv_types.hpp"
 
 #if defined(__GNUC__)
@@ -871,6 +874,15 @@ bool fsr3_fg_init(VkPhysicalDevice gpu, VkDevice device, VkPipelineCache cache, 
             if (why) *why = "format " + std::to_string(int(f)) + " can't be a storage image";
             return false;
         }
+    const ComputeLimits has = compute_limits(gpu);
+    for (const PassCode& p : kPasses) {
+        const std::span bindings(p.bindings, p.count);
+        const auto images = std::ranges::count(bindings, uint8_t(FSR3_STORAGE_IMAGE), &Fsr3Binding::kind);
+        const std::string lacks = compute_lacks({p.code, p.bytes / sizeof *p.code}, uint32_t(images), has.limits, has.subgroup);
+        if (lacks.empty()) continue;
+        if (why) *why = "this device has " + lacks;
+        return false;
+    }
     auto fail = [&] {
         fsr3_fg_shutdown();
         return false;

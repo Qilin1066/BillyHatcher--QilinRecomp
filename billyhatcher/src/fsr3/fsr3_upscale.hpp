@@ -7,6 +7,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 
 #include "volk.h"
 
@@ -48,8 +49,13 @@ struct Fsr3UpscaleInput {
 
 // Before the rest: the device to make things on.
 void fsr3_upscale_init(const Fsr3UpscaleDevice& device);
-// Whether the device can run it (the features above and the formats).
-bool fsr3_upscale_available();
+// Whether the device can run it (the features above, the formats and the
+// passes' limits); where a limit is why not, *why says which.
+bool fsr3_upscale_available(std::string* why = nullptr);
+// Makes what every size shares (the pipelines, samplers and constant ring)
+// ahead of the first record, which otherwise makes it then; may run on
+// another thread, with nothing else of these called meanwhile.
+bool fsr3_upscale_prepare();
 // Records the passes into cmd. Its pipelines are made on the first call and
 // its images whenever the sizes change (history starts again then). False
 // where it can't run; nothing was recorded then.

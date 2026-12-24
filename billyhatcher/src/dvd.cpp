@@ -33,6 +33,7 @@
 #include "boot.hpp"
 #include "qilin/disc/disc.hpp"
 #include "qilin/rt/options.hpp"
+#include "qilin/rt/thread.hpp"
 #include "later.hpp"
 #include "os.hpp"
 #include "priority.hpp"
@@ -100,10 +101,11 @@ int32_t path_to_entry(std::string_view path) {
 constexpr uint32_t kCommand = 0x08, kState = 0x0C, kOffset = 0x10, kLength = 0x14, kAddr = 0x18, kTransferred = 0x20,
                    kCallback = 0x28;
 constexpr uint32_t kFileStart = 0x30, kFileLength = 0x34, kFileCallback = 0x38;
-enum : uint32_t { kEnd = 0, kBusy = 1, kWaiting = 2, kCoverClosed = 3, kWrongDisk = 4, kNoDisk = 5, kCoverOpen = 6, kCancelled = 10,
+enum : uint32_t { kEnd = 0, kBusy = 1, kWaiting = 2, kCoverClosed = 3, kNoDisk = 4, kCoverOpen = 5, kWrongDisk = 6, kCancelled = 10,
                   kRetry = 11, kFatal = 0xFFFFFFFFu };
 // The drive's error states, which the game shows its disc message for (801BEA54 asks the drive's
-// status each frame: -1, 4 to 6 and 11).
+// status each frame: -1, 4 to 6 and 11): 4 asks for the game's disc, 5 for the cover to be closed,
+// 6 says that another disc is there.
 bool disc_error(uint32_t state) { return state == kWrongDisk || state == kNoDisk || state == kCoverOpen || state == kRetry || state == kFatal; }
 constexpr uint32_t kSyncQueue = 0x00000200u;  // threads in DVDReadPrio (a key of our own)
 
@@ -201,7 +203,7 @@ struct Reader {
 Reader& reader() {
     static Reader& r = [] () -> Reader& {
         Reader& made = *new Reader;
-        std::thread([&made] {
+        rt::needed_thread("reading the disc", [&made] {
             std::optional<qilin::disc::Disc> reopened;  // the disc opened again after it was lost (read_with_trouble)
             // Ahead of background work: on a loaded machine (shader compiles on every core) a
             // fetch behind them would make complete() wait, and the game's thread with it.

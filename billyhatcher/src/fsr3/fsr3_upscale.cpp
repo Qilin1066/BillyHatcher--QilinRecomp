@@ -19,10 +19,12 @@
 #include <cstdio>
 #include <cstring>
 #include <span>
+#include <string>
 #include <string_view>
 #include <vector>
 
 #include "../../../host/src/fsr_constants.hpp"
+#include "compute_limits.hpp"
 #include "fsr3_spirv_types.hpp"
 
 // Vulkan structures are zero-initialised by naming only their sType
@@ -740,7 +742,7 @@ void fsr3_upscale_init(const Fsr3UpscaleDevice& device) {
     vkGetPhysicalDeviceMemoryProperties(device.gpu, &g.memory);
 }
 
-bool fsr3_upscale_available() {
+bool fsr3_upscale_available(std::string* why) {
     if (g.available >= 0) return g.available == 1;
     bool ok = g.dev.device && g.dev.storage_without_format;
     for (uint32_t i = 0; ok && i < kResCount; ++i) {
@@ -751,9 +753,22 @@ bool fsr3_upscale_available() {
         if (kRes[i].format == VK_FORMAT_R32_UINT) need |= VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT;
         ok = (fp.optimalTilingFeatures & need) == need;
     }
+    if (ok) {
+        const ComputeLimits has = compute_limits(g.dev.gpu);
+        for (const auto& passes : kPasses)
+            for (const PassCode& p : passes) {
+                const auto images = std::ranges::count(p.bindings, uint8_t(fsr3::FSR3_STORAGE_IMAGE), &Fsr3Binding::kind);
+                const std::string lacks = ok ? compute_lacks(p.code, uint32_t(images), has.limits, has.subgroup) : std::string{};
+                if (lacks.empty()) continue;
+                ok = false;
+                if (why) *why = lacks;
+            }
+    }
     g.available = ok ? 1 : 0;
     return ok;
 }
+
+bool fsr3_upscale_prepare() { return fsr3_upscale_available() && make_shared() && make_variant(false); }
 
 bool fsr3_upscale_record(VkCommandBuffer cmd, const Fsr3UpscaleInput& in) {
     if (!fsr3_upscale_available() || !in.render_w || !in.render_h || !in.out_w || !in.out_h) return false;
@@ -849,9 +864,11 @@ bool fsr3_upscale_record(VkCommandBuffer cmd, const Fsr3UpscaleInput& in) {
     const uint32_t shading_x = (uint32_t(float(in.render_w) * 0.5f) + kRegion - 1) / kRegion;
     const uint32_t shading_y = (uint32_t(float(in.render_h) * 0.5f) + kRegion - 1) / kRegion;
 
+    // (Each image cleared once: two clears of one image with no barrier between are a write after a
+    // write. The first frame has both accumulations cleared above, and the SPD chain is cleared below
+    // every frame.)
     if (reset) {
-        clear(cmd, r[odd ? kAccumulation2 : kAccumulation1], 0.0f);
-        clear(cmd, r[kSpdMips], 0.0f);
+        if (!first) clear(cmd, r[odd ? kAccumulation2 : kAccumulation1], 0.0f);
         clear(cmd, r[kFrameInfo], -1.0f, 1.0f);
     }
     clear(cmd, r[kReconstructedDepth], 1.0f);  // the farthest depth, as float bits

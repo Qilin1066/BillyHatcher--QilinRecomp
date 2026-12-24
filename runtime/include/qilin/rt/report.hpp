@@ -8,14 +8,20 @@
 // and call stack on the thread it happened on.
 #pragma once
 
+#include <cstdint>
 #include <cstdio>
 
 namespace qilin::rt {
 
 struct Cpu;
 
-// Mirror the messages to `file` (open for writing; nullptr: stderr only).
+// Mirror the messages to `file` (open for writing; nullptr: stderr only). What was said before
+// is written to the old file first.
 void set_log_file(std::FILE* file);
+// Lines are queued and written by threads of their own (system.cpp): this waits (two seconds at
+// most for each outlet) for what was said so far to be written and flushed. Before std::_Exit,
+// which skips atexit.
+void flush_log();
 // The guest CPU this host thread runs (for a crash's call stack).
 void set_thread_cpu(Cpu* c);
 Cpu* thread_cpu();
@@ -32,11 +38,21 @@ const char* build();
 const char* platform();
 // Report a crash: `what`, then this thread's guest registers and call stack.
 void report_crash(const char* what);
+// For a crash report: the guest function whose lifted code holds this host code address, judged by
+// the nearest lifted function at or below it (0: it isn't in lifted code).
+uint32_t lifted_function_near(const void* host_code);
+// A fatal error or a crash is also shown in a box of the system's (Windows), titled `title`, with
+// `sentence` above what happened: a game started without the launcher just vanished. Never where
+// stderr is a file or a pipe (the launcher, a test) or a console somebody else has open too.
+void tell_stops(const char* title, const char* sentence);
+// Show that box, where one is wanted (above), and wait for it.
+void show_stop(const char* why);
 // What this host thread is, for a crash or fatal error on it ("the GPU
 // thread"): a string that lives as long as the program.
 void set_thread_role(const char* role);
 // Report crashes the program didn't catch, then end it (exit code 70, as
-// fatal). Also an exception nothing caught (std::terminate).
+// fatal). Also an exception nothing caught (std::terminate). And memory the system refuses is
+// asked for again for up to two seconds before `new` throws (std::set_new_handler).
 void install_crash_handler();
 // On POSIX, a stack of its own for the handler on this thread, so a stack
 // overflow is reported too (the handler can't run on the stack that ran out).

@@ -11,6 +11,7 @@
 #include <cstring>
 #include <future>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <utility>
 
@@ -26,6 +27,8 @@
 #include <mmdeviceapi.h>
 #include <mmreg.h>
 #include <propidl.h>
+
+#include "qilin/rt/thread.hpp"
 
 namespace qilin::host::wasapi {
 
@@ -224,7 +227,7 @@ void apply_gain(RampedGain& gain, BYTE* data, UINT32 frames, unsigned channels, 
 // a thread at its normal priority still plays, only with less margin).
 struct Mmcss {
     HANDLE task = nullptr;
-    HMODULE avrt = LoadLibraryW(L"avrt.dll");
+    HMODULE avrt = LoadLibraryExW(L"avrt.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     Mmcss() {
         using Set = HANDLE(WINAPI*)(LPCWSTR, LPDWORD);
         if (!avrt) return;
@@ -386,8 +389,9 @@ void serve(Exclusive::State* st, const std::string& wanted, const SDL_AudioSpec&
     const int bytes = int(frames * block);
     // Held on the system's default, Windows' default changed (a headset chosen, speakers plugged
     // in): this one is let go so that AudioOut opens the new one, as SDL moves a shared stream; and
-    // the device held unplugged: let go at once. Told by Windows (Watch); where it won't tell, the
-    // default is looked at once a second as before.
+    // the device held unplugged: let go at once. Told by Windows (Watch), from here on: the default is
+    // looked at once, as it may have changed while this device was being opened (a headset plugged in
+    // changes it more than once). Where Windows won't tell, once a second.
     const HANDLE wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     Watch* watch = wake && !id.empty() ? new Watch(id, on_default, wake) : nullptr;
     if (watch && FAILED(enumerator->RegisterEndpointNotificationCallback(watch))) watch->Release(), watch = nullptr;
@@ -401,6 +405,7 @@ void serve(Exclusive::State* st, const std::string& wanted, const SDL_AudioSpec&
     gain.set_length(std::max(1u, chosen->rate / 100));
     gain.jump(st->paused.load(std::memory_order_relaxed) ? 0.0f : system_gain);
     bool stopping = false;
+    bool look = true;
     ULONGLONG looked = GetTickCount64(), volume_looked = looked, stop_asked = 0;
     for (;;) {
         DWORD woke;
@@ -420,8 +425,8 @@ void serve(Exclusive::State* st, const std::string& wanted, const SDL_AudioSpec&
             st->gone = watch->why();
             break;
         }
-        if (!watch && on_default && !id.empty() && GetTickCount64() - looked >= 1000) {
-            looked = GetTickCount64();
+        if (on_default && !id.empty() && (look || (!watch && GetTickCount64() - looked >= 1000))) {
+            look = false, looked = GetTickCount64();
             Com<IMMDevice> now;
             if (SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, now.out())) && endpoint_id(now.p) != id) {
                 st->gone = "Windows' default device changed";
@@ -492,7 +497,12 @@ std::unique_ptr<Exclusive> Exclusive::open(const std::string& device, const SDL_
     }
     std::promise<Opened> ready;
     std::future<Opened> answer = ready.get_future();
-    out->state_->thread = std::thread(run, out->state_.get(), device, source, std::move(ready));
+    try {
+        out->state_->thread = rt::start_thread(run, out->state_.get(), device, source, std::move(ready));
+    } catch (const std::system_error&) {  // (shared through SDL then, as where the device refuses)
+        why = "no thread to be had for the device";
+        return nullptr;
+    }
     Opened r = answer.get();
     if (!r.ok) {
         out->state_->thread.join();  // (it has returned)

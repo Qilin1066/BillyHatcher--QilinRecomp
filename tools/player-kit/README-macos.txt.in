@@ -9,9 +9,9 @@ The game boots and reaches the start of the first stage. See the project's
 README for what works.
 
 No game data is included. You need your own copy of the game: @RELEASE@, as
-a disc image: .iso, .gcm, .ciso, .gcz, .rvz or .wia, read by this download
-itself (nothing needs installing). WIA and RVZ also support bzip2 compression.
-Convert NKit images back to full images with NKit.
+a disc image: .iso, .gcm, .ciso, .gcz, .rvz, .wia or .tgc (NKit's too), also in
+a .zip or .7z, or in parts (.001). This download reads them itself: nothing
+needs installing.
 
 
 Playing
@@ -98,6 +98,12 @@ On a Mac keyboard the F keys may need the fn key.
 Settings, memory card saves and billy.log are kept in
 ~/Library/Application Support/qilin/@GAME@, with the disc you chose and the
 build's cache of compiled files (build-cache).
+
+The big files can go to another folder or drive: More, Room on the disk,
+"Keep them in another folder..." (another drive's, say).
+That moves build-cache, now and from then on, into a
+"QilinRecomp files" folder there, copied and checked before the old ones go.
+Your saves and settings stay where they are. So does the built game (work).
 
 
 What's in the app

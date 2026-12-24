@@ -9,9 +9,11 @@ of the image plus the build's files (the app checks the room first).
 1. Download the APK on the phone and tap it to install (allow installs from
    your browser or file manager if Android asks).
 2. Open Billy Hatcher, tap Choose game image and pick your image: .iso, .gcm,
-   .ciso, .gcz, .rvz or .wia, including bzip2-compressed RVZ and WIA.
-   The app copies the image and checks it.
-3. Tap Build game. The screen stays on while it builds; keep the app open.
+   .ciso, .gcz, .rvz, .wia or .tgc, also in a .zip or .7z. The app copies
+   the image, unpacks it if need be, and checks it.
+3. Tap Build game. The build goes on with the screen off or another app in
+   front; a notification shows how far it is, and Stop build stops it. What
+   is compiled is kept, so the next build goes on from there.
 4. Tap Play.
 
 OLDER: BUILD THE APP ON A WINDOWS PC
@@ -104,7 +106,8 @@ sound, the touch stick, camera drags, several fingers at once (moving,
 pressing A and turning the camera together), controller input, touching the
 settings menu, background/resume, saving, and reopening the app.
 Disc imports are in the app's external files folder; saves, settings and
-logs are private app files. Uninstalling clears them. Back them up first.
+logs are private app files. Uninstalling clears them: tap Export saves first,
+and Import saves to bring them back.
 
 Source: https://github.com/Qilin1066/BillyHatcher--QilinRecomp
 The release's matching source archive/tag includes the runtime and build

@@ -521,6 +521,8 @@ bool Cfg::resolve_table(uint32_t start, uint32_t bound, uint32_t fend, uint32_t 
         p -= 4;
         const Insn in = insn(p);
         if (!in.valid() || ends_straight_line(in)) break;
+        // A call between: CTR is the callee's to change (volatile), so a mtctr before it isn't the table's.
+        if ((in.op == Op::b || in.op == Op::bc || in.op == Op::bclr || in.op == Op::bcctr) && in.lk()) break;
         if (in.op == Op::mtspr && in.spr() == kCtr) mt = p;
         else if (in.op == Op::bc || in.op == Op::bcctr || in.op == Op::bclr) {
             if (!(in.rd() & 4)) break;  // decrements CTR
@@ -530,127 +532,151 @@ bool Cfg::resolve_table(uint32_t start, uint32_t bound, uint32_t fend, uint32_t 
     const auto lw = def_of(insn(*mt).rd(), *mt);
     if (!lw || insn(*lw).op != Op::lwzx) return false;
     const Insn load = insn(*lw);
-    // The table address: lis rX, hi; addi rA, rX, lo (or ori).
-    uint32_t table = 0;
-    if (const auto base_def = def_of(load.ra(), *lw)) {
-        const Insn base = insn(*base_def);
-        if (!((base.op == Op::addi && base.ra() != 0) || base.op == Op::ori)) return false;
-        const unsigned high_reg = base.op == Op::addi ? base.ra() : base.rd();  // ori rA, rS, uimm: rS is in the rD field
-        const uint32_t low = base.op == Op::addi ? static_cast<uint32_t>(base.simm()) : base.uimm();
-        std::optional<uint32_t> high_value;
-        if (const auto hi_def = def_of(high_reg, *base_def)) {
-            const Insn high = insn(*hi_def);
-            if (high.op != Op::addis || high.ra() != 0) return false;
-            high_value = high.uimm() << 16;
-        } else {
-            high_value = constant_reg(start, at, high_reg);  // a data-pool base set up earlier
-            if (!high_value) high_value = region_constant(start, fend, at, high_reg, regions);  // ... or at a loop's head
-        }
-        if (!high_value) return false;
-        table = base.op == Op::ori ? (*high_value | low) : (*high_value + low);
-    } else {
-        // The whole address in a register set before a loop that is entered
-        // by a jump to its condition at the foot (the SDK's GXSetVtxDescv):
-        // nothing on the straight line above the switch defines it.
-        const auto whole = region_constant(start, fend, at, load.ra(), regions);
-        if (!whole) return false;
-        table = *whole;
-    }
-    const DolSection* data = dol_.section_at(table);
-    if (!data || data->text || table % 4) return false;
-    // The index: slwi rB, rI, 2; or rB stepping by 4 alongside rI (scaled_index).
-    // The scheduler may put the bound check before the shift or after it.
-    std::optional<unsigned> index;
-    std::optional<uint32_t> shift_at;
-    if (const auto shift_def = def_of(load.rb(), *lw)) {
-        const Insn shift = insn(*shift_def);
-        if (shift.op == Op::rlwinm && shift.rb() == 2 && shift.mb() == 0 && shift.me() == 29) {
-            index = shift.rd();  // rlwinm rA, rS, ...: rS is in the rD field
-            shift_at = shift_def;
-        }
-    }
-
-    // The bound: cmplwi crN, rI, N, then a conditional branch out of the
-    // straight line: bgt crN (index > N) or bge crN (index >= N). Nothing
-    // may branch in between the check and the bctr.
-    std::optional<uint32_t> count;
-    std::optional<std::pair<unsigned, unsigned>> exit;  // CR bit, branch-if-true
-    uint32_t exit_at = 0;
-    for (uint32_t p = *lw; p > lo && !count;) {
-        p -= 4;
-        const Insn in = insn(p);
-        if (!in.valid() || ends_straight_line(in)) break;
-        if ((in.op == Op::bc || in.op == Op::bclr) && !in.lk() && !exit) {  // bgt default, or bgtlr
-            exit = std::pair{in.ra(), (in.rd() & 0x1E) == 12 ? 1u : (in.rd() & 0x1E) == 4 ? 0u : 2u};
-            exit_at = p;
-            continue;
-        }
-        // Above the shift, the index must not change on the way down to it
-        // (below it, the shifted copy is what's used).
-        if (index && p < *shift_at && writes_gpr(in, *index)) break;
-        if (!index && writes_gpr(in, load.rb())) break;
-        if (in.op == Op::cmpli && exit && (!index || in.ra() == *index)) {
-            if (index && p > *shift_at) {  // the check after the shift: the index unchanged in between
-                bool changed = false;
-                for (uint32_t q = *shift_at + 4; q < p; q += 4) changed |= writes_gpr(insn(q), *index);
-                if (changed) break;
+    // lwzx adds its two registers, so the compiler may put the table base in
+    // either: try the usual order (base in rA), then the swapped one.
+    auto attempt = [&](unsigned base_r, unsigned index_r) -> bool {
+        regions.clear();
+        // The table address: lis rX, hi; addi rA, rX, lo (or ori).
+        uint32_t table = 0;
+        if (const auto base_def = def_of(base_r, *lw)) {
+            const Insn base = insn(*base_def);
+            if (!((base.op == Op::addi && base.ra() != 0) || base.op == Op::ori)) return false;
+            const unsigned high_reg = base.op == Op::addi ? base.ra() : base.rd();  // ori rA, rS, uimm: rS is in the rD field
+            const uint32_t low = base.op == Op::addi ? static_cast<uint32_t>(base.simm()) : base.uimm();
+            std::optional<uint32_t> high_value;
+            if (const auto hi_def = def_of(high_reg, *base_def)) {
+                const Insn high = insn(*hi_def);
+                if (high.op != Op::addis || high.ra() != 0) return false;
+                high_value = high.uimm() << 16;
+            } else {
+                high_value = constant_reg(start, at, high_reg);  // a data-pool base set up earlier
+                if (!high_value) high_value = region_constant(start, fend, at, high_reg, regions);  // ... or at a loop's head
             }
-            if (!index && !scaled_index(start, fend, at, load.rb(), in.ra(), regions)) break;
-            const unsigned crf = in.crfd();
-            // The exit must test the bound check's result: nothing in between may set its CR field.
-            bool clobbered = false;
-            for (uint32_t q = p + 4; q < exit_at; q += 4) clobbered |= writes_cr(insn(q), crf);
-            if (clobbered) break;
-            if (exit->first == 4 * crf + 1 && exit->second == 1) count = in.uimm() + 1;  // bgt
-            else if (exit->first == 4 * crf + 0 && exit->second == 0) count = in.uimm();  // bge
-            if (count && branched_into(p, at, start, fend)) count.reset();
-            break;
+            if (!high_value) return false;
+            table = base.op == Op::ori ? (*high_value | low) : (*high_value + low);
+        } else {
+            // The whole address in a register set before a loop that is entered
+            // by a jump to its condition at the foot (the SDK's GXSetVtxDescv):
+            // nothing on the straight line above the switch defines it.
+            const auto whole = region_constant(start, fend, at, base_r, regions);
+            if (!whole) return false;
+            table = *whole;
         }
-    }
-    if (!index && !count) return false;  // a strength-reduced index needs its proof
+        const DolSection* data = dol_.section_at(table);
+        if (!data || data->text || table % 4) return false;
+        // The index: slwi rB, rI, 2; or rB stepping by 4 alongside rI (scaled_index).
+        // The scheduler may put the bound check before the shift or after it.
+        std::optional<unsigned> index;
+        std::optional<uint32_t> shift_at;
+        // clrlslwi rB, rI, n, 2 (rlwinm rB, rI, 2, n - 2, 29) keeps the index below 2^(32 - n) by itself (a switch on a byte).
+        bool masked = false;
+        std::optional<uint32_t> mask_count;
+        if (const auto shift_def = def_of(index_r, *lw)) {
+            const Insn shift = insn(*shift_def);
+            if (shift.op == Op::rlwinm && shift.rb() == 2 && shift.mb() <= 29 && shift.me() == 29) {
+                index = shift.rd();  // rlwinm rA, rS, ...: rS is in the rD field
+                shift_at = shift_def;
+                masked = shift.mb() > 0;
+                if (masked && 30 - shift.mb() <= 10) mask_count = 1u << (30 - shift.mb());
+            }
+        }
 
-    JumpTable t;
-    t.at = at;
-    t.table = table;
-    auto plausible = [&](uint32_t target) { return target >= start && target < bound && in_text(target) && insn(target).valid(); };
-    if (count) {
-        if (*count == 0 || !dol_.mapped(table, 4 * *count)) return false;
-        for (uint32_t k = 0; k < *count; ++k) {
-            const uint32_t target = dol_.u32(table + 4 * k);
-            if (!plausible(target)) return false;
-            t.entries.push_back(target);
-        }
-        // Besides this switch's own table, the tables of other proven switches
-        // inside the regions may point into them: those are entered from
-        // inside, after the head (two switches in one loop whose table bases
-        // are set before it, as in nw4r::ef::ParticleManager::Calc).
-        if (check_pointers) {
-            Regions tables{{table, table + 4 * *count}};
-            for (const auto& [head, end] : regions)
-                for (uint32_t q = head; q <= end; q += 4) {
-                    const Insn b = insn(q);
-                    JumpTable other;
-                    if (q != at && b.op == Op::bcctr && !b.lk() && branch_always(b.rd()) &&
-                        resolve_table(start, bound, fend, q, other, false) && other.proven)
-                        tables.emplace_back(other.table, other.end());
+        // The bound: cmplwi crN, rI, N, then a conditional branch out of the
+        // straight line: bgt crN (index > N) or bge crN (index >= N). Nothing
+        // may branch in between the check and the bctr.
+        // The exit must leave the straight line (a bgt over a few instructions above the bctr would
+        // take an index past the bound to it all the same), and no instruction between the check and
+        // the exit may change the CR field it tests.
+        std::optional<uint32_t> count;
+        std::optional<std::pair<unsigned, unsigned>> exit;  // CR bit, branch-if-true
+        uint32_t exit_at = 0;
+        for (uint32_t p = *lw; p > lo && !count;) {
+            p -= 4;
+            const Insn in = insn(p);
+            if (!in.valid() || ends_straight_line(in)) break;
+            if ((in.op == Op::bc || in.op == Op::bclr) && !in.lk() && !exit) {  // bgt default, or bgtlr
+                const bool leaves = in.op == Op::bclr || in.branch_target(p) <= p || in.branch_target(p) > at;
+                exit = std::pair{in.ra(), !leaves ? 2u : (in.rd() & 0x1E) == 12 ? 1u : (in.rd() & 0x1E) == 4 ? 0u : 2u};
+                exit_at = p;
+                continue;
+            }
+            // Above the shift, the index must not change on the way down to it
+            // (below it, the shifted copy is what's used).
+            if (index && p < *shift_at && writes_gpr(in, *index)) break;
+            if (!index && writes_gpr(in, index_r)) break;
+            if (in.op == Op::cmpli && exit && (!index || in.ra() == *index)) {
+                if (index && p > *shift_at) {  // the check after the shift: the index unchanged in between
+                    bool changed = false;
+                    for (uint32_t q = *shift_at + 4; q < p; q += 4) changed |= writes_gpr(insn(q), *index);
+                    if (changed) break;
                 }
-            if (pointed_into(regions, tables)) return false;
+                if (!index && !scaled_index(start, fend, at, index_r, in.ra(), regions)) break;
+                const unsigned crf = in.crfd();
+                bool clobbered = false;
+                for (uint32_t q = p + 4; q < exit_at; q += 4) clobbered |= writes_cr(insn(q), crf);
+                if (clobbered) break;
+                if (exit->first == 4 * crf + 1 && exit->second == 1) count = in.uimm() + 1;  // bgt
+                else if (exit->first == 4 * crf + 0 && exit->second == 0) count = in.uimm();  // bge
+                if (count && branched_into(p, at, start, fend)) count.reset();
+                break;
+            }
         }
-        t.proven = true;
-    } else {
-        if (!regions.empty()) return false;  // a region proof needs its pointer check, which needs the size
-        for (uint32_t k = 0; k < kMaxHeuristicTable && dol_.mapped(table + 4 * k, 4); ++k) {
-            const uint32_t target = dol_.u32(table + 4 * k);
-            if (!plausible(target)) break;
-            t.entries.push_back(target);
+        if (!index && !count) return false;  // a strength-reduced index needs its proof
+
+        JumpTable t;
+        t.at = at;
+        t.table = table;
+        auto plausible = [&](uint32_t target) { return target >= start && target < bound && in_text(target) && insn(target).valid(); };
+        // The mask's bound alone proves the table only if every entry it allows is code here (else a
+        // compare the search missed bounds it more tightly).
+        if (count && mask_count) count = std::min(*count, *mask_count);
+        if (!count && mask_count && dol_.mapped(table, 4 * *mask_count)) {
+            bool all = true;
+            for (uint32_t k = 0; k < *mask_count && all; ++k) all = plausible(dol_.u32(table + 4 * k));
+            if (all) count = mask_count;
         }
-        if (t.entries.empty()) return false;
-    }
-    t.targets = t.entries;
-    std::ranges::sort(t.targets);
-    t.targets.erase(std::ranges::unique(t.targets).begin(), t.targets.end());
-    out = std::move(t);
-    return true;
+        if (!count && masked) return false;
+        if (count) {
+            if (*count == 0 || !dol_.mapped(table, 4 * *count)) return false;
+            for (uint32_t k = 0; k < *count; ++k) {
+                const uint32_t target = dol_.u32(table + 4 * k);
+                if (!plausible(target)) return false;
+                t.entries.push_back(target);
+            }
+            // Besides this switch's own table, the tables of other proven switches
+            // inside the regions may point into them: those are entered from
+            // inside, after the head (two switches in one loop whose table bases
+            // are set before it, as in nw4r::ef::ParticleManager::Calc).
+            if (check_pointers) {
+                Regions tables{{table, table + 4 * *count}};
+                for (const auto& [head, end] : regions)
+                    for (uint32_t q = head; q <= end; q += 4) {
+                        const Insn b = insn(q);
+                        JumpTable other;
+                        if (q != at && b.op == Op::bcctr && !b.lk() && branch_always(b.rd()) &&
+                            resolve_table(start, bound, fend, q, other, false) && other.proven)
+                            tables.emplace_back(other.table, other.end());
+                    }
+                if (pointed_into(regions, tables)) return false;
+            }
+            t.proven = true;
+        } else {
+            if (!regions.empty()) return false;  // a region proof needs its pointer check, which needs the size
+            for (uint32_t k = 0; k < kMaxHeuristicTable && dol_.mapped(table + 4 * k, 4); ++k) {
+                const uint32_t target = dol_.u32(table + 4 * k);
+                if (!plausible(target)) break;
+                t.entries.push_back(target);
+            }
+            if (t.entries.empty()) return false;
+        }
+        t.targets = t.entries;
+        std::ranges::sort(t.targets);
+        t.targets.erase(std::ranges::unique(t.targets).begin(), t.targets.end());
+        out = std::move(t);
+        return true;
+    };
+    if (load.ra() == 0) return false;  // rA = 0 reads the literal zero, not a register
+    return attempt(load.ra(), load.rb()) || (load.rb() != 0 && attempt(load.rb(), load.ra()));
 }
 
 Cfg::Explored Cfg::explore(uint32_t start, uint32_t bound) const {

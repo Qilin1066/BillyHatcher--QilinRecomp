@@ -1,6 +1,18 @@
 {
   "problemMatcher": [
     {
+      "owner": "qilin-checks",
+      "severity": "error",
+      "pattern": [
+        {
+          "regexp": "^(?:\\d+:\\s+)?(.+?):(\\d+):\\s+(CHECK failed:.+)$",
+          "file": 1,
+          "line": 2,
+          "message": 3
+        }
+      ]
+    },
+    {
       "owner": "qilin-gcc-clang",
       "pattern": [
         {

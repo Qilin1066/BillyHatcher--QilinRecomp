@@ -24,7 +24,9 @@
 #include <unistd.h>
 #endif
 
+#include "archive_test.hpp"
 #include "compressed_disc_test.hpp"
+#include "container.hpp"
 #include "identify.hpp"
 #include "qilin/disc/disc.hpp"
 #include "sha256.hpp"
@@ -69,6 +71,32 @@ void write(const fs::path& file, std::span<const uint8_t> bytes) {
 }
 
 constexpr uint32_t kDolAt = 0x2600, kDolSize = 0x130, kFstAt = 0x3000;
+
+// A .zip holding one stored file.
+Bytes zip_of(std::string_view name, const Bytes& data) {
+    uint32_t crc = ~0u;
+    for (const uint8_t b : data) {
+        crc ^= b;
+        for (int i = 0; i < 8; ++i) crc = crc >> 1 ^ (crc & 1 ? 0xEDB88320u : 0);
+    }
+    crc = ~crc;
+    Bytes out, directory;
+    const auto le = [](Bytes& to, uint64_t v, int n) {
+        for (int i = 0; i < n; ++i, v >>= 8) to.push_back(static_cast<uint8_t>(v));
+    };
+    const auto fields = [&](Bytes& to) {
+        le(to, 20, 2), le(to, 0, 8), le(to, crc, 4), le(to, data.size(), 4), le(to, data.size(), 4), le(to, name.size(), 2);
+    };
+    le(out, 0x04034B50, 4), fields(out), le(out, 0, 2);
+    out.insert(out.end(), name.begin(), name.end());
+    out.insert(out.end(), data.begin(), data.end());
+    le(directory, 0x02014B50, 4), le(directory, 20, 2), fields(directory), le(directory, 0, 16);
+    directory.insert(directory.end(), name.begin(), name.end());
+    const size_t at = out.size();
+    out.insert(out.end(), directory.begin(), directory.end());
+    le(out, 0x06054B50, 4), le(out, 0, 4), le(out, 1, 2), le(out, 1, 2), le(out, directory.size(), 4), le(out, at, 4), le(out, 0, 2);
+    return out;
+}
 
 // A small GameCube disc: its header, bi2, an apploader, a DOL (text0 and
 // data0; `seed` makes its code, so its SHA-256) and a file system table with
@@ -209,6 +237,14 @@ int main() {
         CHECK(has(i.message, "finds its places by the shape of GEZE8P's code, but not all of them"));
     }
     // Another region, another game, a changed main.dol, a Wii disc.
+    // A .zip: the image inside it, by the same rules; one with no image says so.
+    {
+        const Identity i = run(at("right.zip", zip_of("game.iso", right)));
+        CHECK(i.code == 0 && i.checked && i.id == "GEZE8P");
+        CHECK(run(at("other.zip", zip_of("game.iso", other))).code == 3);
+        const Identity none = run(at("none.zip", zip_of("readme.txt", pattern(40, 2))));
+        CHECK(none.code == 2 && has(none.message, "This .zip can't be read as a disc: "));
+    }
     {
         // The European release is described without a map (builds.hpp): its places are looked for by
         // shape, which a synthetic main.dol hasn't, so it is refused naming what wasn't found.
@@ -270,7 +306,34 @@ int main() {
     {
         Bytes image = right;
         put(image, 0x200, "NKIT");
-        CHECK(run(at("game.nkit.iso", image)).code == 2);
+        CHECK(run(at("game.nkit.iso", image)).code == 2);  // (a version not known)
+        put(image, 0x204, " v01");
+        const Identity plain = run(at("plain.iso", right)), nkit = run(at("game.nkit.iso", image));
+        CHECK(nkit.code == plain.code && nkit.id == plain.id && nkit.title == plain.title);
+        // In archives and in parts: the same answer, and nothing is unpacked to the disk for it.
+        namespace m = disc::testing;
+        m::set_cache(scratch / "cache");
+        const auto same = [&](const char* name, const Bytes& bytes, std::string_view as) {
+            const Identity i = run(at(name, bytes));
+            CHECK(i.code == plain.code && i.id == plain.id && i.title == plain.title && has(i.message, as));
+            if (i.code != plain.code || !has(i.message, as)) std::println(stderr, "{}: {}", name, i.message);
+        };
+        same("game.7z", m::write_7z({{"readme.txt", Bytes(100, 'a')}, {"game.iso", right}}, m::Coder::lzma2, true), "");
+        same("GAME", m::write_xz(right), "");
+        const auto half = static_cast<std::ptrdiff_t>(right.size() / 2);
+        at("game.iso.002", Bytes(right.begin() + half, right.end()));
+        same("game.iso.001", Bytes(right.begin(), right.begin() + half), "");
+        CHECK(disc::unpacked_images().empty());
+        const auto says = [&](const char* name, const Bytes& bytes, std::string_view what) {
+            const Identity i = run(at(name, bytes));
+            CHECK(i.code == 2 && has(i.message, what));
+            if (!has(i.message, what)) std::println(stderr, "{}: {}", name, i.message);
+        };
+        says("two.7z", m::write_7z({{"a.iso", right}, {"b.iso", right}}, m::Coder::copy), "This .7z can't be read as a disc: a .7z with 2 disc images in it");
+        Bytes rar(0x400);
+        put(rar, 0, "Rar!");
+        says("game.rar", rar, "This is a RAR archive, which isn't read here: unpack it first");
+        says("lost.iso.002", Bytes(right.begin() + half, right.end()), "This is one part of an image in several, and lost.iso.001 isn't beside it");
     }
     // A folder (an extracted disc's, or any), a missing file, a file that
     // isn't a disc (two bytes, with a Unicode name), an image cut short.

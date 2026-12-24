@@ -11,16 +11,26 @@
 #include <volk.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <span>
+#include <mutex>
 #include <string>
 #include <vector>
 
 namespace qilin::host {
 
+struct Gpu;
 [[noreturn]] void die(const char* format, ...);
 void check(VkResult r, const char* what);  // dies with the call's name and the error, by name
 const char* result_name(VkResult r);       // "VK_ERROR_DEVICE_LOST", or "an unknown result"
+// vkWaitForFences with an end (after Ridge Racer 7 QilinRecomp's): said in the log after 5 seconds, and after 30
+// the game stops naming what holds a GPU up. Without one a hung driver or another program's overlay left a frozen
+// window for good, with nothing said. For fences the GPU signals within a frame or so.
+void wait_fences(const Gpu& gpu, uint32_t count, const VkFence* fences, const char* what);
+inline void wait_fence(const Gpu& gpu, VkFence fence, const char* what) { wait_fences(gpu, 1, &fence, what); }
+// A line of the log (stderr, which the program's log takes in).
+void note(const char* format, ...);
 // Where die's message goes instead of only stderr: the program's own fatal
 // path (its log), which doesn't return. Unset, die writes to stderr and exits.
 void set_fatal_handler(void (*handler)(const char* message));
@@ -113,6 +123,12 @@ struct Gpu {
     float max_anisotropy = 1.0f;
     // Every device here that could draw (the settings menu offers them).
     std::vector<std::string> usable;
+    // The driver's name and version, the device's Vulkan version and the loader's, for the log (reports).
+    std::string driver;
+    std::string preferred_why;  // why the device asked for (prefer) isn't the one in use (empty: it is, or none was)
+    // The Vulkan layers the loader offers (other programs' overlays and recorders among them), for the log.
+    std::vector<std::string> layers;
+    bool software = false;  // a software renderer (llvmpipe, WARP): slow, and said so
 
     // `instance_extensions`: what the window system needs (none when headless).
     // `surface`: if given, the queue must be able to present to it.
@@ -124,6 +140,16 @@ struct Gpu {
     // The device to use when it's there (by its name; empty: the best one).
     // Set before create.
     static void prefer(const std::string& name);
+
+    // Other programs' implicit layers (Steam's, OBS's, RivaTuner's...) load into every Vulkan program unasked, and
+    // one that misbehaves can stop the game before its first picture. Whether a layer by this name is one of those,
+    // and leaving them out: set before create, for this process only.
+    static bool overlay_layer(const std::string& name);
+    static void leave_out_overlays();
+    static bool overlays_left_out();
+
+    // How much a device is wanted: the settings' first, a software renderer last.
+    static int device_score(VkPhysicalDeviceType type, bool preferred);
 
     uint32_t memory_type(uint32_t bits, VkMemoryPropertyFlags want) const;
     // Whether saved pipeline cache data (vkGetPipelineCacheData's) is this device's and driver's, by its
@@ -155,16 +181,47 @@ struct Buffer {
     static Buffer host_visible(const Gpu& gpu, VkDeviceSize size, VkBufferUsageFlags usage);
     void destroy(const Gpu& gpu);
 };
+// Memory for small images, taken from the driver in blocks. A driver's allocation costs it a good
+// part of a millisecond, and a game's new scene brings dozens of textures in one frame.
+// Any thread (destroy: once no other uses it).
+class ImageMemory {
+public:
+    static constexpr VkDeviceSize kBlock = 32u << 20, kLargest = 4u << 20;  // a larger image has memory of its own
+    // Room for an image: false if it is too large, or the driver has no block left to give.
+    bool take(const Gpu& gpu, const VkMemoryRequirements& req, uint32_t type, VkDeviceMemory& memory, VkDeviceSize& at);
+    void give(const Gpu& gpu, VkDeviceMemory memory, VkDeviceSize at);
+    void destroy(const Gpu& gpu);  // (its images destroyed)
+
+private:
+    struct Place {
+        VkDeviceSize at, size;
+    };
+    struct Block {
+        VkDeviceMemory memory;
+        uint32_t type;
+        std::vector<Place> used;  // in order
+    };
+    std::mutex lock_;
+    std::vector<Block> blocks_;
+};
+
 struct Image {
     VkImage image = VK_NULL_HANDLE;
     VkDeviceMemory memory = VK_NULL_HANDLE;
     VkImageView view = VK_NULL_HANDLE;
     VkFormat format = VK_FORMAT_UNDEFINED;
     uint32_t width = 0, height = 0, levels = 1;
+    ImageMemory* pool = nullptr;  // whose `memory` is, from pool_at; none: its own
+    VkDeviceSize pool_at = 0;
     // Depth formats get a depth view; others a colour view of every level. `samples`: a
     // multisampled image's, for drawing into (one level).
     static Image create(const Gpu& gpu, uint32_t width, uint32_t height, VkFormat format, VkImageUsageFlags usage,
-                        uint32_t levels = 1, VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT);
+                        uint32_t levels = 1, VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT, ImageMemory* pool = nullptr);
+    // The same, but with no memory left for it false and `out` an Image of nulls (and why), for what can be
+    // done without (create stops the game). Any other failure stops it as create's does.
+    static bool try_create(Image& out, const Gpu& gpu, uint32_t width, uint32_t height, VkFormat format, VkImageUsageFlags usage,
+                           uint32_t levels = 1, VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT, ImageMemory* pool = nullptr,
+                           VkResult* why = nullptr);
     void destroy(const Gpu& gpu);
 };
 
@@ -173,5 +230,8 @@ struct Image {
 void transition(VkCommandBuffer cmd, VkImage image, VkImageLayout from, VkImageLayout to,
                 VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT);
 bool is_depth(VkFormat format);
+// Tests: the next this many try_create calls of an image at least `g_refuse_from` pixels large find no memory.
+extern std::atomic<int> g_refuse_images;
+extern std::atomic<uint32_t> g_refuse_from;
 
 }  // namespace qilin::host

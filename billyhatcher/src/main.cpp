@@ -29,6 +29,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -44,6 +45,7 @@
 #include "boot.hpp"
 #include "qilin/disc/disc.hpp"
 #include "audio.hpp"
+#include "background.hpp"
 #include "hw.hpp"
 #include "gx.hpp"
 #include "gpu.hpp"
@@ -61,18 +63,22 @@
 #include "settings.hpp"
 #include "save_history.hpp"
 #include "build.hpp"
+#include "qilin/host/computer.hpp"
 #include "qilin/host/file_worker.hpp"
 #include "qilin/host/paths.hpp"
 #include "qilin/path.hpp"
 #include "qilin/rt/file.hpp"
 #include "qilin/rt/options.hpp"
 #include "qilin/rt/report.hpp"
+#include "qilin/rt/thread.hpp"
 #include "renderer.hpp"
 #include "recorder.hpp"
 #include "texture.hpp"
 #include "qilin/host/audio.hpp"
 #include "qilin/host/display.hpp"
 #include "qilin/host/pacing.hpp"
+#include "qilin/host/quit_request.hpp"
+#include "qilin/host/start_mark.hpp"
 #include <SDL3/SDL_hints.h>
 #include <SDL3/SDL_messagebox.h>
 #include <SDL3/SDL_timer.h>
@@ -225,7 +231,8 @@ static void main_doing(const char* what) { g_main_doing.store(what, std::memory_
 // loop (input, drawing, presenting) stops for 5 s, and when each goes again.
 // It changes nothing: the log is for working out what happened.
 static void start_watchdog() {
-    std::thread([] {
+    std::thread watch;
+    if (!qilin::rt::try_thread(watch, [] {
         namespace rt = qilin::rt;
         billy::set_this_thread_priority(billy::Priority::background);
         rt::set_thread_role("the watchdog");
@@ -255,7 +262,8 @@ static void start_watchdog() {
                         g_main_doing.load(std::memory_order_relaxed));
             }
         }
-    }).detach();
+    })) return;  // (the game does without it)
+    watch.detach();
 }
 
 // Pictures presented (the game's frames, and those between them), for the readout.
@@ -266,6 +274,7 @@ static std::atomic<uint64_t> g_pictures_shown{0};
 static bool g_between_shown = false;
 static void picture_presented() {
     if (g_pictures_shown.fetch_add(1, std::memory_order_relaxed) == 0) qilin::rt::log("first game picture presented");
+    qilin::host::start_done();
 }
 
 // The F3 readout's details (each second) and the timing log (each 5 s).
@@ -519,6 +528,11 @@ int main(int argc, char** argv) {
     // the run before. On Windows the console closes with the game, so after
     // a crash the file is what's left to read (or send).
     rt::install_crash_handler();
+#if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)  // (these show every fatal error already: on_fatal)
+    if (!headless && !offscreen && !bench_dff && !render_dff)
+        rt::tell_stops("Billy Hatcher", "Billy Hatcher has to close. What the game last saved is safe. The log, billy.log in the game's data "
+                                        "folder, says more: send it along with a report.");
+#endif
     rt::set_thread_role("the main thread (the window, drawing, presenting)");
     // The host layer's fatal errors (Vulkan, SDL, the sound device) go through rt::fatal: into the log too.
     qilin::host::set_fatal_handler([](const char* message) { rt::fatal(nullptr, "%s", message); });
@@ -556,6 +570,7 @@ int main(int argc, char** argv) {
     }
 #endif
     rt::log("%s", rt::build());  // (the build, first in the log)
+    rt::log("the computer: %s", qilin::host::computer_line().c_str());
     // BILLY_SCALE overrides the render resolution (1 to 8): a value that isn't one was used without
     // a word (ignored, or clamped), and the picture wasn't what was asked for.
     // (One that isn't a number at all is said by env_integer.)
@@ -578,6 +593,7 @@ int main(int argc, char** argv) {
     if (bench_dff) qilin::set_running_build(qilin::pinned_build());
     if (bench_dff) {  // then out at once: the GPU thread is waiting, and exit's destructors would wait for it
         const int code = billy::bench_recording(bench_dff, bench_times);
+        rt::flush_log();
         std::fflush(nullptr);
         std::_Exit(code);
     }
@@ -624,6 +640,7 @@ int main(int argc, char** argv) {
         const std::vector<uint8_t> px = display.read_back();
         if (!rt::write_ppm(qilin::native_path(render_out), px, kReadW, kReadH, shown_w, shown_h))
             rt::fatal(nullptr, "--render-dff: %s can't be written", render_out);
+        rt::flush_log();
         std::fflush(nullptr);
         std::_Exit(0);
     }
@@ -654,6 +671,7 @@ int main(int argc, char** argv) {
     const std::filesystem::path data = qilin::host::user_folder();
     std::vector<std::string> settings_problems = std::move(start_notes);  // (billy.ini's lines that didn't read: said on screen once the menu is there)
     billy::Settings settings = billy::load_settings(data, &settings_problems);
+    rt::log("settings changed from the defaults: %s", billy::settings_changed_text(settings).c_str());
     // The files written in play on the file thread (the settings, F9 captures, F12 screenshots) are waited for at every way out.
     billy::g_before_exit_files = [] { (void)qilin::host::file_writes().wait(std::chrono::seconds(10)); };
     rt::on_fatal_exit([] { (void)qilin::host::file_writes().wait(std::chrono::seconds(5)); });
@@ -703,7 +721,15 @@ int main(int argc, char** argv) {
         else if (settings.window_w && settings.window_h) o.width = settings.window_w, o.height = settings.window_h;  // as last left
         o.fullscreen = settings.fullscreen;
         o.monitor = settings.monitor;
+        o.x = settings.window_x == billy::Settings::kWindowCentered ? o.kCentered : settings.window_x;
+        o.y = settings.window_y == billy::Settings::kWindowCentered ? o.kCentered : settings.window_y;
+        o.maximized = settings.window_maximized;
         o.picture = billy::picture_of(settings);
+#if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)
+        if (!offscreen)
+            if (const std::string why = qilin::host::begin_start(data); !why.empty())
+                rt::log("other programs' Vulkan overlays are left out of this run: %s (QILIN_VULKAN_LAYERS=on keeps them)", why.c_str());
+#endif
         rt::log("starting Vulkan (%s)", offscreen ? "offscreen" : "windowed output");
         display = std::make_unique<qilin::host::Display>(o);
         if (!display->mode_note().empty()) rt::log("%s", display->mode_note().c_str());
@@ -752,6 +778,20 @@ int main(int argc, char** argv) {
         rt::log("drawing with %s, the EFB at %ux%s%s", display->device_name().c_str(), scale,
                 display->gpu().dynamic_blend ? "; blend state set per draw (no pipeline to build for a new one)" : "",
                 display->gpu().present_wait ? "; waits for each frame to reach the screen" : "");
+        {  // what a report needs: the driver, and the other programs' layers that load into every game
+            const qilin::host::Gpu& gpu = display->gpu();
+            rt::log("graphics driver: %s", gpu.driver.c_str());
+            std::string overlays;
+            for (const std::string& layer : gpu.layers)
+                if (qilin::host::Gpu::overlay_layer(layer)) overlays += (overlays.empty() ? "" : ", ") + layer;
+            if (!overlays.empty())
+                rt::log("Vulkan layers of other programs: %s%s", overlays.c_str(),
+                        qilin::host::Gpu::overlays_left_out() ? " (left out)" : " (QILIN_VULKAN_LAYERS=off leaves them out)");
+            if (gpu.software) {
+                rt::log("this graphics device is a program, not a graphics card: the game will be slow (is the card's driver installed?)");
+                settings_problems.push_back("Drawing with " + gpu.name + ", a program and not a graphics card: the game will be slow. Install the graphics card's driver.");
+            }
+        }
         renderer_scale = scale;
         if (menu) {
             menu->set_running_scale(scale);
@@ -780,6 +820,9 @@ int main(int argc, char** argv) {
             static_cast<qilin::host::AudioOut*>(out)->push(lr, frames, rate);
         }, audio.get());
     }
+    // From now on Ctrl+C, the console window closed, the session ending or a signal end the game as its
+    // window's close does: the save under way finished, the settings and the pipelines kept.
+    qilin::host::take_quit_requests(!headless && !offscreen);
     billy::run_on_host_thread([](void*) { billy::start_game(); }, nullptr);
 
     // Each port's controls, with each key's name looked up once (again when the menu changes them).
@@ -956,37 +999,26 @@ int main(int argc, char** argv) {
     // (the menu closed, frames shown) until the card has been quiet a moment, a few seconds at most.
     std::optional<std::chrono::steady_clock::time_point> quit_by;
     constexpr uint64_t kCardQuietNs = 500'000'000;
-    // The window's size into the settings, where it is a plain window (not full screen, maximised or
-    // minimised: those aren't its own size): true if it changed.
-    const auto remember_window_size = [&] {
-#if defined(QILIN_IOS) || defined(QILIN_ANDROID)
-        return false;  // (the whole screen, always)
-#else
-        auto* w = display ? static_cast<SDL_Window*>(display->sdl_window()) : nullptr;
-        if (!w || (SDL_GetWindowFlags(w) & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_MAXIMIZED | SDL_WINDOW_MINIMIZED))) return false;
-        int ww = 0, wh = 0;
-        if (!SDL_GetWindowSize(w, &ww, &wh) || ww < 160 || wh < 120 || ww > 16384 || wh > 16384) return false;
-        if (unsigned(ww) == settings.window_w && unsigned(wh) == settings.window_h) return false;
-        settings.window_w = unsigned(ww), settings.window_h = unsigned(wh);
-        return true;
-#endif
-    };
     const auto leave = [&](const char* why) {
+        bool soon = false;  // (the system ends the program itself in about five seconds)
+        (void)qilin::host::quit_requested(&soon);
         if (!quit_by && billy::card_saving(kCardQuietNs)) {
             rt::log("%s while the game is saving: it finishes first", why);
-            quit_by = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            quit_by = std::chrono::steady_clock::now() + std::chrono::seconds(soon ? 3 : 5);
             if (menu && menu->is_open()) menu->close_now();
             return;
         }
         if (quit_by && billy::card_saving(kCardQuietNs) && std::chrono::steady_clock::now() < *quit_by) return;
         if (quit_by) rt::log(billy::card_saving(kCardQuietNs) ? "the save didn't finish in time: leaving anyway" : "the save is done");
         else rt::log("%s", why);
-        // The window's size kept for the next start (each start opened at 960x720 again).
-        if (remember_window_size() && !(menu && menu->is_open())) billy::save_settings_later(data, settings);  // (before_exit waits for it)
+        qilin::host::start_done();  // (the player's own way out, not a start that failed)
+        // The window's size and place kept for the next start (each start opened at 960x720 again).
+        if (display && billy::remember_window(*display, settings) && !(menu && menu->is_open())) billy::save_settings_later(data, settings);  // (before_exit waits for it)
         // The menu's changes saved, as its own Close saves them: the menu's Quit and the window
         // closed with the menu open lost them.
         if (menu && menu->is_open()) menu->close_now();
         billy::before_exit();
+        rt::flush_log();
         std::fflush(nullptr);
         std::_Exit(0);  // guest threads are parked on host threads: no static destructors
     };
@@ -996,8 +1028,61 @@ int main(int argc, char** argv) {
     std::vector<uint8_t> rgba;
     if (display) start_watchdog();
 #if defined(QILIN_IOS) || defined(QILIN_ANDROID)
-    bool parked_for_background = false;  // the app in the background: the game parked, its sound paused
+    billy::Background background;  // the app in the background: the game parked once its save is done, its sound paused
+    std::deque<std::unique_ptr<billy::gx::Frame>> background_frames;  // the game's frames meanwhile
 #endif
+    bool focus_paused = false;     // pause_unfocused: the game parked while the window hasn't the focus
+    int joined_pads = 0;           // controllers that had joined, as last looked at (pause_on_disconnect)
+    uint64_t slept = qilin::host::slept_ms(), next_sleep_look = 0;  // pause_asleep
+    // Every controller at rest (and still plugged in: the game mustn't see them go).
+    const auto rest_pads = [] {
+        billy::g_reset_button.store(false, std::memory_order_relaxed);
+        for (unsigned p = 0; p < billy::kPlayers; ++p) {
+            billy::GcPad rest = billy::gc_pad(int(p));
+            rest = billy::GcPad{rest.connected, 0, 0, 0, 0, 0, 0, 0};
+            billy::set_gc_pad(int(p), rest);
+        }
+    };
+    // A frame of the game drawn outside the pass below that times and shows it.
+    const auto draw_apart = [&](std::unique_ptr<billy::gx::Frame> f) {
+        if (!f->confirming) ++taken;
+        const uint64_t came = f->confirming ? 0 : billy::interp::frame_arrived(clock_ns());
+        billy::enhance::frame_taken(f->serial);
+        for (const auto& c : f->copies)
+            if (c.to_xfb) xfb_frame[c.dest & 0x1FFFFFFFu] = taken, newest_xfb = c.dest, newest_foretold = f->foretold;
+        if (was_between) {
+            renderer->render_held(std::move(f));
+            if (came) arrived_ns = came;
+        } else {
+            renderer->render(*f);
+            renderer->keep_for_motion(std::move(f));
+        }
+        billy::latency::frame_drawn(taken);
+    };
+    // While the window is moved or resized (Display::set_live_resize: Windows holds poll meanwhile), the
+    // frames the game sends are drawn in order and what VI shows is presented, as a pass would: the game,
+    // its pictures and its sound stood still for as long as the window was held.
+    if (display && renderer)
+        display->set_live_resize([&] {
+            g_main_passes.fetch_add(1, std::memory_order_relaxed);
+            if (menu && menu->is_open()) {
+                display->present_again();
+                return;
+            }
+            for (int k = 0; k < 2; ++k) {
+                auto f = waiting_frame ? std::move(waiting_frame) : billy::gx::next_frame_us(0);
+                if (!f) break;
+                waiting_since = 0;
+                draw_apart(std::move(f));
+            }
+            uint32_t xfb = 0, w = 0, h = 0;
+            if (!billy::take_xfb(&sequence, 0, xfb, w, h)) return;
+            vi_xfb = xfb, vi_h = h, vi_pending = false;
+            if (const qilin::host::Image* x = xfb && !renderer->cpu_wrote_xfb(xfb) ? renderer->xfb(xfb) : nullptr) {
+                renderer->set_shown(x);
+                if (display->present_image(x->image, x->view, x->width, x->height, billy::enhance::shown_aspect(), h)) picture_presented();
+            }
+        });
     for (;;) {
         g_main_passes.fetch_add(1, std::memory_order_relaxed);
         main_doing("the window's events, input and settings");
@@ -1030,37 +1115,81 @@ int main(int argc, char** argv) {
             window_closed = false;
             if (!quit_by) leave("window closed");
         }
+        if (!quit_by && qilin::host::quit_requested()) leave("asked to end by the system (Ctrl+C, a signal, or the session ending)");
         if (quit_by) leave("");  // (gone once the save is)
 #if defined(QILIN_IOS) || defined(QILIN_ANDROID)
-        // The app in the background (the display saw it at its poll): the
-        // game parks at its next retrace with its time stopped (os.hpp), its
-        // sound pauses and nothing is drawn (the system allows no GPU work
-        // there); nothing extra is saved. In front again, it goes on where it
-        // was (the display makes its images again at the next present). The
-        // settings menu, if open, keeps its own pause.
-        if (display && display->in_background()) {
-            if (!parked_for_background) {
-                parked_for_background = true;
+        // The app in the background (the display saw it at its poll): its sound pauses and nothing is
+        // drawn (the system allows no GPU work there). A save under way is let finish first, three seconds
+        // at the most (background.hpp), the frames of the game meanwhile kept and drawn on the way back, as
+        // each holds textures the next ones go on using; then the game parks at its next retrace with its
+        // time stopped (os.hpp). In front again, it goes on where it was (the display makes its images
+        // again at the next present). The settings menu, if open, keeps its own pause.
+        if (display) {
+            const billy::Background::Act act =
+                background.look({display->in_background(), billy::card_saving(kCardQuietNs), billy::game_parked(), SDL_GetTicks()});
+            if (act.enter) {
+#if defined(QILIN_IOS)
+                qilin::host::ios::background_time(true);
+#endif
                 // The menu's changes saved now: the system may end an app in the background without
                 // a word, and they were saved only as the menu closed.
                 if (menu && menu->is_open()) menu->save_now();
-                billy::request_background_pause(true);
                 if (audio) audio->set_paused(true);
                 display->rumble_off();
+                rest_pads();
+                if (act.go_on) rt::log("the app is in the background while the game is saving: it finishes first");
             }
-            SDL_Delay(50);  // the system suspends the app meanwhile: this only runs on the way in and out
-            continue;
-        }
-        if (parked_for_background) {
-            parked_for_background = false;
-            billy::request_background_pause(false);
-            if (audio) audio->set_paused(false);
+            if (act.park) billy::request_background_pause(true);
+            if (act.finish)
+                if (const unsigned made = billy::card_finish_now()) rt::log("in the background: %u memory card change%s under way made", made, made == 1 ? "" : "s");
+#if defined(QILIN_IOS)
+            if (act.over || act.back) qilin::host::ios::background_time(false);
+#endif
+            if (display->in_background()) {
+                if (background.going_on() && renderer && background_frames.size() < 180)
+                    if (auto f = waiting_frame ? std::move(waiting_frame) : billy::gx::next_frame_us(0)) background_frames.push_back(std::move(f));
+                SDL_Delay(background.going_on() ? 5 : 50);  // the system suspends the app meanwhile: this only runs on the way in and out
+                continue;
+            }
+            if (act.back) {
+                slept = qilin::host::slept_ms();  // (a phone asleep with the app away: not a computer that slept)
+                billy::request_background_pause(false);
+                if (audio && !focus_paused) audio->set_paused(false);
+                wait_control_release = true;
+                if (!background_frames.empty()) {
+                    for (; !background_frames.empty(); background_frames.pop_front()) draw_apart(std::move(background_frames.front()));
+                    renderer->discard_held();  // (no history for the pictures to come)
+                    arrived_ns = next_present_ns = 0;
+                    billy::interp::restart_cadence();
+                }
+            }
         }
 #endif
         // Full screen as last left (F11, Alt+Enter), kept for the next start.
         if (display && display->take_fullscreen_changed() && display->fullscreen() != settings.fullscreen) {
             settings.fullscreen = display->fullscreen();
             billy::save_settings_later(data, settings);  // (on the file thread: this one presents)
+        }
+        if (display && menu && !quit_by && !menu->scripted()) {
+            // A controller that was playing unplugged (its battery, a cable): the settings menu opens over
+            // the paused game, rather than the level going on without the player ([controls] pause_on_disconnect).
+            int joined = 0;
+            for (unsigned p = 0; p < billy::kPlayers; ++p) joined += display->pad_connected(int(p));
+            if (joined < joined_pads && settings.pause_on_disconnect && !menu->is_active()) {
+                rt::log("a controller that was playing was disconnected: the settings menu opens (pause_on_disconnect)");
+                menu->pause_for("A controller was disconnected: the game is paused. Connect it again, then close this menu (Esc).");
+            }
+            joined_pads = joined;
+            // The computer slept: the player comes back to a paused game ([display] pause_asleep).
+            if (const uint64_t now_ms = SDL_GetTicks(); now_ms >= next_sleep_look) {
+                next_sleep_look = now_ms + 250;
+                const uint64_t all = qilin::host::slept_ms();
+                if (all > slept + 5000) {
+                    rt::log("the computer slept for %.0f s", double(all - slept) / 1000.0);
+                    if (settings.pause_asleep) menu->pause_for("Paused: the computer slept.");
+                }
+                slept = all;
+            }
         }
         if (menu) {
 #if defined(QILIN_ANDROID)
@@ -1081,13 +1210,7 @@ int main(int argc, char** argv) {
             if (menu->is_open()) {  // the game is parked: the last picture, with the menu over it
                 wait_control_release = true;
                 analog_waiting = false;
-                billy::g_reset_button.store(false, std::memory_order_relaxed);
-                // Every controller at rest (and still plugged in: the game mustn't see them go).
-                for (unsigned p = 0; p < billy::kPlayers; ++p) {
-                    billy::GcPad rest = billy::gc_pad(int(p));
-                    rest = billy::GcPad{rest.connected, 0, 0, 0, 0, 0, 0, 0};
-                    billy::set_gc_pad(int(p), rest);
-                }
+                rest_pads();
                 display->rumble_off();
                 display->present_again();
                 // A scripted menu's picture (BILLY_MENU's shot), beside BILLY_DUMP's.
@@ -1105,6 +1228,28 @@ int main(int argc, char** argv) {
                 continue;
             }
         }
+#if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)
+        // [display] pause_unfocused: another window has the focus, the game parks (its time stopped, its
+        // sound paused) as for the menu, the last picture kept on screen; back when it has the focus again
+        // (the controls held then are let go first). Not before the first picture, nor while a save is waited for.
+        if (display && display->sdl_window()) {
+            const bool away = settings.pause_unfocused && !display->focused() && !quit_by && g_pictures_shown.load(std::memory_order_relaxed) != 0;
+            if (away != focus_paused) {
+                focus_paused = away;
+                billy::request_focus_pause(away);
+                if (audio) audio->set_paused(away);
+                rt::log(away ? "the window lost the focus: the game is paused (pause_unfocused)" : "the window has the focus: the game goes on");
+            }
+            if (focus_paused) {
+                wait_control_release = true, analog_waiting = false;
+                rest_pads();
+                display->rumble_off();
+                display->present_again();
+                SDL_Delay(16);
+                continue;
+            }
+        }
+#endif
         if (renderer) renderer->set_anisotropy(settings.anisotropy);  // the menu's, once it's closed (unchanged: nothing to do)
         billy::enhance::set_draw_distance(settings.draw_distance);
         if (renderer) renderer->set_lod_bias(float(settings.lod_bias) / 4.0f);
@@ -1403,6 +1548,17 @@ int main(int argc, char** argv) {
                 }
             }
         }
+        // A render resolution the graphics memory has no room for: the game goes on at the one it had.
+        if (const unsigned refused = renderer ? renderer->take_short() : 0u) {
+            const unsigned kept = renderer->scale();
+            rt::log("render resolution: not enough graphics memory for %ux: the game is drawn at %ux", refused, kept);
+            renderer_scale = kept;
+            if (menu) {
+                menu->set_running_scale(kept);
+                menu->notify("Not enough graphics memory for " + std::to_string(refused) + "x the console's resolution: the game is drawn at " +
+                             std::to_string(kept) + "x. A lower render resolution, or less multisampling, needs less.");
+            }
+        }
         // Every second: where a frame's time goes, for the F3 readout; every
         // 5 s, the log has it with how evenly frames reached the screen.
         if (display) report_timing(display.get(), menu.get(), audio.get(), renderer.get());
@@ -1647,6 +1803,7 @@ std::string disc_in_documents() {
             return {};
         }
         if (!qilin::host::ios::ask(found.empty() ? "No disc" : "More than one disc", text.c_str(), "Check again", "Quit")) {
+            qilin::rt::flush_log();
             std::fflush(nullptr);
             std::_Exit(0);
         }

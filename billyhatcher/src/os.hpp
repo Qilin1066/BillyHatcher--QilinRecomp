@@ -137,8 +137,10 @@ void request_pause(bool on);
 void request_pause_at(uint32_t frames);
 bool take_pause_at(uint32_t frames);  // the guest's retrace: true (once) when that pause is due
 // The same for the app in the background (iPadOS: main.cpp), a reason of its
-// own: the game stays parked until neither asks.
+// own: the game stays parked until none asks.
 void request_background_pause(bool on);
+// And for the window without the focus ([display] pause_unfocused).
+void request_focus_pause(bool on);
 bool game_parked();
 void park_if_requested();  // the guest's thread, at each retrace
 // Days since 1970-01-01 of a Gregorian date, and back.

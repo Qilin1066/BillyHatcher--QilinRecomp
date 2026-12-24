@@ -52,6 +52,7 @@
 #include "priority.hpp"
 #include "qilin/host/image.hpp"
 #include "qilin/rt/system.hpp"
+#include "qilin/rt/thread.hpp"
 
 namespace billy::gx {
 namespace rt = qilin::rt;
@@ -840,8 +841,6 @@ public:
         Replacement r;
     };
 
-    PackWorker() { std::thread([this] { run(); }).detach(); }
-
     void configure(const std::filesystem::path& load, const std::filesystem::path& dump) {
         std::lock_guard l(lock_);
         if (dump != wanted_dump_) {
@@ -849,6 +848,18 @@ public:
             failed_dumps_.clear();
             for (const Dump& job : dumps_) dump_bytes_ -= job.rgba.capacity();
             dumps_.clear();
+        }
+        // (With no thread to be had there are no packs until the folder is read again: the game's own
+        // textures are drawn. Asked for each time the settings say so.)
+        if (!running_) {
+            if (load.empty() && dump.empty()) return;
+            std::thread worker;
+            if (!rt::try_thread(worker, [this] { run(); })) {
+                rt::log("texture packs: the system has no thread to read them with: the game's own textures are drawn");
+                return;
+            }
+            worker.detach();
+            running_ = true;
         }
         wanted_load_ = load, wanted_dump_ = dump, ++wanted_;
         loads_.clear();
@@ -1088,6 +1099,7 @@ private:
     std::vector<Loaded> loaded_;
     bool busy_ = false;
     bool loading_ = false;
+    bool running_ = false;  // its thread is there
 };
 
 std::atomic<PackWorker*> g_worker{nullptr};
@@ -1778,8 +1790,22 @@ void bound_cache(Frame& frame) {
     }
 }
 
+namespace {
+std::mutex g_make_lock;  // (held while it works)
+MakeTextures g_make = nullptr;
+void* g_make_context = nullptr;
+}  // namespace
+void set_make_textures(MakeTextures make, void* context) {
+    std::lock_guard l(g_make_lock);
+    g_make = make, g_make_context = context;
+}
+
 void textures_end_frame(Frame& frame) {
     packs_end_frame(frame);
+    {
+        std::lock_guard l(g_make_lock);
+        if (g_make) g_make(g_make_context, frame);
+    }
     ++g_frame;
     if (!watching()) g_hashed.clear();
     else std::erase_if(g_hashed, [](const auto& e) { return g_hash_frame - e.second.frame > 600; });

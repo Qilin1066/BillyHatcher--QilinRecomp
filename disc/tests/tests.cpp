@@ -3,15 +3,18 @@
 // same in every way; malformed ones must be refused with a message that says
 // what is wrong. No game files (runs in CI).
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <map>
 #include <print>
 #include <random>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 #if defined(_WIN32)
@@ -26,9 +29,13 @@
 #include <sys/stat.h>
 #endif
 
+#include "archive_test.hpp"
 #include "compressed_disc_test.hpp"
+#include "container.hpp"
 #include "file.hpp"
 #include "qilin/disc/disc.hpp"
+#include "qilin/disc/image_check.hpp"
+#include "unpack.hpp"
 
 using namespace qilin::disc;
 namespace fs = std::filesystem;
@@ -379,7 +386,7 @@ void test_malformed(const fs::path& dir, const Bytes& good, const Node& root, co
     REFUSED(iso, "magic at 0x1C");
     with([](Bytes& d) { put32(d, 0x18, 0x5D1C9EA3), put32(d, 0x1C, 0); });
     REFUSED(iso, "Wii disc");
-    with([](Bytes& d) { put(d, 0x200, "NKIT v01"); });
+    with([](Bytes& d) { put(d, 0x200, "NKIT v02"); });
     REFUSED(iso, "NKit");
     with([](Bytes& d) { d.resize(100); });
     REFUSED(iso, "too short");
@@ -719,7 +726,522 @@ void test_malformed(const fs::path& dir, const Bytes& good, const Node& root, co
     }
 }
 
+// A .zip of `files`, stored or deflated (one literal-only block of fixed codes: this test's own writer).
+struct Zipped {
+    std::string name;
+    Bytes data;
+    bool deflate = false;
+};
+uint32_t crc32_of(const Bytes& data) {
+    uint32_t c = ~0u;
+    for (const uint8_t b : data) {
+        c ^= b;
+        for (int i = 0; i < 8; ++i) c = c >> 1 ^ (c & 1 ? 0xEDB88320u : 0);
+    }
+    return ~c;
+}
+Bytes deflate_literals(const Bytes& data) {
+    Bytes out;
+    uint32_t bits = 0;
+    int count = 0;
+    const auto put_bits = [&](uint32_t value, int n) {  // least significant first
+        bits |= value << count, count += n;
+        for (; count >= 8; count -= 8, bits >>= 8) out.push_back(static_cast<uint8_t>(bits));
+    };
+    const auto code = [&](uint32_t value, int n) {  // Huffman codes go most significant bit first
+        for (int i = n; i-- > 0;) put_bits(value >> i & 1, 1);
+    };
+    put_bits(1, 1), put_bits(1, 2);
+    for (const uint8_t b : data) b < 144 ? code(0x30u + b, 8) : code(0x190u + b - 144, 9);
+    code(0, 7);
+    if (count) put_bits(0, 8 - count);
+    return out;
+}
+Bytes write_zip(const std::vector<Zipped>& files, uint16_t flags = 0, uint16_t method = 0xFFFF, bool zip64 = false) {
+    Bytes out, directory;
+    const auto le = [](Bytes& to, uint64_t v, int n) {
+        for (int i = 0; i < n; ++i) to.push_back(static_cast<uint8_t>(v >> 8 * i));
+    };
+    for (const Zipped& f : files) {
+        const Bytes packed = f.deflate ? deflate_literals(f.data) : f.data;
+        const uint16_t m = method != 0xFFFF ? method : f.deflate ? 8 : 0;
+        const size_t at = out.size();
+        const auto fields = [&](Bytes& to) {
+            le(to, 20, 2), le(to, flags, 2), le(to, m, 2), le(to, 0, 4), le(to, crc32_of(f.data), 4);
+            le(to, zip64 ? 0xFFFFFFFFu : packed.size(), 4), le(to, zip64 ? 0xFFFFFFFFu : f.data.size(), 4), le(to, f.name.size(), 2);
+        };
+        le(out, 0x04034B50, 4), fields(out), le(out, 0, 2);
+        out.insert(out.end(), f.name.begin(), f.name.end());
+        out.insert(out.end(), packed.begin(), packed.end());
+        le(directory, 0x02014B50, 4), le(directory, 20, 2), fields(directory);
+        le(directory, zip64 ? 28 : 0, 2), le(directory, 0, 2), le(directory, 0, 2), le(directory, 0, 2), le(directory, 0, 4);
+        le(directory, zip64 ? 0xFFFFFFFFu : at, 4);
+        directory.insert(directory.end(), f.name.begin(), f.name.end());
+        if (zip64) le(directory, 1, 2), le(directory, 24, 2), le(directory, f.data.size(), 8), le(directory, packed.size(), 8), le(directory, at, 8);
+    }
+    const size_t at = out.size();
+    out.insert(out.end(), directory.begin(), directory.end());
+    if (zip64) {
+        const size_t end64 = out.size();
+        le(out, 0x06064B50, 4), le(out, 44, 8), le(out, 45, 2), le(out, 45, 2), le(out, 0, 4), le(out, 0, 4);
+        le(out, files.size(), 8), le(out, files.size(), 8), le(out, directory.size(), 8), le(out, at, 8);
+        le(out, 0x07064B50, 4), le(out, 0, 4), le(out, end64, 8), le(out, 1, 4);
+    }
+    le(out, 0x06054B50, 4), le(out, 0, 4), le(out, files.size(), 2), le(out, files.size(), 2);
+    le(out, zip64 ? 0xFFFFFFFFu : directory.size(), 4), le(out, zip64 ? 0xFFFFFFFFu : at, 4), le(out, 0, 2);
+    return out;
+}
+
+// A disc image inside a .zip reads as the image itself; what can't be read that way says why.
+void test_zip(const fs::path& dir, const Bytes& image, const Disc& iso) {
+    namespace t = qilin::compressed::testing;
+    t::Source source;
+    source.iso = image;
+    const Bytes rvz = t::write_wia(source, {true, t::kZstd, 0x8000});
+    const Zipped readme{"README.TXT", pattern(26, 3)}, companion{"__MACOSX/._game.iso", pattern(9, 4)};
+    const std::tuple<const char*, Bytes, Format> good[] = {
+        {"stored.zip", write_zip({readme, {"a folder/Game.ISO", image}}), Format::iso},
+        {"deflated.zip", write_zip({companion, {"Game.iso", image, true}, readme}), Format::iso},
+        {"rvz.zip", write_zip({{"Game (USA).rvz", rvz, true}, readme}), Format::rvz},
+        {"zip64.zip", write_zip({readme, {"Game.rvz", rvz, true}}, 0, 0xFFFF, true), Format::rvz},
+    };
+    for (const auto& [name, bytes, format] : good) {
+        write(dir / name, bytes);
+        const auto disc = Disc::open(dir / name);
+        if (!disc) std::println(stderr, "cannot open {}: {}", name, disc.error());
+        CHECK(disc && disc->format() == format);
+        if (disc) check_same(*disc, iso, image);
+    }
+    // Longer than the decoder's window and its noted states: read backwards, in pieces across them.
+    {
+        Bytes large = image;
+        const Bytes tail = pattern(9u << 20, 11);
+        large.insert(large.end(), tail.begin(), tail.end());
+        write(dir / "large.zip", write_zip({{"g.iso", large, true}}));
+        const auto disc = Disc::open(dir / "large.zip");
+        CHECK(disc.has_value());
+        for (size_t at = large.size() - 70'000; disc && at > 700'000; at -= 700'000) {
+            Bytes part(70'000);
+            CHECK(disc->read(at, part) && std::equal(part.begin(), part.end(), large.begin() + static_cast<ptrdiff_t>(at)));
+        }
+    }
+    const auto no = [&](const char* name, const Bytes& bytes, std::string_view why) {
+        write(dir / name, bytes);
+        const auto disc = Disc::open(dir / name);
+        CHECK(!disc && disc.error().contains(why) && disc.error().contains(name));
+        if (!disc && !disc.error().contains(why)) std::println(stderr, "{}", disc.error());
+    };
+    no("none.zip", write_zip({readme}), "no disc image");
+    no("empty.zip", write_zip({}), "no disc image");
+    no("two.zip", write_zip({{"a.iso", image}, {"b.rvz", rvz}}), "2 disc images");
+    no("locked.zip", write_zip({{"a.iso", image}}, 1), "password");
+    no("method.zip", write_zip({{"a.iso", image}}, 0, 98), "(98)");
+    no("folder.zip", write_zip({{"Game/sys/boot.bin", image}, {"Game/files/big.bin", image}}), "extracted disc");
+    Bytes cut = write_zip({{"a.iso", image}});
+    cut.resize(cut.size() / 2);
+    no("cut.zip", cut, "cut short");
+    // A byte changed inside: the disc's header is before it, so the damage shows in a read that covers it (the CRC).
+    {
+        Bytes hurt = write_zip({{"a.iso", image, true}});
+        hurt[hurt.size() - 200] ^= 0x10;
+        write(dir / "hurt.zip", hurt);
+        const auto disc = Disc::open(dir / "hurt.zip");
+        Bytes all(image.size());
+        const auto read = disc ? disc->read(0, all) : std::unexpected(disc.error());
+        CHECK(!read && read.error().contains("hurt.zip"));
+    }
+    no("game.7z", Bytes{'7', 'z', 0xBC, 0xAF, 0x27, 0x1C, 0, 4}, "a .7z cut short");
+    no("game.rar", Bytes{'R', 'a', 'r', '!', 0x1A, 7, 1, 0}, "RAR");
+    no("game.iso.gz", Bytes{0x1F, 0x8B, 8, 0, 0, 0, 0, 0}, "a .gz cut short");
+}
+
+// Every way a disc image comes: each gives the plain image's files and main.dol, or says what it is.
+void test_containers(const fs::path& parent, const Bytes& image, const Disc& iso, const Node& root) {
+    namespace m = qilin::disc::testing;
+    namespace t = qilin::compressed::testing;
+    const fs::path dir = parent / "containers";
+    fs::create_directories(dir);
+    const auto opens = [&](const fs::path& path, int line) {
+        const auto disc = Disc::open(path);
+        if (!disc) std::println(stderr, "{}: cannot open {}", line, disc.error());
+        CHECK(disc.has_value());
+        if (disc) check_same(*disc, iso, image);
+        const auto look = Disc::open(path, {{}, false});  // (as identify does)
+        const auto dol = look ? look->dol() : Result<Bytes>(std::unexpected(std::string()));
+        CHECK(dol && *dol == *iso.dol());
+        return disc.has_value();
+    };
+    const auto takes = [&](const char* name, const Bytes& bytes, int line) {
+        write(dir / name, bytes);
+        return opens(dir / name, line);
+    };
+#define TAKES(name, bytes) CHECK(takes(name, bytes, __LINE__))
+    const auto unpacked = [] { return unpacked_images().size(); };
+
+    // Longer than a disc's own size is nothing to it; and names that say nothing or something else.
+    Bytes longer = image;
+    longer.resize(image.size() + 5000);
+    TAKES("longer.iso", longer);
+    TAKES("no ending", image);
+    TAKES("picture.JPG", image);
+    {
+        const fs::path deep = dir / fs::path(u8"R\u00E9gion \u65E5\u672C") / std::string(120, 'x') / std::string(120, 'y');
+        fs::create_directories(native_path(deep));
+        const fs::path file = deep / fs::path(u8"\u30C7\u30A3\u30B9\u30AF.ISO");
+        write(native_path(file), image);
+        CHECK(opens(file, __LINE__));
+        std::error_code ec;
+        fs::remove_all(native_path(dir / fs::path(u8"R\u00E9gion \u65E5\u672C")), ec);
+    }
+
+    // Read in place.
+    TAKES("disc.iso.gz", m::write_gzip(image, deflate_literals(image)));
+    t::Source source;
+    source.iso = image;
+    const Bytes rvz = t::write_wia(source, {true, t::kZstd, 0x8000});
+    TAKES("disc.rvz.gz", m::write_gzip(rvz, deflate_literals(rvz)));
+    TAKES("odd name.zip", write_zip({{"Game", image, true}, {"readme.txt", pattern(500, 3)}}));
+    CHECK(unpacked() == 0);
+
+    // Unpacked once.
+    using m::Coder;
+    const Bytes text = pattern(300, 5);
+    TAKES("copy.7z", m::write_7z({{"disc.iso", image}}, Coder::copy));
+    CHECK(unpacked() == 1);
+    {
+        const auto count = unpacked_images();
+        const auto before = count.empty() ? fs::file_time_type() : fs::last_write_time(count[0].path);
+        CHECK(opens(dir / "copy.7z", __LINE__) && unpacked() == 1 && !count.empty() && fs::last_write_time(count[0].path) == before);
+    }
+    TAKES("lzma.7z", m::write_7z({{"readme.txt", text}, {"a/DISC.ISO", image}, {"b.txt", text}}, Coder::lzma, true));
+    TAKES("lzma2.7z", m::write_7z({{"disc.rvz", rvz}, {"b.txt", text}}, Coder::lzma2, true));
+    TAKES("bzip2.7z", m::write_7z({{"disc", image}}, Coder::bzip2));
+    TAKES("zstd.7z", m::write_7z({{"disc.gcm", image}}, Coder::zstd));
+    TAKES("disc.iso.xz", m::write_xz(image));
+    TAKES("disc.iso.bz2", m::pack7(Coder::bzip2, image));
+    TAKES("disc.iso.zst", m::pack7(Coder::zstd, image));
+    TAKES("inner.7z", m::write_7z({{"disc.iso", image}, {"x", text}}, Coder::lzma2));
+    // A .zip's own rarer methods.
+    const auto zipped = [&](uint16_t method, const Bytes& body) {
+        // (write_zip stores what it is given: the size, CRC-32 and packed size are put right after.)
+        Bytes zip = write_zip({{"disc.iso", body}}, 0, method);
+        for (const size_t at : {size_t{14}, zip.size() - 22 - 46 - 8 + 16}) {
+            const uint32_t crc = crc32_of(image), size = static_cast<uint32_t>(image.size());
+            for (size_t i = 0; i < 4; ++i) zip[at + i] = static_cast<uint8_t>(crc >> 8 * i), zip[at + 8 + i] = static_cast<uint8_t>(size >> 8 * i);
+        }
+        return zip;
+    };
+    Bytes lzma{9, 20, 5, 0};
+    lzma.insert(lzma.end(), std::begin(t::kLzmaProps), std::end(t::kLzmaProps));
+    m::add(lzma, t::lzma(image));
+    TAKES("deflate64.zip", zipped(9, m::deflate64(image)));
+    TAKES("bzip2.zip", zipped(12, m::pack7(Coder::bzip2, image)));
+    TAKES("lzma.zip", zipped(14, lzma));
+    TAKES("zstd.zip", zipped(93, m::pack7(Coder::zstd, image)));
+    TAKES("xz.zip", zipped(95, m::write_xz(image)));
+    {   // deflate64's far distances: 50,000 bytes, then the same again.
+        const Bytes half = pattern(50'000, 77);
+        m::Deflate64 d;
+        for (const uint8_t b : half) d.literal(b);
+        d.match(50'000, 31, 50'000 - 49'153, 14);
+        const Bytes body = d.end();
+        auto out = qilin::compressed::unpack_deflate({t::reader(body), 0, body.size()}, true);
+        Bytes got(100'001);
+        const auto n = out ? (*out)->next(got) : Result<size_t>(size_t{0});
+        CHECK(n && *n == 100'000 && std::equal(half.begin(), half.end(), got.begin()) && std::equal(half.begin(), half.end(), got.begin() + 50'000));
+    }
+
+    // In parts.
+    const auto part = [&](const Bytes& all, size_t from, size_t to) { return Bytes(all.begin() + static_cast<ptrdiff_t>(from), all.begin() + static_cast<ptrdiff_t>(std::min(to, all.size()))); };
+    const auto cut = [&](const Bytes& all, const std::vector<std::string>& names) {
+        const size_t step = all.size() / names.size() + 1;
+        for (size_t i = 0; i < names.size(); ++i) write(dir / names[i], part(all, i * step, (i + 1) * step));
+    };
+    cut(image, {"cut.iso.001", "cut.iso.002", "cut.iso.003"});
+    CHECK(opens(dir / "cut.iso.001", __LINE__) && opens(dir / "cut.iso.003", __LINE__));
+    cut(image, {"cut.part1.iso", "cut.part2.iso"});
+    CHECK(opens(dir / "cut.part1.iso", __LINE__));
+    cut(m::write_7z({{"disc.iso", image}}, Coder::lzma2, true), {"cut.7z.001", "cut.7z.002"});
+    CHECK(opens(dir / "cut.7z.002", __LINE__));
+    {   // A .zip in parts counts its offsets from the part they are in.
+        Bytes zip = write_zip({{"disc.iso", image, true}});
+        zip.insert(zip.begin(), {'P', 'K', 7, 8});
+        const size_t end = zip.size() - 22, directory = end - 46 - 8, first = zip.size() / 2;
+        const auto put16le = [&](size_t at, size_t v) { zip[at] = static_cast<uint8_t>(v), zip[at + 1] = static_cast<uint8_t>(v >> 8); };
+        const auto put32le = [&](size_t at, size_t v) { put16le(at, v & 0xFFFF), put16le(at + 2, v >> 16); };
+        put32le(directory + 42, 4);  // (its first part's fourth byte)
+        put16le(end + 4, 1), put16le(end + 6, 1), put32le(end + 16, directory - first);
+        write(dir / "parts.z01", part(zip, 0, first)), write(dir / "parts.zip", part(zip, first, zip.size()));
+        CHECK(opens(dir / "parts.zip", __LINE__) && opens(dir / "parts.z01", __LINE__));
+    }
+
+    // A disc in a disc's file, and one shrunk by NKit: the same files, elsewhere on the disc.
+    const auto same_files = [&](const char* name, const Bytes& bytes) {
+        write(dir / name, bytes);
+        const auto disc = Disc::open(dir / name);
+        if (!disc) std::println(stderr, "cannot open {}", disc.error());
+        CHECK(disc && disc->dol() == iso.dol() && disc->file_count() == iso.file_count());
+        if (!disc) return false;
+        for (const Entry& e : iso.entries()) {
+            const Entry* const here = disc->find(e.path);
+            Bytes a(e.size), b(e.size);
+            CHECK(here && here->directory == e.directory && here->size == e.size && (e.directory || (iso.read_file(e, 0, a) && disc->read_file(*here, 0, b) && a == b)));
+        }
+        const auto problems = verify(*disc);
+        for (const std::string& p : problems) std::println(stderr, "{}: {}", name, p);
+        CHECK(problems.empty());
+        return true;
+    };
+    const Bytes nkit = m::write_nkit(image, 0x4000), tgc = m::write_tgc(image, 0x4000);
+    CHECK(same_files("disc.tgc", tgc));
+    CHECK(same_files("disc.nkit.iso", nkit));
+    CHECK(same_files("disc.nkit.gcz", t::write_gcz(nkit, 0x800)));
+    CHECK(same_files("nkit.7z", m::write_7z({{"disc.nkit.iso", nkit}}, Coder::lzma)));
+    CHECK(m::crc32(nkit) == m::crc32(image));
+    if (const auto r = Disc::open(dir / "disc.nkit.iso"); r) {
+        CHECK(r->nkit() && !iso.nkit());
+        CHECK(extract(*r, dir / "from nkit") && contents(dir / "from nkit" / "files") == contents(parent / "folder" / "files") && Disc::open(dir / "from nkit"));
+    }
+    (void)root;
+
+    // verify's words for them.
+    const auto checked = [&](const char* name, std::string_view what, bool whole = true) {
+        const auto r = check_image(dir / name);
+        std::string said = r ? "" : r.error();
+        if (r)
+            for (const auto* list : {&r->problems, &r->checked, &r->unproved})
+                for (const std::string& line : *list) said += line + "\n";
+        CHECK(r && r->problems.empty() == whole && said.contains(what));
+        if (!r || r->problems.empty() != whole || !said.contains(what)) std::println(stderr, "{}: {}", name, said);
+    };
+    checked("lzma.7z", "the .7z's checksum of the image matched");
+    checked("disc.iso.gz", "the .gz's CRC-32 of the image matches");
+    checked("cut.iso.001", "the image's 3 parts are there");
+    checked("disc.nkit.iso", "is the one NKit gave it");
+    Bytes hurt = nkit;
+    hurt.back() ^= 1;
+    write(dir / "hurt.nkit.iso", hurt);
+    checked("hurt.nkit.iso", "isn't as NKit made it", false);
+
+    // What can't be read, by name; and nothing of it stays in the cache.
+    const size_t kept = unpacked();
+    const auto no = [&](const char* name, const Bytes& bytes, std::string_view why) {
+        write(dir / name, bytes);
+        const auto disc = Disc::open(dir / name);
+        CHECK(!disc && disc.error().contains(why) && disc.error().contains(name));
+        if (disc) std::println(stderr, "{} opened", name);
+        else if (!disc.error().contains(why)) std::println(stderr, "{}", disc.error());
+    };
+    const auto text_file = [](std::string_view s) { return Bytes(s.begin(), s.end()); };
+    no("two.7z", m::write_7z({{"a.iso", image}, {"b.iso", image}}, Coder::copy), "2 disc images");
+    no("none.7z", m::write_7z({{"a.txt", text}}, Coder::copy), "a .7z with no disc image");
+    no("locked.7z", m::write_7z({{"a.iso", image}}, Coder::aes), "password");
+    hurt = m::write_7z({{"a.iso", image}}, Coder::lzma2);
+    hurt[hurt.size() / 2] ^= 0x40;
+    no("hurt.7z", hurt, "can't be unpacked");
+    hurt = m::write_7z({{"a.iso", image}}, Coder::copy);
+    hurt[4000] ^= 0x40;
+    no("hurt copy.7z", hurt, "CRC-32");
+    hurt = m::write_xz(image);
+    hurt.resize(hurt.size() - 40);
+    no("cut.xz", hurt, "cut short");
+    no("deep.gz", [&] {
+        Bytes b = image;
+        for (int i = 0; i < 5; ++i) b = m::write_gzip(b, deflate_literals(b));
+        return b;
+    }(), "archives inside archives");
+    write(dir / "lost.iso.002", part(image, 0x100, 0x5000));
+    CHECK(!Disc::open(dir / "lost.iso.002") && Disc::open(dir / "lost.iso.002").error().contains("lost.iso.001 isn't beside it"));
+    write(dir / "alone.z01", part(image, 0x100, 0x5000));
+    CHECK(!Disc::open(dir / "alone.z01") && Disc::open(dir / "alone.z01").error().contains("alone.zip"));
+    // Two whole discs called part 1 and 2 aren't joined.
+    write(dir / "both.part1.iso", image), write(dir / "both.part2.iso", image);
+    CHECK(opens(dir / "both.part2.iso", __LINE__));
+    no("game.cue", text_file("FILE \"game.bin\" BINARY\r\n  TRACK 01 MODE1/2352\r\n"), "a CUE sheet");
+    no("game.gdi", text_file("3\n1 0 4 2352 track01.bin 0\n2 450 0 2352 track02.raw 0\n"), "a GDI sheet");
+    no("page.iso", text_file("\n<!DOCTYPE html><html>"), "a web page");
+    no("game.dol", *iso.dol(), "a program alone");
+    Bytes b(0x400);
+    put(b, 0, "\x7F" "ELF");
+    no("game.elf", b, "a program alone");
+    b.assign(0x400, 0), put(b, 257, "ustar");
+    no("game.tar", b, "a tar archive");
+    b.assign(0x400, 0), put(b, 0, "WII\1DISC");
+    no("game.wdf", b, "a WDF image");
+    b.assign(0x400, 0), put(b, 0, "CISO"), b[4] = 0x18;
+    no("game.cso", b, "a CSO image");
+    b.assign(0x400, 0), std::fill_n(b.begin() + 1, 10, uint8_t{0xFF});
+    no("track01.bin", b, "a track of a CD or GD-ROM");
+    b.assign(0x400, 0), put(b, 0, "MComprHD"), b[15] = 5;
+    no("dvd.chd", b, "extractraw");
+    b[55] = 0x80, put(b, 0x80, "CHGD");
+    no("arcade.chd", b, "has no key");
+    hurt = tgc, put32(hurt, 0x34, 0x7FFFFFFF);
+    no("hurt.tgc", hurt, "damaged");
+    CHECK(unpacked() == kept);
+
+    // What isn't a disc is told from its front: nothing is unpacked for it, whatever its size.
+    Bytes wii = image;
+    put32(wii, 0x18, 0x5D1C9EA3), put32(wii, 0x1C, 0);
+    no("wii.7z", m::write_7z({{"a.iso", wii}}, Coder::lzma2), "a Wii disc");
+    no("wii.iso.zst", m::pack7(Coder::zstd, wii), "a Wii disc");
+    no("zeros.bz2", m::pack7(Coder::bzip2, Bytes(200'000)), "isn't a GameCube disc image");
+    no("page.7z", m::write_7z({{"a.iso", text_file(std::string("<!doctype html>") + std::string(20'000, ' '))}}, Coder::copy), "a web page");
+    // An .xz with zeros after it, as is allowed; and nothing but zeros.
+    Bytes padded = m::write_xz(image);
+    padded.resize((padded.size() + 3) / 4 * 4 + 2'500'000);
+    Bytes unfilled(padded.begin(), padded.begin() + 1000);
+    unfilled.resize(3'000'001);
+    no("unfilled.xz", unfilled, "cut short");
+    CHECK(unpacked() == kept);
+    {
+        const auto r = qilin::compressed::open_xz(t::reader(padded), 0, padded.size());
+        CHECK(r && r->size == image.size());
+    }
+    // Parts of two sets: .002 is of another length.
+    cut(image, {"mixed.iso.001", "mixed.iso.002", "mixed.iso.003"});
+    write(dir / "mixed.iso.002", part(image, 0x1000, 0x1800));
+    CHECK(!Disc::open(dir / "mixed.iso.001") && Disc::open(dir / "mixed.iso.001").error().contains("mixed.iso.002 is 2048 bytes"));
+    {   // An archive without a checksum, changed between its ends: not the one unpacked before.
+        Bytes one = image;
+        one.resize(image.size() + 400'000);
+        const auto raw = [&](uint8_t mark) {
+            one[image.size() + 100'000] = mark;
+            Bytes b = m::pack7(Coder::zstd, one);
+            b[4] &= 0xFB;  // (no checksum)
+            return b;
+        };
+        const auto marked = [&] {
+            const auto c = open_container(dir / "same.zst");
+            uint8_t b = 0;
+            return c && c->file->read_at(image.size() + 100'000, std::span(&b, 1)) ? b : uint8_t{0};
+        };
+        write(dir / "same.zst", raw(1));
+        const auto date = fs::last_write_time(dir / "same.zst");
+        CHECK(marked() == 1);
+        write(dir / "same.zst", raw(2));
+        fs::last_write_time(dir / "same.zst", date + std::chrono::seconds(5));
+        CHECK(marked() == 2);
+    }
+    {   // The cache's folder may hold other files; what an unpacking left goes with the next one.
+        const fs::path left = unpacked_folder() / "a-0123456789abcdef.image.999999999-1.partial", other = unpacked_folder() / "my own.image";
+        write(left, text), write(other, text);
+        const auto listed = unpacked_images();
+        CHECK(std::ranges::none_of(listed, [&](const UnpackedImage& u) { return u.path == other; }));
+        CHECK(std::ranges::any_of(listed, [&](const UnpackedImage& u) { return u.path == left; }));
+        TAKES("next.7z", m::write_7z({{"next.iso", image}}, Coder::copy));
+        CHECK(!fs::exists(left) && fs::exists(other));
+    }
+
+    // Into a file of one's own; and an image that needs none.
+    CHECK(unpack_container(dir / "lzma.7z", dir / "out.iso", {}) == true && fs::file_size(dir / "out.iso") == image.size());
+    CHECK(!unpack_container(dir / "lzma.7z", dir / "out.iso", {}));
+    CHECK(unpack_container(dir / "longer.iso", dir / "none.iso", {}) == false && !fs::exists(dir / "none.iso"));
+#undef TAKES
+}
+
 }  // namespace
+
+// The whole-image check: a byte changed, or an end missing, in each kind of image that can show it.
+void test_image_check(const fs::path& dir, const Bytes& disc) {
+    namespace t = qilin::compressed::testing;
+    const auto hex_of = [](std::string_view text) {
+        std::string out;
+        for (const uint8_t b : sha1(std::span(reinterpret_cast<const uint8_t*>(text.data()), text.size()))) out += std::format("{:02x}", b);
+        return out;
+    };
+    CHECK(hex_of("") == "da39a3ee5e6b4b0d3255bfef95601890afd80709");
+    CHECK(hex_of("abc") == "a9993e364706816aba3e25717850c26c9cd0d89d");
+    CHECK(hex_of("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq") == "84983e441c3bd26ebaae4aa1f95129e5e54670f1");
+
+    // `why` empty: nothing is wrong.
+    const auto expect = [&](const char* name, const Bytes& bytes, std::string_view why) {
+        write(dir / name, bytes);
+        uint64_t last = 0, all = 0;
+        const auto r = check_image(dir / name, [&](uint64_t done, uint64_t total) { CHECK(done >= last); last = done; all = total; });
+        std::string problems = r ? "" : r.error();
+        if (r)
+            for (const std::string& p : r->problems) problems += p + "\n";
+        const bool right = why.empty() ? r && r->problems.empty() && last == all && !r->checked.empty() : problems.contains(why);
+        CHECK(right);
+        if (!right) std::println(stderr, "{}: {}", name, problems);
+    };
+    // The writers leave the hashes, checksums and file size empty: filled in here.
+    const auto seal = [](Bytes image) {
+        const auto put_hash = [&](size_t at, size_t from, size_t size) {
+            const auto h = sha1(std::span(image).subspan(from, size));
+            std::ranges::copy(h, image.begin() + static_cast<ptrdiff_t>(at));
+        };
+        put_hash(0x10, 0x48, get32(image, 0xC));
+        put32(image, 0x2C, 0), put32(image, 0x30, static_cast<uint32_t>(image.size()));
+        put_hash(0x34, 0, 0x34);
+        return image;
+    };
+    t::Source source;
+    source.iso = disc;
+    const Bytes rvz = seal(t::write_wia(source, {true, t::kZstd, 0x8000}));
+    expect("whole.rvz", rvz, "");
+    expect("whole.wia", seal(t::write_wia(source, {false, t::kLzma, 0x200000})), "");
+    // WIA's purge: a byte changed inside a chunk still unpacks, and only the chunk's SHA-1 shows it.
+    t::purge_hash = sha1;
+    Bytes purged = seal(t::write_wia(source, {false, t::kPurge, 0x200000}));
+    t::purge_hash = nullptr;
+    expect("whole-purge.wia", purged, "");
+    size_t tail = disc.size() - 16;  // the last 16 bytes of the disc with no zero among them: in a segment as they are
+    while (tail && std::count(disc.begin() + static_cast<ptrdiff_t>(tail), disc.begin() + static_cast<ptrdiff_t>(tail + 16), uint8_t{0})) --tail;
+    const auto place = std::search(purged.begin(), purged.end(), disc.begin() + static_cast<ptrdiff_t>(tail), disc.begin() + static_cast<ptrdiff_t>(tail + 16));
+    CHECK(place != purged.end());
+    if (place != purged.end()) *place ^= 1;
+    expect("hurt-purge.wia", purged, "doesn't match its SHA-1");
+    Bytes hurt = rvz;
+    hurt[0x48 + 0x20] ^= 1;  // (the disc's title, in the image's own copy of its header)
+    expect("header.rvz", hurt, "second header is damaged");
+    hurt = rvz;
+    hurt.push_back(0);
+    expect("longer.rvz", hurt, "longer than it should be");
+    // A chunk that no longer unpacks: a Zstandard frame loses its magic number (the last two are the tables).
+    hurt = rvz;
+    const uint8_t magic[] = {0x28, 0xB5, 0x2F, 0xFD};
+    std::vector<size_t> frames;
+    for (auto at = hurt.begin(); (at = std::search(at, hurt.end(), std::begin(magic), std::end(magic))) != hurt.end(); ++at)
+        frames.push_back(static_cast<size_t>(at - hurt.begin()));
+    CHECK(frames.size() >= 3);
+    if (frames.size() >= 3) hurt[frames[frames.size() - 3]] ^= 0xFF;
+    expect("chunk.rvz", hurt, "can't be read, ");
+
+    // GCZ: one block's stored checksum, then the block.
+    Bytes gcz = t::write_gcz(disc, 0x4000);
+    const auto le = [&](size_t at, int bytes) {
+        uint64_t v = 0;
+        for (int i = bytes; i-- > 0;) v = v << 8 | gcz[at + static_cast<size_t>(i)];
+        return v;
+    };
+    const size_t count = static_cast<size_t>(le(28, 4)), data = 32 + count * 12;
+    const uint64_t kStored = 1ull << 63;
+    for (size_t i = 0; i < count; ++i) {
+        const uint64_t pointer = le(32 + 8 * i, 8), start = pointer & ~kStored;
+        const uint64_t end = pointer & kStored ? start + std::min<uint64_t>(0x4000, disc.size() - i * 0x4000)
+                             : i + 1 < count   ? le(40 + 8 * i, 8) & ~kStored
+                                               : le(8, 8);
+        uint32_t a = 1, b = 0;
+        for (uint64_t p = start; p < end; ++p) a = (a + gcz[data + static_cast<size_t>(p)]) % 65521, b = (b + a) % 65521;
+        for (size_t k = 0; k < 4; ++k) gcz[32 + 8 * count + 4 * i + k] = static_cast<uint8_t>((b << 16 | a) >> (8 * k));
+    }
+    expect("whole.gcz", gcz, "");
+    gcz.back() ^= 1;
+    expect("hurt.gcz", gcz, "don't match their checksums");
+
+    // An ISO shows only that it ends too soon; in a .zip, any change.
+    expect("whole.iso", disc, "");
+    expect("short.iso", Bytes(disc.begin(), disc.begin() + static_cast<ptrdiff_t>(disc.size() / 2)), "cut short");
+    Bytes zip = write_zip({{"a.iso", disc}});
+    expect("whole.zip", zip, "");
+    zip[200 + disc.size() / 2] ^= 1;
+    expect("hurt-stored.zip", zip, "CRC-32");
+    zip = write_zip({{"a.iso", disc, true}});
+    zip[zip.size() - 200] ^= 0x10;
+    expect("hurt-deflated.zip", zip, "damaged");
+}
 
 int main() {
     // A name with a space and letters outside ASCII: paths must survive both. Its own to this run:
@@ -839,6 +1361,12 @@ int main() {
                 Bytes gcz = t::write_gcz(padded, 0x4000);
                 for (int i = 0; i < 8; ++i) gcz[16 + i] = static_cast<uint8_t>(uint64_t{image.size()} >> (8 * i));
                 write(dir / "padded.gcz", gcz);
+                // Stored as it is, padding and all: whole as well, and the check says so.
+                Bytes plain = t::write_gcz(padded, 0x4000, true);
+                for (int i = 0; i < 8; ++i) plain[16 + i] = static_cast<uint8_t>(uint64_t{image.size()} >> (8 * i));
+                write(dir / "padded-stored.gcz", plain);
+                const auto whole = check_image(dir / "padded-stored.gcz");
+                CHECK(whole && whole->problems.empty());
                 const auto disc = Disc::open(dir / "padded.gcz");
                 if (!disc) std::println(stderr, "cannot open padded.gcz: {}", disc.error());
                 CHECK(disc && disc->format() == Format::gcz);
@@ -863,6 +1391,11 @@ int main() {
             const auto wii = Disc::open(dir / "wii.rvz");
             CHECK(!wii && wii.error().contains("Wii disc") && wii.error().contains("wii.rvz"));
         }
+
+        test_zip(dir, image, *iso);
+        qilin::disc::testing::set_cache(dir / "cache");
+        test_containers(dir, image, *iso, root);
+        test_image_check(dir, image);
 
         // Extracted from each, the folder is the one written here; and a disc moved is still a disc.
         const auto original = contents(dir / "folder");

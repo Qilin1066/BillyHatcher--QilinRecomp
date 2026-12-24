@@ -4,6 +4,8 @@
 // on Windows before 10 version 1903, which ignores it): a narrow getenv would give the name in the
 // ANSI code page, with '?' for what it lacks. (From Mario Kart: Double Dash!! QilinRecomp.)
 #include "qilin/host/paths.hpp"
+#include "qilin/host/quit_request.hpp"
+#include "qilin/host/start_mark.hpp"
 
 #include <chrono>
 #include <cstdio>
@@ -67,6 +69,23 @@ int main(int argc, char** argv) {
     std::ifstream in(want / u8"セーブ.gci", std::ios::binary);
     check(std::string(std::istreambuf_iterator<char>(in), {}) == "saved", "and read back");
     in.close();
+    // A start that never showed a picture is known at the next one, and only then.
+    if (!std::getenv("QILIN_VULKAN_LAYERS")) {
+        const fs::path mark = got / "billy.starting";
+        check(qilin::host::begin_start(got).empty() && fs::exists(mark, ec), "a first start leaves its mark, and changes nothing");
+        check(!qilin::host::begin_start(got).empty() && fs::exists(mark, ec), "after a start that showed no picture, other programs' overlays are left out");
+        qilin::host::start_done();
+        check(!fs::exists(mark, ec) && qilin::host::begin_start(got).empty(), "the first picture takes the mark away");
+        qilin::host::start_done();
+    }
+    {
+        bool soon = true;
+        check(!qilin::host::quit_requested(&soon) && !soon, "nobody has asked the program to end");
+        qilin::host::request_quit();
+        check(qilin::host::quit_requested(&soon) && !soon, "a request to end is seen");
+        qilin::host::request_quit(true);
+        check(qilin::host::quit_requested(&soon) && soon, "and that the system ends the program itself soon");
+    }
     std::printf("data folder: %s\n", qilin::utf8_path(got).c_str());
     fs::remove_all(want, ec);
     return failures ? 1 : 0;

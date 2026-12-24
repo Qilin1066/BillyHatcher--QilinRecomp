@@ -1761,6 +1761,57 @@ void test_cfg_switches() {
         CHECK(proven_two(f, 0x80003280, 0x80003288));
         CHECK(std::ranges::find(starts, 0x80003288u) == starts.end());
     }
+    // The table base in rB and the scaled index in rA (lwzx adds the two).
+    {
+        const SwitchCase c{{{0x80003260, 0x28030001},                            // cmplwi r3,1
+                            {0x80003264, P::bc(0x80003264, 12, 1, 0x80003284)},  // bgt default
+                            {0x80003268, 0x3C808000},                            // lis r4,0x8000
+                            {0x8000326C, 0x5465103A},                            // slwi r5,r3,2
+                            {0x80003270, 0x38845040},                            // addi r4,r4,0x5040
+                            {0x80003274, 0x7C05202E},                            // lwzx r0,r5,r4
+                            {0x80003278, mtctr_r0},
+                            {0x8000327C, bctr},
+                            {0x80003280, P::li(3, 0)},
+                            {0x80003284, blr},
+                            {0x80003288, P::li(3, 1)},
+                            {0x8000328C, P::b(0x8000328C, 0x80003284)}},
+                           {0x80003280, 0x80003288}};
+        CHECK(proven_two(run_switch(c), 0x80003280, 0x80003288));
+    }
+    // A nibble's switch with no compare (clrlslwi r0,r3,28,2: rlwinm r0,r3,2,26,29): 16 entries.
+    {
+        SwitchCase c{{{0x80003260, 0x3C808000},  // lis r4,0x8000
+                      {0x80003264, 0x546016BA},  // rlwinm r0,r3,2,26,29
+                      {0x80003268, 0x38845040},  // addi r4,r4,0x5040
+                      {0x8000326C, 0x7C04002E},  // lwzx r0,r4,r0
+                      {0x80003270, mtctr_r0},
+                      {0x80003274, bctr},
+                      {0x80003278, P::li(3, 0)},
+                      {0x8000327C, blr},
+                      {0x80003280, P::li(3, 1)},
+                      {0x80003284, blr}},
+                     {}};
+        for (uint32_t k = 0; k < 17; ++k) c.table.push_back(k % 2 ? 0x80003280 : 0x80003278);
+        const auto f = run_switch(c);
+        CHECK(f && f->jtabs.size() == 1 && f->jtabs[0].proven && f->jtabs[0].entries.size() == 16);
+    }
+    // A bgt that only skips an instruction on the way to the same bctr bounds nothing.
+    {
+        const SwitchCase c{{{0x80003260, 0x28030001},                            // cmplwi r3,1
+                            {0x80003264, P::bc(0x80003264, 12, 1, 0x8000326C)},  // bgt over the next
+                            {0x80003268, P::li(6, 0)},
+                            {0x8000326C, 0x3C808000},                            // lis r4,0x8000
+                            {0x80003270, 0x5465103A},                            // slwi r5,r3,2
+                            {0x80003274, 0x38845040},                            // addi r4,r4,0x5040
+                            {0x80003278, 0x7C04282E},                            // lwzx r0,r4,r5
+                            {0x8000327C, mtctr_r0},
+                            {0x80003280, bctr},
+                            {0x80003284, P::li(3, 0)},
+                            {0x80003288, blr}},
+                           {0x80003284, 0x80003288}};
+        const auto f = run_switch(c);
+        CHECK(f && (f->jtabs.empty() || !f->jtabs[0].proven));
+    }
     // The bound check after the shift, and the index register reused for the
     // table's address after the check.
     {
@@ -2089,6 +2140,32 @@ void test_poll_loops() {
     CHECK(!loop({0x800DC7B8, 0x50040800, 0x2C000000, 0x4182FFF4}));
     // ... where rlwinm r4,r0,1,0,0 writes it afresh.
     CHECK(loop({0x800DC7B8, 0x54040800, 0x2C000000, 0x4182FFF4}));
+    // A call in a poll loop is to a pure function, which may not touch its caller's frame: with no
+    // frame of its own (simple_effects refuses stwu), r1 is the caller's.
+    const auto program = [](uint32_t start) {
+        std::vector<std::pair<uint32_t, ppc::Insn>> v;
+        const auto put = [&](std::initializer_list<uint32_t> words) {
+            uint32_t a = start;
+            for (uint32_t w : words) v.emplace_back(a, ppc::decode(w)), a += 4;
+        };
+        if (start == 0x80002000) put({0x80630000, 0x4E800020});  // lwz r3,0(r3); blr
+        if (start == 0x80002100) put({0x90610008, 0x4E800020});  // stw r3,8(r1); blr
+        if (start == 0x80002200) put({0x80610008, 0x4E800020});  // lwz r3,8(r1); blr
+        if (start == 0x80002300) put({0x2C030000, 0x4D820020, 0x38600001, 0x4E800020});  // cmpwi r3,0; beqlr; li r3,1; blr
+        if (start == 0x80002400) put({0x4D820020, 0x38600001, 0x4E800020});  // beqlr; li r3,1; blr: tests its caller's cr0
+        return v;
+    };
+    RegEffects e;
+    CHECK(pure_function(0x80002000, program, e) && e.reads == 8u && e.writes == 8u);
+    RegEffects store, load;
+    CHECK(!pure_function(0x80002100, program, store) && !pure_function(0x80002200, program, load));
+    RegEffects own, callers;
+    CHECK(pure_function(0x80002300, program, own) && own.cr_reads == 0 && own.cr_writes == 1u);
+    CHECK(pure_function(0x80002400, program, callers) && callers.cr_reads == 1u);
+    // stw r3,8(r1) at the foot, lhz r4,10(r1) at the head: the halfword is the stored word's.
+    CHECK(!loop({0xA081000A, 0x800DC7B8, 0x7C030378, 0x90610008, 0x2C000000, 0x4082FFEC}));
+    // mftb r3; subf r0,r4,r3; cmplwi r0,100; blt back: a wait on the clock, which changes by itself.
+    CHECK(!loop({0x7C6C42E6, 0x7C041850, 0x28000064, 0x4180FFF4}));
 }
 
 // Single mode's psq_l and psq_st (rt::psq_load_s, psq_store_s) at a GQR other than GQR0, inline

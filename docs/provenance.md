@@ -42,6 +42,22 @@ None of these is copied into the repository. CMake fetches each at a pinned vers
 - **Andrew Church's PowerPC 750CL tests** ("No copyright is claimed on this file"): the segment values and individual results in `recomp/tests/tests.cpp` and `recomp/tests/fp/fp_check.py`. The file says its routine was validated on a real Espresso, the Wii U's 750CL-compatible processor. It doesn't say how its author obtained the segment values. They replace the 57 `frsqrte` test pairs from Dolphin's FloatUtilsTest.cpp and TestValues.h (Copyright 2018 and 2021 Dolphin Emulator Project, GPL-2.0-or-later).
 - **Releases made before this change contain the old code**, and stay under the licences they were distributed with.
 
+## File formats
+
+The readers of archives and disc images in `disc/` were written for these projects. What they know of the formats comes from:
+
+| Format | Source |
+|---|---|
+| `.7z`, LZMA, LZMA2 | `7zFormat.txt` and the LZMA specification in the LZMA SDK (public domain) |
+| `.xz` | the .xz file format (public domain) |
+| `.gz`, deflate | RFC 1952 and RFC 1951 |
+| `.zip`, deflate64 | PKWARE's APPNOTE |
+| NKit's first format | its author's description of it (the GBAtemp wiki's page NKit/NKitFormat) |
+| `.tgc` | the field names in the `nod` library's reader (MIT or Apache-2.0); no code was taken |
+| `.chd`, to name it only | libchdr's `chd.h` (BSD-3-Clause) |
+
+The NKit and `.tgc` readers have been tested with images the tests make, not with real ones.
+
 ## Public repository and releases
 
 Publish project source, synthetic tests, documentation, and original or appropriately licensed assets. Keep disc images, executable dumps, lifted game code and binaries, extracted game resources, symbol lists, frame dumps and screenshots, and internal SDK files out of commits, release assets and CI artifacts. Address constants and range tables for the one supported build (`billyhatcher/src/build.hpp`, `data/GEZE8P/plan.tsv`, the `kReplacements` tables) are fine. CI builds without a disc image and tests with synthetic fixtures.

@@ -46,6 +46,11 @@ int32_t texture_from_copy(uint32_t address, uint32_t width, uint32_t height, uin
 inline constexpr size_t kCacheEntries = 2048;
 inline constexpr size_t kCacheBytes = size_t(512) << 20;
 void textures_end_frame(Frame& frame);
+// The renderer's part in it, on the recorder's thread: `make` sees each frame before it is handed over,
+// and may make the images of its new textures there (Frame::made_textures) rather than leave them to the
+// main thread, which is showing pictures meanwhile. Null: none; one at work is waited for.
+using MakeTextures = void (*)(void* context, Frame& frame);
+void set_make_textures(MakeTextures make, void* context);
 // BP 0x66: the GPU's texture cache was invalidated (texture data may have changed).
 void textures_invalidated();
 

@@ -22,6 +22,9 @@
 //   one gap rather than many small ones.
 #pragma once
 
+#include <array>
+#include <functional>
+#include <thread>
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -368,6 +371,75 @@ private:
     Biquad high_pass_, low_pass_;
 };
 
+// When to go back to the settings' device while the system's default stands in for it. One plugged
+// in again: at the next look (every 3 s). One that won't open: 30 s later. One that is listed but
+// takes no sound (a driver that hangs) was gone back to every 3 s, a second and more of silence
+// each time, for as long as the game ran: where it stops again within a minute of the return, the
+// next is 30 s later, then twice as long each time, to ten minutes. Times in nanoseconds.
+class DeviceReturn {
+public:
+    static constexpr uint64_t kSecond = 1'000'000'000, kLook = 3 * kSecond;
+    bool look_due(uint64_t now) {  // whether to see if it is listed now
+        if (looked_ && now - looked_ < kLook) return false;
+        looked_ = now;
+        return true;
+    }
+    bool go_back(uint64_t now, bool listed) {  // after that look
+        if (!listed) not_before_ = wait_ = returned_ = 0;  // (unplugged: as new when it is there again)
+        return listed && now >= not_before_;
+    }
+    void returned(uint64_t now) { returned_ = now; }
+    void refused(uint64_t now) { not_before_ = now + 30 * kSecond; }
+    // It stopped asking for sound, and the default takes over.
+    void stopped(uint64_t now) {
+        looked_ = now;
+        wait_ = returned_ && now - returned_ < 60 * kSecond ? std::clamp(wait_ * 2, 30 * kSecond, 600 * kSecond) : 0;
+        not_before_ = now + wait_;
+    }
+
+private:
+    uint64_t looked_ = 0, not_before_ = 0, wait_ = 0, returned_ = 0;
+};
+
+// More sound queued ahead while the set latency proves too short (from Rhythm Heaven Fever
+// QilinRecomp). A queue held at a set length that keeps running dry, because the system wakes the
+// threads later than it did (a power plan's change, a laptop put on its charger), crackled for as long
+// as that lasted; the player had to find the latency setting. Three dry moments within ten seconds add
+// 10 ms, at most 40; a minute without one takes 10 ms off again, and longer each time that proves too
+// soon. The queue follows by its playback speed, or at the dry moment by the silence that is put there
+// anyway. Times in milliseconds.
+class AudioCushion {
+public:
+    static constexpr int kStepMs = 10, kMostMs = 40;
+    static constexpr uint64_t kWindowMs = 10'000, kCalmMs = 60'000, kLongestCalmMs = 16 * kCalmMs;
+    // The game's sound this late is a stall (a load, a window being moved): no cushion covers it.
+    static constexpr double kStallMs = 150;
+
+    // The queue ran dry at `now`, the game's sound having come `waited_ms` after the block before.
+    // True: the cushion grew.
+    bool dry(uint64_t now, double waited_ms) {
+        if (waited_ms > kStallMs) return false;
+        calm_since_ = now;
+        const uint64_t third = at_[1];  // (the dry moment two before this one; +1 as kept)
+        at_ = {now + 1, at_[0]};
+        if (ms_ >= kMostMs || third == 0 || now + 1 - third > kWindowMs) return false;
+        ms_ += kStepMs;
+        at_ = {};
+        if (shrunk_) calm_ = std::min(2 * calm_, kLongestCalmMs), shrunk_ = false;
+        return true;
+    }
+    int ms(uint64_t now) {
+        if (ms_ > 0 && now - calm_since_ >= calm_) ms_ -= kStepMs, calm_since_ = now, shrunk_ = true;
+        return ms_;
+    }
+
+private:
+    int ms_ = 0;
+    bool shrunk_ = false;
+    uint64_t calm_ = kCalmMs, calm_since_ = 0;
+    std::array<uint64_t, 2> at_{};  // the last two dry moments, plus 1 (0: none)
+};
+
 class AudioOut {
 public:
     // The sound queued ahead of the device, the latency it adds (settings: [sound] latency): 40 ms
@@ -406,7 +478,9 @@ public:
     // left for the system's default; with no device at all, again every 3 s
     // until one is there; the settings' device, plugged in again while the
     // default stood in for it, is gone back to. Returns what changed, for the
-    // log (empty: nothing).
+    // log (empty: nothing). The opening, which can take half a second and more (a Bluetooth headset
+    // waking up), is done on a thread of its own: its answer comes from a later call, and the sound
+    // made meanwhile goes nowhere.
     std::string keep_playing();
     // Tests: the device stops asking for sound, as an unplugged one does.
     void stop_device_for_test();
@@ -417,21 +491,18 @@ public:
     // the stream to another device (keep_playing reads the device's own period again).
     void set_device_period_for_test(double period_ms);
 
-    double target_ms() const { return target_ms_; }
+    // (What the main thread reads is as it was after the last keep_playing: Shown.)
+    double target_ms() const { return shown_.target_ms + cushion_ms(); }
+    // Of it, what was added because the sound kept running dry (AudioCushion).
+    int cushion_ms() const { return cushion_ms_.load(std::memory_order_relaxed); }
     // The device's own buffer, played after the queue: a period, the sound it takes at a time (0: not known).
-    double device_period_ms() const { return device_period_ms_; }
+    double device_period_ms() const { return shown_.period_ms; }
     // Asked for below what the device can be kept fed with: raised to target_ms() (for the log).
-    bool latency_raised() const { return target_ms_ > double(options_.latency_ms); }
+    bool latency_raised() const { return shown_.target_ms > double(options_.latency_ms); }
     // What was opened, for the log: the device's name, and whether it's given 5.1.
-    const std::string& device_name() const { return device_name_; }
-    bool surround() const { return channels_ == 6; }
-    bool exclusive() const {
-#if defined(_WIN32)
-        return exclusive_ != nullptr;
-#else
-        return false;
-#endif
-    }
+    const std::string& device_name() const { return shown_.name; }
+    bool surround() const { return shown_.surround; }
+    bool exclusive() const { return shown_.exclusive; }
 
     // Since the last call (any thread): how much was queued on average and at
     // most, the playback speed, how often the queue ran dry, and how often and
@@ -446,6 +517,12 @@ private:
     void feed(SDL_AudioStream* stream, int bytes);
     bool open(bool fallback);
     void set_target();
+    bool limit_queue();
+    // Closes and opens a device on a thread of its own (here, where the system gives none), then the
+    // note for the log from finish_reopening.
+    std::string reopen(std::function<std::string()> work);
+    std::string finish_reopening();
+    void look_again();
     std::string follow_device_period();
     std::string return_to_chosen(uint64_t now);
     void set_device_period(double period_ms);
@@ -453,6 +530,18 @@ private:
     // waveform (a click when going back to the settings' device, and at the end).
     void close(bool fade = false);
     void fade_out();
+
+    // What the main thread is told of the device, taken while no other thread opens one.
+    struct Shown {
+        std::string name;
+        double target_ms = kDefaultLatencyMs, period_ms = 0;
+        bool surround = false, exclusive = false;
+    } shown_;
+    std::thread reopening_thread_;
+    std::atomic<bool> reopening_{false};  // it holds device_lock_ and everything it guards
+    std::string reopened_note_;
+    float wanted_gain_ = 1.0f;     // set_volume's and set_paused's, given on once it is done
+    bool wanted_paused_ = false;
 
     Options options_;
     // Taken before the stream's lock by push and set_volume, and by
@@ -474,7 +563,7 @@ private:
     // The system's default plays while the settings name a device (not connected at open, or
     // unplugged since): keep_playing looks for it every few seconds and goes back to it.
     bool on_fallback_ = false;
-    uint64_t chosen_look_ns_ = 0, chosen_wait_ns_ = 3'000'000'000;
+    DeviceReturn chosen_;
     unsigned silent_ = 0;
     bool paused_ = false;  // set_paused's (the main thread's, as keep_playing)
     unsigned rate_ = 0, channels_ = 2;
@@ -483,6 +572,10 @@ private:
     std::vector<int16_t> decoded_;
     double target_ms_ = kDefaultLatencyMs, cap_ms_ = 2.0 * kDefaultLatencyMs, device_period_ms_ = 0;
     double smoothed_ms_ = kDefaultLatencyMs, ratio_ = 1.0;  // the pushing thread's own
+    AudioCushion cushion_;             // the same thread's, kept from one device to the next
+    std::atomic<int> cushion_ms_{0};   // of the queue's target, on top of target_ms_
+    std::atomic<bool> dry_{false};     // the queue ran dry since the last push
+    std::atomic<uint64_t> pushed_ns_{0};  // when the last push was (0: none since a pause or an opening)
     // SDL stream lock protects the queue, format and resampler state, including callbacks.
     float gain_ = 1.0f;
     AudioQueue queue_{0, 0};

@@ -11,6 +11,18 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')) && github.run_id || github.ref }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') && github.event_name != 'workflow_dispatch' }}
 jobs:
+  # Nothing made from a game is in the repository, in any commit: disc images, DOLs, RELs, game
+  # files, lifted code, or a binary nobody listed. The history is checked too, as a file deleted
+  # by a later commit is still published.
+  no-game-data:
+    runs-on: avrea-ubuntu-24.04-2-vcpu
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - run: python3 .github/scripts/test_check_no_game_data.py
+      - run: python3 .github/scripts/check_no_game_data.py
   # The committed SPIR-V (billyhatcher/src/shaders.inc, host/src/*shaders.inc) made from the GLSL as it is:
   # tools/build_shaders.py --check compares the sources' hashes and compiles every shader.
   shaders:
@@ -33,9 +45,9 @@ jobs:
           - { name: linux-x64-clang19,   os: avrea-ubuntu-24.04-2-vcpu,     cc: clang-19, cxx: clang++-19, werror: ON }
           - { name: linux-arm64-gcc14,   os: avrea-ubuntu-24.04-arm-2-vcpu, cc: gcc-14,   cxx: g++-14,     werror: OFF }
           - { name: linux-arm64-clang19, os: avrea-ubuntu-24.04-arm-2-vcpu, cc: clang-19, cxx: clang++-19, werror: ON }
-          - { name: macos-arm64,         os: macos-15,                                        werror: ON }
+          - { name: macos-arm64,         os: avrea-macos-latest-8-vcpu,                                        werror: ON }
           - { name: macos-x64,           os: macos-15-intel,                                  werror: ON }
-          - { name: windows-x64,         os: windows-2022,                                    werror: ON }
+          - { name: windows-x64,         os: avrea-windows-2025-8-vcpu,                                    werror: ON }
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
@@ -64,9 +76,22 @@ jobs:
             libxtst-dev libxfixes-dev libxkbcommon-dev libwayland-dev libdecor-0-dev libegl-dev libdrm-dev libgbm-dev \
             libasound2-dev libpulse-dev libudev-dev libdbus-1-dev
           # A software Vulkan device (lavapipe) and a virtual display for the tests that draw.
-          sudo apt-get install -y -qq xvfb xauth libvulkan1 mesa-vulkan-drivers
+          sudo apt-get install -y -qq xvfb xauth libvulkan1 mesa-vulkan-drivers ccache
           sudo apt-get install -y -qq locales
           sudo locale-gen de_DE.UTF-8
+      # Compiled files kept between runs: a push compiles only what it changed.
+      - name: Cache compiled files
+        if: runner.os == 'Linux'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-${{ matrix.name }}-${{ github.sha }}
+          restore-keys: ccache-${{ matrix.name }}-
+      - name: Use the cache
+        if: runner.os == 'Linux'
+        run: |
+          { echo "CMAKE_C_COMPILER_LAUNCHER=ccache"; echo "CMAKE_CXX_COMPILER_LAUNCHER=ccache"
+            echo "CCACHE_DIR=$HOME/.cache/ccache"; echo "CCACHE_MAXSIZE=600M"; } >> "$GITHUB_ENV"
       - name: Configure
         shell: bash
         run: |
@@ -74,7 +99,7 @@ jobs:
           if [ -n "${{ matrix.cxx }}" ]; then
             args+=(-DCMAKE_C_COMPILER=${{ matrix.cc }} -DCMAKE_CXX_COMPILER=${{ matrix.cxx }})
           fi
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DQILIN_WERROR=${{ matrix.werror }} "${args[@]}"
+          sh tools/check/retry.sh cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DQILIN_WERROR=${{ matrix.werror }} "${args[@]}"
       - name: Build
         run: cmake --build build --config Release --parallel 4
       - name: Test
@@ -82,9 +107,20 @@ jobs:
         run: |
           if [ "$RUNNER_OS" = Linux ]; then
             # The render test must find lavapipe here rather than skip.
-            xvfb-run -a env QILIN_REQUIRE_GRAPHICS=1 ctest --test-dir build -C Release --output-on-failure
+            xvfb-run -a env QILIN_REQUIRE_GRAPHICS=1 ctest --test-dir build -C Release --output-on-failure --timeout 600
           else
-            ctest --test-dir build -C Release --output-on-failure
+            ctest --test-dir build -C Release --output-on-failure --timeout 600
+          fi
+      - name: What failed
+        if: failure()
+        shell: bash
+        run: |
+          failed=build/Testing/Temporary/LastTestsFailed.log
+          if [ -s "$failed" ]; then
+            { echo "### Tests that failed: ${{ matrix.name }}"; echo '```'
+              cut -d: -f2- "$failed"
+              grep -hE '^ *FAIL|FAILED|CHECK failed|^Error|Exception' build/Testing/Temporary/LastTest.log | head -n 40 || true
+              echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           fi
       # The decoder against GNU objdump over a sweep of the encoding space (no game files needed).
       - name: Decoder sweep
@@ -93,7 +129,7 @@ jobs:
       # The checking scripts, at least compiled.
       - name: Scripts compile
         if: matrix.sweep
-        run: python3 -m py_compile tools/check/*.py tools/build_shaders.py recomp/tests/fp/fp_check.py tools/tests/*.py tools/player-kit/android/*.py tools/player-kit/package-android*.py
+        run: python3 -m py_compile .github/scripts/*.py tools/check/*.py tools/build_shaders.py recomp/tests/fp/fp_check.py tools/tests/*.py tools/player-kit/android/*.py tools/player-kit/package-android*.py tools/player-kit/check-android-libs.py
       # The Android kit's PC setup (tools/player-kit/android): downloads, licence prompts and retries,
       # with no download, SDK or game data.
       - name: Android builder recovery, downloads and licence prompts
@@ -137,7 +173,7 @@ jobs:
           lvp=/usr/lib/x86_64-linux-gnu/libvulkan_lvp.so
           test -f "$lvp"
           # (Warnings are the build job's: GCC's flow warnings under the sanitizers' instrumentation aren't ours.)
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo -DQILIN_SANITIZE=address,undefined \
+          sh tools/check/retry.sh cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo -DQILIN_SANITIZE=address,undefined \
             -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14 \
             "-DQILIN_GRAPHICS_TEST_ENV=LD_PRELOAD=$(gcc-14 -print-file-name=libasan.so):$lvp"
       - name: Build
@@ -179,7 +215,7 @@ jobs:
           sudo sysctl vm.mmap_rnd_bits=28
       - name: Configure
         run: |
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo -DQILIN_SANITIZE=thread \
+          sh tools/check/retry.sh cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo -DQILIN_SANITIZE=thread \
             -DCMAKE_C_COMPILER=clang-19 -DCMAKE_CXX_COMPILER=clang++-19
       - name: Build
         run: |
@@ -213,7 +249,7 @@ jobs:
           sudo apt-get install -y -qq g++-14 clang-19 ninja-build
       - name: Configure
         run: |
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DQILIN_VULKAN=OFF -DQILIN_WERROR=ON \
+          sh tools/check/retry.sh cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DQILIN_VULKAN=OFF -DQILIN_WERROR=ON \
             -DCMAKE_C_COMPILER=clang-19 -DCMAKE_CXX_COMPILER=clang++-19 \
             -DCMAKE_C_FLAGS=-march=x86-64-v3 -DCMAKE_CXX_FLAGS=-march=x86-64-v3 \
             "-DCMAKE_C_FLAGS_RELEASE=-${{ matrix.opt }} -DNDEBUG" "-DCMAKE_CXX_FLAGS_RELEASE=-${{ matrix.opt }} -DNDEBUG"
@@ -226,7 +262,7 @@ jobs:
   # programs linked statically, QILIN_NATIVE off. Everything that needs no disc, then the tests
   # (qilin_padtest opens a window).
   windows-x64-llvm-mingw:
-    runs-on: windows-2022
+    runs-on: avrea-windows-2025-8-vcpu
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5

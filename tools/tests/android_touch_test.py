@@ -15,7 +15,13 @@ with tempfile.TemporaryDirectory() as tmp:
                     str(root/'tools/player-kit/android/app/src/main/java/io/github/qilin1066/billy/TouchLayout.java'),
                     str(root/'tools/player-kit/android/app/src/main/java/io/github/qilin1066/billy/DiscCheck.java'),
                     str(root/'tools/player-kit/android/app/src/main/java/io/github/qilin1066/billy/ImportCopy.java'),
+                    str(root/'tools/player-kit/android/app/src/main/java/io/github/qilin1066/billy/SaveArchive.java'),
+                    str(root/'tools/player-kit/android/app/src/main/java/io/github/qilin1066/billy/ObjectCache.java'),
+                    str(root/'tools/player-kit/android/app/src/main/java/io/github/qilin1066/billy/VulkanSupport.java'),
                     str(root/'tools/tests/android/TouchLayoutTest.java'),
+                    str(root/'tools/tests/android/ObjectCacheTest.java'),
+                    str(root/'tools/tests/android/VulkanSupportTest.java'),
+                    str(root/'tools/tests/android/SaveArchiveTest.java'),
                     str(root/'tools/tests/android/DiscCheckTest.java'),
                     str(root/'tools/tests/android/ImportCopyTest.java')],check=True)
     subprocess.run([a.java,'-cp',tmp,'io.github.qilin1066.billy.TouchLayoutTest'],check=True)
@@ -23,3 +29,8 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run([a.java,'-cp',tmp,'io.github.qilin1066.billy.DiscCheckTest'],check=True)
     # (The disc image's copy into the app: Cancel, short streams, a full storage.)
     subprocess.run([a.java,'-cp',tmp,'io.github.qilin1066.billy.ImportCopyTest'],check=True)
+    # (The compiled files a stopped build goes on from, and the phone's Vulkan version in words.)
+    subprocess.run([a.java,'-cp',tmp,'io.github.qilin1066.billy.ObjectCacheTest'],check=True)
+    subprocess.run([a.java,'-cp',tmp,'io.github.qilin1066.billy.VulkanSupportTest'],check=True)
+    # (The saves zip: written, read back, and what it refuses.)
+    subprocess.run([a.java,'-cp',tmp,'io.github.qilin1066.billy.SaveArchiveTest'],check=True)

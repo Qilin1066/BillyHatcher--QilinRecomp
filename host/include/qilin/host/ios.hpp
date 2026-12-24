@@ -42,6 +42,12 @@ bool ask(const char* title, const char* text, const char* yes, const char* no);
 // the app ends (nobody sees an app's stderr).
 void show_fatal(const char* message);
 
+// Asks the system for time to finish something as the app leaves the front (UIKit's background task;
+// without it the app is suspended shortly after), and gives it back (`on` false), as soon as it can: UIKit
+// ends an app that keeps it past the time it has. Asked for as the app stops being the active one, which
+// is before it is in the background: UIKit grants it a little later. Main thread.
+void background_time(bool on);
+
 // The main thread's stack is 1 MB on iOS (the desktops give it 8 or 16 MB):
 // runs body(arg) on a stack of `bytes` of its own, still on the main thread
 // (UIKit's and SDL's), and returns what it returns. body must not throw.

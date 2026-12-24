@@ -144,6 +144,16 @@ struct Motion {
 void motion_of(const float a[12], const float b[12], Motion& out);
 void motion_at(const Motion& motion, float t, float out[12]);
 
+// Two rows (S and T) of a texture matrix that turns the texture about a point (a rotor, a fan), as
+// that turn: entry by entry the texture shrinks towards the point between frames (by 5% at 36
+// degrees a tick) and its centre wanders.
+struct TextureTurn {
+    float angle;  // radians, the short way round
+    float at[2];  // the point that stays, in texture coordinates
+};
+bool texture_turn(const float a[2][4], const float b[2][4], TextureTurn& out);
+void texture_turned(const float a[2][4], const TextureTurn& turn, float t, float out[2][4]);
+
 class Blender {
 public:
     // Pair `cur`'s matrix loads and views with `prev`'s (once a frame, as it
@@ -170,6 +180,7 @@ public:
     struct Counts {
         uint32_t loads = 0, paired = 0, alone = 0, jumped = 0, views = 0, cuts = 0;
         uint32_t textures = 0, texture_snaps = 0;  // texture matrices blended, and left as the newer frame has them (a wrap, a jump)
+        bool still = false;  // pair() was false because nothing moved since the frame before
     };
     const Counts& counts() const { return counts_; }
     // The groups of blocks place() blends for each picture of the pair (the stats line): matrices,
@@ -210,6 +221,7 @@ private:
     struct TexBlend {
         uint32_t state, groups;  // groups: bit g, the matrix at row 30 + 3g
         uint32_t from;           // tex_from_'s
+        uint32_t turns;          // of groups: turned about a point (texture_turn)
     };
     std::vector<TexBlend> tex_;
     struct TexRows {

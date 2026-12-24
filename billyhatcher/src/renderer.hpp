@@ -61,6 +61,9 @@ public:
     // Lines stay `scale`. As request_scale, it remakes the EFB between two frames.
     void request_widening(float times);
     unsigned width_scale() const;
+    // Once after there wasn't the graphics memory for a scale (or its multisampling): the scale refused,
+    // for the player to be told; scale() and samples() stayed as they were. Otherwise 0.
+    unsigned take_short();
     // The latest external frame buffer copied to `address` (in
     // TRANSFER_SRC_OPTIMAL layout, sampled usage), or null if there's none.
     const qilin::host::Image* xfb(uint32_t address) const;
@@ -92,6 +95,7 @@ public:
     // request_scale is, between two frames (the GPU idle, the EFB made again with its picture).
     void set_msaa(unsigned samples);
     unsigned msaa() const;      // what set_msaa asked for, after the device's limit
+    unsigned samples() const;   // those drawn with (less than msaa() for want of graphics memory)
     unsigned max_msaa() const;  // the device's most (1: none)
     // AMD FSR 3 (docs/design.md, "FSR 3"): `ratio` 0 off, 1 anti-aliasing alone (native), 1.5,
     // 1.7 or 2 the 3D scene drawn that many times smaller and upscaled; `frame_generation` a

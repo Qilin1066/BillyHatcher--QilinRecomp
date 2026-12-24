@@ -48,7 +48,7 @@ jobs:
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" 'platforms;android-35' 'build-tools;35.0.0' 'cmake;3.31.6'
       - name: Configure ARM64 runtime
         run: |
-          cmake -S . -B build-android -G Ninja -DCMAKE_BUILD_TYPE=Release \
+          sh tools/check/retry.sh cmake -S . -B build-android -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_TOOLCHAIN_FILE="$ANDROID_HOME/ndk/$NDK_VERSION/build/cmake/android.toolchain.cmake" \
             -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-33 -DANDROID_STL=c++_static \
             -DQILIN_PLAYER_KIT=ON -DQILIN_WERROR=ON -DSDL_CAMERA=OFF -DSDL_OPENGLES=OFF
@@ -64,7 +64,7 @@ jobs:
           echo "ASSET=$asset" >> "$GITHUB_ENV"
           echo "VERSION=$version" >> "$GITHUB_ENV"
           sh tools/player-kit/licences.sh "$PWD" build-android android-licenses
-          curl -fL https://raw.githubusercontent.com/gradle/gradle/v8.12.0/LICENSE -o android-licenses/Gradle-LICENSE.txt
+          curl -sSfL --retry 3 --retry-all-errors https://raw.githubusercontent.com/gradle/gradle/v8.12.0/LICENSE -o android-licenses/Gradle-LICENSE.txt
           python3 tools/player-kit/package-android.py build-android --sdl build-android/_deps/sdl3-src \
             --licenses android-licenses --output "$asset"
           python3 tools/tests/android_kit_test.py "$asset" \
@@ -79,7 +79,12 @@ jobs:
           mkdir "$kit/generated"
           cp tools/player-kit/link_check.cpp billyhatcher/src/dsp_no_ucode.cpp "$kit/generated/"
           chmod +x "$kit/gradlew"
-          (cd "$kit" && ./gradlew --no-daemon --max-workers 2 -PqilinJobs=2 assembleRelease)
+          # (Three times, a minute apart: Maven Central refuses a runner now and then.)
+          for try in 1 2 3; do
+            (cd "$kit" && ./gradlew --no-daemon --max-workers 2 -PqilinJobs=2 assembleRelease) && break
+            [ "$try" -lt 3 ] || exit 1
+            sleep 60
+          done
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify "$kit/app/build/outputs/apk/release/app-release.apk"
           "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 4 "$kit/app/build/outputs/apk/release/app-release.apk"
       - uses: actions/upload-artifact@v4
@@ -89,7 +94,7 @@ jobs:
           retention-days: 14
   windows-builder:
     needs: android
-    runs-on: windows-2022
+    runs-on: avrea-windows-2025-8-vcpu
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5

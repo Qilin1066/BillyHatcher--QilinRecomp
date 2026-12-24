@@ -7,6 +7,15 @@ package io.github.qilin1066.billy;
 final class DiscCheck {
     private DiscCheck() {}
 
+    // Why `qilin-disc unpack` couldn't unpack `archive`, from its output: "qilin-disc: <archive>: <why>".
+    static String unpackProblem(String output, String archive, int code) {
+        String start = "qilin-disc: " + archive + ": ", found = null;
+        for (String line : output.split("[\r\n]+")) if (line.startsWith(start)) found = line.substring(start.length());
+        if (found == null) return "The disc check failed (" + code + "). See the build log.";
+        if (found.startsWith("a ") || found.startsWith("one part ")) return "This is " + found + ".";
+        return "This archive can't be used: " + found + ".";
+    }
+
     // The message of the last identify answer in `output` (the program's lines, other text
     // around them), or null if there is none.
     static String message(String output) {

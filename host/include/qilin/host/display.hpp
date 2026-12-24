@@ -32,6 +32,11 @@ public:
     struct Options {
         const char* title = "Billy Hatcher and the Giant Egg";
         uint32_t width = 960, height = 720;  // the window's, or the headless target's, size
+        // The window's place on the desktop (its top left corner), as last left; kCentered: centred
+        // on its display. A place no display shows any more (a monitor unplugged) is centred too.
+        static constexpr int kCentered = -32768;
+        int x = kCentered, y = kCentered;
+        bool maximized = false;
         bool headless = false;
         bool fullscreen = false;              // borderless, at the desktop's mode
         std::string monitor;                  // the display's name; empty or missing: the main one
@@ -139,6 +144,12 @@ public:
     // The window went into or out of full screen since the last call (F11, Alt+Enter, the menu,
     // the window manager), so the setting can follow it.
     bool take_fullscreen_changed();
+    // The window's place, size and whether it is maximized, to be opened so again (Options): false, and
+    // nothing changed, in full screen or minimised; maximized, only `maximized` is set.
+    bool window_geometry(int& x, int& y, uint32_t& width, uint32_t& height, bool& maximized) const;
+    // Called while the window is moved or resized, when poll doesn't return until it is let go (Windows):
+    // the main loop's drawing and showing of a frame. On the main thread, inside poll.
+    void set_live_resize(std::function<void()> step);
     // The displays connected, by name, and moving the window to one (empty: the main one).
     std::vector<std::string> monitors() const;
     void move_to(const std::string& monitor);
@@ -153,6 +164,9 @@ public:
     // Called with every SDL event (an SDL_Event*) before the display's own
     // handling; true: taken, the display ignores it.
     void set_event_hook(std::function<bool(const void* sdl_event)> hook);
+    // What the game sees of a controller's buttons (its Controller::id and the PadButton bits held), at
+    // each poll: the settings menu keeps its shortcut's from it. (buttons and buttons_for_menu have them all.)
+    void set_pad_filter(std::function<uint32_t(uint32_t id, uint32_t buttons)> filter);
     // Called inside each present's drawing (dynamic rendering into the window
     // image, after the picture), to draw over it.
     void set_overlay(std::function<void(VkCommandBuffer)> overlay);

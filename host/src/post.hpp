@@ -8,6 +8,8 @@
 #pragma once
 
 #include <cstdint>
+#include <span>
+#include <utility>
 
 #include "qilin/host/vulkan.hpp"
 
@@ -36,6 +38,7 @@ private:
     void make_shared();
     void make_smaa();
     void make_fsr();
+    bool fit(std::span<Image> images, uint32_t w, uint32_t h, VkImageUsageFlags usage, std::pair<uint32_t, uint32_t>& refused, const char* what);
 
     const Gpu* gpu_ = nullptr;
     bool compute_ = false;
@@ -56,6 +59,8 @@ private:
     VkPipeline fsr_pipelines_[2] = {};
     VkDescriptorSet fsr_sets_[2] = {};
     Image fsr_images_[2];
+    // The size each was last refused memory for (none: 0 x 0).
+    std::pair<uint32_t, uint32_t> smaa_refused_{}, fsr_refused_{};
     // The next record().
     bool smaa_ = false, fsr_ = false;
     uint32_t w_ = 0, h_ = 0;

@@ -86,7 +86,7 @@ launcher="Play $TITLE"
 # shellcheck disable=SC2086
 # For the oldest macOS the download is for, whatever this Mac runs (CMakeLists.txt's default,
 # given here too so an existing build folder configured before it gets it).
-cmake -S "$root" -B "$build" -DCMAKE_BUILD_TYPE=Release "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64" \
+sh "$root/tools/check/retry.sh" cmake -S "$root" -B "$build" -DCMAKE_BUILD_TYPE=Release "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64" \
       "-DCMAKE_OSX_DEPLOYMENT_TARGET=$MACOS_MINIMUM" \
       -DQILIN_PLAYER_KIT=ON -DQILIN_WERROR=ON -DBUILD_TESTING=OFF ${CMAKE_EXTRA:-}
 cmake --build "$build" --target qilin qilin_disc_tool qilin-dsp qilin_launcher billy_kit billy_kit_link_check --parallel

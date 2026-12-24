@@ -8,9 +8,9 @@ The game boots and reaches the start of the first stage. See the project's
 README for what works.
 
 No game data is included. You need your own copy of the game: @RELEASE@, as
-a disc image: .iso, .gcm, .ciso, .gcz, .rvz or .wia, read by this download
-itself (nothing needs installing). WIA and RVZ also support bzip2 compression.
-Convert NKit images back to full images with NKit.
+a disc image: .iso, .gcm, .ciso, .gcz, .rvz, .wia or .tgc (NKit's too), also in
+a .zip or .7z, or in parts (.001). This download reads them itself: nothing
+needs installing.
 
 
 Playing
@@ -36,6 +36,13 @@ a problem.
 If Windows says "Windows protected your PC": More info, then Run anyway.
 (The download isn't signed.) Or before unpacking, right-click the zip,
 Properties, tick Unblock, OK.
+
+If Windows 11's Smart App Control blocks the launcher or the game: it
+refuses programs nobody has signed, this download and the game it builds
+among them, and has no exception for a single one. It can only be turned
+off as a whole (Windows Security, App & browser control). It protects the
+whole computer, and some versions of Windows can't turn it on again without
+being reset: that is for you to decide.
 
 Needs: Windows 10 or 11, 64-bit, and a graphics driver with Vulkan 1.3
 (any recent NVIDIA, AMD or Intel driver).
@@ -71,6 +78,13 @@ full screen.
 Settings, memory card saves and billy.log are kept in
 %LOCALAPPDATA%\qilin\@GAME@, with the disc you chose and the build's cache of
 compiled files (build-cache).
+
+The big files can go to another folder or drive: More, Room on the disk,
+"Keep them in another folder..." (D:\Games, say).
+That moves build-cache, now and from then on, into a
+"QilinRecomp files" folder there, copied and checked before the old ones go.
+Your saves and settings stay where they are. The game itself is built in
+this folder (work), so unpack the download on the drive you want it on.
 
 
 What's in here

@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -252,7 +253,9 @@ inline Bytes zlib_stored(const Bytes& data) {
     return out;
 }
 
-// WIA's purge: the non-zero runs as segments, then a (here unchecked) SHA-1.
+// WIA's purge: the non-zero runs as segments, then a SHA-1 of them: this one's, if a test gives it
+// (compressed_disc.cpp doesn't check it), else a made-up value.
+inline std::array<uint8_t, 20> (*purge_hash)(std::span<const uint8_t> segments) = nullptr;
 inline Bytes purge(const Bytes& data) {
     Bytes out;
     for (size_t at = 0; at < data.size();) {
@@ -267,7 +270,10 @@ inline Bytes purge(const Bytes& data) {
         append(out, data.data() + at, end - at);
         at = end;
     }
-    out.resize(out.size() + 20, 0xAB);
+    std::array<uint8_t, 20> hash;
+    hash.fill(0xAB);
+    if (purge_hash) hash = purge_hash(out);
+    append(out, hash.data(), hash.size());
     return out;
 }
 

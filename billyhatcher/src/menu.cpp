@@ -11,6 +11,8 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
+#include <filesystem>
 #include <iterator>
 #include <cstdio>
 #include <cstdlib>
@@ -28,7 +30,9 @@
 #include "qilin/host/capture.hpp"
 #include "qilin/host/file_worker.hpp"
 #include "qilin/host/image.hpp"
+#include "qilin/host/linux_pads.hpp"
 #include "qilin/host/pacing.hpp"
+#include "qilin/host/pad.hpp"
 #include "qilin/path.hpp"
 #include "qilin/rt/report.hpp"
 #include "qilin/rt/system.hpp"
@@ -65,6 +69,25 @@ PFN_vkVoidFunction load_offscreen(const char* name, void*) {
 void check(VkResult r) {
     if (r < 0) qilin::rt::log("settings menu: Vulkan error %d", int(r));
 }
+
+#if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)
+// A folder as SDL_OpenURL takes it.
+std::string folder_url(const std::filesystem::path& folder) {
+    const std::u8string generic = folder.generic_u8string();
+    const std::string path(generic.begin(), generic.end());
+    std::string url = path.starts_with("//") ? "file:" : path.starts_with('/') ? "file://" : "file:///";  // (a share: file://server/...)
+    for (const unsigned char c : path) {
+        if (std::isalnum(c) || c == '/' || c == ':' || c == '-' || c == '_' || c == '.' || c == '~') {
+            url += char(c);
+        } else {
+            char hex[4];
+            std::snprintf(hex, sizeof hex, "%%%02X", unsigned(c));
+            url += hex;
+        }
+    }
+    return url;
+}
+#endif
 
 uint32_t lowest_bit(uint32_t v) { return v & (~v + 1); }
 
@@ -207,12 +230,15 @@ Menu::Menu(host::Display& display, Settings& settings, std::filesystem::path fol
         ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), cb);
     });
     display.set_event_hook([this](const void* e) { return handle(e); });
+    display.set_pad_filter([this](uint32_t id, uint32_t buttons) { return game_pad_buttons(id, buttons); });
     ok_ = true;
     if (!window) {
         qilin::rt::log("the settings menu: %zu scripted steps (BILLY_MENU), drawn into the offscreen picture", script_.size());
         return;
     }
-    hint_until_ = SDL_GetTicks() + kHintMs;
+    // (Shown at the first start alone: at every one it lay over the picture for its ten seconds.)
+    first_start_ = std::exchange(s_.first_start, false);
+    if (first_start_) hint_until_ = SDL_GetTicks() + kHintMs;
     qilin::rt::log("%s", kHint);
 }
 
@@ -300,6 +326,7 @@ void Menu::run_script() {
 Menu::~Menu() {
     display_.set_overlay(nullptr);
     display_.set_event_hook(nullptr);
+    display_.set_pad_filter(nullptr);
     if (vulkan_backend_) {
         vkDeviceWaitIdle(display_.gpu().device);
         ImGui_ImplVulkan_Shutdown();
@@ -329,15 +356,7 @@ void Menu::notify(const std::string& text, uint64_t ms) {
 // write's sync (10-150 ms on a hard disk) stopped the game each time F3 or closing the menu saved.
 bool Menu::save(bool wait) {
     s_.fullscreen = display_.fullscreen();
-#if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)
-    // The window's size as it is now, for the next start (full screen, maximised and minimised aren't its own).
-    if (auto* w = static_cast<SDL_Window*>(display_.sdl_window());
-        w && !(SDL_GetWindowFlags(w) & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_MAXIMIZED | SDL_WINDOW_MINIMIZED))) {
-        int ww = 0, wh = 0;
-        if (SDL_GetWindowSize(w, &ww, &wh) && ww >= 160 && wh >= 120 && ww <= 16384 && wh <= 16384)
-            s_.window_w = unsigned(ww), s_.window_h = unsigned(wh);
-    }
-#endif
+    (void)remember_window(display_, s_);  // (as it is now, for the next start)
     if (!wait) {
         save_settings_later(folder_, s_);
         return true;
@@ -356,6 +375,15 @@ bool Menu::save(bool wait) {
 bool Menu::handle(const void* event) {
     const SDL_Event& e = *static_cast<const SDL_Event*>(event);
     if (!ok_) return false;
+    // Back and Start together open the menu (alone, each is the game's); with the menu open, Start
+    // alone closes it too. Neither reaches the game on the way (game_pad_buttons).
+    if (e.type == SDL_EVENT_WINDOW_FOCUS_LOST || e.type == SDL_EVENT_DID_ENTER_BACKGROUND) menu_shortcut_.clear();
+    if (e.type == SDL_EVENT_GAMEPAD_REMOVED || e.type == SDL_EVENT_GAMEPAD_REMAPPED) menu_shortcut_.remove(e.gdevice.which);
+    bool pad_shortcut = false;
+    if ((e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || e.type == SDL_EVENT_GAMEPAD_BUTTON_UP) &&
+        (e.gbutton.button == SDL_GAMEPAD_BUTTON_BACK || e.gbutton.button == SDL_GAMEPAD_BUTTON_START))
+        pad_shortcut = menu_shortcut_.button(e.gbutton.which, e.gbutton.button == SDL_GAMEPAD_BUTTON_START, e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN,
+                                             open_, display_.focused() && !peek_ && capture_ < 0, SDL_GetTicks());
     if (!display_.focused() && (e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_KEY_UP ||
         e.type == SDL_EVENT_MOUSE_BUTTON_DOWN || e.type == SDL_EVENT_MOUSE_BUTTON_UP ||
         e.type == SDL_EVENT_MOUSE_MOTION || e.type == SDL_EVENT_MOUSE_WHEEL ||
@@ -424,11 +452,7 @@ bool Menu::handle(const void* event) {
             // back. By position its B confirmed and its A went back.
             if (pad) ImGui::GetIO().ConfigNavSwapGamepadButtons = SDL_GetGamepadButtonLabel(pad, SDL_GAMEPAD_BUTTON_EAST) == SDL_GAMEPAD_BUTTON_LABEL_A;
             if (capture_ >= 0) break;
-            // Back and Start together (alone, Start is the game's); with the
-            // menu open, Start alone closes it too.
-            const bool back = pad && SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_BACK);
-            const bool start = pad && SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_START);
-            if ((back && start) || (open_ && e.gbutton.button == SDL_GAMEPAD_BUTTON_START)) {
+            if (pad_shortcut) {
                 toggle();
                 return true;
             }
@@ -453,6 +477,43 @@ bool Menu::handle(const void* event) {
         case SDL_EVENT_GAMEPAD_AXIS_MOTION: return true;
         default: return false;
     }
+}
+
+// Back and Start as the game may see them on this controller: the first of the two held back for a
+// moment in case the other follows (menu_shortcut.hpp).
+uint32_t Menu::game_pad_buttons(uint32_t controller, uint32_t buttons) {
+    using qilin::MenuShortcut;
+    constexpr uint32_t back = host::kPadBack, start = host::kPadStart;
+    const unsigned physical = ((buttons & back) ? MenuShortcut::kBack : 0u) | ((buttons & start) ? MenuShortcut::kStart : 0u);
+    const unsigned shown = menu_shortcut_.game_buttons(controller, physical, SDL_GetTicks());
+    return (buttons & ~(back | start)) | ((shown & MenuShortcut::kBack) ? back : 0u) | ((shown & MenuShortcut::kStart) ? start : 0u);
+}
+
+bool remember_window(const host::Display& display, Settings& s) {
+#if defined(QILIN_IOS) || defined(QILIN_ANDROID)
+    (void)display, (void)s;
+    return false;  // (the whole screen, always)
+#else
+    int x = s.window_x == Settings::kWindowCentered ? host::Display::Options::kCentered : s.window_x;
+    int y = s.window_y == Settings::kWindowCentered ? host::Display::Options::kCentered : s.window_y;
+    uint32_t w = s.window_w, h = s.window_h;
+    bool maximized = s.window_maximized;
+    if (!display.window_geometry(x, y, w, h, maximized)) return false;
+    const auto place = [](int at) {
+        return at == host::Display::Options::kCentered ? Settings::kWindowCentered : std::clamp(at, -32767, 32767);
+    };
+    x = place(x), y = place(y);
+    if (w && h && (w < 160 || h < 120 || w > 16384 || h > 16384)) w = s.window_w, h = s.window_h;
+    if (x == s.window_x && y == s.window_y && w == s.window_w && h == s.window_h && maximized == s.window_maximized) return false;
+    s.window_x = x, s.window_y = y, s.window_w = w, s.window_h = h, s.window_maximized = maximized;
+    return true;
+#endif
+}
+
+void Menu::pause_for(const std::string& why) {
+    if (!ok_ || is_active()) return;
+    toggle();
+    notify(why, 60'000);
 }
 
 void Menu::toggle() {
@@ -520,6 +581,7 @@ void Menu::tick() {
     for (const std::string& note : qilin::host::file_writes().take_notes()) notify(note, kBannerMs);  // (a write that failed, a capture made)
     if (opening_ && game_parked()) {
         opening_ = false, open_ = true, hint_until_ = 0;
+        focus_next_ = true;
         ImGui::GetIO().ClearInputKeys();
     }
     run_script();
@@ -613,6 +675,8 @@ void Menu::take_capture_frame() {
 // log so far, the settings, and what the program knows of the machine.
 void Menu::finish_capture() {
     frames_wanted_ = 0;
+    qilin::rt::flush_log();
+    qilin::rt::flush_log();
     std::fflush(nullptr);  // the log, as far as it has got
     // What only this thread knows is gathered here; the archive (megabytes, synced) is written on the
     // file thread as the game goes on: it stopped the picture for the write. Its banner comes back
@@ -754,7 +818,7 @@ void Menu::set_starting(bool starting) {
     if (!ok_ || starting == starting_) return;
     starting_ = starting;
     if (starting) starting_since_ = SDL_GetTicks();
-    else hint_until_ = SDL_GetTicks() + kHintMs;  // (the hint's seconds from the first picture: before it, nobody saw them)
+    else if (first_start_) hint_until_ = SDL_GetTicks() + kHintMs;  // (the hint's seconds from the first picture: before it, nobody saw them)
 }
 
 void Menu::draw_starting() {
@@ -777,6 +841,9 @@ void Menu::draw_menu() {
     ImGui::SetNextWindowPos(at);
     ImGui::SetNextWindowSize(size);
     ImGui::SetNextWindowBgAlpha(0.88f);
+    // (Closing takes the focus from it, and nothing gave it back: from the second opening on a controller
+    // or the arrow keys did nothing until the mouse had clicked in it.)
+    if (std::exchange(focus_next_, false)) ImGui::SetNextWindowFocus();
     ImGui::Begin("Settings", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
     // Every line of text wraps at the window's edge: the explanations ran on past it in a window
     // narrower than they are (640 pixels cut most of them), out of sight with no way to scroll.
@@ -851,6 +918,12 @@ void Menu::controls_page() {
     }
     if (devices.empty()) ImGui::TextDisabled("None connected: the keyboard plays the first controller port.");
     for (const auto& device : devices) ImGui::BulletText("%s", device.name.c_str());
+#if defined(__linux__) && !defined(__ANDROID__)
+    for (const std::string& name : host::refused_pads())
+        ImGui::TextWrapped("%s: connected, but this account may not read it. Install the steam-devices package (or its udev rules), then connect it again.",
+                           name.c_str());
+#endif
+    ImGui::Checkbox("Pause when a playing controller is disconnected", &s_.pause_on_disconnect);
     // The four ports: who plays each.
     if (ImGui::BeginTable("ports", 4, ImGuiTableFlags_SizingStretchProp)) {
         ImGui::TableSetupColumn("Port", ImGuiTableColumnFlags_WidthStretch, 0.12f);
@@ -1079,6 +1152,8 @@ void Menu::display_page() {
             ImGui::EndCombo();
         }
     }
+    ImGui::Checkbox("Pause when another window has the focus", &s_.pause_unfocused);
+    ImGui::Checkbox("Pause when the computer has slept", &s_.pause_asleep);
 #endif
 
     ImGui::SeparatorText("Picture");
@@ -1331,6 +1406,8 @@ void Menu::display_page() {
         ImGui::EndCombo();
     }
     ImGui::TextDisabled("In use: %s. A change takes effect the next time the game starts.", display_.device_name().c_str());
+    if (!display_.gpu().preferred_why.empty())
+        ImGui::TextWrapped("The device chosen at this start couldn't be used: %s.", display_.gpu().preferred_why.c_str());
 
     ImGui::SeparatorText("Texture packs");
     ImGui::Checkbox("Load texture packs", &s_.texture_load);
@@ -1612,6 +1689,26 @@ void Menu::game_page() {
                        "AMD FidelityFX FSR 1 and FidelityFX Super Resolution 3 (MIT).");
     ImGui::TextWrapped("Settings file: %s", qilin::utf8_path(settings_file(folder_)).c_str());
     ImGui::TextWrapped("Saves, captures and the pipeline cache: %s", qilin::utf8_path(folder_).c_str());
+#if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)
+    if (button("Open the data folder"))
+        about_note_ = SDL_OpenURL(folder_url(folder_).c_str()) ? std::string() : std::string("The folder couldn't be opened: ") + SDL_GetError();
+    ImGui::SameLine();
+#endif
+    if (button("Copy details for a report")) copy_details();
+    if (!about_note_.empty()) ImGui::TextWrapped("%s", about_note_.c_str());
+}
+
+// The program, the computer and the settings that aren't the defaults, for a report. No folder's name
+// (it holds the player's), nor a device's of the player's own (settings_changed_text).
+void Menu::copy_details() {
+    std::string text = std::string("Billy Hatcher and the Giant Egg QilinRecomp ") + BILLY_VERSION + "\nSystem: " + SDL_GetPlatform() + " (" +
+                       qilin::rt::platform() + "), " + std::to_string(SDL_GetNumLogicalCPUCores()) + " threads, " + std::to_string(SDL_GetSystemRAM()) +
+                       " MB\nGraphics: " + display_.device_name() + "\nDriver: " + display_.gpu().driver + "\n";
+    uint32_t w = 0, h = 0;
+    display_.target_size(w, h);
+    text += "Window: " + std::to_string(w) + "x" + std::to_string(h) + (display_.fullscreen() ? ", full screen" : "") + ", render resolution " +
+            std::to_string(running_scale_) + "x\nSettings changed from the defaults: " + settings_changed_text(s_) + "\n";
+    about_note_ = SDL_SetClipboardText(text.c_str()) ? "Copied: paste it into your report." : "The system refused the copy.";
 }
 
 }  // namespace billy

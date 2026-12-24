@@ -48,7 +48,7 @@ write_game_txt() {
         printf 'game=%s\ntitle=%s\nexe=%s\nboot=main.dol\n' "$game" "$TITLE" "$2"
         printf 'build=%s\nproduct=%s\ndisc_version=\nrelease=%s\n' "$BUILD_TITLE" "$PRODUCT" "$RELEASE"
         printf 'package=%s\nrepo=%s\nrelease_tag_prefix=v\nrelease_asset_prefix=%s-\n' "$PACKAGE" "$REPO" "$PACKAGE"
-        printf 'input=either\ninput_extensions=iso;gcm;ciso;gcz;rvz;wia\ninput_inside=sys/main.dol\ninput_noun=disc\n'
+        printf 'input=either\ninput_extensions=iso;gcm;ciso;gcz;rvz;wia;zip;7z;tgc;gz;xz;zst;bz2;001\ninput_inside=sys/main.dol\ninput_noun=disc\n'
         printf 'input_hint=Choose your GameCube disc image, its extracted folder, or sys/main.dol inside that folder.\n'
         printf 'identify={qilin} identify {input} --json --build {game:build}\n'
         printf 'step.1={tool:qilin-disc} dol {input} main.dol\n'

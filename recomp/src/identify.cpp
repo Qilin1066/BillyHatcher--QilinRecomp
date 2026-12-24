@@ -12,6 +12,7 @@
 #include "compressed_disc.hpp"
 #include "qilin/disc/disc.hpp"
 #include "builds.hpp"
+#include "container.hpp"
 #include "sha256.hpp"
 
 namespace qilin {
@@ -121,6 +122,8 @@ std::string reason(std::string text, const fs::path& input) {
     const std::string leaf = shown(input.filename());
     if (!path.empty() && path != leaf)
         for (size_t at = 0; (at = text.find(path, at)) != std::string::npos; at += leaf.size()) text.replace(at, path.size(), leaf);
+    // (The sentence after it says what a cut or damaged image needs: the reader's own question isn't repeated.)
+    if (constexpr std::string_view question = ": is it cut short?"; text.ends_with(question)) text.resize(text.size() - question.size());
     while (!text.empty() && (text.back() == '.' || text.back() == ' ')) text.pop_back();
     return text + ".";
 }
@@ -163,7 +166,7 @@ Identity identify(const fs::path& input, std::string_view want, std::span<const 
         wanted = &builds.front();
     }
     const std::string for_text = wanted ? " This download is for " + describe(*wanted) + "." : std::string();
-    const std::string choose = " Choose your disc image (.iso, .gcm, .ciso, .gcz, .wia or .rvz), or its extracted folder with sys/ and files/.";
+    const std::string choose = " Choose your disc image (.iso, .gcm, .ciso, .gcz, .wia or .rvz; a .zip or .7z may hold it), or its extracted folder with sys/ and files/.";
 
     std::error_code ec;
     const bool there = fs::exists(input, ec);
@@ -196,12 +199,30 @@ Identity identify(const fs::path& input, std::string_view want, std::span<const 
     const std::string unfinished = " It may be a copy or download that didn't finish: copy it again, or make the image from your disc again.";
     if (start->empty()) return answer(2, "This file is empty (0 bytes)." + unfinished);
     if (starts(*start, 0, "WBFS")) return answer(3, "This is a WBFS image, which holds a Wii game." + for_text);
+    // Out of its archive or its parts, but for what no disc can be read from (container.hpp). Only its
+    // front is unpacked, where the header and main.dol are.
+    const disc::OpenOptions look{{}, false};
+    std::string kind_of;
+    const auto container = extracted ? disc::Result<disc::Container>{} : disc::open_container(input, look, &kind_of);
+    if (!container) {
+        if (!kind_of.empty()) return answer(2, "This " + kind_of + " can't be read as a disc: " + reason(container.error(), input));
+        const std::string why = reason(container.error(), input);  // ("a RAR archive, ...", "one part of ..." or what went wrong)
+        if (why.starts_with("a ") || why.starts_with("one part ")) return answer(2, "This is " + why);
+        return answer(2, "This file can't be read: " + why);
+    }
     // The disc header: a GCZ, WIA or RVZ image's from the image (a GCZ's
     // decompressed), a CISO's after its block map, a plain image's at its start.
     std::optional<std::vector<uint8_t>> header;
     std::string as = extracted ? ", in an extracted folder" : "";  // ", as an RVZ image" and the like
     if (extracted) {
         header = start;
+    } else if (!container->kind.empty() || container->parts > 1 || be32(*start, 0) == disc::kTgcMagic) {
+        // The one disc image in an archive, or cut in parts, whatever its format; or a disc in a disc's file.
+        const std::string what = !container->kind.empty() ? container->kind : container->parts > 1 ? "image in parts" : ".tgc";
+        as = container->parts > 1 && container->kind.empty() ? ", in parts" : ", in a " + what;
+        const auto inside = disc::Disc::open(input, look);
+        if (!inside) return answer(2, "This " + what + " can't be read as a disc: " + reason(inside.error(), input));
+        header.emplace(inside->boot_bin().begin(), inside->boot_bin().end());
     } else if (const auto format = compressed::detect(*start)) {
         const std::string kind(compressed::name(*format));
         as = std::string(", as ") + (kind == "RVZ" ? "an " : "a ") + kind + " image";
@@ -215,7 +236,7 @@ Identity identify(const fs::path& input, std::string_view want, std::span<const 
                 return true;
             },
             size_ec ? 0 : size);
-        if (!image) return answer(2, "This " + kind + " image can't be read: " + image.error() + ".");
+        if (!image) return answer(2, "This " + kind + " image can't be read: " + image.error() + "." + unfinished);
         header.emplace(image->header().begin(), image->header().end());
     } else if (starts(*start, 0, "CISO")) {
         header = read_bytes(input, kCisoHeader, disc::kBootSize);
@@ -227,9 +248,8 @@ Identity identify(const fs::path& input, std::string_view want, std::span<const 
     // Zeros where the disc's header belongs: space a download or copy set aside and never filled.
     if (header->size() >= 0x60 && std::all_of(header->begin(), header->end(), [](uint8_t b) { return b == 0; }))
         return answer(2, "This file holds only zeros where a disc image starts with its header." + unfinished);
-    if (starts(*header, 0x200, "NKIT"))
-        return answer(2, "This is an NKit image, which leaves out and moves parts of the disc: convert it back to a full ISO with NKit, "
-                         "or use your original dump.");
+    if (starts(*header, 0x200, "NKIT") && !starts(*header, 0x204, " v01"))
+        return answer(2, "This is an NKit image of a format not known here: turn it back into an ISO with NKit, then choose that.");
     const std::optional<Named> says = named(*header);
     if (says && be32(*header, 0x18) == kWiiMagic) {
         Identity i = answer(3, std::format("This is {} ({}), a Wii disc{}.{}", says->title.empty() ? "a game" : says->title, says->id, as,
@@ -243,7 +263,7 @@ Identity identify(const fs::path& input, std::string_view want, std::span<const 
         return answer(2, (extracted ? "This folder's sys/boot.bin isn't a GameCube disc header." : "This isn't a GameCube disc image.") + choose);
 
     // A GameCube disc: opened as the game will open it.
-    auto disc = disc::Disc::open(input);
+    auto disc = disc::Disc::open(input, look);
     if (!disc)
         return answer(2, std::string(extracted ? "This extracted disc can't be read: " : "This disc image can't be read: ") + reason(disc.error(), input) +
                              " It may be cut short or damaged: make the image from your disc again.");

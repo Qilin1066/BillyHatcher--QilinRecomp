@@ -9,6 +9,7 @@
 #include <utility>
 
 #include "compressed_disc.hpp"
+#include "container.hpp"
 #include "file.hpp"
 
 namespace qilin::disc {
@@ -20,6 +21,7 @@ namespace {
 constexpr uint32_t kWiiMagic = 0x5D1C9EA3u;  // at 0x18 of a Wii disc's header
 constexpr uint32_t kCisoHeaderSize = 0x8000, kCisoMapSize = kCisoHeaderSize - 8;
 constexpr uint32_t kAbsent = 0xFFFFFFFFu;
+constexpr char kNkit1[] = " v01";  // after "NKIT" at 0x200
 constexpr uint32_t kApploaderHeaderSize = 0x20, kDolHeaderSize = 0x100;
 // The console has 24 MB: nothing it loads whole can be larger.
 constexpr uint32_t kMemorySize = 24u << 20;
@@ -28,10 +30,15 @@ constexpr size_t kOpenFiles = 48;     // a folder's files kept open at once
 // A path from the root, in bytes. Each entry keeps its whole path: without a bound, a table of
 // long names in deep directories (a damaged or made-up image) took gigabytes to open.
 constexpr size_t kMaxPathBytes = 4096;
+// And of all of them together: many entries can share one long name. (A disc's come to a megabyte or so.)
+constexpr size_t kMaxPathsBytes = 64u << 20;
+constexpr uint64_t kMaxImageDisc = 16ull << 30;  // the largest disc there is, a Wii's of two layers, is 8.5 GB
 
 void zero(std::span<uint8_t> out) { std::ranges::fill(out, uint8_t{0}); }
 
 // ---------------------------------------------------------------- sources
+
+using ImageRef = std::shared_ptr<const ImageFile>;
 
 // Where the disc's bytes come from. Bounds are Disc::read's business.
 struct Source {
@@ -42,25 +49,25 @@ struct Source {
 
 // .iso/.gcm: the disc's bytes from 0, possibly cut short after the last file.
 struct PlainSource final : Source {
-    explicit PlainSource(File f) : file(std::move(f)) {}
-    File file;
+    explicit PlainSource(ImageRef f) : file(std::move(f)) {}
+    ImageRef file;
 
     Result<void> read(uint64_t offset, std::span<uint8_t> out) const override {
-        if (offset < file.size()) {
-            const size_t n = static_cast<size_t>(std::min<uint64_t>(out.size(), file.size() - offset));
-            if (auto r = file.read_at(offset, out.first(n)); !r) return r;
+        if (offset < file->size()) {
+            const size_t n = static_cast<size_t>(std::min<uint64_t>(out.size(), file->size() - offset));
+            if (auto r = file->read_at(offset, out.first(n)); !r) return r;
             out = out.subspan(n);
         }
         zero(out);
         return {};
     }
-    uint64_t extent() const override { return file.size(); }
+    uint64_t extent() const override { return file->size(); }
 };
 
 // .ciso: the disc cut into blocks, the present ones stored in order after the header.
 struct CisoSource final : Source {
-    explicit CisoSource(File f) : file(std::move(f)) {}
-    File file;
+    explicit CisoSource(ImageRef f) : file(std::move(f)) {}
+    ImageRef file;
     uint32_t block_size = 0;
     std::vector<uint32_t> stored;  // by block: its place among the present ones, or kAbsent
 
@@ -82,7 +89,7 @@ struct CisoSource final : Source {
             const size_t n = static_cast<size_t>(std::min<uint64_t>(out.size(), run));
             if (present) {
                 const uint64_t at = kCisoHeaderSize + uint64_t{stored[block]} * block_size + within;
-                if (auto r = file.read_at(at, out.first(n)); !r) return r;
+                if (auto r = file->read_at(at, out.first(n)); !r) return r;
             } else {
                 zero(out.first(n));
             }
@@ -126,6 +133,65 @@ struct CompressedSource final : Source {
         return {};
     }
     uint64_t extent() const override { return image.disc_size(); }
+};
+
+// .tgc: a disc inside a disc (a demo's), after a header of its own: its boot.bin and the areas after it
+// as they are, then main.dol, the file table and the files closer together than they were. The table has
+// the files where they lay before, the header where that is now. Read as a disc whose tables are right.
+struct TgcSource final : Source {
+    ImageRef file;
+    uint32_t start = 0;              // of the disc inside, in the file
+    std::vector<uint8_t> boot, fst;  // with the places as they are
+    uint32_t fst_at = 0;             // on the disc inside
+
+    static Result<std::unique_ptr<TgcSource>> open(ImageRef image) {
+        const uint64_t length = image->size();
+        uint8_t h[0x38];
+        if (length < sizeof h) return fail("a .tgc cut short in its header");
+        if (auto r = image->read_at(0, h); !r) return fail(r.error());
+        const uint32_t start = be32(h + 0x08), fst_at = be32(h + 0x10), fst_size = be32(h + 0x14), dol_at = be32(h + 0x1C), files_at = be32(h + 0x24),
+                       files_were = be32(h + 0x34);
+        if (start < sizeof h || uint64_t{start} + kApploaderOffset + kApploaderHeaderSize > length || fst_at < start || dol_at < start || files_at < start ||
+            fst_size > kMemorySize || uint64_t{fst_at} + fst_size > length)
+            return fail("a .tgc whose header is damaged, or that is cut short");
+        auto made = std::make_unique<TgcSource>();
+        made->start = start, made->fst_at = fst_at - start;
+        made->boot.resize(kBootSize), made->fst.resize(fst_size);
+        if (auto r = image->read_at(start, made->boot); !r) return fail(r.error());
+        if (auto r = image->read_at(fst_at, made->fst); !r) return fail(r.error());
+        put_be32(&made->boot[0x420], dol_at - start), put_be32(&made->boot[0x424], fst_at - start), put_be32(&made->boot[0x428], fst_size);
+        const uint64_t entries = fst_size >= kFstEntrySize ? std::min<uint64_t>(be32(&made->fst[8]), fst_size / kFstEntrySize) : 0;
+        for (uint64_t i = 1; i < entries; ++i) {
+            uint8_t* const e = &made->fst[static_cast<size_t>(i) * kFstEntrySize];
+            if (e[0] != 0) continue;
+            const uint64_t was = be32(e + 4);
+            if (was < files_were && be32(e + 8) == 0) continue;  // (an empty file may be given no place)
+            const uint64_t now = was - files_were + files_at - start;
+            if (was < files_were || now > 0xFFFFFFFFu) return fail("a .tgc whose file table and header don't agree: it is damaged");
+            put_be32(e + 4, static_cast<uint32_t>(now));
+        }
+        made->file = std::move(image);
+        return made;
+    }
+    static void put_be32(uint8_t* p, uint32_t v) { p[0] = static_cast<uint8_t>(v >> 24), p[1] = static_cast<uint8_t>(v >> 16), p[2] = static_cast<uint8_t>(v >> 8), p[3] = static_cast<uint8_t>(v); }
+
+    Result<void> read(uint64_t offset, std::span<uint8_t> out) const override {
+        const std::span<uint8_t> whole = out;
+        if (offset < extent()) {
+            const size_t n = static_cast<size_t>(std::min<uint64_t>(out.size(), extent() - offset));
+            if (auto r = file->read_at(start + offset, out.first(n)); !r) return r;
+            out = out.subspan(n);
+        }
+        zero(out);
+        const auto over = [&](std::span<const uint8_t> table, uint64_t at) {
+            const uint64_t from = std::max(offset, at), to = std::min(offset + whole.size(), at + table.size());
+            if (from < to) std::memcpy(whole.data() + (from - offset), table.data() + (from - at), static_cast<size_t>(to - from));
+        };
+        over(boot, 0);
+        over(fst, fst_at);
+        return {};
+    }
+    uint64_t extent() const override { return file->size() - start; }
 };
 
 // An extracted folder: each disc offset mapped to the file that covers it.
@@ -196,12 +262,10 @@ struct FolderSource final : Source {
 
 Result<Header> parse_header(std::span<const uint8_t> boot) {
     const uint8_t* b = boot.data();
-    if (std::memcmp(b + 0x200, "NKIT", 4) == 0)
-        return fail("an NKit image: NKit removes and rearranges the disc's contents, so it is not the disc "
-                    "as the game reads it. Restore it with NKit's own ConvertToIso (Dolphin's converter keeps it an "
-                    "NKit image), or dump the disc again; the full ISO can then be compressed to RVZ in Dolphin if wanted");
     if (be32(b + 0x18) == kWiiMagic)
         return fail("a Wii disc (the magic " + hex(kWiiMagic) + " at 0x18): only GameCube discs are read here");
+    if (std::memcmp(b + 0x200, "NKIT", 4) == 0 && std::memcmp(b + 0x204, kNkit1, 4) != 0)
+        return fail("an NKit image of a format not known here: only NKit's first is read. Turn it back into an ISO with NKit, then choose that");
     Header h;
     h.magic = be32(b + 0x1C);
     if (h.magic != kMagic)
@@ -321,6 +385,7 @@ std::string_view name(Format format) {
     case Format::gcz: return "gcz";
     case Format::wia: return "wia";
     case Format::rvz: return "rvz";
+    case Format::tgc: return "tgc";
     }
     return "?";
 }
@@ -341,6 +406,7 @@ Result<std::vector<Entry>> parse_fst(std::span<const uint8_t> fst) {
     entries[0].directory = true;
     entries[0].end = count;
     std::vector<uint32_t> within{0};  // the directories entry i lies in, outermost first
+    size_t paths = 0;                 // the bytes of all paths so far
     for (uint32_t i = 1; i < count; ++i) {
         // A directory's end is within its parent's, and the root's is the count: never empties.
         while (entries[within.back()].end == i) within.pop_back();
@@ -365,6 +431,10 @@ Result<std::vector<Entry>> parse_fst(std::span<const uint8_t> fst) {
         if (parent.path.size() + 1 + e.name.size() > kMaxPathBytes)
             return fail(which + ": its path from the root is longer than " + std::to_string(kMaxPathBytes) + " bytes");
         e.path = parent.path.empty() ? e.name : parent.path + "/" + e.name;
+        paths += e.path.size();
+        if (paths > kMaxPathsBytes)
+            return fail("the file system table's paths come to more than " + std::to_string(kMaxPathsBytes) +
+                        " bytes together: it is damaged");
         e.directory = raw[0] == 1;
         if (!e.directory) {
             e.offset = be32(raw + 4);
@@ -421,21 +491,20 @@ struct Disc::Impl {
 };
 
 struct Opener {
-    static Result<Disc> image(const fs::path& path);
+    static Result<Disc> image(const fs::path& path, const OpenOptions& options);
     static Result<Disc> folder(const fs::path& path);
 };
 
-Result<Disc> Opener::image(const fs::path& path) {
+Result<Disc> Opener::image(const fs::path& path, const OpenOptions& options) {
     const auto bad = [&](const std::string& message) { return fail(show(path) + ": " + message); };
-    auto opened = File::open(path);
-    if (!opened) return fail(std::move(opened.error()));
+    auto container = open_container(path, options);
+    if (!container) return fail(std::move(container.error()));
+    const ImageRef opened = container->file;
     const uint64_t length = opened->size();
     uint8_t magic[4] = {};
     if (length >= 4)
         if (auto r = opened->read_at(0, magic); !r) return fail(std::move(r.error()));
     const auto is = [&](const char* text) { return std::memcmp(magic, text, 4) == 0; };
-
-    if (is("WBFS")) return bad("a WBFS image, which holds Wii discs: only GameCube discs are read here");
 
     auto impl = std::make_unique<Disc::Impl>();
     impl->path = path;
@@ -443,10 +512,9 @@ Result<Disc> Opener::image(const fs::path& path) {
     if (const auto compressed_format = compressed::detect(std::span(magic, length >= 4 ? 4 : 0))) {
         // GCZ, WIA, RVZ: read through compressed_disc.hpp, from any thread.
         const std::string kind(compressed::name(*compressed_format));
-        auto file = std::make_shared<const File>(std::move(*opened));
         last_read_error().clear();
         auto image = compressed::Image::open(
-            [file](uint64_t offset, std::span<uint8_t> out) {
+            [file = opened](uint64_t offset, std::span<uint8_t> out) {
                 auto r = file->read_at(offset, out);
                 if (!r) last_read_error() = std::move(r.error());
                 return r.has_value();
@@ -466,7 +534,7 @@ Result<Disc> Opener::image(const fs::path& path) {
                        std::to_string(kCisoHeaderSize) + ")");
         std::vector<uint8_t> header(kCisoHeaderSize);
         if (auto r = opened->read_at(0, header); !r) return fail(std::move(r.error()));
-        auto source = std::make_unique<CisoSource>(std::move(*opened));
+        auto source = std::make_unique<CisoSource>(opened);
         // The one little-endian field in all of this.
         source->block_size = uint32_t{header[4]} | uint32_t{header[5]} << 8 | uint32_t{header[6]} << 16 | uint32_t{header[7]} << 24;
         if (source->block_size == 0 || source->block_size > (1u << 30))
@@ -481,6 +549,9 @@ Result<Disc> Opener::image(const fs::path& path) {
             source->stored.resize(block + 1, kAbsent);
             source->stored[block] = present++;
         }
+        if (source->extent() > kMaxImageDisc)
+            return bad("a CISO image of a disc of " + std::to_string(source->extent()) +
+                       " bytes, more than any disc holds: its header is damaged");
         const uint64_t needed = kCisoHeaderSize + uint64_t{present} * source->block_size;
         if (length < needed)
             return bad("a CISO image cut short: its map lists " + std::to_string(present) + " blocks of " +
@@ -489,14 +560,20 @@ Result<Disc> Opener::image(const fs::path& path) {
         limit = uint64_t{kCisoMapSize} * source->block_size;
         impl->format = Format::ciso;
         impl->source = std::move(source);
+    } else if (be32(magic) == kTgcMagic) {
+        auto source = TgcSource::open(opened);
+        if (!source) return bad(source.error());
+        limit = (*source)->extent();
+        impl->format = Format::tgc;
+        impl->source = std::move(*source);
     } else {
         impl->format = Format::iso;
-        impl->source = std::make_unique<PlainSource>(std::move(*opened));
+        impl->source = std::make_unique<PlainSource>(opened);
     }
     const Source& source = *impl->source;
     const auto outside = [&](const std::string& what, uint64_t offset, uint64_t size) {
         return bad(what + " (at " + hex(offset) + ", " + std::to_string(size) + " bytes) lies outside the image, which ends at " +
-                   hex(limit) + (impl->format == Format::iso ? ": is it cut short?" : ""));
+                   hex(limit) + (impl->format == Format::iso || impl->format == Format::tgc ? ": is it cut short?" : ""));
     };
 
     if (limit < kApploaderOffset + kApploaderHeaderSize) {
@@ -689,14 +766,14 @@ Result<Disc> Opener::folder(const fs::path& path) {
     return Disc(std::move(impl));
 }
 
-Result<Disc> Disc::open(const fs::path& path) {
+Result<Disc> Disc::open(const fs::path& path, const OpenOptions& options) {
     std::error_code ec;
     const fs::file_status status = fs::status(native_path(path), ec);
     if (status.type() == fs::file_type::not_found) return fail(show(path) + ": no such file or folder");
     // There, perhaps, but not to be looked at (a folder without permission, a drive that doesn't
     // answer): the system's reason, not "no such file", which would send the player looking for it.
     if (!fs::exists(status)) return fail(show(path) + ": can't be looked at: " + (ec ? ec.message() : std::string("an unknown error")));
-    return fs::is_directory(status) ? Opener::folder(path) : Opener::image(path);
+    return fs::is_directory(status) ? Opener::folder(path) : Opener::image(path, options);
 }
 
 Disc::Disc(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
@@ -705,6 +782,7 @@ Disc& Disc::operator=(Disc&&) noexcept = default;
 Disc::~Disc() = default;
 
 Format Disc::format() const { return impl_->format; }
+bool Disc::nkit() const { return std::memcmp(&impl_->boot[0x200], "NKIT", 4) == 0; }
 const fs::path& Disc::path() const { return impl_->path; }
 const Header& Disc::header() const { return impl_->header; }
 uint64_t Disc::size() const { return impl_->size; }

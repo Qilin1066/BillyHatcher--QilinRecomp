@@ -282,6 +282,46 @@ int main() {
     check(whole, "back-to-back reads all arrive whole, in order");
     check(dvd("DVDCheckDisk") == 1 && dvd("DVDGetCurrentDiskID") == 0x80000000u, "the disc is in; its ID is where the boot ROM read it");
 
+    // ---- the disc image lost while the game reads (a drive unplugged): the drive says so, the game
+    // isn't stopped, and the read finishes once the game's own disc is back.
+    {
+        const auto folder = std::filesystem::path(path).replace_extension(".folder"), away = std::filesystem::path(path).replace_extension(".away");
+        std::error_code ec;
+        const bool extracted = qilin::disc::extract(*disc, folder).has_value();
+        auto opened_folder = qilin::disc::Disc::open(folder);
+        check(extracted && opened_folder.has_value(), "the disc opens as an extracted folder");
+        if (opened_folder) {
+            disc.emplace(std::move(*opened_folder));
+            // (The reader's thread keeps the time of day, the test's clock stands: both are given some.)
+            const auto until = [&](auto&& so) {
+                for (int i = 0; i < 100 && !so(); ++i) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                    advance(cpu, ms(50));
+                }
+                return so();
+            };
+            std::filesystem::rename(folder, away, ec);
+            check(!ec, "the folder is moved away");
+            callbacks.clear();
+            dvd("DVDReadAsyncPrio", file2, buffer, 0x1000, 0x20000, cb + 16, 2);
+            check(until([&] { return dvd("DVDGetDriveStatus") == 4; }) && dvd("DVDGetCommandBlockStatus", file2) == 4 && callbacks.empty(),
+                  "with the image gone the drive says there's no disc, and the game goes on");
+            std::filesystem::copy(away, folder, std::filesystem::copy_options::recursive, ec);
+            {
+                std::fstream boot(folder / "sys" / "boot.bin", std::ios::binary | std::ios::in | std::ios::out);
+                boot.write("GALE01", 6);
+            }
+            check(until([&] { return dvd("DVDGetDriveStatus") == 6; }) && callbacks.empty(), "with another game's in its place: the wrong disc");
+            std::filesystem::copy_file(away / "sys" / "boot.bin", folder / "sys" / "boot.bin", std::filesystem::copy_options::overwrite_existing, ec);
+            check(until([&] { return callbacks.size() == 1; }) && callbacks[0].fn == cb + 16 && callbacks[0].a0 == 0x1000 &&
+                      holds(buffer, kBig + 0x20000, 0x1000) && dvd("DVDGetDriveStatus") == 0,
+                  "once the disc is back the read finishes and the drive is ready");
+        }
+        disc.reset();
+        std::filesystem::remove_all(folder, ec);
+        std::filesystem::remove_all(away, ec);
+    }
+
     disc.reset();
     std::error_code ec;
     std::filesystem::remove(path, ec);

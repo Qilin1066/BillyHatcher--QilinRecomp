@@ -227,6 +227,23 @@ void Post::make_fsr() {
     check(vkAllocateDescriptorSets(gpu.device, &ai, fsr_sets_), "vkAllocateDescriptorSets");
 }
 
+// `images` at this size, made anew where they aren't. False, with one line in the log, where there isn't
+// the graphics memory: the picture is shown without that pass, and it is tried again at another size.
+bool Post::fit(std::span<Image> images, uint32_t w, uint32_t h, VkImageUsageFlags usage, std::pair<uint32_t, uint32_t>& refused, const char* what) {
+    if (images[0].width == w && images[0].height == h) return true;
+    if (refused == std::pair{w, h}) return false;
+    for (Image& im : images) im.destroy(*gpu_);
+    for (Image& im : images) {
+        if (Image::try_create(im, *gpu_, w, h, kFormat, usage)) continue;
+        for (Image& made : images) made.destroy(*gpu_);
+        refused = {w, h};
+        note("display: %s is off at %ux%u: not enough graphics memory", what, w, h);
+        return false;
+    }
+    refused = {};
+    return true;
+}
+
 Post::Result Post::prepare(VkImageView source, uint32_t w, uint32_t h, bool smaa, bool fsr, uint32_t out_w, uint32_t out_h, float sharpness) {
     const Gpu& gpu = *gpu_;
     fsr = fsr && compute_ && out_w && out_h;
@@ -237,12 +254,10 @@ Post::Result Post::prepare(VkImageView source, uint32_t w, uint32_t h, bool smaa
     constexpr VkImageLayout read = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     constexpr VkDescriptorType sampled = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     if (smaa) {
+        smaa_ = smaa = fit(smaa_images_, w, h, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, smaa_refused_, "SMAA");
+    }
+    if (smaa) {
         make_smaa();
-        if (smaa_images_[0].width != w || smaa_images_[0].height != h)
-            for (Image& im : smaa_images_) {
-                im.destroy(gpu);
-                im = Image::create(gpu, w, h, kFormat, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
-            }
         // What each pass reads: the colour; the edges, the area and search tables; the colour and the weights.
         const VkImageView inputs[3][3] = {{source, area_.view, search_.view},
                                           {smaa_images_[0].view, area_.view, search_.view},
@@ -252,12 +267,10 @@ Post::Result Post::prepare(VkImageView source, uint32_t w, uint32_t h, bool smaa
         r.view = smaa_images_[2].view;
     }
     if (fsr) {
+        fsr_ = fsr = fit(fsr_images_, out_w, out_h, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, fsr_refused_, "FSR 1");
+    }
+    if (fsr) {
         make_fsr();
-        if (fsr_images_[0].width != out_w || fsr_images_[0].height != out_h)
-            for (Image& im : fsr_images_) {
-                im.destroy(gpu);
-                im = Image::create(gpu, out_w, out_h, kFormat, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
-            }
         const VkImageView in[2] = {r.view, fsr_images_[0].view};
         for (uint32_t pass = 0; pass < 2; ++pass) {
             write_image(gpu, fsr_sets_[pass], 0, sampled, linear_, in[pass], read);

@@ -99,6 +99,11 @@ Result<void> write_dol(const Disc& disc, const fs::path& file) {
     return {};
 }
 
+Result<void> write_file(const Disc& disc, const Entry& entry, const fs::path& file) {
+    if (entry.directory) return fail(entry.path + ": is a folder on the disc, not a file");
+    return copy_out(disc, entry.offset, entry.size, file);
+}
+
 namespace {
 struct Made {
     bool folder = false, sys = false, files = false;  // what this call created

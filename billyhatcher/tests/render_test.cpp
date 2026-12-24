@@ -54,6 +54,7 @@
 #include "qilin/host/image.hpp"
 #include "qilin/host/vulkan.hpp"
 #include "qilin/rt/options.hpp"
+#include "qilin/rt/report.hpp"
 #include "qilin/rt/system.hpp"
 #include "builds.hpp"
 
@@ -564,6 +565,23 @@ void scale_change(Target& t, Gx& g) {
     quad(g, 0, 0, 640, 528, -0.5f, 30, 30, 200);
     const auto back = t.finish(g);
     check(back.size() == one.size() && near(at(back, 320, 264), 30, 30, 200), "and back again");
+    // No graphics memory for the larger frame buffer: the game goes on at the scale it has.
+    host::g_refuse_from.store(1280 * 1056), host::g_refuse_images.store(1000);
+    t.renderer.request_scale(2);
+    quad(g, 0, 0, 640, 528, -0.5f, 90, 60, 30);
+    const auto same = t.finish(g);
+    check(t.renderer.scale() == 1 && same.size() == one.size() && near(at(same, 320, 264), 90, 60, 30), "with no memory for 2x, the frame is drawn at 1x");
+    check(t.renderer.take_short() == 2 && t.renderer.take_short() == 0, "and the player is told once");
+    host::g_refuse_images.store(0), host::g_refuse_from.store(0);
+    t.renderer.request_scale(1);
+    quad(g, 0, 0, 640, 528, -0.5f, 90, 60, 30);
+    (void)t.finish(g);
+    t.renderer.request_scale(2);
+    quad(g, 0, 0, 640, 528, -0.5f, 90, 60, 30);
+    check(t.finish(g).size() == one.size() * 4 && t.renderer.scale() == 2, "asked for again when there is room, it is made");
+    t.renderer.request_scale(1);
+    quad(g, 0, 0, 640, 528, -0.5f, 30, 30, 200);
+    (void)t.finish(g);
 }
 
 // Indirect texturing (GXSetIndTexMtx, GXSetTevIndirect): TEV stage 0 reads a 64x4 I8 texture (texels
@@ -5179,6 +5197,7 @@ int render_dff(const char* path, const char* out, unsigned loops) {
     for (uint32_t y = 0; y < shown_h; ++y)
         for (uint32_t x = 0; x < shown_w; ++x) std::fwrite(&px[(size_t(y0 + y) * kReadW + x0 + x) * 4], 1, 3, fp);
     std::fclose(fp);
+    rt::flush_log();
     std::fflush(nullptr);
     std::_Exit(0);  // (as main.cpp: the renderer's threads aren't waited for)
 }
@@ -5365,6 +5384,7 @@ int between_picture_dff(const char* path, const char* out, float phase, unsigned
     std::fprintf(fp, "P6\n%u %u\n255\n", x->width, x->height);
     for (size_t k = 0; k + 3 < px.size(); k += 4) std::fwrite(&px[k], 1, 3, fp);
     std::fclose(fp);
+    rt::flush_log();
     std::fflush(nullptr);
     std::_Exit(0);  // (as render_dff)
 }

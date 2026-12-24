@@ -265,6 +265,33 @@ void motion_at(const Motion& o, float t, float out[12]) {
     }
 }
 
+bool texture_turn(const float a[2][4], const float b[2][4], TextureTurn& out) {
+    // Made from a texture coordinate (S, T, 1, 1) alone; one made from a normal has a third column.
+    if (a[0][2] != 0 || a[1][2] != 0 || b[0][2] != 0 || b[1][2] != 0) return false;
+    const float det = a[0][0] * a[1][1] - a[0][1] * a[1][0];
+    if (!(std::fabs(det) > 1e-9f)) return false;
+    // What takes the older frame's coordinates to the newer's: a turn, or something else.
+    const float k = 1.0f / det;
+    const float c = (b[0][0] * a[1][1] - b[0][1] * a[1][0]) * k, s = (b[1][0] * a[1][1] - b[1][1] * a[1][0]) * k;
+    const float c1 = (b[1][1] * a[0][0] - b[1][0] * a[0][1]) * k, s1 = (b[0][0] * a[0][1] - b[0][1] * a[0][0]) * k;
+    if (!(std::fabs(c - c1) < 2e-3f && std::fabs(s - s1) < 2e-3f && std::fabs(c * c + s * s - 1) < 4e-3f)) return false;
+    if (!(c < 0.995f)) return false;  // under 6 degrees the entries do as well (and the point is ill known)
+    if (!(c > 0.5f)) return false;    // over 60 it may as well be one picture put for another, by a quarter turn or a half
+    out.angle = std::atan2(s, c);
+    const float x = b[0][3] - (c * a[0][3] - s * a[1][3]), y = b[1][3] - (s * a[0][3] + c * a[1][3]);
+    // The point p with p = turn(p) + (x, y).
+    const float d = 2 * (1 - c);
+    out.at[0] = ((1 - c) * x - s * y) / d, out.at[1] = (s * x + (1 - c) * y) / d;
+    return std::fabs(out.at[0]) < 2 && std::fabs(out.at[1]) < 2;  // (further off it is a scroll too, or a jump)
+}
+void texture_turned(const float a[2][4], const TextureTurn& turn, float t, float out[2][4]) {
+    const float c = std::cos(turn.angle * t), s = std::sin(turn.angle * t);
+    for (int k = 0; k < 4; ++k) {
+        const float x = a[0][k] - (k == 3 ? turn.at[0] : 0.0f), y = a[1][k] - (k == 3 ? turn.at[1] : 0.0f);
+        out[0][k] = c * x - s * y + (k == 3 ? turn.at[0] : 0.0f), out[1][k] = s * x + c * y + (k == 3 ? turn.at[1] : 0.0f);
+    }
+}
+
 void blend_matrix(const float a[12], const float b[12], float t, float out[12]) {
     Motion o{};
     motion_of(a, b, o);
@@ -422,7 +449,7 @@ bool Blender::pair(const gx::Frame& prev, const gx::Frame& cur) {
     const auto from_parts = [](const PoseParts& p, Pose& o) {
         std::memcpy(o.q, p.q, sizeof o.q), std::memcpy(o.t, p.t, sizeof o.t);
     };
-    bool any = false;
+    bool any = false, stirred = false;
     for (size_t v = 0; v < views; ++v) {
         ViewPair& vp = views_[v];
         const gx::View& a = prev.views[v], &b = cur.views[v];
@@ -431,6 +458,7 @@ bool Blender::pair(const gx::Frame& prev, const gx::Frame& cur) {
         std::memcpy(vp.projection[0], a.projection, 24), std::memcpy(vp.projection[1], b.projection, 24);
         const PoseParts pa = parts_of(a.m), pb = parts_of(b.m);
         from_parts(pa, vp.from), from_parts(pb, vp.to);
+        stirred |= std::memcmp(a.m, b.m, sizeof a.m) != 0 || std::memcmp(a.projection, b.projection, sizeof a.projection) != 0;
         float eye_a[12];
         invert_rigid(a.m, eye_a);
         for (int i = 0; i < 3; ++i) vp.from.t[i] = eye_a[4 * i + 3], vp.to.t[i] = vp.inverse[4 * i + 3];  // the eyes, not the translations
@@ -557,6 +585,7 @@ bool Blender::pair(const gx::Frame& prev, const gx::Frame& cur) {
                 const float* m0 = prev_models_.data() + 12 * size_t(pj);
                 motion_of(m0, m1, pr.motion);
                 std::memcpy(pr.mv0, prev.loads[pj].mv, sizeof pr.mv0);
+                stirred |= std::memcmp(prev.loads[pj].mv, l1.mv, sizeof l1.mv) != 0;
                 pr.prev = pj;
                 pr.how = 1;
                 ++counts_.paired;
@@ -583,7 +612,15 @@ bool Blender::pair(const gx::Frame& prev, const gx::Frame& cur) {
     pair_textures(prev, cur);
     if (g_probe) g_probe->textures += counts_.textures, g_probe->texture_snaps += counts_.texture_snaps;
     // Nothing to move (a movie, a menu: flat drawing only): the picture between would be the frame.
-    return counts_.paired + counts_.alone > 0;
+    if (counts_.paired + counts_.alone == 0) return false;
+    // Nothing moved (a paused scene, a still menu over a 3D backdrop, a held results screen): every
+    // camera, projection and paired matrix as the frame before had them and no texture scrolling.
+    // Each picture between would be the frame drawn again, bit for bit, at a whole frame's GPU cost.
+    if (!stirred && tex_.empty()) {  // (a load that jumped is drawn where the newer frame has it)
+        counts_.still = true;
+        return false;
+    }
+    return true;
 }
 
 // A texture matrix whose translation moves by more than a quarter of the texture in a tick has
@@ -719,7 +756,7 @@ void Blender::pair_textures(const gx::Frame& prev, const gx::Frame& cur) {
     static_assert(kLast - kFirst == 2, "FromOf::rest holds the two blocks after the first");
     // A state with the same texture matrix blocks as the state before, from an older state with the
     // same as that one's, comes out as it did.
-    uint32_t last_new[3] = {}, last_old[3] = {}, last_from = kNone, last_groups = 0, last_textures = 0, last_snaps = 0;
+    uint32_t last_new[3] = {}, last_old[3] = {}, last_from = kNone, last_groups = 0, last_turns = 0, last_textures = 0, last_snaps = 0;
     bool last = false;
     float from[30][4], to[30][4];
     for (size_t i = 0; i < cur.states.size(); ++i) {
@@ -742,17 +779,18 @@ void Blender::pair_textures(const gx::Frame& prev, const gx::Frame& cur) {
         if (!moved || !same_material(prev, cur, older, newer)) continue;
         if (last && std::equal(last_new, last_new + 3, newer + kFirst) && std::equal(last_old, last_old + 3, older + kFirst)) {
             counts_.textures += last_textures, counts_.texture_snaps += last_snaps;
-            if (last_groups) tex_.push_back({uint32_t(i), last_groups, last_from});
+            if (last_groups) tex_.push_back({uint32_t(i), last_groups, last_from, last_turns});
             continue;
         }
         std::copy(newer + kFirst, newer + kFirst + 3, last_new), std::copy(older + kFirst, older + kFirst + 3, last_old);
-        last = true, last_from = kNone, last_groups = last_textures = last_snaps = 0;
+        last = true, last_from = kNone, last_groups = last_turns = last_textures = last_snaps = 0;
         prev.states.read(j, kTexRows, kTexBytes, from);
         cur.states.read(i, kTexRows, kTexBytes, to);
         for (unsigned g = 0; g < 10; ++g) {
             if (std::memcmp(from[3 * g], to[3 * g], 3 * sizeof(float[4])) == 0) continue;
             bool jump = false;
             for (unsigned r = 3 * g; r < 3 * g + 3; ++r) jump |= !(std::fabs(to[r][3] - from[r][3]) <= kTextureJump);
+            if (TextureTurn turn; texture_turn(from + 3 * g, to + 3 * g, turn)) jump = false, last_turns |= 1u << g;
             if (jump) ++last_snaps;
             else last_groups |= 1u << g, ++last_textures;
         }
@@ -766,7 +804,7 @@ void Blender::pair_textures(const gx::Frame& prev, const gx::Frame& cur) {
             std::memcpy(tex_from_.emplace_back().rows, from, sizeof from);
         }
         last_from = known.from;
-        tex_.push_back({uint32_t(i), last_groups, last_from});
+        tex_.push_back({uint32_t(i), last_groups, last_from, last_turns});
     }
 }
 
@@ -851,9 +889,15 @@ void Blender::blend_matrices(gx::State& s, const gx::StateInfo& info, const TexB
     const float (*from)[4] = tex_from_[tb->from].rows;
     const float t = t_;
     for (unsigned g = 0; g < 10; ++g)
-        if ((tb->groups >> g) & 1)
+        if ((tb->groups >> g) & 1) {
+            float turned[2][4];
+            TextureTurn turn{};
+            const bool turns = ((tb->turns >> g) & 1) && texture_turn(from + 3 * g, rows + 3 * g, turn);
+            if (turns) texture_turned(from + 3 * g, turn, t, turned);
             for (unsigned r = 3 * g; r < 3 * g + 3; ++r)
                 for (unsigned k = 0; k < 4; ++k) rows[r][k] = from[r][k] + (rows[r][k] - from[r][k]) * t;
+            if (turns) std::memcpy(rows + 3 * g, turned, sizeof turned);
+        }
 }
 
 // A state's lights and projection under its view, blended in place.

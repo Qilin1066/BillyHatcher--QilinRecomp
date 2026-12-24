@@ -8,6 +8,7 @@
 #include "qilin/host/audio.hpp"
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <utility>
@@ -239,6 +240,41 @@ int main() {
         std::vector<int16_t> one(2, 1000);
         g.process(one.data(), 1, 2);
         check(one[0] == 500 && one[1] == 500, "a device's starting volume taken at once");
+    }
+    // The settings' device, gone back to while the default stands in for it (audio.hpp's DeviceReturn).
+    {
+        constexpr uint64_t s = DeviceReturn::kSecond;
+        DeviceReturn d;
+        check(d.look_due(100 * s) && !d.go_back(100 * s, false) && !d.look_due(102 * s), "a device not there is looked for every 3 s");
+        check(d.look_due(103 * s) && d.go_back(103 * s, true), "and gone back to as soon as it is there");
+        d.returned(103 * s);
+        d.stopped(105 * s);
+        check(!d.look_due(107 * s) && d.look_due(108 * s) && !d.go_back(108 * s, true) && d.go_back(135 * s, true),
+              "one that stops again at once is left for 30 s");
+        d.returned(135 * s);
+        d.stopped(137 * s);
+        check(!d.go_back(190 * s, true) && d.go_back(197 * s, true), "then for twice as long");
+        check(!d.go_back(198 * s, false) && d.go_back(201 * s, true), "but not once it was unplugged");
+        d.returned(201 * s);
+        d.stopped(400 * s);
+        check(d.go_back(403 * s, true), "one that played for a while is tried again soon");
+        d.refused(403 * s);
+        check(!d.go_back(430 * s, true) && d.go_back(433 * s, true), "one that won't open, 30 s later");
+    }
+    // More queued while the sound keeps running dry (audio.hpp's AudioCushion).
+    {
+        AudioCushion c;
+        check(!c.dry(1000, 5) && !c.dry(2000, 5) && c.ms(2000) == 0, "two dry moments add nothing");
+        check(c.dry(3000, 5) && c.ms(3000) == 10, "a third within ten seconds adds 10 ms");
+        for (uint64_t t = 4000; t < 60'000; t += 1000) c.dry(t, 5);
+        check(c.ms(60'000) == AudioCushion::kMostMs, "40 ms at the most");
+        check(c.ms(118'000) == 40 && c.ms(119'000) == 30 && c.ms(178'000) == 30 && c.ms(179'000) == 20, "10 ms less after each minute without one");
+        c.dry(180'000, 5), c.dry(181'000, 5), c.dry(182'000, 5);
+        check(c.ms(182'000) == 30 && c.ms(301'000) == 30 && c.ms(302'000) == 20, "too soon: two minutes the next time");
+        AudioCushion apart, stalls;
+        for (uint64_t t = 0; t < 600'000; t += 6'000) apart.dry(t, 5);
+        for (uint64_t t = 0; t < 60'000; t += 1000) stalls.dry(t, 400);
+        check(apart.ms(600'000) == 0 && stalls.ms(60'000) == 0, "rare ones, and the game's own stalls, add nothing");
     }
     std::printf("audio_transition_test: %d failures\n", failures);
     return failures ? 1 : 0;

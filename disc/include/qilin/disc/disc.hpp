@@ -1,7 +1,16 @@
-// A GameCube disc, read where it lies: a plain image (.iso, .gcm), a CISO
-// image (.ciso), a compressed image (.gcz, .wia, .rvz: compressed_disc.hpp,
-// decompressed a chunk at a time as it is read) or a folder extracted in
-// Dolphin's layout (sys/, files/).
+// A GameCube disc, read where it lies: a plain image (.iso, .gcm; whole,
+// trimmed, scrubbed, longer than a disc, or shrunk by NKit), a CISO image
+// (.ciso), a compressed image (.gcz, .wia, .rvz: compressed_disc.hpp,
+// decompressed a chunk at a time as it is read), a disc inside a disc (.tgc),
+// any of these cut in parts or in an archive (container.hpp: a .zip and a .gz
+// are read in place, a .7z, .xz, .zst or .bz2 is unpacked once) or a folder
+// extracted in Dolphin's layout (sys/, files/).
+//
+// NKit's format 1 ("NKIT v01" at 0x200) is a disc whose files lie closer
+// together: its file system table says where they are now, the other tables,
+// main.dol and the files are the disc's own. So it reads as any other disc;
+// what is missing is only the padding between the files. (NKit's own
+// description of its format says so.)
 //
 // GameCube discs are not encrypted, so an image is the disc's bytes as they
 // are: a 0x440-byte header (boot.bin), 0x2000 bytes of bi2.bin, the apploader
@@ -19,6 +28,7 @@
 #include <cstdint>
 #include <expected>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
@@ -32,6 +42,7 @@ using Result = std::expected<T, std::string>;
 
 inline constexpr uint64_t kDiscSize = 1'459'978'240;  // a whole GameCube disc
 inline constexpr uint32_t kMagic = 0xC2339F3Du;       // at 0x1C of the header
+inline constexpr uint32_t kTgcMagic = 0xAE0F38A2u;    // at 0 of a .tgc
 inline constexpr uint32_t kBootSize = 0x440;          // boot.bin, at 0
 inline constexpr uint32_t kBi2Offset = 0x440, kBi2Size = 0x2000;
 inline constexpr uint32_t kApploaderOffset = 0x2440;
@@ -77,23 +88,35 @@ struct Entry {
 // beyond their parent's.
 Result<std::vector<Entry>> parse_fst(std::span<const uint8_t> fst);
 
-enum class Format { iso, ciso, folder, gcz, wia, rvz };
-std::string_view name(Format format);  // "iso", "ciso", "folder", "gcz", "wia", "rvz"
+enum class Format { iso, ciso, folder, gcz, wia, rvz, tgc };
+std::string_view name(Format format);  // "iso", "ciso", "folder", "gcz", "wia", "rvz", "tgc"
+
+// Called now and then with what is done and all there is to do (0: not known).
+using Progress = std::function<void(uint64_t done, uint64_t total)>;
+
+struct OpenOptions {
+    Progress progress;  // of unpacking an archive that can't be read in place, on the calling thread
+    // Unpack such an archive now, whole. Without it only what is read is unpacked, in memory, as long as
+    // that is near the image's start (its header, its file table, main.dol): for telling which disc it is.
+    bool whole = true;
+};
 
 // Locate the boot header of a disc folder, including extracts with different ASCII filename casing.
 Result<std::filesystem::path> extracted_boot_path(const std::filesystem::path& folder);
 
 class Disc {
 public:
-    // A file (the format is recognised from its contents, not its name) or
+    // A file (the format is recognised from its contents, not its name; an
+    // archive's format() is that of the image inside it) or
     // an extracted folder (the one holding sys/ and files/).
-    static Result<Disc> open(const std::filesystem::path& path);
+    static Result<Disc> open(const std::filesystem::path& path, const OpenOptions& options = {});
 
     Disc(Disc&&) noexcept;
     Disc& operator=(Disc&&) noexcept;
     ~Disc();
 
     Format format() const;
+    bool nkit() const;  // shrunk by NKit (above), whatever format() it is in
     const std::filesystem::path& path() const;
     const Header& header() const;
 
@@ -141,6 +164,8 @@ private:
 Result<void> extract(const Disc& disc, const std::filesystem::path& folder);
 // Just main.dol.
 Result<void> write_dol(const Disc& disc, const std::filesystem::path& file);
+// Just one of its files.
+Result<void> write_file(const Disc& disc, const Entry& entry, const std::filesystem::path& file);
 
 // Structure checks beyond what open() insists on: every area and file within
 // a GameCube disc's size, none overlapping another, the FST no larger than

@@ -34,6 +34,7 @@ constexpr size_t kCacheEntries = 16;
 constexpr uint64_t kCacheBytes = 96ull << 20;
 constexpr uint64_t kMaxChunk = 64ull << 20;    // larger chunks than any tool makes are refused
 constexpr uint64_t kMaxTable = 256ull << 20;   // the same for the tables
+constexpr uint64_t kMaxDisc = 16ull << 30;     // the largest disc, a Wii's of two layers, is 8.5 GB
 
 enum Method : uint32_t { kNone = 0, kPurge = 1, kBzip2 = 2, kLzma = 3, kLzma2 = 4, kZstd = 5 };
 
@@ -196,7 +197,7 @@ Result<size_t> unbzip2(std::span<const uint8_t> in, std::span<uint8_t> out) {
 
 Result<size_t> unzstd(std::span<const uint8_t> in, std::span<uint8_t> out) {
     const size_t n = ZSTD_decompress(out.data(), out.size(), in.data(), in.size());
-    if (ZSTD_isError(n)) return fail(std::string("its Zstandard data is damaged (") + ZSTD_getErrorName(n) + ")");
+    if (ZSTD_isError(n)) return fail("its Zstandard data is damaged");  // (this build of the library has no names for its errors)
     return n;
 }
 
@@ -641,6 +642,7 @@ Result<void> Image::Impl::open_gcz() {
     block_size = le32(h + 24);
     const uint32_t count = le32(h + 28);
     if (block_size == 0 || block_size > kMaxChunk) return fail("a GCZ image with a block size of " + num(block_size) + " bytes");
+    if (disc_size > kMaxDisc) return fail("it says its disc is " + num(disc_size) + " bytes, more than any disc holds: its header is damaged");
     if (uint64_t{count} * block_size < disc_size || (count && uint64_t{count - 1} * block_size >= disc_size))
         return fail("a GCZ image whose " + num(count) + " blocks of " + num(block_size) + " bytes don't make its " + num(disc_size) +
                     " bytes");
@@ -679,6 +681,7 @@ Result<void> Image::Impl::open_wia() {
         return fail(std::string("an ") + (rvz ? "RVZ" : "WIA") + " image of an early version (" + hex(version) +
                     ") whose layout differs: convert it again with a current Dolphin");
     disc_size = be64(h + 0x24);
+    if (disc_size > kMaxDisc) return fail("it says its disc is " + num(disc_size) + " bytes, more than any disc holds: its header is damaged");
     if (disc_struct < 0xD5) return fail("its disc header is too short");
     // wia_disc_t, at 0x48: as long as it says, zeros for what it doesn't hold.
     auto d_bytes = file(0x48, std::min<uint64_t>(disc_struct, 0x1000));
@@ -709,6 +712,11 @@ Result<void> Image::Impl::open_wia() {
                               : chunk_size >= kExceptionSpan && chunk_size % kExceptionSpan == 0;
     if (!chunk_ok || chunk_size > kMaxChunk) return fail("a " + kind + " image with chunks of " + num(chunk_size) + " bytes");
     if (n_groups > (1u << 24) || n_raw > (1u << 20) || n_parts > 64) return fail("a " + kind + " image with implausible table sizes");
+    // Each chunk covers its own part of the disc, whole but at the ends of an area: a count far beyond
+    // that (a damaged header) would have the tables ask for hundreds of megabytes before anything in
+    // them is looked at. Twice what the disc has room for is let through.
+    if (n_groups > 2 * (disc_size / chunk_size) + 2 * uint64_t{n_raw} + 4 * uint64_t{n_parts} + 16)
+        return fail("it lists " + num(n_groups) + " chunks, more than its disc of " + num(disc_size) + " bytes has room for: its header is damaged");
 
     // The groups.
     const uint32_t group_size = rvz ? 12 : 8;

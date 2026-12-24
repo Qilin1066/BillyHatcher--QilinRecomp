@@ -13,9 +13,9 @@ The game boots and reaches the start of the first stage. See the project's
 README for what works.
 
 No game data is included. You need your own copy of the game: @RELEASE@, as
-a disc image: .iso, .gcm, .ciso, .gcz, .rvz or .wia, read by this download
-itself (nothing needs installing). WIA and RVZ also support bzip2 compression.
-Convert NKit images back to full images with NKit.
+a disc image: .iso, .gcm, .ciso, .gcz, .rvz, .wia or .tgc (NKit's too), also in
+a .zip or .7z, or in parts (.001). This download reads them itself: nothing
+needs installing.
 
 
 Playing
@@ -48,6 +48,28 @@ Vulkan 1.3: Mesa's Vulkan drivers (on Debian and Ubuntu, the
 mesa-vulkan-drivers package) or NVIDIA's. Before building, Play @TITLE@
 checks that there is one and says what to install if not. Updates use
 curl (or wget) and tar, which nearly every Linux has.
+
+Unpack it on a Linux drive: a USB stick or SD card formatted as FAT doesn't
+keep which files are programs, and "Play @TITLE@" won't start from one.
+(Unpacked by a file manager that lost it: in a terminal, in the folder,
+chmod -R u+x .)
+
+A controller that isn't found at all: your distribution's steam-devices
+package (or steam itself) has the rules that let your account read it. Then
+connect it again.
+
+
+Steam Deck
+----------
+Set it up once in desktop mode (Steam button, Power, Switch to Desktop):
+1. Download the linux-x86_64 file and unpack it in your home folder, or on an
+   SD card the Deck itself has formatted.
+2. Copy the disc image to the Deck, open Play @TITLE@ and choose it.
+   The game is built there once; leave the Deck plugged in meanwhile.
+3. Press "Add to Steam". (Or "Add to the applications menu", then in Steam:
+   Games, Add a Non-Steam Game, and choose @TITLE@.)
+Then play from the game mode, under Non-Steam. If the buttons do nothing,
+choose the "Gamepad" layout in Steam's controller settings.
 
 
 Raspberry Pi
@@ -93,6 +115,13 @@ full screen.
 Settings, memory card saves and billy.log are kept in
 ~/.local/share/qilin/@GAME@ (or $XDG_DATA_HOME/qilin/@GAME@), with the disc
 you chose and the build's cache of compiled files (build-cache).
+
+The big files can go to another folder or drive: More, Room on the disk,
+"Keep them in another folder..." (another drive's, say).
+That moves build-cache, now and from then on, into a
+"QilinRecomp files" folder there, copied and checked before the old ones go.
+Your saves and settings stay where they are. The game itself is built in
+this folder (work), so unpack the download on the drive you want it on.
 
 
 What's in here
