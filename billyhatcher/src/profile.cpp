@@ -433,3 +433,26 @@ void start_profiler() {
 }  // namespace billy
 
 #endif
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+uint64_t billy::thread_cpu_ticks() {
+    ULONG64 c = 0;
+    return QueryThreadCycleTime(GetCurrentThread(), &c) ? uint64_t{c} : 0;
+}
+const char* billy::thread_cpu_unit() { return "cycles"; }
+#else
+#include <time.h>
+uint64_t billy::thread_cpu_ticks() {
+    timespec t{};
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t) != 0) return 0;
+    return uint64_t(t.tv_sec) * 1000000000ull + uint64_t(t.tv_nsec);
+}
+const char* billy::thread_cpu_unit() { return "ns"; }
+#endif

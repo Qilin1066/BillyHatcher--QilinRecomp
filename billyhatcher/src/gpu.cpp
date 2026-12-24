@@ -20,6 +20,7 @@
 #include "gpu.hpp"
 #include "hw.hpp"
 #include "priority.hpp"
+#include "profile.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -555,23 +556,25 @@ int bench_recording(const char* dff_path, unsigned times) {
     Cpu c = rt::new_cpu();
     gx::set_rendering(true);  // frames are queued (and taken back below), as when drawing
     std::vector<double> ms;
+    std::vector<uint64_t> ticks;  // this thread's CPU time (thread_cpu_ticks), which other programs' load moves less
     uint64_t draws = 0, vertices = 0, states = 0, state_bytes = 0, hashed_before = 0, hash_ns_before = 0;
     for (unsigned i = 0; i < times + 5; ++i) {
         if (i == 5)  // five to warm the caches up, not counted
             hashed_before = gx::recorder_stats().hashed_bytes.load(), hash_ns_before = gx::recorder_stats().hash_ns.load();
         dff.registers();
         gx::state_changed();
-        const uint64_t t0 = gx::now_ns();
+        const uint64_t c0 = billy::thread_cpu_ticks(), t0 = gx::now_ns();
         size_t used = 0;
         decode(c, commands.data(), commands.size(), used, false);
-        const uint64_t t1 = gx::now_ns();
+        const uint64_t t1 = gx::now_ns(), c1 = billy::thread_cpu_ticks();
         while (auto f = gx::next_frame(0)) {
             if (i >= 5) draws += f->draws.size(), vertices += f->vertices.size() + f->small.size() + f->tiny.size() + f->ground.size() + f->lit.size(), states += f->states.size(), state_bytes += f->states.blocks() * gx::States::kBlock;
             gx::recycle_frame(std::move(f));
         }
-        if (i >= 5) ms.push_back(double(t1 - t0) / 1e6);
+        if (i >= 5) ms.push_back(double(t1 - t0) / 1e6), ticks.push_back(c1 - c0);
     }
     std::sort(ms.begin(), ms.end());
+    std::sort(ticks.begin(), ticks.end());
     double sum = 0;
     for (double v : ms) sum += v;
     std::printf("recording %s, %u times: median %.3f ms, fastest %.3f, slowest %.3f, mean %.3f; "
@@ -581,6 +584,9 @@ int bench_recording(const char* dff_path, unsigned times) {
                 static_cast<unsigned long long>(states / times), static_cast<unsigned long long>(state_bytes / times / 1024),
                 static_cast<unsigned long long>((gx::recorder_stats().hashed_bytes.load() - hashed_before) / times / 1024),
                 double(gx::recorder_stats().hash_ns.load() - hash_ns_before) / 1e6 / times);
+    // (The quarter and median of the CPU time: on a busy machine the clock's times spread with others' load.)
+    std::printf("recording thread's CPU time: median %.3f M%s, lower quarter %.3f M, fastest %.3f M\n", double(ticks[ticks.size() / 2]) / 1e6,
+                billy::thread_cpu_unit(), double(ticks[ticks.size() / 4]) / 1e6, double(ticks.front()) / 1e6);
     return 0;
 }
 

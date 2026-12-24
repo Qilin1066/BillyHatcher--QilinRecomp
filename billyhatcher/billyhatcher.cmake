@@ -262,7 +262,7 @@ if(BUILD_TESTING)
     endif()
     add_executable(billyhatcher_render_test billyhatcher/tests/render_test.cpp ${billy_src}/recorder.cpp ${billy_src}/latency.cpp
                    ${billy_src}/texture.cpp ${billy_src}/renderer.cpp ${billy_src}/priority.cpp ${billy_src}/gpu.cpp
-                   ${billy_src}/interp.cpp ${billy_src}/mtxtag.cpp ${billy_src}/hud.cpp ${billy_fsr3_sources})
+                   ${billy_src}/interp.cpp ${billy_src}/mtxtag.cpp ${billy_src}/hud.cpp ${billy_src}/profile.cpp ${billy_fsr3_sources})
     target_include_directories(billyhatcher_render_test PRIVATE ${billy_src})
     target_link_libraries(billyhatcher_render_test PRIVATE qilin_dol qilin_host qilin_rt qilin_warnings)
     add_test(NAME billyhatcher_render_test COMMAND billyhatcher_render_test)
