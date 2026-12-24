@@ -36,6 +36,7 @@
 
 ### Display and controls
 
+- Pictures between frames: a model stretched at an angle to its own axes keeps its size as it turns. Its matrix was blended number by number, which shrinks what turns between two of the game's frames (by 1% at 16 degrees, by half at 120); it is now split into a rotation and a stretch, as in Mario Kart: Double Dash, where players saw it on the karts' wheels. Not seen in this game here.
 - The mouse cursor hides after three seconds without the mouse over the game's window, and comes back when it moves, clicks or scrolls, or leaves the window.
 - Press F12 to save a screenshot to the `screenshots` folder in the data folder. Screenshots and capture pictures are tagged as sRGB.
 - The window opens at the size you last left it, and is kept inside the screen, also when moved to a smaller monitor.

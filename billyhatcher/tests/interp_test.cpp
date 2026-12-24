@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 #include <vector>
 
 #include "interp.hpp"
@@ -185,6 +186,70 @@ void many_models() {
     }
     check(right, "each from its own older state: the still one still, the others half way");
 }
+
+// A sheared model that turns, a kart's wheel in Mario Kart: Double Dash: spin about the axle, a slight lean, a scale of the wheel's
+// height and length but not its width, the kart's heading. The lean between the scale and the spin
+// shears the matrix. Its size (the lengths of the rows, seen from the kart: spinning doesn't change
+// them) must hold through the whole of any step, a large one too.
+void spinning_wheel() {
+    const auto after = [](const float* a, const float* b, float* out) {  // the 3x3s, a after b
+        for (int i = 0; i < 3; ++i) {
+            for (int j = 0; j < 3; ++j) out[4 * i + j] = a[4 * i] * b[j] + a[4 * i + 1] * b[4 + j] + a[4 * i + 2] * b[8 + j];
+            out[4 * i + 3] = 0;
+        }
+    };
+    const auto wheel = [&](float spin, float lean, float scale, float heading, float mirror, bool tumbling, float* out) {
+        const float turn[12] = {1, 0, 0, 0, 0, std::cos(spin), -std::sin(spin), 0, 0, std::sin(spin), std::cos(spin), 0};
+        const float leans[12] = {std::cos(lean), -std::sin(lean), 0, 0, std::sin(lean), std::cos(lean), 0, 0, 0, 0, 1, 0};
+        const float scales[12] = {mirror, 0, 0, 0, 0, scale, 0, 0, 0, 0, scale, 0};
+        const float faces[12] = {std::cos(heading), 0, std::sin(heading), 0, 0, 1, 0, 0, -std::sin(heading), 0, std::cos(heading), 0};
+        float a[12], b[12];
+        if (tumbling) {  // the other way about: the turn is outside the scale
+            after(scales, leans, a), after(turn, a, b);
+        } else {
+            after(leans, turn, a), after(scales, a, b);
+        }
+        after(faces, b, out);
+    };
+    bool kept = true, sized = true, ends = true;
+    float smallest = 1;  // (what entry by entry would give, so the test is known to be of the case)
+    for (const float scale : {1.061f, 1.1f, 1.33f, 1.55f})
+        for (const float mirror : {1.0f, -1.0f})
+            for (const bool tumbling : {false, true})
+                for (const float step : {0.1f, 0.436f, 1.7f, -2.18f, 3.1f}) {
+                    float a[12], b[12], out[12];
+                    wheel(0.3f, 0.05f, scale, 0.7f, mirror, tumbling, a), wheel(0.3f + step, 0.05f, scale, 0.7f, mirror, tumbling, b);
+                    const auto close_to = [&](const float* m) {
+                        for (int i = 0; i < 12; ++i)
+                            if (!(std::fabs(out[i] - m[i]) < 1e-4f)) return false;
+                        return true;
+                    };
+                    interp::blend_matrix(a, b, 0.0f, out), ends &= close_to(a);
+                    interp::blend_matrix(a, b, 1.0f, out), ends &= close_to(b);
+                    for (int k = 0; k <= 32; ++k) {  // (past 16: carried on beyond the newer frame)
+                        const float t = float(k) / 16;
+                        interp::blend_matrix(a, b, t, out);
+                        // Exactly the same wheel turned part of the way.
+                        float between[12];
+                        wheel(0.3f + step * t, 0.05f, scale, 0.7f, mirror, tumbling, between);
+                        kept &= close_to(between);
+                        const auto volume = [](const float* m) {
+                            return m[0] * (m[5] * m[10] - m[6] * m[9]) - m[1] * (m[4] * m[10] - m[6] * m[8]) + m[2] * (m[4] * m[9] - m[5] * m[8]);
+                        };
+                        sized &= std::fabs(volume(out) / volume(a) - 1) < 1e-3f;
+                        float height = 0, whole = 0;
+                        for (int j = 0; j < 3; ++j) {
+                            const float mid = a[4 + j] + (b[4 + j] - a[4 + j]) * t;
+                            height += mid * mid, whole += a[4 + j] * a[4 + j];
+                        }
+                        if (!tumbling && step == -2.18f && k <= 16) smallest = std::min(smallest, std::sqrt(height / whole));
+                    }
+                }
+    check(ends, "a spinning wheel's picture at either end of the step is the frame's own");
+    check(kept, "a spinning wheel between frames is the same wheel, turned part of the way");
+    check(sized, "a spinning wheel keeps its size between frames");
+    check(smallest < 0.5f, "blended entry by entry, the wheel would have shrunk to under half");
+}
 }  // namespace
 
 // The pictures' phase as the next frame comes late: held where the last went, never back.
@@ -275,6 +340,7 @@ int main() {
     texture_materials();
     changed_texgen();
     many_models();
+    spinning_wheel();
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;
 }
