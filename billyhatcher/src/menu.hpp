@@ -74,7 +74,7 @@ public:
     void close_now() { close(); }
     // The settings as the menu has them saved now, the menu left as it is (the app sent to the
     // background, where the system may end it without another word).
-    void save_now() { save(); }
+    void save_now() { (void)save(true); }
     // Until the game's first picture: "Starting..." in the middle of the black window, with the
     // seconds so far (the main loop presents it a few times a second). The first start can take
     // a minute or more on a busy PC, and a window with nothing in it looked like a hang. The
@@ -104,7 +104,9 @@ private:
     bool handle(const void* sdl_event);
     void toggle();
     void close();
-    bool save();  // false (and said) if billy.ini couldn't be written
+    // On the file thread (its failure said when it ends); `wait`: here, after those, and false (and said)
+    // if billy.ini couldn't be written.
+    bool save(bool wait = false);
     void draw_menu();
     void controls_page();
     void display_page();

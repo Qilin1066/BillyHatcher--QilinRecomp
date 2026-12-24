@@ -61,6 +61,7 @@
 #include "settings.hpp"
 #include "save_history.hpp"
 #include "build.hpp"
+#include "qilin/host/file_worker.hpp"
 #include "qilin/host/paths.hpp"
 #include "qilin/path.hpp"
 #include "qilin/rt/file.hpp"
@@ -653,6 +654,9 @@ int main(int argc, char** argv) {
     const std::filesystem::path data = qilin::host::user_folder();
     std::vector<std::string> settings_problems = std::move(start_notes);  // (billy.ini's lines that didn't read: said on screen once the menu is there)
     billy::Settings settings = billy::load_settings(data, &settings_problems);
+    // The files written in play on the file thread (the settings, F9 captures, F12 screenshots) are waited for at every way out.
+    billy::g_before_exit_files = [] { (void)qilin::host::file_writes().wait(std::chrono::seconds(10)); };
+    rt::on_fatal_exit([] { (void)qilin::host::file_writes().wait(std::chrono::seconds(5)); });
     billy::enhance::set_draw_distance(settings.draw_distance);
     // SRAM's language and sound mode; progressive scan always on an NTSC build (its flag on, a component
     // cable in: vi.cpp takes the yes), the saved 50 or 60 Hz on a PAL one.
@@ -978,8 +982,7 @@ int main(int argc, char** argv) {
         if (quit_by) rt::log(billy::card_saving(kCardQuietNs) ? "the save didn't finish in time: leaving anyway" : "the save is done");
         else rt::log("%s", why);
         // The window's size kept for the next start (each start opened at 960x720 again).
-        if (remember_window_size() && !(menu && menu->is_open()) && !billy::save_settings(data, settings))
-            rt::log("the settings can't be saved");
+        if (remember_window_size() && !(menu && menu->is_open())) billy::save_settings_later(data, settings);  // (before_exit waits for it)
         // The menu's changes saved, as its own Close saves them: the menu's Quit and the window
         // closed with the menu open lost them.
         if (menu && menu->is_open()) menu->close_now();
@@ -1004,13 +1007,13 @@ int main(int argc, char** argv) {
             if (sound_changed) {
                 settings.sound = unsigned(stereo);
                 rt::log("the game changed the console's sound mode: %s (saved)", settings.sound ? "stereo" : "mono");
-                if (!billy::save_settings(data, settings)) rt::log("the settings can't be saved");
+                billy::save_settings_later(data, settings);  // (on the file thread: this one presents)
             }
             const int pal60 = billy::g_game_set_eurgb60.exchange(-1, std::memory_order_relaxed);  // (a PAL build's 50 or 60 Hz)
             if (pal60 >= 0 && settings.eu_rgb60 != (pal60 != 0)) {
                 settings.eu_rgb60 = pal60 != 0;
                 rt::log("the game changed the console's video mode: %s (saved)", settings.eu_rgb60 ? "60 Hz (EuRGB60)" : "50 Hz");
-                if (!billy::save_settings(data, settings)) rt::log("the settings can't be saved");
+                billy::save_settings_later(data, settings);  // (on the file thread: this one presents)
             }
         }
         if (display) {
@@ -1057,7 +1060,7 @@ int main(int argc, char** argv) {
         // Full screen as last left (F11, Alt+Enter), kept for the next start.
         if (display && display->take_fullscreen_changed() && display->fullscreen() != settings.fullscreen) {
             settings.fullscreen = display->fullscreen();
-            if (!billy::save_settings(data, settings)) rt::log("the settings can't be saved");
+            billy::save_settings_later(data, settings);  // (on the file thread: this one presents)
         }
         if (menu) {
 #if defined(QILIN_ANDROID)

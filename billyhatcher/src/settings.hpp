@@ -216,6 +216,12 @@ std::string settings_text_from_file(const std::string& bytes);
 // Write it back (through a temporary file, so a failure leaves the old one);
 // false if it can't be written.
 bool save_settings(const std::filesystem::path& folder, const Settings& s);
+// The same on the file thread (qilin/host/file_worker.hpp), for a save asked for in play (F3, F11,
+// closing the menu, the game's own console settings): a copy of `s` now; of several waiting, only
+// the newest is written. A failure is logged and said on screen (the worker's notes, shown by the menu).
+void save_settings_later(const std::filesystem::path& folder, const Settings& s);
+// Waits for those, then saves here: for a caller that must know the file was written (a restart).
+bool save_settings_after_others(const std::filesystem::path& folder, const Settings& s);
 std::filesystem::path settings_file(const std::filesystem::path& folder);
 
 }  // namespace billy

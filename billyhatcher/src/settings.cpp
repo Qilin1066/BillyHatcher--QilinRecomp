@@ -14,6 +14,7 @@
 #include <system_error>
 
 #include "qilin/host/cache_file.hpp"
+#include "qilin/host/file_worker.hpp"
 #include "qilin/host/pad.hpp"
 #include "qilin/path.hpp"
 #include "qilin/rt/file.hpp"
@@ -930,6 +931,23 @@ std::filesystem::path settings_file(const std::filesystem::path& folder) { retur
 
 bool save_settings(const std::filesystem::path& folder, const Settings& s) {
     return host::cache_file::write(settings_file(folder), settings_text(s));
+}
+
+void save_settings_later(const std::filesystem::path& folder, const Settings& s) {
+    qilin::host::file_writes().post(
+        [folder, copy = s]() -> std::string {
+            if (save_settings(folder, copy)) return {};
+            const std::string where = qilin::utf8_path(settings_file(folder));
+            qilin::rt::log("the settings can't be saved to %s", where.c_str());
+            // (On screen too: a full disk, or the file held by a sync client or a virus scanner.)
+            return "The settings couldn't be saved to " + where + ": they last until the game closes. Change one again to retry.";
+        },
+        qilin::host::kSettingsFileSlot);
+}
+
+bool save_settings_after_others(const std::filesystem::path& folder, const Settings& s) {
+    qilin::host::file_writes().wait();  // (an older copy waiting isn't written after this one)
+    return save_settings(folder, s);
 }
 
 std::string settings_text_from_file(const std::string& bytes) {

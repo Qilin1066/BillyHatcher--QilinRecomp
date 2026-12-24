@@ -35,6 +35,7 @@ namespace {
 
 std::atomic<std::FILE*> g_log_file{nullptr};
 std::atomic<void (*)(const char*)> g_show_fatal{nullptr};  // on_fatal
+std::atomic<void (*)()> g_finish_fatal{nullptr};  // on_fatal_exit
 thread_local Cpu* tl_cpu = nullptr;
 thread_local const char* tl_role = nullptr;  // set_thread_role
 std::string g_log_path;
@@ -391,6 +392,7 @@ void report_crash(const char* what) {
 }
 
 void on_fatal(void (*show)(const char* message)) { g_show_fatal.store(show, std::memory_order_release); }
+void on_fatal_exit(void (*finish)()) { g_finish_fatal.store(finish, std::memory_order_release); }
 
 void fatal(Cpu* c, const char* format, ...) {
     tl_last_words = true;
@@ -411,6 +413,7 @@ void fatal(Cpu* c, const char* format, ...) {
     if (!g_log_path.empty()) emit("  this is in the log: %s\n", g_log_path.c_str());
     std::fflush(nullptr);
     if (show) show(text);
+    if (const auto finish = g_finish_fatal.load(std::memory_order_acquire)) finish();
     std::_Exit(70);  // EX_SOFTWARE; other guest threads may be parked: no static destructors
 }
 

@@ -46,5 +46,8 @@ void prepare_crash_stack();
 // ends: where nobody sees stderr or the log (an iPad app), the host shows it.
 // Unset (the desktops), nothing more happens.
 void on_fatal(void (*show)(const char* message));
+// Run by fatal after the message is out and shown, just before the program ends: the host waits
+// there (a few seconds at most) for the files it was writing on a thread of its own.
+void on_fatal_exit(void (*finish)());
 
 }  // namespace qilin::rt

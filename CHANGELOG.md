@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Saves and captures
+
+- Settings, F9 captures and F12 screenshots are written on a thread of their own. F3, F11, closing the menu, the window's size at exit and the game changing its sound or video mode each wrote billy.ini with a disk sync on the thread that presents the picture; an F9 capture wrote its archive (megabytes) and F12 encoded and synced its PNG there too, so the game stopped for the write. Only the newest of several settings saves waiting is written. Failures are still said on screen. The writes are waited for when the program ends, restarts or stops on an error.
+
 ### Graphics
 
 - Renderer: a vertex format written through one of the command processor's register aliases (0x58 for 0x50, 0x7B for 0x73, as the console decodes them) now takes effect, in the decoder and in the display-list copier alike; it was stored where nothing read it, and the next draw's vertices were misread.

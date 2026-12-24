@@ -26,6 +26,7 @@
 #include "save_history.hpp"
 #include "video.hpp"
 #include "qilin/host/capture.hpp"
+#include "qilin/host/file_worker.hpp"
 #include "qilin/host/image.hpp"
 #include "qilin/host/pacing.hpp"
 #include "qilin/path.hpp"
@@ -321,7 +322,9 @@ void Menu::notify(const std::string& text, uint64_t ms) {
     banner_until_ = SDL_GetTicks() + ms;
 }
 
-bool Menu::save() {
+// Written on the file thread unless `wait`: this one reads input and presents the picture, and the
+// write's sync (10-150 ms on a hard disk) stopped the game each time F3 or closing the menu saved.
+bool Menu::save(bool wait) {
     s_.fullscreen = display_.fullscreen();
 #if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)
     // The window's size as it is now, for the next start (full screen, maximised and minimised aren't its own).
@@ -332,7 +335,11 @@ bool Menu::save() {
             s_.window_w = unsigned(ww), s_.window_h = unsigned(wh);
     }
 #endif
-    if (!save_settings(folder_, s_)) {
+    if (!wait) {
+        save_settings_later(folder_, s_);
+        return true;
+    }
+    if (!save_settings_after_others(folder_, s_)) {
         const std::string where = qilin::utf8_path(settings_file(folder_));
         qilin::rt::log("the settings can't be saved to %s", where.c_str());
         // On screen too: a full disk, or the file held by a sync client or a virus scanner, and the player thought the
@@ -507,6 +514,7 @@ void Menu::bind(const Binding& b) {
 
 void Menu::tick() {
     if (!ok_) return;
+    for (const std::string& note : qilin::host::file_writes().take_notes()) notify(note, kBannerMs);  // (a write that failed, a capture made)
     if (opening_ && game_parked()) {
         opening_ = false, open_ = true, hint_until_ = 0;
         ImGui::GetIO().ClearInputKeys();
@@ -598,23 +606,9 @@ void Menu::take_capture_frame() {
 void Menu::finish_capture() {
     frames_wanted_ = 0;
     std::fflush(nullptr);  // the log, as far as it has got
-    char stamp[32] = "unknown";
-    const std::time_t now = std::time(nullptr);
-    if (const std::tm* local = std::localtime(&now)) std::strftime(stamp, sizeof stamp, "%Y%m%d-%H%M%S", local);
-    const std::filesystem::path dir = folder_ / "captures";
-    std::error_code ec;
-    std::filesystem::create_directories(dir, ec);
-    // A second capture within the same second gets a name of its own instead of replacing the first.
-    const std::string base = std::string("capture-") + stamp;
-    std::string name = base;
-    for (int n = 2; n < 100 && std::filesystem::exists(dir / (name + ".tar"), ec); ++n) name = base + "-" + std::to_string(n);
-    const std::filesystem::path file = dir / (name + ".tar");
-    host::TarWriter tar(file);
-    for (size_t i = 0; i < frames_.size(); ++i)
-        tar.add(name + "/frame_" + std::to_string(i + 1) + ".png", frames_[i].data(), frames_[i].size());
-    const std::string settings = settings_text(s_);
-    tar.add_text(name + "/billy.ini", settings);
-    tar.add_text_file(name + "/billy.log", folder_ / "billy.log");  // (a run with BILLY_SAVE_DIR elsewhere has none here: left out)
+    // What only this thread knows is gathered here; the archive (megabytes, synced) is written on the
+    // file thread as the game goes on: it stopped the picture for the write. Its banner comes back
+    // through the worker's notes (tick).
     std::string info = std::string("Billy Hatcher and the Giant Egg QilinRecomp ") + BILLY_VERSION + " (" + qilin::rt::platform() + ")\n";
     info += "graphics device: " + display_.device_name() + "\n";
     info += "render resolution: " + std::to_string(running_scale_) + "x\n";
@@ -632,17 +626,36 @@ void Menu::finish_capture() {
                               : "\n");
     if (frames_lost_) info += "pictures left out for lack of memory: " + std::to_string(frames_lost_) + "\n";
     info += "game frames so far: " + std::to_string(frame_count()) + "\n";
-    tar.add_text(name + "/info.txt", info);
-    const bool ok = tar.close();
+    char stamp[32] = "unknown";
+    const std::time_t now = std::time(nullptr);
+    if (const std::tm* local = std::localtime(&now)) std::strftime(stamp, sizeof stamp, "%Y%m%d-%H%M%S", local);
+    qilin::host::file_writes().post([folder = folder_, base = std::string("capture-") + stamp, frames = std::move(frames_),
+                                     ini = settings_text(s_), text = std::move(info)]() -> std::string {
+        const std::filesystem::path dir = folder / "captures";
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        // A second capture within the same second gets a name of its own instead of replacing the first.
+        std::string name = base;
+        for (int n = 2; n < 100 && std::filesystem::exists(dir / (name + ".tar"), ec); ++n) name = base + "-" + std::to_string(n);
+        const std::filesystem::path file = dir / (name + ".tar");
+        host::TarWriter tar(file);
+        for (size_t i = 0; i < frames.size(); ++i)
+            tar.add(name + "/frame_" + std::to_string(i + 1) + ".png", frames[i].data(), frames[i].size());
+        tar.add_text(name + "/billy.ini", ini);
+        tar.add_text_file(name + "/billy.log", folder / "billy.log");  // (a run with BILLY_SAVE_DIR elsewhere has none here: left out)
+        tar.add_text(name + "/info.txt", text);
+        const bool ok = tar.close();
+        std::string banner = ok ? "Captured for a report: " + qilin::utf8_path(file) : "The capture couldn't be written to " + qilin::utf8_path(file);
+        qilin::rt::log("%s", banner.c_str());
+        return banner;
+    });
     frames_.clear();
     frames_lost_ = 0;
-    banner_ = ok ? "Captured for a report: " + qilin::utf8_path(file) : "The capture couldn't be written to " + qilin::utf8_path(file);
-    banner_until_ = SDL_GetTicks() + kBannerMs;
-    qilin::rt::log("%s", banner_.c_str());
 }
 
 // F12: the last picture as it is shown (the settings' passes and look; not the menu over it), as a PNG in
-// screenshots/ in the data folder, named by the time.
+// screenshots/ in the data folder, named by the time. Taken here; encoded and written (synced) on the
+// file thread, as the game goes on.
 void Menu::take_screenshot() {
     uint32_t w = 0, h = 0;
     std::vector<uint8_t> rgba;
@@ -655,28 +668,28 @@ void Menu::take_screenshot() {
         notify("No picture to save yet.", kBannerMs);
         return;
     }
-    // Opaque whatever the window's format kept in its alpha: a viewer showed a picture with a
-    // transparent alpha as a checkerboard.
-    for (size_t i = 3; i < rgba.size(); i += 4) rgba[i] = 255;
     char stamp[32] = "unknown";
     const std::time_t now = std::time(nullptr);
     if (const std::tm* local = std::localtime(&now)) std::strftime(stamp, sizeof stamp, "%Y%m%d-%H%M%S", local);
-    const std::filesystem::path dir = folder_ / "screenshots";
-    std::error_code ec;
-    std::filesystem::create_directories(dir, ec);
-    const std::string base = std::string("billy-") + stamp;
-    std::string error;
-    for (int n = 1; n < 100; ++n) {
-        const std::filesystem::path file = dir / ((n == 1 ? base : base + "-" + std::to_string(n)) + ".png");
-        const host::NewPng made = host::save_new_png(file, w, h, rgba.data(), error);
-        if (made == host::NewPng::kept) continue;  // (one this second already: the next name)
-        banner_ = made == host::NewPng::written ? "Screenshot: " + qilin::utf8_path(file)
-                                                : "The screenshot couldn't be saved to " + qilin::utf8_path(file) + ": " + error;
-        banner_until_ = SDL_GetTicks() + kBannerMs;
-        qilin::rt::log("%s", banner_.c_str());
-        return;
-    }
-    notify("The screenshot couldn't be saved: too many in this second.", kBannerMs);
+    qilin::host::file_writes().post([folder = folder_, base = std::string("billy-") + stamp, w, h, picture = std::move(rgba)]() mutable -> std::string {
+        // Opaque whatever the window's format kept in its alpha: a viewer showed a picture with a
+        // transparent alpha as a checkerboard.
+        for (size_t i = 3; i < picture.size(); i += 4) picture[i] = 255;
+        const std::filesystem::path dir = folder / "screenshots";
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        std::string error;
+        for (int n = 1; n < 100; ++n) {
+            const std::filesystem::path file = dir / ((n == 1 ? base : base + "-" + std::to_string(n)) + ".png");
+            const host::NewPng made = host::save_new_png(file, w, h, picture.data(), error);
+            if (made == host::NewPng::kept) continue;  // (one this second already: the next name)
+            std::string banner = made == host::NewPng::written ? "Screenshot: " + qilin::utf8_path(file)
+                                                               : "The screenshot couldn't be saved to " + qilin::utf8_path(file) + ": " + error;
+            qilin::rt::log("%s", banner.c_str());
+            return banner;
+        }
+        return "The screenshot couldn't be saved: too many in this second.";
+    });
 }
 
 // F3: how evenly frames reach the screen, top left. The lows are the frame
@@ -1504,7 +1517,7 @@ void Menu::cards_section() {
         // next save writes that over the change made here: the one written over is in the history.)
         ImGui::TextWrapped("The game reads its save when it starts: restart it to play the changed save, before the game saves again.");
         if (ImGui::Button("Restart the game")) {
-            if (save()) restart_game();
+            if (save(true)) restart_game();
         }
     }
     ImGui::TextDisabled("Each save is a .gci file in its card's folder, as emulators and card managers keep them. A .gcs or .sav "
@@ -1575,7 +1588,7 @@ void Menu::game_page() {
             ImGui::TextWrapped("%s", backups[i].label.c_str());
             if (ImGui::Button("Restore and restart")) {
                 // (Saved as closing the menu saves them, the window's size too: only its full screen was.)
-                if (!save()) restore_note_ = "Settings could not be saved; restore was not queued.";
+                if (!save(true)) restore_note_ = "Settings could not be saved; restore was not queued.";
                 else if (request_save_restore(folder_, backups[i].file, restore_note_)) restart_game();
             }
             ImGui::PopID();

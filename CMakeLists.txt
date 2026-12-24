@@ -306,6 +306,13 @@ if(BUILD_TESTING)
     target_include_directories(qilin_cache_file_test PRIVATE host/include)
     target_link_libraries(qilin_cache_file_test PRIVATE qilin_warnings)
     add_test(NAME qilin_cache_file_test COMMAND qilin_cache_file_test)
+    # The file thread the settings, F9 captures and F12 screenshots are written on in play (file_worker.hpp).
+    find_package(Threads REQUIRED)
+    add_executable(qilin_file_worker_test host/tests/file_worker_test.cpp)
+    target_include_directories(qilin_file_worker_test PRIVATE host/include)
+    target_link_libraries(qilin_file_worker_test PRIVATE qilin_warnings Threads::Threads)
+    add_test(NAME qilin_file_worker_test COMMAND qilin_file_worker_test)
+    set_tests_properties(qilin_file_worker_test PROPERTIES TIMEOUT 60)
     set(dsp_synth "${CMAKE_CURRENT_BINARY_DIR}/dsp_test/dsp_synth.cpp")
     set(dsp_fixture "${CMAKE_CURRENT_SOURCE_DIR}/host/tests/dsp_synth.txt")
     add_custom_command(OUTPUT "${dsp_synth}"
