@@ -106,7 +106,7 @@ struct Settings {
     int window_x = kWindowCentered, window_y = kWindowCentered;
     bool window_maximized = false;
     bool pause_unfocused = false;     // the game paused while another window has the focus
-    bool pause_asleep = false;        // the settings menu opens (pausing) once the computer has slept
+    bool pause_asleep = true;         // the settings menu opens (pausing) once the computer has slept
     // The picture's shape, width:height: 4:3 the original, wider ones show more
     // at the sides (up to 4:1); 0:0 is "auto", the screen's own shape. Frames
     // without a 3D scene stay 4:3 (enhance.hpp).

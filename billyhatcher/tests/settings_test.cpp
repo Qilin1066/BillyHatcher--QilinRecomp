@@ -562,7 +562,7 @@ int main(int argc, char** argv) {
     {
         billy::Settings s = d;
         s.window_w = 1280, s.window_h = 800, s.window_x = -1200, s.window_y = 40, s.window_maximized = true;
-        s.pause_unfocused = true, s.pause_asleep = true, s.pause_on_disconnect = true;
+        s.pause_unfocused = true, s.pause_asleep = false, s.pause_on_disconnect = true;
         s.fullscreen = true, s.monitor = "\"Odd\" #1 monitor ", s.aspect_w = 64, s.aspect_h = 27, s.hud = billy::Hud::stretched;
         s.hud_placement = billy::HudPlacement::custom, s.hud_inset_x = 7, s.hud_inset_y = 9;
         s.scaling = host::Scaling::integer, s.smooth = false, s.smaa = true, s.fsr = true, s.sharpness = 35, s.look = host::Look::crt;

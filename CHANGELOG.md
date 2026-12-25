@@ -13,7 +13,7 @@
 - A Bluetooth headset waking up no longer stops the picture.
 - The controller works in the settings menu every time it is opened, not just the first.
 - Back + Start opens the menu without the game seeing either button. The hint about it shows at the first start only.
-- The game can pause when its window loses the focus, when the computer slept, or when a controller disconnects: `pause_unfocused`, `pause_asleep` and `pause_on_disconnect`, all off until you tick them in the menu.
+- The game can pause when its window loses the focus, when the computer slept, or when a controller disconnects: `pause_asleep` is on, `pause_unfocused` and `pause_on_disconnect` are off until you tick them in the menu.
 - The game goes on while its window is moved or resized on Windows, and the window comes back where it was, at its size, or maximised.
 - After a start that never showed a picture, the next one leaves other programs' Vulkan overlays out, the usual cause of a black window. The log names the overlays it finds.
 - If the best graphics card's driver won't start, the next card is tried; a software renderer comes last; and a card below Vulkan 1.3 is told what it has and what it lacks. The menu says why a chosen card isn't used, and tells two cards of one name apart.
