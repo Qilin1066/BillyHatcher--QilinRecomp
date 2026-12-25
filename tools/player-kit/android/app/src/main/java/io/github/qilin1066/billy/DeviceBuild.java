@@ -352,7 +352,7 @@ final class DeviceBuild {
                 commands.set(i, compile);
                 compiles.submit(() -> {
                     if (!compileOne(context, stage, name, compile)) return i;
-                    if (cache != null) objects[i] = cache.keep(keys[i], Path.of(object)).toString();
+                    if (cache != null) objects[i] = cache.keep(keys[i], new java.io.File(object).toPath()).toString();
                     return -1;
                 });
             }
@@ -375,7 +375,7 @@ final class DeviceBuild {
                 String name = sources.get(i).getFileName().toString();
                 appendLog(context, "\n" + name + ": its compiler was ended for want of memory; again on its own\n");
                 if (!compileOne(context, stage, name, commands.get(i))) throw toolFailed(context, "Compiling " + name, 128 + 9, "");
-                if (cache != null) objects[i] = cache.keep(keys[i], Path.of(objects[i])).toString();
+                if (cache != null) objects[i] = cache.keep(keys[i], new java.io.File(objects[i]).toPath()).toString();
                 progress.accept("Compiling " + ++done + " of " + sources.size() + " files…");
             }
         } finally {
