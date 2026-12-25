@@ -25,7 +25,7 @@ final class SaveArchive {
     // (gigabytes, perhaps) and what only a running game uses.
     static boolean kept(String name, boolean folder) {
         if (folder) return !name.equals("captures") && !name.equals("screenshots") && !name.equals("textures");
-        return !name.endsWith(".log") && !name.startsWith("pipelines.") && !name.equals("billy.lock") && !name.equals("billy.starting")
+        return !name.endsWith(".log") && !name.startsWith("pipelines.") && !name.startsWith("pipelines-") && !name.equals("billy.lock") && !name.equals("billy.starting")
             && !name.equals("restore-save.txt");
     }
 

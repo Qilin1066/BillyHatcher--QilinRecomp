@@ -52,6 +52,9 @@
 - Rumble is stopped too when the controller answered its start with an error.
 - F9 just before quitting: the capture is written with the pictures it has.
 - "Look at the picture": the button that brings the menu back no longer presses what is chosen there.
+- After a reset the launcher's run.log goes on, and a game in a very deep folder can restart (Windows).
+- Each graphics card keeps its own pipeline cache: on a computer with two, changing between them no longer throws the other's away.
+- The game pauses when the screens go dark, with "Pause when the computer has slept" on (Windows).
 
 ### Floating point
 

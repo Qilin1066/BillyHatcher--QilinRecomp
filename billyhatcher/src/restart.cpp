@@ -2,6 +2,7 @@
 // process with the original command line replaces this one. The game's state,
 // threads, window and sound go with the old process; saves are already on disk
 // (card.cpp writes each change whole, and flushed, when the card's call ends).
+#include <algorithm>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -100,14 +101,43 @@ void restart_program(uint32_t reset_code) {
 #elif defined(_WIN32)
     // The command line exactly as this process got it: arguments with spaces
     // (game folders often have them) stay quoted as the user quoted them.
-    STARTUPINFOW si{};
-    si.cb = sizeof si;
-    PROCESS_INFORMATION pi{};
     std::wstring line = GetCommandLineW();
+    // The program by its own file, not by the command line's first word: that is limited to
+    // MAX_PATH, so a game installed deeper started and its first reset failed.
+    std::wstring self(32768, L'\0');
+    const DWORD self_length = GetModuleFileNameW(nullptr, self.data(), DWORD(self.size()));
+    self.resize(self_length < self.size() ? self_length : 0);
+    if (self.size() >= MAX_PATH && !self.starts_with(L"\\\\?\\")) self = L"\\\\?\\" + self;
+    // The same output as this process's: the launcher sends the game's to its run.log, and everything
+    // after a reset (its fatal message too) was missing there. Only these handles are handed on.
+    STARTUPINFOEXW start{};
+    start.StartupInfo.cb = sizeof start;
+    start.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    start.StartupInfo.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    start.StartupInfo.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
+    start.StartupInfo.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+    std::vector<HANDLE> handed;
+    for (HANDLE h : {start.StartupInfo.hStdInput, start.StartupInfo.hStdOutput, start.StartupInfo.hStdError})
+        if (h && h != INVALID_HANDLE_VALUE && std::find(handed.begin(), handed.end(), h) == handed.end() &&
+            SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT))
+            handed.push_back(h);
+    SIZE_T room = 0;
+    if (!handed.empty()) InitializeProcThreadAttributeList(nullptr, 1, 0, &room);
+    std::vector<unsigned char> attributes(room);
+    auto* const list = room ? reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attributes.data()) : nullptr;
+    if (list && InitializeProcThreadAttributeList(list, 1, 0, &room) &&
+        UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handed.data(), handed.size() * sizeof(HANDLE), nullptr, nullptr))
+        start.lpAttributeList = list;
+    PROCESS_INFORMATION pi{};
     // The data folder's lock goes first: the new process starts before this one ends, and
     // waits for the lock (main.cpp).
     if (g_before_restart) g_before_restart();
-    if (!CreateProcessW(nullptr, line.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi))
+    const wchar_t* const program = self.empty() ? nullptr : self.c_str();
+    STARTUPINFOW plain{};
+    plain.cb = sizeof plain;
+    if (!(start.lpAttributeList && CreateProcessW(program, line.data(), nullptr, nullptr, TRUE, EXTENDED_STARTUPINFO_PRESENT, nullptr, nullptr,
+                                                  &start.StartupInfo, &pi)) &&
+        !CreateProcessW(program, line.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &plain, &pi))
         qilin::rt::fatal(nullptr, "reset: cannot start the program again (Windows error %lu): start the game again yourself",
                          GetLastError());
     CloseHandle(pi.hThread);

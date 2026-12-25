@@ -1049,6 +1049,7 @@ int main(int argc, char** argv) {
     bool focus_paused = false;     // pause_unfocused: the game parked while the window hasn't the focus
     int joined_pads = 0;           // controllers that had joined, as last looked at (pause_on_disconnect)
     uint64_t slept = qilin::host::slept_ms(), next_sleep_look = 0;  // pause_asleep
+    bool was_dark = false;
     // Every controller at rest (and still plugged in: the game mustn't see them go).
     const auto rest_pads = [] {
         billy::g_reset_button.store(false, std::memory_order_relaxed);
@@ -1307,6 +1308,13 @@ int main(int argc, char** argv) {
                     if (settings.pause_asleep) menu->pause_for("Paused: the computer slept.");
                 }
                 slept = all;
+                // Dark screens (a lid closed, a tablet's sleep with the processor on): nobody sees the game go on.
+                const bool dark = qilin::host::screen_dark();
+                if (dark && !was_dark && settings.pause_asleep && !menu->is_active()) {
+                    rt::log("the screens went dark");
+                    menu->pause_for("Paused: the screen was off.");
+                }
+                was_dark = dark;
             }
         }
         if (menu) {

@@ -1,6 +1,8 @@
 // The computer the game runs on (computer.hpp; the log's line from Grabbed by the Ghoulies QilinRecomp).
 #include "qilin/host/computer.hpp"
 
+#include <cstring>
+#include <atomic>
 #include <SDL3/SDL.h>
 
 #include <algorithm>
@@ -125,6 +127,47 @@ uint64_t slept_ms() {
 #else
     const uint64_t awake = clock_ms(CLOCK_MONOTONIC), all = clock_ms(CLOCK_BOOTTIME);
     return all > awake ? all - awake : 0;
+#endif
+}
+
+#if defined(_WIN32)
+namespace {
+std::atomic<bool> g_dark{false}, g_lit{false};
+// On a thread of the system's. How it is now is told at once: dark from the start, it isn't one gone dark.
+ULONG CALLBACK on_power(void*, ULONG type, void* setting) {
+    const auto* const now = static_cast<const POWERBROADCAST_SETTING*>(setting);
+    if (type != PBT_POWERSETTINGCHANGE || !now || now->DataLength < sizeof(DWORD)) return 0;
+    DWORD state = 1;  // 0: off, 1: on, 2: dimmed
+    std::memcpy(&state, now->Data, sizeof state);
+    const bool was_lit = g_lit.exchange(state != 0);
+    if (state != 0) g_dark = false;
+    else if (was_lit) g_dark = true;
+    return 0;
+}
+}  // namespace
+#endif
+bool screen_dark() {
+#if defined(_WIN32)
+    static const bool asked = [] {
+        // GUID_SESSION_DISPLAY_STATUS and powrprof.h's subscription, from Windows 8 on. (The message comes to the
+        // window's own procedure alone, which is SDL's.)
+        static constexpr GUID kDisplay{0x2B84C20E, 0xAD23, 0x4DDF, {0x93, 0xDB, 0x05, 0xFF, 0xBD, 0x7E, 0xFC, 0xA5}};
+        struct Subscribe {
+            ULONG(CALLBACK* callback)(void*, ULONG, void*);
+            void* context;
+        };
+        static Subscribe subscribe{on_power, nullptr};
+        const HMODULE library = LoadLibraryExW(L"powrprof.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!library) return false;
+        using Register = DWORD(WINAPI*)(const GUID*, DWORD, HANDLE, void**);
+        const auto ask = reinterpret_cast<Register>(reinterpret_cast<void*>(GetProcAddress(library, "PowerSettingRegisterNotification")));
+        static void* registered = nullptr;  // (for as long as the program runs)
+        constexpr DWORD kCallback = 2;      // DEVICE_NOTIFY_CALLBACK
+        return ask && ask(&kDisplay, kCallback, &subscribe, &registered) == ERROR_SUCCESS;
+    }();
+    return asked && g_dark.load(std::memory_order_relaxed);
+#else
+    return false;
 #endif
 }
 

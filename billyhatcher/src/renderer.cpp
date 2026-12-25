@@ -2192,12 +2192,29 @@ struct Renderer::Impl {
         if (const char* s = std::getenv("BILLY_SPECIALIZE_SYNC"); s && *s && *s != '0') specialize = Specialize::kSync;
         std::vector<char> data;
         if (specialize != Specialize::kOff) {
-            cache_path = host::user_folder() / "pipelines.bin";
-            if (FILE* f = rt::open_file(cache_path, "rb")) {
+            const auto read = [&] {
+                data.clear();
+                FILE* const f = rt::open_file(cache_path, "rb");
+                if (!f) return;
                 char buf[65536];
                 // (Up to 1 GB: a longer file is no cache of this game's, and cut there fails its hash or the driver's own look.)
                 for (size_t n; data.size() < (1u << 30) && (n = std::fread(buf, 1, sizeof buf, f)) > 0;) data.insert(data.end(), buf, buf + n);
                 std::fclose(f);
+            };
+            cache_path = host::user_folder() / "pipelines.bin";
+            read();
+            // Another card's: it stays for that one, and this one has a file of its own (a laptop's two, a
+            // card chosen in the menu: each change threw the other's away, and the stutter of the first start
+            // came back). Another driver's of the same card is written over.
+            uint32_t header[4] = {};
+            const std::string_view there = host::cache_file::unsealed({data.data(), data.size()}).value_or(std::string_view{});
+            if (there.size() >= 32) std::memcpy(header, there.data(), sizeof header);
+            if (header[1] == VK_PIPELINE_CACHE_HEADER_VERSION_ONE &&
+                (header[2] != gpu.properties.vendorID || header[3] != gpu.properties.deviceID)) {
+                char own[40];
+                std::snprintf(own, sizeof own, "pipelines-%04x-%04x.bin", gpu.properties.vendorID, gpu.properties.deviceID);
+                cache_path = host::user_folder() / own;
+                read();
             }
         }
         // (Its hash first: a driver looks at the header alone, and one given damaged data may crash, at every start.)
