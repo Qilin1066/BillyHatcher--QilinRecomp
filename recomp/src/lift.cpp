@@ -1056,7 +1056,7 @@ private:
                 in.op != Op::mfspr)
                 continue;  // (no GPR written)
             RegEffects e;
-            if (!simple_effects(in, e) || (e.writes & (1u << rs))) return false;
+            if (!simple_effects(in, e) || (e.writes & (uint64_t{1} << rs))) return false;
         }
         if (!found) return false;
         // The function's ways: from its start, does any reach k without passing the store? And may

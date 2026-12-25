@@ -6,12 +6,15 @@
 // one (docs/runtime.md, "Interrupts").
 //
 // A loop is a poll loop when one pass can't tell it from the last: nothing
-// in it stores (except to its own stack frame), calls anything but pure
-// functions, or carries a register or stack slot from one pass to the next. That last
+// that a pass runs stores (except to its own stack frame), calls anything but pure
+// functions, or carries a register or stack slot from one pass to the next. (What lies
+// between the loop's ends but leaves it, like a time-out's message, doesn't count.) That last
 // rule is what tells `while (flag == 0) {}` from `while (*p++) {}`: the
 // scan advances a pointer, the poll recomputes everything from memory.
 // A false positive costs speed (the hook may sleep up to a millisecond),
 // never correctness: an interrupt may arrive at any instruction.
+// A loop may read the clock to give up after a while, if it reads something else
+// too: one that only waits for time to pass is a delay, often of microseconds.
 #pragma once
 
 #include <climits>
@@ -25,28 +28,27 @@
 
 namespace qilin {
 
-// GPRs as bit masks (bit n: rn).
+// GPRs as bit masks (bit n: rn), XER's carry (kCarry) and the CR fields (cr).
 struct RegEffects {
-    uint32_t reads = 0, writes = 0;
+    static constexpr uint64_t kCarry = uint64_t{1} << 32;
+    static constexpr uint64_t cr(unsigned field) { return uint64_t{1} << (40 + field); }
+    static constexpr uint64_t kCrAll = uint64_t{0xFF} << 40;
+    uint64_t reads = 0, writes = 0;
+    bool clock = false;  // reads the time base
     // A stack slot (offset from r1) read or written: locals kept in memory
     // carry values between passes just as registers do.
     static constexpr int32_t kNone = INT32_MIN;
     int32_t stack_load = kNone, stack_store = kNone;
-    // CR fields (bit n: crn) read and written: a compare at the bottom of one pass that a branch
-    // at the top of the next tests carries a value between passes too.
-    uint32_t cr_reads = 0, cr_writes = 0;
 };
 
-// The GPR effects of a non-branch instruction, or false if it can do more
-// than read memory and compute into GPRs and CR: a store off the stack,
-// anything with SPRs, FP, cache, sync, traps, the carry chain, or XER's
-// overflow bits (the "o" forms).
+// The effects on registers of a non-branch instruction, or false if it can do more
+// than read memory or the time base and compute into GPRs, CR and the carry: a
+// store off the stack, anything with other SPRs, FP, cache, sync or traps.
 bool simple_effects(const ppc::Insn& in, RegEffects& e);
 
-// A function's effects when called, if it's pure: only simple
+// A function's effects when called (`reads`: what it may read of the caller's), if it's pure: only simple
 // instructions, branches inside it, returns, and tail calls to pure
-// functions. It may not touch memory through r1: with no frame of its own,
-// that is its caller's. `insns(start)` gives a function's instructions (empty if none).
+// functions, and nothing on the stack (without a frame of its own that is the caller's). `insns(start)` gives a function's instructions (empty if none).
 using FunctionInsns = std::function<std::vector<std::pair<uint32_t, ppc::Insn>>(uint32_t)>;
 bool pure_function(uint32_t start, const FunctionInsns& insns, RegEffects& e, int depth = 0);
 
