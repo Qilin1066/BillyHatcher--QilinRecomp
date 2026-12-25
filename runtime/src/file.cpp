@@ -105,6 +105,14 @@ bool read_file(const std::filesystem::path& path, std::string& bytes) {
         void operator()(std::FILE* file) const { std::fclose(file); }
     };
     std::unique_ptr<std::FILE, Close> in(open_file(path, "rb"));
+#if defined(_WIN32)
+    // Held by another program just now (a sync client, a backup, a virus scanner): waited for up to half a second. The
+    // settings, read once at the start, were left out for the whole run.
+    for (int tries = 0; !in && tries < 50 && (_doserrno == ERROR_SHARING_VIOLATION || _doserrno == ERROR_LOCK_VIOLATION); ++tries) {
+        Sleep(10);
+        in.reset(open_file(path, "rb"));
+    }
+#endif
     if (!in) return false;
     std::string text;
     char buffer[4096];
