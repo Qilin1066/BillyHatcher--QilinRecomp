@@ -115,6 +115,9 @@ struct DetHostWait {
 // Whether a component cable is plugged in (VIGetDTVStatus): always, as progressive scan is
 // always on (vi.cpp, ask_progressive).
 inline std::atomic<bool> g_component_cable{true};
+// The disc drive's speed against the console's (the menu's Disc speed; dvd.cpp asks it as each read
+// starts): 1, 2, 4, 8, or 0 for reads that take only as long as this device does.
+inline std::atomic<unsigned> g_disc_speed{1};
 // SRAM's sound mode once the game itself changed it (OSSetSoundMode): 0 or 1 once it has, -1
 // otherwise. The main loop takes it (exchange with -1) and writes it to the settings file, as the
 // console keeps it in SRAM.

@@ -684,6 +684,7 @@ int main(int argc, char** argv) {
     // SRAM's language and sound mode; progressive scan always on an NTSC build (its flag on, a component
     // cable in: vi.cpp takes the yes), the saved 50 or 60 Hz on a PAL one.
     billy::set_console(settings.language, settings.sound != 0, true, settings.eu_rgb60);
+    billy::g_disc_speed.store(settings.disc_speed, std::memory_order_relaxed);
     // --offscreen's picture, which BILLY_DUMP saves: 1280x960, or BILLY_DUMP_SIZE=<w>x<h> (a wide
     // one, 1706x960, has the frames dumped at the shape the settings' auto aspect then takes, for
     // the wider picture's checks).
@@ -1243,6 +1244,7 @@ int main(int argc, char** argv) {
             display->set_input_thresholds(settings.stick_threshold, settings.trigger_threshold);
             display->set_rumble_strength(settings.rumble_strength);
         }
+        billy::g_disc_speed.store(settings.disc_speed, std::memory_order_relaxed);  // (the menu's choice, live)
         if (audio) audio->set_volume(settings.volume, settings.mute_unfocused && display && display->sdl_window() && !display->focused());
         if (audio)  // a sound device unplugged: on to the default one
             if (const std::string note = audio->keep_playing(); !note.empty()) rt::log("%s", note.c_str());

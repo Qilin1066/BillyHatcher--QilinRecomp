@@ -172,6 +172,7 @@ struct Settings {
     // component_cable is the console's hardware, not SRAM (VIGetDTVStatus).
     unsigned language = 0;            // OS_LANG_*: 0 English to 4 Italian (kLanguageNames); a disc without it reads its own
     unsigned sound = 1;               // OSGetSoundMode: 0 mono, 1 stereo
+    unsigned disc_speed = 1;          // the disc drive's speed against the console's: 1, 2, 4, 8; 0: as fast as this device reads
     bool eu_rgb60 = false;            // OSGetEuRgb60Mode ("pal60"): the European disc's 60 Hz; NTSC discs ignore it
     bool first_start = false;         // this run made the file: not a setting (the hint shown once, menu.cpp)
 };

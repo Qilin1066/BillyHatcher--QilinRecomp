@@ -176,6 +176,7 @@ Some of the settings (each in `billy.ini` with its comment, and in the menu):
 - `[display] texture_lod_bias`: -2 to 2 in quarters, added to each mipmapped texture's own LOD bias (below 0, sharper in the distance; 0, the default, the game's).
 - `[sound] latency`: the sound queued ahead of the device, 10 to 200 ms (40, the default; less, closer to the picture, raised to what the device can be kept fed with). The log's 5-second report says how far the sound trails the game and how often the queue ran dry (each one a gap heard).
 - `[sound] exclusive` (Windows only; ignored elsewhere): the device for the game alone (WASAPI's exclusive mode, its shortest period); refused, it is shared and the log says why.
+- `[console] disc_speed`: how fast the disc drive reads: console (the default: the GameCube's loading times), 2x, 4x, 8x, or instant (as fast as your device reads the disc image). It takes effect at once. Only loading changes, not the speed of the game.
 - Progressive scan (480p) is always on: the game never asks about it, and it isn't a setting.
 
 ### Texture packs

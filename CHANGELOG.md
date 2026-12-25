@@ -15,6 +15,7 @@
 - Android: when the game is opened from the recent apps after it was removed, or after an update that needs a new build, the app's own screen comes up and says what to do. An error in Android's own words came up instead.
 - Android: when the device doesn't give the app its shared storage, the app says that your game is on it. It asked for the game again, as if you had never added it.
 - Android: when an SD card or a USB drive is taken out during a copy, the app says in plain words what to do.
+- Settings menu, Game page: "Disc speed" makes the loading shorter: the console's own speed (as it comes), 2x, 4x, 8x, or as fast as your device reads. At the fastest, the files before the licence screen load in about half a second instead of 2.9 s. In `billy.ini`: `[console] disc_speed`.
 
 ## [0.6.1] - 2026-12-25
 

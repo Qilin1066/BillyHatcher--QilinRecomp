@@ -278,24 +278,28 @@ uint32_t g_trouble = 0;
 // faster towards the outer edge: 2 MiB/s at the start of the disc to 3.125
 // MiB/s at the end of a full one (Dolphin's figures for the GameCube's drive),
 // taken here as linear in the offset. Moving the head costs a seek: 20 ms and
-// up to 100 ms more with the distance. BILLY_DVD_SPEED=<n> divides both (for
-// tests; 0: no time at all).
+// up to 100 ms more with the distance. The player's disc speed (os.hpp's
+// g_disc_speed, asked as each read starts), or BILLY_DVD_SPEED=<n> (for tests),
+// divides both; 0: no time but the host's. Faster than the console's, a read
+// still takes half a millisecond: its caller goes on for a few instructions
+// after asking (it notes the read as under way), and none may end before that.
+constexpr uint64_t kLeastRead = kTimerHz / 2000;
 double drive_speed() {
-    static const double speed = [] {
+    static const double asked = [] {
         const auto value = rt::env_finite_real("BILLY_DVD_SPEED");
-        return value && *value >= 0.0 ? *value : 1.0;
+        return value && *value >= 0.0 ? *value : -1.0;
     }();
-    return speed;
+    return asked >= 0.0 ? asked : double(g_disc_speed.load(std::memory_order_relaxed));
 }
 uint64_t read_deadline(uint64_t now, uint64_t offset, uint32_t length) {
     const double speed = drive_speed();
-    if (speed == 0.0) return now;
+    if (speed == 0.0) return now + kLeastRead;
     constexpr double kFullDisc = double(qilin::disc::kDiscSize), kMiB = 1048576.0;
     const double rate = (2.0 + 1.125 * std::min(1.0, double(offset) / kFullDisc)) * kMiB;
     const double distance = offset > g_head ? double(offset - g_head) : double(g_head - offset);
     const double seek = distance < 32768.0 ? 0.0 : 0.020 + 0.100 * std::min(1.0, distance / kFullDisc);
     const double normal_ticks = (seek + double(length) / rate) * double(kTimerHz);
-    const double adjusted_ticks = normal_ticks / speed;
+    const double adjusted_ticks = speed > 1.0 ? std::max(normal_ticks / speed, double(kLeastRead)) : normal_ticks / speed;
     const uint64_t available = UINT64_MAX - now;  // UINT64_MAX means no pending timer.
     if (adjusted_ticks < 0x1p64) {
         const auto ticks = static_cast<uint64_t>(adjusted_ticks);

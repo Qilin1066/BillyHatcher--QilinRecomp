@@ -694,6 +694,13 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
                 if (!known) return fail("language is english, german, french, spanish or italian");
             } else if (name == "pal60") {
                 if (!boolean(s.eu_rgb60)) return false;
+            } else if (name == "disc_speed") {
+                if (v == "console" || v == "1x" || v == "1") s.disc_speed = 1;
+                else if (v == "2x" || v == "2") s.disc_speed = 2;
+                else if (v == "4x" || v == "4") s.disc_speed = 4;
+                else if (v == "8x" || v == "8") s.disc_speed = 8;
+                else if (v == "instant" || v == "0") s.disc_speed = 0;
+                else return fail("disc_speed is console, 2x, 4x, 8x or instant");
             } else if (name == "sound") {
                 if (v == "mono") s.sound = 0;
                 else if (v == "stereo") s.sound = 1;
@@ -701,7 +708,7 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
             } else if (name == "progressive" || name == "component_cable" || name == "ask_progressive") {
                 // (Earlier versions' keys: progressive scan is always on now. Read past, and gone at the next save.)
             } else {
-                return fail("[console] has no '" + name + "' (language sound pal60)");
+                return fail("[console] has no '" + name + "' (language sound pal60 disc_speed)");
             }
             return true;
         }
@@ -988,6 +995,9 @@ std::string settings_text(const Settings& s) {
          "sound = " + std::string(s.sound == 0 ? "mono" : "stereo") + "\n"
          "# pal60: the European disc's 60 Hz (EuRGB60) rather than 50 Hz: true or false (the game sets it too).\n"
          "pal60 = " + std::string(s.eu_rgb60 ? "true" : "false") + "\n"
+         "# disc_speed: how fast the disc drive reads: console (its loading times), 2x, 4x, 8x, or instant (as\n"
+         "# fast as this device reads the image). Faster loads sooner; takes effect at once.\n"
+         "disc_speed = " + (s.disc_speed == 1 ? std::string("console") : s.disc_speed == 0 ? std::string("instant") : std::to_string(s.disc_speed) + "x") + "\n"
          "# (The USA disc's picture is always progressive scan, 480p: the game never asks.)\n";
     return t;
 }

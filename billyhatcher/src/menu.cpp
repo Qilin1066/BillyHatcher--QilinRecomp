@@ -1721,6 +1721,15 @@ void Menu::game_page() {
         ImGui::Checkbox("60 Hz (EuRGB60) rather than 50 Hz", &s_.eu_rgb60);
     else
         ImGui::TextDisabled("The picture is always progressive scan (480p); the game doesn't ask.");
+    {  // The disc drive (os.hpp's g_disc_speed: at once, unlike the others here).
+        static constexpr const char* kSpeeds[] = {"The console's own", "2x", "4x", "8x", "As fast as this device reads"};
+        static constexpr unsigned kSpeed[] = {1, 2, 4, 8, 0};
+        int at = 0;
+        for (int i = 0; i < 5; ++i)
+            if (s_.disc_speed == kSpeed[i]) at = i;
+        if (ImGui::Combo("Disc speed (at once)", &at, kSpeeds, 5)) s_.disc_speed = kSpeed[at];
+        ImGui::TextDisabled("Faster than the console's: shorter loading. How the game plays stays the same.");
+    }
 
     cards_section();
 
