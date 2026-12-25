@@ -1708,7 +1708,7 @@ bool Display::fsr_available() const { return impl_->post.fsr_available(); }
 const std::string& Display::device_name() const { return impl_->gpu.name; }
 
 void Display::set_picture(const Picture& p) {
-    const Picture had = std::exchange(impl_->picture, p);
+    [[maybe_unused]] const Picture had = std::exchange(impl_->picture, p);  // (for a desktop's full screen)
 #if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)
     // What full screen's mode is chosen by, changed in full screen: chosen again now, not at the next F11.
     if ((had.match_refresh != p.match_refresh || had.variable_refresh != p.variable_refresh) && fullscreen())
