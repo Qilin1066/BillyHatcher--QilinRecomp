@@ -18,6 +18,8 @@ import android.widget.RelativeLayout;
 // The game: SDL's activity, with the touch controller over it and a Settings
 // button for the settings menu (billyhatcher/src/android_touch.cpp's JNI side).
 public final class GameActivity extends SDLActivity {
+    // How long the game is given to end in when Android closes its screen (onDestroy).
+    private static final long EXIT_WAIT_MS = 5000;
     static native void nativeTouch(int buttons, int x, int y, int cameraX, int cameraY);
     static native void nativeConfigure(boolean touch);
     static native void nativeResumed(boolean resumed);
@@ -74,6 +76,18 @@ public final class GameActivity extends SDLActivity {
         super.onPause();
     }
     @Override protected void onDestroy() {
+        // The game is told to end and given EXIT_WAIT_MS to do so (a save under way) before SDL's
+        // onDestroy, which waits 1 s only and then frees what a running SDL thread would use.
+        Thread game = mSDLThread;
+        if (isFinishing() && !mBrokenLibraries && game != null && game.isAlive()) {
+            nativeSendQuit();
+            try {
+                game.join(EXIT_WAIT_MS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            if (!game.isAlive()) mSDLThread = null;  // (SDL's onDestroy then doesn't tell it again)
+        }
         super.onDestroy();
         // The game's own process (the manifest's :game, both APKs): SDL runs its main once per
         // process, so the next Play starts a fresh one.

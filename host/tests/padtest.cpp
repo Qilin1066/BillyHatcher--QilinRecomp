@@ -228,6 +228,24 @@ int main() {
     }
     SDL_CloseJoystick(jn); SDL_DetachVirtualJoystick(nintendo);
 
+    {
+        // A phone's or tablet's app sent to the background and back: SDL tells only its event watches, which may be all the
+        // app still runs. (Those calls are its own, on every system.)
+        int kept = 0;
+        d.set_background_step([&] { ++kept; });
+        SDL_OnApplicationWillEnterBackground();
+        SDL_OnApplicationDidEnterBackground();
+        check(d.in_background() && kept == 1, "leaving the front: what is only in memory is kept at once, and once");
+        d.poll();
+        check(d.in_background(), "... and it is still away after the next poll");
+        SDL_OnApplicationWillEnterForeground();
+        SDL_OnApplicationDidEnterForeground();
+        check(!d.in_background(), "in front again");
+        d.poll();
+        check(!d.in_background() && kept == 1, "... and after the next poll");
+        d.set_background_step({});
+    }
+
     std::printf("padtest: %s\n", g_failures ? "FAILED" : "passed");
     return g_failures ? 1 : 0;
 }

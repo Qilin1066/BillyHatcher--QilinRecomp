@@ -1015,13 +1015,18 @@ int main(int argc, char** argv) {
     const auto leave = [&](const char* why) {
         bool soon = false;  // (the system ends the program itself in about five seconds)
         (void)qilin::host::quit_requested(&soon);
-        if (!quit_by && billy::card_saving(kCardQuietNs)) {
+        // (As it does to an app swiped away while in the background, on Android: the game is parked there by then, and runs
+        // no more. What it had under way is made whole at once.)
+        const bool put_away = display && display->in_background(), still = put_away && billy::game_parked();
+        soon = soon || put_away;
+        if (still) (void)billy::card_finish_now();
+        if (!still && !quit_by && billy::card_saving(kCardQuietNs)) {
             rt::log("%s while the game is saving: it finishes first", why);
             quit_by = std::chrono::steady_clock::now() + std::chrono::seconds(soon ? 3 : 5);
             if (menu && menu->is_open()) menu->close_now();
             return;
         }
-        if (quit_by && billy::card_saving(kCardQuietNs) && std::chrono::steady_clock::now() < *quit_by) return;
+        if (!still && quit_by && billy::card_saving(kCardQuietNs) && std::chrono::steady_clock::now() < *quit_by) return;
         if (quit_by) rt::log(billy::card_saving(kCardQuietNs) ? "the save didn't finish in time: leaving anyway" : "the save is done");
         else rt::log("%s", why);
         qilin::host::start_done();  // (the player's own way out, not a start that failed)
@@ -1037,6 +1042,17 @@ int main(int argc, char** argv) {
         qilin::host::quit_done();  // (Windows, signing out, waits for this)
         std::_Exit(0);  // guest threads are parked on host threads: no static destructors
     };
+    // Put away, the app may be ended without another word (iPadOS, Android): the menu's changes and the log's last lines
+    // are written before the system hears that it is ready for it, and iPadOS is asked for the time a save under way needs.
+    const auto put_away_step = [&] {
+#if defined(QILIN_IOS)
+        qilin::host::ios::background_time(true);
+#endif
+        if (menu && menu->is_open()) menu->save_now();
+        (void)qilin::host::file_writes().wait(std::chrono::seconds(1));
+        rt::flush_log();
+    };
+    if (display) display->set_background_step(put_away_step);
     const uint64_t input_lead_ns = [] {
         return uint64_t(std::max(0, rt::env_integer<int>("BILLY_INPUT_LEAD_US").value_or(2000))) * 1000;
     }();
@@ -1131,6 +1147,7 @@ int main(int argc, char** argv) {
         rt::on_fatal(nullptr);
 #endif
         if (windowed) display->set_live_resize(live_step);
+        display->set_background_step(put_away_step);
         lost_while_held = nullptr;
         look_up_controls();
         xfb_frame.clear();
@@ -1246,23 +1263,21 @@ int main(int argc, char** argv) {
         if (display) {
             const billy::Background::Act act =
                 background.look({display->in_background(), billy::card_saving(kCardQuietNs), billy::game_parked(), SDL_GetTicks()});
-            if (act.enter) {
-#if defined(QILIN_IOS)
-                qilin::host::ios::background_time(true);
-#endif
-                // The menu's changes saved now: the system may end an app in the background without
-                // a word, and they were saved only as the menu closed.
-                if (menu && menu->is_open()) menu->save_now();
+            if (act.enter) {  // (the menu's changes are saved already: put_away_step)
                 if (audio) audio->set_paused(true);
                 display->rumble_off();
                 rest_pads();
                 if (act.go_on) rt::log("the app is in the background while the game is saving: it finishes first");
             }
             if (act.park) billy::request_background_pause(true);
-            if (act.finish)
+            if (act.finish) {
                 if (const unsigned made = billy::card_finish_now()) rt::log("in the background: %u memory card change%s under way made", made, made == 1 ? "" : "s");
+                if (billy::Renderer* r = pipelines_of) r->save_now();  // (what was compiled since the last save)
+                rt::flush_log();
+            }
 #if defined(QILIN_IOS)
-            if (act.over || act.back) qilin::host::ios::background_time(false);
+            // (Also with the app gone and back within one poll, which nothing here saw.)
+            if (act.over || !display->in_background()) qilin::host::ios::background_time(false);
 #endif
             if (display->in_background()) {
                 if (background.going_on() && renderer && background_frames.size() < 180)

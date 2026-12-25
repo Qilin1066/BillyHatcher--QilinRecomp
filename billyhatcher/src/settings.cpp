@@ -914,7 +914,7 @@ std::string settings_text(const Settings& s) {
         "volume = " + std::to_string(s.volume) + "\n"
         "mute_unfocused = " + b(s.mute_unfocused) + "\n"
         "# output, from the next start: stereo; surround (5.1 decoded from a Dolby Surround signal, where the\n"
-        "# game's sound carries one: not yet checked); or device (surround where the device has six\n"
+        "# game's sound carries one); or device (surround where the device has six\n"
         "# speakers or more, else stereo). device: the playback device by its name (empty: the system's\n"
         "# default, followed when it changes).\n"
         "output = " + kOutputs[unsigned(s.sound_output)] + "\n"

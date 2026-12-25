@@ -1675,7 +1675,7 @@ void Menu::game_page() {
     int output = int(s_.sound_output);
     if (ImGui::Combo("Sound output (from the next start)", &output, kOutputs, 3)) s_.sound_output = host::SoundOutput(output);
     if (s_.sound_output != host::SoundOutput::stereo)
-        ImGui::TextDisabled("Whether Billy Hatcher's sound carries Dolby Surround hasn't been checked.");
+        ImGui::TextDisabled("Surround is decoded only where the game's own sound carries Dolby Surround.");
     // The playback device: the system's default (followed when it changes: a
     // controller with a headset socket, a streaming app or a monitor can take
     // the default over while the game runs), or one by name.

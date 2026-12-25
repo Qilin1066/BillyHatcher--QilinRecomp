@@ -85,6 +85,9 @@ public:
     // Nothing is presented meanwhile (the system allows no GPU work there);
     // the caller stops its own drawing too. Always false elsewhere.
     bool in_background() const;
+    // Run as the app leaves the front, or the system ends it, before the system may stop it (which it does without another
+    // word): what is only in memory is written there. Inside poll().
+    void set_background_step(std::function<void()> step);
     // Where a stick's direction and a trigger count as buttons (percent of their travel, 5-95).
     void set_input_thresholds(unsigned stick, unsigned trigger);
     void set_rumble_strength(unsigned percent);

@@ -11,7 +11,7 @@
 #   ./billy.sh --disc <image>     use this disc image (remembered for next time)
 #
 # The disc is your own copy of the game (USA, GEZE8P, revision 0; the European
-# GEZP8P and Japanese GEZJ8P revision 0 untested, found by shape) as an image:
+# GEZP8P and Japanese GEZJ8P revision 0 experimental, found by shape) as an image:
 # .iso, .gcm, .ciso, .gcz, .rvz or .wia. The build reads main.dol and the movie
 # module from it.
 # It is optimised for this machine's own CPU (QILIN_NATIVE) and runs as many

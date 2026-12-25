@@ -297,7 +297,7 @@ constexpr Build kBuilds[] = {
         .revision = 0,
         .title = "Billy Hatcher and the Giant Egg (Europe)",
         .sha256 = "",
-        .source = "found by shape: GEZE8P's places found again in its own main.dol (sdk_match), never run",
+        .source = "found by shape: GEZE8P's places found again in its own main.dol (sdk_match); experimental",
         .places = {},
         .memory_routines = {},
         .video = Video::Pal,  // 50 Hz, or 60 (EuRGB60) by the settings
@@ -312,7 +312,7 @@ constexpr Build kBuilds[] = {
         .revision = 0,
         .title = "Giant Egg: Billy Hatcher no Daibouken (Japan)",
         .sha256 = "",
-        .source = "found by shape: GEZE8P's places found again in its own main.dol (sdk_match), never run",
+        .source = "found by shape: GEZE8P's places found again in its own main.dol (sdk_match); experimental",
         .places = {},
         .memory_routines = {},
         .video = Video::Ntsc,
@@ -381,7 +381,7 @@ std::optional<Build> candidate_for(std::string_view disc_id, unsigned revision) 
     candidate.movie_sha256 = {};
     candidate.places = {};
     candidate.memory_routines = {};
-    candidate.source = "an untested revision found by shape";
+    candidate.source = "an experimental revision found by shape";
     return candidate;
 }
 

@@ -84,8 +84,8 @@ public:
     // Closes the menu, its settings saved, and lets the game run on (a quit waiting for a save to end).
     void close_now() { close(); }
     // The settings as the menu has them saved now, the menu left as it is (the app sent to the
-    // background, where the system may end it without another word).
-    void save_now() { (void)save(true); }
+    // background, where the system may end it without another word). On the file thread: the caller waits for it.
+    void save_now() { (void)save(); }
     // Until the game's first picture: "Starting..." in the middle of the black window, with the
     // seconds so far (the main loop presents it a few times a second). The first start can take
     // a minute or more on a busy PC, and a window with nothing in it looked like a hang. The

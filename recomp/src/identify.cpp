@@ -321,8 +321,8 @@ Identity identify(const fs::path& input, std::string_view want, std::span<const 
             }
             i.code = 0;
             i.ok = true;
-            i.message = std::format("This is {}, disc {} revision {}: untested. This port has no map of it: every place it needs was "
-                                    "found in its main.dol by the shape of {}'s code, but it has never been run here, and anything found "
+            i.message = std::format("This is {}, disc {} revision {}: experimental. This port has no map of it: every place it needs was "
+                                    "found in its main.dol by the shape of {}'s code, and anything found "
                                     "wrong stops with a message. Please report how it goes, with its main.dol's SHA-256, {}.",
                                     shaped->title, id, h.revision, pinned_build().disc_id, sha);
             return i;

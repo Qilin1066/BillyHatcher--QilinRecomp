@@ -7,7 +7,7 @@
 #                [-Compiler auto|clang|msvc] [-Jobs <n>] [-Clean] [-Launcher [-WaitFor <process id>]]
 #
 # The disc is your own copy (USA, GEZE8P, revision 0; the European GEZP8P and
-# Japanese GEZJ8P revision 0 untested, found by shape) as an image: .iso, .gcm,
+# Japanese GEZJ8P revision 0 experimental, found by shape) as an image: .iso, .gcm,
 # .ciso, .gcz, .rvz or .wia. The build reads main.dol and the movie module from
 # it (README.md).
 #
