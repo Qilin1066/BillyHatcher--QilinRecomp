@@ -150,6 +150,7 @@ std::string input_label(const Binding& b) {
 
 Menu::Menu(host::Display& display, Settings& settings, std::filesystem::path folder)
     : display_(display), s_(settings), folder_(std::move(folder)) {
+    restore_pending_ = save_restore_pending(folder_);  // (one still waiting for the next start)
     auto* window = static_cast<SDL_Window*>(display.sdl_window());
     // Without a window, only for a script (BILLY_MENU, --offscreen: menu.hpp), drawn into the offscreen picture.
     if (!window) {
