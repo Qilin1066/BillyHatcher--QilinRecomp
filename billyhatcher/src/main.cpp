@@ -651,8 +651,12 @@ int main(int argc, char** argv) {
     std::string restore_error;
     std::vector<std::string> start_notes;
     if (!billy::apply_save_restore(qilin::host::user_folder(), restore_error)) {
-        rt::log("save recovery: %s: the saves stay as they were", restore_error.c_str());
-        start_notes.push_back("The save chosen to restore couldn't be restored (" + restore_error + "): the saves are as they were.");
+        // (Still waiting, as the save was held by another program: the next start tries again, unless the
+        // game has saved by then, which is newer than what was chosen over.)
+        const bool waiting = billy::save_restore_pending(qilin::host::user_folder());
+        rt::log("save recovery: %s%s", restore_error.c_str(), waiting ? " (it is tried again at the next start)" : "");
+        start_notes.push_back("Restoring the chosen save: " + restore_error +
+                              (waiting ? ". It is tried again at the next start; the settings menu (Save recovery) cancels it." : "."));
     }
     billy::load_game(folder);
     // The natives, at the places of the build main.dol has chosen (load_game; build.hpp).

@@ -12,6 +12,13 @@ bool backup_save(const std::filesystem::path& folder, const std::filesystem::pat
 std::vector<SaveBackup> save_backups(const std::filesystem::path& folder);
 // A restore is applied on the next start, before any guest file is opened; apply_save_restore also
 // removes backup copies a crash cut short (<name>.bak.tmp untouched for ten minutes).
+// Cancel any unfinished restore before choosing another backup.
 bool request_save_restore(const std::filesystem::path& folder, const std::filesystem::path& backup, std::string& error);
 bool apply_save_restore(const std::filesystem::path& folder, std::string& error);
+// Pending selections live beside the save history (restore-save.txt). A
+// restore already claimed by startup but not finished is kept separately
+// (restore-save.applying.txt) and resumed on the next start; cancelling
+// removes both, and the claimed one's staged copy with it.
+bool save_restore_pending(const std::filesystem::path& folder);
+bool cancel_save_restore(const std::filesystem::path& folder, std::string& error);
 }  // namespace billy

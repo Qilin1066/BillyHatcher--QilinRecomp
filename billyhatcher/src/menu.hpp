@@ -161,6 +161,7 @@ private:
     std::string restore_note_;   // why a save couldn't be restored (the Game page's own)
     bool history_loaded_ = false;
     std::vector<SaveBackup> save_history_;
+    bool restore_pending_ = false;  // a restore waits for the next start (save_history.hpp)
     // The Game page's memory cards: each slot's saves and the files its folder has that it doesn't read.
     bool cards_loaded_ = false;
     std::vector<CardSave> card_saves_[2];

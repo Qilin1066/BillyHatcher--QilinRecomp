@@ -38,6 +38,7 @@
 - `billy.ini` isn't written when nothing changed, and an edit made while the game runs is kept as `billy.ini.edited`.
 - A crash says what happened and where, in a message on screen and in the log, also when memory ran out or the program aborted. The log also says what the computer is, which settings differ from the defaults, when the graphics card hangs, and when no frame reaches the window; it never holds the game up, and the game survives its log's reader going away.
 - The game's code is generated a little better: more waiting loops are recognised by proof, so they rest the processor, and more of the compiler's jump tables are read. The first start after this update builds the game again.
+- Restoring an earlier save can no longer happen twice: a crash or a power cut in the middle of it put the old save back again at the next start, over newer progress. One that couldn't finish because another program held the save is tried again at the next start, and the menu can cancel it.
 
 ### Floating point
 

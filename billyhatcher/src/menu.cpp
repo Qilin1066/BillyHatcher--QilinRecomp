@@ -198,7 +198,7 @@ Menu::Menu(host::Display& display, Settings& settings, std::filesystem::path fol
     ii.Device = gpu.device;
     ii.QueueFamily = gpu.family;
     ii.Queue = gpu.queue;
-    ii.DescriptorPoolSize = IMGUI_IMPL_VULKAN_MINIMUM_SAMPLER_POOL_SIZE;
+    ii.DescriptorPoolSize = IMGUI_IMPL_VULKAN_MINIMUM_SAMPLED_IMAGE_POOL_SIZE;  // (the larger of the backend's two least)
     ii.MinImageCount = std::max(2u, display.swap_image_count());
     ii.ImageCount = ii.MinImageCount;
     ii.UseDynamicRendering = true;
@@ -1674,11 +1674,18 @@ void Menu::game_page() {
             if (ImGui::Button("Restore and restart")) {
                 // (Saved as closing the menu saves them, the window's size too: only its full screen was.)
                 if (!save(true)) restore_note_ = "Settings could not be saved; restore was not queued.";
-                else if (request_save_restore(folder_, backups[i].file, restore_note_)) restart_game();
+                else if (request_save_restore(folder_, backups[i].file, restore_note_)) {
+                    restore_pending_ = true;
+                    restart_game();
+                }
             }
             ImGui::PopID();
         }
         ImGui::TreePop();
+    }
+    if (restore_pending_) {  // (one the last start couldn't finish: the save held by another program)
+        ImGui::TextWrapped("A save restore waits for the next start.");
+        if (button("Cancel the restore") && cancel_save_restore(folder_, restore_note_)) restore_pending_ = false;
     }
     if (!restore_note_.empty()) ImGui::TextWrapped("%s", restore_note_.c_str());
 
