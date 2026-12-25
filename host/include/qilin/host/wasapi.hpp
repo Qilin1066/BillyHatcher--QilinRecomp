@@ -122,6 +122,7 @@ public:
 
     SDL_AudioStream* stream() const { return stream_; }
     double period_ms() const { return period_ms_; }
+    unsigned rate() const { return rate_; }  // the device's
     const std::string& description() const { return description_; }  // the device's name, rate, channels and samples, for the log
     // Silence, the stream left alone (the app in the background), or playing again.
     void set_paused(bool paused);
@@ -137,6 +138,7 @@ private:
     std::unique_ptr<State> state_;
     SDL_AudioStream* stream_ = nullptr;
     double period_ms_ = 0;
+    unsigned rate_ = 0;
     std::string description_;
 };
 #endif

@@ -16,6 +16,7 @@ imgui=$(sed -n 's/^FETCHCONTENT_SOURCE_DIR_IMGUI:PATH=//p' "$build/CMakeCache.tx
 [ -n "$imgui" ] || imgui="$build/_deps/imgui-src"
 cp "$imgui/LICENSE.txt" "$lic/Dear ImGui/"
 cp "$build/_deps/vulkanheaders-src/LICENSE.md" "$lic/Vulkan-Headers/" 2>/dev/null || cp "$build/_deps/vulkanheaders-src/LICENSE"* "$lic/Vulkan-Headers/"
+cp -R "$build/_deps/vulkanheaders-src/LICENSES" "$lic/Vulkan-Headers/"  # (the texts: LICENSE.md only names them)
 cp "$build/_deps/volk-src/LICENSE.md" "$lic/volk/"
 # Compiled in: SMAA's tables and shaders, FSR 1's shaders and constants.
 cp "$build/_deps/qilin_post/smaa/LICENSE.txt" "$lic/SMAA/"

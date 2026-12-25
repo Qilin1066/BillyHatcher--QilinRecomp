@@ -265,6 +265,7 @@ struct Opened {
     std::string why, description;
     SDL_AudioStream* stream = nullptr;
     double period_ms = 0;
+    unsigned rate = 0;
 };
 
 // The device's thread: opens the device (answering through `ready`), then
@@ -382,7 +383,7 @@ void serve(Exclusive::State* st, const std::string& wanted, const SDL_AudioSpec&
     char description[256];
     std::snprintf(description, sizeof description, "%s, exclusive: %u Hz, %u channels, %s samples", name.c_str(), chosen->rate,
                   unsigned(channels), chosen->is_float ? "32-bit float" : chosen->bits == 16 ? "16-bit" : chosen->valid == 24 ? "24-bit in 32" : "32-bit");
-    r.ok = true, r.stream = stream, r.description = description, r.period_ms = 1000.0 * frames / chosen->rate;
+    r.ok = true, r.stream = stream, r.description = description, r.period_ms = 1000.0 * frames / chosen->rate, r.rate = chosen->rate;
     ready.set_value(std::move(r));
 
     const UINT32 block = wf.Format.nBlockAlign;
@@ -509,7 +510,7 @@ std::unique_ptr<Exclusive> Exclusive::open(const std::string& device, const SDL_
         why = r.why;
         return nullptr;
     }
-    out->stream_ = r.stream, out->period_ms_ = r.period_ms, out->description_ = std::move(r.description);
+    out->stream_ = r.stream, out->period_ms_ = r.period_ms, out->rate_ = r.rate, out->description_ = std::move(r.description);
     return out;
 }
 

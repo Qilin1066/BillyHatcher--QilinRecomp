@@ -89,7 +89,8 @@ launcher="Play $TITLE"
 sh "$root/tools/check/retry.sh" cmake -S "$root" -B "$build" -DCMAKE_BUILD_TYPE=Release "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64" \
       "-DCMAKE_OSX_DEPLOYMENT_TARGET=$MACOS_MINIMUM" \
       -DQILIN_PLAYER_KIT=ON -DQILIN_WERROR=ON -DBUILD_TESTING=OFF ${CMAKE_EXTRA:-}
-cmake --build "$build" --target qilin qilin_disc_tool qilin-dsp qilin_launcher billy_kit billy_kit_link_check --parallel
+# (A number for --parallel: without one, Unix Makefiles, CMake's own choice here, start every compiler at once.)
+cmake --build "$build" --target qilin qilin_disc_tool qilin-dsp qilin_launcher billy_kit billy_kit_link_check --parallel "$(sysctl -n hw.ncpu)"
 mkdir -p "$contents/MacOS" "$contents/Frameworks" "$contents/Resources"
 cmake --install "$build" --component player --prefix "$contents/Resources"
 for f in qilin qilin-disc qilin-dsp lib/libbilly_kit.a build-flags.txt plan.tsv plans/GEZE8P/plan.tsv include/dsp_core.hpp include/qilin/rt/system.hpp; do

@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+- Sound: on a device of a low rate (a Bluetooth headset while its microphone is in use, some old or simple devices), music and voices no longer have a harsh ringing over them. Tones such a device can't play came back as false ones; they are now taken out first. Every other device gets exactly the sound it did.
+- The download has the full licence texts of the Vulkan headers beside the page that names them.
+
 ## [0.6.1] - 2026-12-25
 
 - Saves: a save that a virus scanner, a cloud program or a backup has open just as the game starts is waited for, and is no longer taken for one that isn't there. That made a second save file beside it (its name ending in `~2`), and from the next start on the game went back to the old one. If the file stays held, the game says which one it is on screen, makes no new save in its place, and has it again at the next start.

@@ -195,6 +195,7 @@ bool AudioOut::open(bool fallback) {
             stream_ = exclusive_->stream();
             device_name_ = exclusive_->description();
             device_period_ms_ = exclusive_->period_ms();
+            device_rate_ = exclusive_->rate(), band_limit_.set(rate_, device_rate_);
             // The queue set up before feed is installed: the device's thread is already running and
             // calls feed (which reads the queue under the stream's lock) from the moment it is.
             set_target();
@@ -240,6 +241,8 @@ bool AudioOut::open(bool fallback) {
     device_period_ms_ = 0;
     if (SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(stream_), &device, &piece) && device.freq > 0 && piece > 0)
         device_period_ms_ = double(piece) * 1000.0 / double(device.freq);
+    device_rate_ = device.freq > 0 ? static_cast<unsigned>(device.freq) : 0;
+    band_limit_.set(rate_, device_rate_);
     set_target();
     if (!SDL_ResumeAudioStreamDevice(stream_)) {
         SDL_DestroyAudioStream(stream_);
@@ -403,6 +406,10 @@ std::string AudioOut::follow_device_period() {
     if (!stream_ || !SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(stream_), &device, &piece) || device.freq <= 0 || piece <= 0)
         return {};
     const double period = double(piece) * 1000.0 / double(device.freq), was = device_period_ms_;
+    if (static_cast<unsigned>(device.freq) != device_rate_) {
+        const StreamLock stream_lock(stream_);
+        device_rate_ = static_cast<unsigned>(device.freq), band_limit_.set(rate_, device_rate_);
+    }
     if (std::fabs(period - was) < 0.5) return {};
     set_device_period(period);
     char note[160];
@@ -460,7 +467,7 @@ void AudioOut::feed(SDL_AudioStream* stream, int bytes) {
         surround_.decode(feeding_.data(), frames, decoded_.data());
         data = decoded_.data();
     }
-    if (!SDL_PutAudioStreamData(stream, data, static_cast<int>(frames * frame_bytes))) lose(lost_, "the sound callback can't queue data");
+    if (!SDL_PutAudioStreamData(stream, band_limit_.process(data, frames, channels_), static_cast<int>(frames * frame_bytes))) lose(lost_, "the sound callback can't queue data");
 }
 
 void AudioOut::push(const int16_t* lr, size_t frames, unsigned rate) {
@@ -500,6 +507,7 @@ void AudioOut::push(const int16_t* lr, size_t frames, unsigned rate) {
             transitions_.retime(rate_);
             gain_ramp_.set_rate(rate_);
             pause_ramp_.set_rate(rate_);
+            band_limit_.set(rate_, device_rate_);
             queue_.set_crossfade(frames_of(kCrossfadeMs, rate_));
             // (Trimmed to the cap in frames of the new rate: crossfaded, else bridged.)
             if (limit_queue() && !queue_.crossfaded()) discontinuity_ = true;
