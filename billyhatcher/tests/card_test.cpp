@@ -23,6 +23,7 @@
 #include "card.hpp"
 #include "save_history.hpp"
 #include "device_harness.hpp"
+#include "held_card_cases.hpp"
 #include "builds.hpp"
 
 namespace rt = qilin::rt;
@@ -625,6 +626,31 @@ int main() {
         check(billy::request_save_restore(folder, b_backup, error), "then it can be restored");
         check(!billy::set_card_inserted(0, false, error), "slot A always holds a card");
         fs::remove(folder / "restore-save.txt");
+    }
+
+    // ---- a save another program holds, and the "~2" copy earlier versions made of one (held_card_cases.hpp)
+    {
+        set(name2, "Held.sav");
+        held_cases::Card card;
+        card.folder = folder / "card-a";
+        card.game = "GEZE8P";
+        card.unmount = [&] { call("CARDUnmount", 0); };
+        card.mount = [&] { return static_cast<int>(mount(0)); };
+        card.open = [&] { return static_cast<int>(call("CARDOpen", 0, name2, info2)); };
+        card.create = [&] { return static_cast<int>(create(0, name2, 0x2000, info2)); };
+        card.first_byte = [&] { return wait(call("CARDReadAsync", info2, buffer2, 0x200, 0, done), 0) == 0 ? static_cast<int>(*rt::guest_ptr(buffer2)) : -1; };
+        card.said = billy::take_card_problem;
+        card.import = [&](const fs::path& file, std::string& error) {
+            std::string said;
+            return billy::card_import(0, file, false, said, error);
+        };
+        card.listed = [&](const std::string& file) -> std::string {
+            using Copy = billy::CardSave::Copy;
+            for (const auto& s : billy::card_saves(0))
+                if (s.file.filename() == file) return s.copy == Copy::only ? "only" : s.copy == Copy::used ? "used" : "left out";
+            return "";
+        };
+        held_cases::run(card, [](bool ok, const char* what) { check(ok, what); });
     }
 
     fs::remove_all(folder);

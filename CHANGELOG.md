@@ -4,6 +4,8 @@
 
 ## [0.6.1] - 2026-12-25
 
+- Saves: a save that a virus scanner, a cloud program or a backup has open just as the game starts is waited for, and is no longer taken for one that isn't there. That made a second save file beside it (its name ending in `~2`), and from the next start on the game went back to the old one. If the file stays held, the game says which one it is on screen, makes no new save in its place, and has it again at the next start.
+- Saves: if you have such a pair, the game now uses the one that was saved last. It says so on screen, the menu's Memory cards shows which file is in use, and neither file is ever deleted by itself. To go back to the other one, delete the one in use there (a copy of it is kept).
 - Phones, tablets and iPads: leaving the game for another app or the home screen stops it properly again. The picture, the sound and the game's time stand still, after a save under way is finished (three seconds at most), your settings are written at once, and the game goes on where it was when you come back. The system's message that the app is leaving didn't reach the game before.
 - Android: closing the app from the list of recent apps gives the game up to five seconds to finish what it is writing, instead of one.
 - The launcher (now version 42), on Linux: started from another launcher that is an AppImage, the build and the game no longer get that program's own libraries; the bundled compiler ignores a developer's include and library settings; when the system's security rules (SELinux, AppArmor) refuse to start the compiler, the message says so; on Bazzite and Fedora Atomic it suggests rpm-ostree for Vulkan, and a disc kept in the download folder is found again after the folder is moved.

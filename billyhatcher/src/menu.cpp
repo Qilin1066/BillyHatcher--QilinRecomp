@@ -1580,6 +1580,10 @@ void Menu::cards_section() {
                     ImGui::TableNextColumn();
                     ImGui::TextUnformatted(entry.name.empty() ? "(no name)" : entry.name.c_str());
                     if (!entry.comment.empty()) ImGui::TextDisabled("%s", entry.comment.c_str());
+                    if (entry.copy != CardSave::Copy::only) {  // (several files of one save: which is which)
+                        ImGui::TextWrapped("%s", qilin::utf8_path(entry.file.filename()).c_str());
+                        ImGui::TextWrapped(entry.copy == CardSave::Copy::used ? "The copy the game uses" : "Another copy of the save, not used");
+                    }
                     ImGui::TableNextColumn();
                     ImGui::Text("%u", entry.blocks);
                     ImGui::TableNextColumn();
@@ -1602,6 +1606,8 @@ void Menu::cards_section() {
                         ImGui::PushTextWrapPos(std::min(ImGui::GetFontSize() * 32.0f, ImGui::GetIO().DisplaySize.x * 0.85f));
                         ImGui::Text("Delete %s (%s) from card %c?", entry.name.c_str(), entry.this_game ? "this game's" : entry.game.c_str(), letter);
                         ImGui::TextUnformatted("A copy is kept in the previous saves (Save recovery, below), to restore it from.");
+                        if (entry.copy == CardSave::Copy::used)
+                            ImGui::TextUnformatted("The game then uses the other copy of this save on the card.");
                         ImGui::PopTextWrapPos();
                         // (A controller's back button keeps it too, as in the quit question: only the keyboard's Esc did.)
                         if (button("Keep it") || ImGui::IsKeyPressed(ImGuiKey_Escape, false) ||

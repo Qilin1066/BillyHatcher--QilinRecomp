@@ -49,6 +49,8 @@ struct CardSave {
     uint32_t blocks = 0;
     uint32_t time = 0;           // when last written: seconds since 2000-01-01 on the console's calendar
     bool this_game = false;      // Billy Hatcher's (any region's)
+    // Where the card's folder has several files of this one save: the one the game uses, or one left as it is.
+    enum class Copy { only, used, left_out } copy = Copy::only;
 };
 // The saves on the card in a slot, by name; `problems` (if given) gets a line for each file in
 // its folder the card doesn't read, and why.

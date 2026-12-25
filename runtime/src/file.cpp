@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -21,6 +22,21 @@
 #endif
 
 namespace qilin::rt {
+
+FILE* open_file_waiting(const std::filesystem::path& path, const char* mode, std::chrono::milliseconds limit) {
+    FILE* file = open_file(path, mode);
+#if defined(_WIN32)
+    const auto until = std::chrono::steady_clock::now() + limit;
+    while (!file && (_doserrno == ERROR_SHARING_VIOLATION || _doserrno == ERROR_LOCK_VIOLATION) &&
+           std::chrono::steady_clock::now() < until) {
+        Sleep(10);
+        file = open_file(path, mode);
+    }
+#else
+    (void)limit;
+#endif
+    return file;
+}
 
 void rename_file(const std::filesystem::path& from, const std::filesystem::path& to, std::error_code& ec) {
 #if defined(_WIN32)

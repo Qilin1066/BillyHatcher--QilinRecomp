@@ -127,13 +127,18 @@ bool plain_path(const fs::path& root, const fs::path& relative) {
 }
 bool copy_flushed(const fs::path& from, const fs::path& to, std::string& error) {
     std::error_code ec;
+    // Waited for while another program holds it (a virus scanner, a sync client), and then kept open, so that
+    // nothing takes it from under the copy: the copy failed, and the save or delete waiting on it with it.
+    FILE* source = qilin::rt::open_file_waiting(from, "rb");
+    if (!source) return fail(error, "cannot open the save to copy it (another program may have it open)");
     fs::copy_file(from, to, fs::copy_options::none, ec);
+    std::fclose(source);
     if (ec) return fail(error, "cannot copy save", ec);
     // The copy is this program's to flush, whatever the save's own permissions: a read-only save (or
     // backup) was copied read-only and couldn't be opened to flush, so it could be neither kept (nor
     // then deleted by the game) nor restored.
     fs::permissions(to, fs::perms::owner_write, fs::perm_options::add, ec);
-    FILE* f = qilin::rt::open_file(to, "r+b");
+    FILE* f = qilin::rt::open_file_waiting(to, "r+b");
     if (!f) { fs::remove(to, ec); return fail(error, "cannot flush save copy"); }
     bool ok = qilin::rt::sync_file(f);
     ok = std::fclose(f) == 0 && ok;
@@ -566,7 +571,10 @@ bool apply_request(const fs::path& folder, const fs::path& request, bool& restor
         return true;
     };
 
-    if (!resuming && had_live_save && same_save(backup, target)) return finish_request();
+    if (!resuming && had_live_save && same_save(backup, target)) {
+        fs::last_write_time(target, fs::file_time_type::clock::now(), ec);  // (the copy of the save written last: below)
+        return finish_request();
+    }
 
     const auto write_record = [&](const fs::path& directory, std::string_view state) {
         const auto source = relative.generic_u8string();
@@ -589,7 +597,11 @@ bool apply_request(const fs::path& folder, const fs::path& request, bool& restor
         if (ec) return fail(error, "cannot create restore destination", ec);
         SaveStage cleanup{reserve_stage(target.parent_path(), "restore", error)};
         if (cleanup.directory.empty()) return false;
-        if (!copy_flushed(backup, cleanup.directory / "save", error) ||
+        const bool copied = copy_flushed(backup, cleanup.directory / "save", error);
+        // The copy has the backup's time: beside another copy of the save (<name>~2.gci) the card uses the one
+        // written last, which the one just restored is.
+        if (copied) fs::last_write_time(cleanup.directory / "save", fs::file_time_type::clock::now(), ec);
+        if (!copied ||
             !copy_flushed(cleanup.directory / "save", cleanup.directory / "expected", error)) return false;
         preparation.had_save = fs::exists(target, ec);
         if (ec) return fail(error, "cannot inspect the current save", ec);
