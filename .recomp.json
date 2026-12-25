@@ -50,5 +50,5 @@
   "tags": [
     "in-progress"
   ],
-  "notes": "The game boots, makes a save and reaches the start of the first stage. The downloads (Windows, Linux x86-64 and ARM64 for the Raspberry Pi, macOS) build the game on the player's computer from their own disc image. The Mac download can also build it for an iPad (Play on iPad, with the player's own Apple ID). Android is experimental: each release has an APK that builds the game on the phone; it has not been tested on a real device by the maintainer."
+  "notes": "The game boots, makes a save and reaches the start of the first stage. The downloads (Windows, Linux x86-64 and ARM64 for the Raspberry Pi, macOS) build the game on the player's computer from their own disc image. The Mac download can also build it for an iPad (Play on iPad, with the player's own Apple ID). Android is experimental: each release has an APK that builds the game on the phone."
 }

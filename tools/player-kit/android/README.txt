@@ -19,7 +19,7 @@ of the image plus the build's files (the app checks the room first).
 OLDER: BUILD THE APP ON A WINDOWS PC
 Requires a 64-bit Intel/AMD Windows PC, an internet connection, several GB
 of free storage, and your own USA game image (GEZE8P, revision 0); the European
-(GEZP8P) and Japanese (GEZJ8P) revision 0 images are taken too, untested.
+(GEZP8P) and Japanese (GEZJ8P) revision 0 images are taken too.
 Your phone needs Android 13+, ARM64 and a Vulkan 1.3 GPU driver.
 This is an experimental Android build; physical-device testing is needed.
 

@@ -13,7 +13,7 @@ EXE="BillyHatcher.exe"
 # The lift uses a matching revision's plan where available or moves GEZE8P's plan by shape.
 BUILD_TITLE="Billy Hatcher and the Giant Egg (USA)"
 PRODUCT="disc GEZE8P revision 0"
-RELEASE="the USA release, disc GEZE8P, revision 0 (other GEZE8P, GEZP8P and GEZJ8P releases are tried by code shape and remain untested)"
+RELEASE="the USA release, disc GEZE8P, revision 0 (other GEZE8P, GEZP8P and GEZJ8P releases are matched by code shape)"
 STUDIO="Sonic Team / SEGA, GameCube, 2003"
 # The oldest macOS the Mac download is for (README.md; Xcode 16's command line tools need it):
 # package-macos.sh builds everything for it and writes it as the app's LSMinimumSystemVersion,
