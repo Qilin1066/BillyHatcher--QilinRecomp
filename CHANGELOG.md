@@ -10,6 +10,7 @@
 - Android: closing the app from the list of recent apps gives the game up to five seconds to finish what it is writing, instead of one.
 - The launcher (now version 42), on Linux: started from another launcher that is an AppImage, the build and the game no longer get that program's own libraries; the bundled compiler ignores a developer's include and library settings; when the system's security rules (SELinux, AppArmor) refuse to start the compiler, the message says so; on Bazzite and Fedora Atomic it suggests rpm-ostree for Vulkan, and a disc kept in the download folder is found again after the folder is moved.
 - Plainer words for the European and Japanese discs (experimental) and for surround sound.
+- RecompLauncher shows a plain disc image (.iso or .gcm) that matches Redump's record of the USA or European disc as verified.
 
 ## [0.6.0] - 2026-12-25
 

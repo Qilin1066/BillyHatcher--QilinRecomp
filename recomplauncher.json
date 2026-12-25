@@ -33,6 +33,18 @@
             "dol"
           ]
         }
+      ],
+      "dumps": [
+        {
+          "name": "Billy Hatcher and the Giant Egg (USA)",
+          "size": 1459978240,
+          "crc32": "894ddff0"
+        },
+        {
+          "name": "Billy Hatcher and the Giant Egg (Europe) (En,Ja,Fr,De,Es,It)",
+          "size": 1459978240,
+          "crc32": "ca8761d7"
+        }
       ]
     },
     {
