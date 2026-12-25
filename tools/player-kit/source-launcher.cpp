@@ -216,7 +216,7 @@ std::expected<Release, std::string> find_release(const Kit&, OtherRelease, const
 }
 
 std::expected<fs::path, std::string> install_update(const Kit& kit, const Release& release, UpdateProgress& progress,
-                                                   const std::atomic<bool>& cancel) {
+                                                   const std::atomic<bool>& cancel, const Downloader&) {
     progress.stopped = false;
     if (cancel) {
         progress.stopped = true;
