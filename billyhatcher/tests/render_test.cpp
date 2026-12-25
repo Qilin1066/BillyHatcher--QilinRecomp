@@ -4287,6 +4287,7 @@ int pack_test() {
           "packs: a file that can't be read leaves the original");
 
     // A pack with Dolphin's names (pack_names.hpp), its file added while the game runs: found by the Reload.
+    fs::create_directories(root / "load_names", ec);
     check(host::save_png(root / "load_names" / gx::pack_name(id_a_pack, 8, 8, 8), 8, 8, green.data(), error), "packs: another folder");
     gx::set_texture_packs(root / "load_names", {});
     end_frame();
