@@ -107,7 +107,8 @@ void restart_program(uint32_t reset_code) {
     std::wstring self(32768, L'\0');
     const DWORD self_length = GetModuleFileNameW(nullptr, self.data(), DWORD(self.size()));
     self.resize(self_length < self.size() ? self_length : 0);
-    if (self.size() >= MAX_PATH && !self.starts_with(L"\\\\?\\")) self = L"\\\\?\\" + self;
+    if (self.size() >= MAX_PATH && !self.starts_with(L"\\\\?\\"))
+        self = self.starts_with(L"\\\\") ? L"\\\\?\\UNC\\" + self.substr(2) : L"\\\\?\\" + self;  // (a network folder's own form)
     // The same output as this process's: the launcher sends the game's to its run.log, and everything
     // after a reset (its fatal message too) was missing there. Only these handles are handed on.
     STARTUPINFOEXW start{};

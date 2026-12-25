@@ -155,6 +155,7 @@ private:
         uint32_t first, last;  // the pages the protect() call that protected a page covered (under lock_)
     };
     std::unique_ptr<Run[]> run_;
+    void take_lock();
     std::atomic<uint64_t> ticks_{1}, faults_{0};
     mutable std::atomic_flag lock_ = ATOMIC_FLAG_INIT;  // (a spin lock: the handler may take it, as signal handlers may)
 };

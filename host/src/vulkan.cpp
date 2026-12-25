@@ -479,6 +479,9 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
         qci.queueCount = 1;
         qci.pQueuePriorities = &priority;
         VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+        // What `discard` becomes in shaders built for Vulkan 1.3. Every 1.3 device has it, but it has to
+        // be asked for.
+        f13.shaderTerminateInvocation = VK_TRUE;
         for (const auto& r : kRequired13) f13.*r.f13 = VK_TRUE;
         // Timeline semaphores (every 1.2 device has them): the renderer's copies the CPU reads.
         VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &f13};

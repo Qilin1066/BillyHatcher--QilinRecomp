@@ -201,8 +201,9 @@ bool poll_loop(std::span<const std::pair<uint32_t, Insn>> insns, uint32_t target
                 if (!simple_effects(in, x)) return false;
                 if (ppc::spec(in.op).flags & ppc::kLoad) {
                     reads_memory = true;
-                    // (800000F8 holds the bus clock, which turns ticks into seconds.)
-                    if (in.simm() != 0xF8 || in.ra() == 1 || in.ra() == 13) reads_state = true;
+                    // (800000F8 holds the bus clock, which turns ticks into seconds; a slot on its own
+                    // stack is as likely the time to wait for: neither tells a wait from a delay.)
+                    if (in.ra() != 1 && (in.simm() != 0xF8 || in.ra() == 13)) reads_state = true;
                 }
         }
         clock |= x.clock;

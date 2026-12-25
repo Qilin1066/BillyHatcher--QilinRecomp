@@ -372,7 +372,9 @@ void switch_to(Thread* next, bool leaving = false) {
 // A thread an interrupt's handler cancelled while it ran (OSCancelThread) ends as it gets the CPU
 // back with the interrupt over, its exit value left as it was, as the OS's cancel leaves it.
 void end_if_cancelled(Thread* t) {
-    if (t->cancel_pending && !in_interrupt()) throw ThreadExit{0, true};
+    if (!t->cancel_pending || in_interrupt()) return;
+    t->cancel_pending = false;  // (once: what its end runs isn't cancelled again)
+    throw ThreadExit{0, true};
 }
 
 // The running thread can't go on (it waits, is suspended, or has exited): run
@@ -727,11 +729,13 @@ void OSCancelThread(Cpu& c) {
             // An interrupt's handler (an alarm's) cancels the thread it interrupted. That thread's stack
             // is under the handler's: unwound from here, it took the interrupt's own end with it, and
             // none was delivered again (the game stood still). It ends when the interrupt is over, as
-            // the OS's reschedule at the interrupt's end leaves it; asleep in the idle loop, it wakes
-            // to end.
+            // the OS's reschedule at the interrupt's end leaves it; asleep or suspended in the idle
+            // loop, it wakes to end.
             t->cancel_pending = true;
-            if (t->state == kWaiting) {
+            if (t->state != kRunning) {
+                if (t->state == kReady) unready(t);
                 leave_queue(t);
+                t->suspend = 0;
                 make_ready(t);
             }
             return;

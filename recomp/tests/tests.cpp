@@ -2153,6 +2153,10 @@ void test_poll_loops() {
     CHECK(!timed(0x38000000));  // li r0,0: nothing but the clock, a delay
     // mftb r4; subf r0,r3,r4; cmplwi r0,100; blt back: a delay.
     CHECK(!loop({0x7C8C42E6, 0x7C032050, 0x28000064, 0x4180FFF4}));
+    // mftb r3; lwz r0,-14408(r13); cmpw r0,r3; blt back: a clock against a deadline in memory, which
+    // another thread or an interrupt may move: it may sleep. Against one on its own stack: a delay.
+    CHECK(loop({0x7C6C42E6, 0x800DC7B8, 0x7C001800, 0x4180FFF4}));
+    CHECK(!loop({0x7C6C42E6, 0x80010008, 0x7C001800, 0x4180FFF4}));
     // lwz r0,0(r13); adde r3,r3,r0; cmpwi; beq back: a sum; and a carry from the pass before (subfe r4,r5,r5).
     CHECK(!loop({0x800D0000, 0x7C630114, 0x2C000000, 0x4182FFF4}));
     CHECK(!loop({0x800D0000, 0x7C852910, 0x2C000000, 0x4182FFF4}));

@@ -4,6 +4,13 @@
 
 ### Brought over from the other QilinRecomp games
 
+- Android: importing saves is all or nothing. If the phone runs full or a file can't be replaced half-way, the saves you had are put back, and a folder where a save belongs is left alone.
+- A frame no longer hangs now and then when the game changes a texture while it is being read.
+- Starting the game again (a reset, a change of settings) also works from a long path on a network folder.
+- Android: a controller's rumble works; the app hadn't asked for the permission it needs.
+- See-through cut-outs in the picture are asked of the graphics driver in the way Vulkan 1.3 requires; a strict driver could refuse them.
+- A thread the game ends from an interrupt's work while it is held ends properly.
+- Short timed waits of the game are no longer mistaken for idling. (It takes effect when the game is built again.)
 - Closing the window, quitting, Ctrl+C and logging off let a save being written finish; on a phone or an iPad, so does leaving the app.
 - The drive's messages are the right ones: with the disc image gone, another disc in its place or a read error, the game shows its own "no disc", "wrong disc" or "couldn't be read" screen and carries on when the image is back. The numbers were in the wrong order.
 - Running short of graphics memory no longer ends the game: a resolution or anti-aliasing setting that doesn't fit is put back, with a message.

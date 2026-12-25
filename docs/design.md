@@ -104,6 +104,7 @@ AMD FidelityFX Super Resolution 3.1.6's temporal upscaler and frame generation (
 
 What the other Qilin recomps have and this one hasn't yet, and what each takes:
 
+- **Undo for a saves import on Android.** What an import replaced is kept in the app's folder; WiiParty QilinRecomp's start screen has the button that puts it back, here it has to be copied by hand.
 - **Touch controls on iPad and iPhone.** Android's overlay (TouchControls, TouchLayout) needs a counterpart over SDL's view, feeding `touch.hpp` as `android_touch.cpp` does.
 - **Touch controls placed by the player's own finger.** Size and strength can be set; an editor over the overlay, with each control's place kept as a part of the screen, is left.
 - **The menu, and the Android app's own screens, in the player's language.** Every text gathered in one table first; the menu's font needs the languages' letters.
