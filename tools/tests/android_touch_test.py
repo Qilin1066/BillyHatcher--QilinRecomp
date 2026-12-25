@@ -15,6 +15,7 @@ with tempfile.TemporaryDirectory() as tmp:
                     str(root/'tools/player-kit/android/app/src/main/java/io/github/qilin1066/billy/TouchLayout.java'),
                     str(root/'tools/player-kit/android/app/src/main/java/io/github/qilin1066/billy/DiscCheck.java'),
                     str(root/'tools/player-kit/android/app/src/main/java/io/github/qilin1066/billy/ImportCopy.java'),
+                    str(root/'tools/player-kit/android/app/src/main/java/io/github/qilin1066/billy/LostSource.java'),
                     str(root/'tools/player-kit/android/app/src/main/java/io/github/qilin1066/billy/SaveArchive.java'),
                     str(root/'tools/player-kit/android/app/src/main/java/io/github/qilin1066/billy/ObjectCache.java'),
                     str(root/'tools/player-kit/android/app/src/main/java/io/github/qilin1066/billy/VulkanSupport.java'),
@@ -34,6 +35,11 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run([a.java,'-cp',tmp,'io.github.qilin1066.billy.VulkanSupportTest'],check=True)
     # (The saves zip: written, read back, and what it refuses.)
     subprocess.run([a.java,'-cp',tmp,'io.github.qilin1066.billy.SaveArchiveTest'],check=True)
+    # A card or drive taken out, told as that (LostSource).
+    subprocess.run([a.javac,'-encoding','UTF-8','-d',tmp,
+                    str(root/'tools/player-kit/android/app/src/main/java/io/github/qilin1066/billy/LostSource.java'),
+                    str(root/'tools/tests/android/LostSourceTest.java')],check=True)
+    subprocess.run([a.java,'-cp',tmp,'io.github.qilin1066.billy.LostSourceTest'],check=True)
     # What a power cut or a program Android ends would spoil (Durable, WorkNote).
     subprocess.run([a.javac,'-encoding','UTF-8','-d',tmp,
                     str(root/'tools/player-kit/android/app/src/main/java/io/github/qilin1066/billy/Durable.java'),

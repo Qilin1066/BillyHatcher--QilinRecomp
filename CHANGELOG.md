@@ -11,6 +11,10 @@
 - Android: in split screen or an upright window the touch buttons are as wide as a thumb, where they had shrunk to half of that; the size you chose for them counts there too.
 - Memory cards: a file in the card's folder that can't be read at all (no right to it, a damaged disk) no longer keeps the game from making or importing saves. A message names the file and says to move it away.
 - Android: after Stop, the next build begins once the stopped program has really ended.
+- Android: Play pressed right after leaving the game waits until the last game has ended, and then starts. The new game could end together with the old one. A second tap on Play while the game's screen opens no longer closes the game.
+- Android: when the game is opened from the recent apps after it was removed, or after an update that needs a new build, the app's own screen comes up and says what to do. An error in Android's own words came up instead.
+- Android: when the device doesn't give the app its shared storage, the app says that your game is on it. It asked for the game again, as if you had never added it.
+- Android: when an SD card or a USB drive is taken out during a copy, the app says in plain words what to do.
 
 ## [0.6.1] - 2026-12-25
 

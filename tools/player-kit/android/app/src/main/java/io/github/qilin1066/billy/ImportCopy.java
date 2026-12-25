@@ -123,6 +123,7 @@ final class ImportCopy {
             IOException explained = explainWrite((IOException) e);
             if (explained != e) return explained.getMessage();
         }
+        if (LostSource.is(e)) return LostSource.TEXT;
         String message = e.getMessage();
         return message != null && !message.isEmpty() ? message : e.toString();
     }

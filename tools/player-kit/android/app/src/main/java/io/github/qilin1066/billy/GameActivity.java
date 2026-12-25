@@ -44,6 +44,11 @@ public final class GameActivity extends SDLActivity {
             android.system.Os.setenv("BILLY_DISC_CACHE", new java.io.File(getCacheDir(), "discs").getPath(), true);
         } catch (android.system.ErrnoException ignored) {}
         super.onCreate(state);
+        if (stale) {
+            if (isTaskRoot()) startActivity(new android.content.Intent(this, LauncherActivity.class));
+            finish();
+            return;
+        }
         if (mLayout == null) return;
         android.content.SharedPreferences chosen = getSharedPreferences("controls", MODE_PRIVATE);
         boolean enabled = chosen.getBoolean("touch", true);
@@ -139,7 +144,13 @@ public final class GameActivity extends SDLActivity {
         nativeSettings();
     }
     @Override protected String[] getLibraries() { return new String[] { "main" }; }
+    // Opened again from the recent apps after the game was removed, or after an update that needs a new build: there is
+    // nothing to start, and the app's own screen says what to do.
+    private boolean stale;
+
     @Override public void loadLibraries() {
+        stale = !DeviceBuild.ready(this);
+        if (stale) throw new UnsatisfiedLinkError("The game has to be built first.");  // (SDL starts nothing then)
         if (DeviceBuild.installed(this)) System.load(getMainSharedObject());
         else super.loadLibraries();
     }

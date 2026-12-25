@@ -171,7 +171,7 @@ public final class LauncherActivity extends Activity {
         });
         play = new Button(this); play.setText("Play"); play.setAllCaps(false); view.addView(play);
         play.setOnClickListener(v -> {
-            if (DeviceBuild.ready(this)) startActivity(new Intent(this, GameActivity.class));
+            if (DeviceBuild.ready(this)) startGame(80);
             else buildGame();
         });
         android.content.SharedPreferences preferences = getSharedPreferences("controls", MODE_PRIVATE);
@@ -259,6 +259,7 @@ public final class LauncherActivity extends Activity {
         super.onStop();
     }
     @Override protected void onPause() {
+        play.removeCallbacks(waiting);
         resumed = false;
         super.onPause();
     }
@@ -281,8 +282,32 @@ public final class LauncherActivity extends Activity {
         main.postDelayed(this::tellGameExit, 1000);  // (Android notes a process's end a moment after it)
         // Back from the game's process after its reset: the game again, not this screen.
         if (!busy && restartMarker(this).delete() && DeviceBuild.ready(this) && discFile(this).isFile())
-            startActivity(new Intent(this, GameActivity.class));
+            startGame(80);
         else update();
+    }
+    private Runnable waiting;  // for the last game's end
+
+    // The game just left takes some seconds to end (its save is written last), and one started in its process
+    // meanwhile ended with it: that end is waited for, eight seconds at most.
+    // Play is off from here: a second tap before the game's screen came up started a second game activity,
+    // which SDL refuses by ending the process, the first game with it.
+    private void startGame(int looks) {
+        waiting = null;
+        if (busy) return;
+        play.setEnabled(false);
+        if (looks > 0 && gameRunning()) {
+            status.setText("The last game is still ending…");
+            waiting = () -> startGame(looks - 1);
+            play.postDelayed(waiting, 100);
+            return;
+        }
+        startActivity(new Intent(this, GameActivity.class));
+    }
+    // The game's own process, there until it has ended.
+    private boolean gameRunning() {
+        java.util.List<android.app.ActivityManager.RunningAppProcessInfo> all =
+            getSystemService(android.app.ActivityManager.class).getRunningAppProcesses();
+        return all != null && all.stream().anyMatch(p -> p.processName.endsWith(":game"));
     }
     @Override protected void onDestroy() {
         if (current == this) current = null;
@@ -314,6 +339,12 @@ public final class LauncherActivity extends Activity {
         return !DeviceBuild.installed(this) || game.isFile() && DeviceBuild.ready(this)
             ? game : DeviceBuild.log(this);
     }
+    // The game was built here and its disc's copy is on the shared storage, which Android doesn't give now. The app
+    // asked for the disc again, as if it had never been there.
+    private boolean storageAway() {
+        return getExternalFilesDir(null) == null && DeviceBuild.library(this).isFile();
+    }
+    static final String STORAGE_AWAY = "The device's storage isn't available right now, and the game is on it. If this stays so, restart the device.";
     private void update() {
         // The screen stays on while a copy or build runs in front of the player; behind another app, or
         // with the screen switched off, WorkService keeps it going.
@@ -329,9 +360,10 @@ public final class LauncherActivity extends Activity {
         int vulkan = vulkanVersion();
         boolean supported = VulkanSupport.enough(vulkan);
         boolean imported = discFile(this).isFile();
-        boolean ready = imported && DeviceBuild.ready(this);
+        boolean ready = imported && DeviceBuild.ready(this), away = !imported && storageAway();
+        if (away) choose.setEnabled(false);
         status.setText(!supported ? VulkanSupport.status(vulkan)
-            : ready ? "Ready to play" : imported ? "Ready to build your game" : "Choose your game to get started");
+            : ready ? "Ready to play" : imported ? "Ready to build your game" : away ? STORAGE_AWAY : "Choose your game to get started");
         choose.setText(discFile(this).isFile() ? "Change game image" : "Choose game image");
         play.setText(DeviceBuild.installed(this) && !ready ? "Build game" : "Play");
         play.setEnabled(supported && imported);
