@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <span>
 #include <mutex>
 #include <string>
@@ -29,6 +30,9 @@ const char* result_name(VkResult r);       // "VK_ERROR_DEVICE_LOST", or "an unk
 // window for good, with nothing said. For fences the GPU signals within a frame or so.
 void wait_fences(const Gpu& gpu, uint32_t count, const VkFence* fences, const char* what);
 inline void wait_fence(const Gpu& gpu, VkFence fence, const char* what) { wait_fences(gpu, 1, &fence, what); }
+// One vkQueueSubmit2 on the GPU's queue. Refused for want of memory (another program has filled the card), it is
+// tried again for three seconds, once the frames before are done and `make_room` has given back what it can.
+void queue_submit(const Gpu& gpu, const VkSubmitInfo2& info, VkFence fence, const std::function<void()>& make_room = {});
 // A line of the log (stderr, which the program's log takes in).
 void note(const char* format, ...);
 // Where die's message goes instead of only stderr: the program's own fatal

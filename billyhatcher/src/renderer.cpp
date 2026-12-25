@@ -1574,7 +1574,7 @@ struct Renderer::Impl {
         si.commandBufferInfoCount = 1;
         si.pCommandBufferInfos = &cbi;
         if (ticket) si.signalSemaphoreInfoCount = 1, si.pSignalSemaphoreInfos = &signal;
-        check(vkQueueSubmit2(gpu.queue, 1, &si, fence), "vkQueueSubmit2");
+        host::queue_submit(gpu, si, fence, [this] { (void)give_back_spares(); });
     }
 
     VkPipeline make_pipeline(VkShaderModule vs, VkShaderModule fs, VkPipelineLayout layout, bool vertices, VkPrimitiveTopology topology,

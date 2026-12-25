@@ -5432,6 +5432,16 @@ int pe_interrupts() {
     billy::g_poll_pe();
     check(billy::g_raised == std::vector<uint32_t>{18, 19, 18} && read(kPeToken) == 0x3333,
           "pe: after its acknowledgement a token raises again; the unacknowledged finish none");
+    reg(kPeCtrl, 0xC);  // both acknowledged, neither enabled
+    billy::g_raised.clear();
+    billy::decode_commands(cmds.data(), cmds.size());
+    billy::g_time += 1'000'000;
+    billy::g_poll_pe();
+    check(billy::g_raised.empty() && (read(kPeCtrl) & 0xC) == 0xC, "pe: a token and a draw-done with their interrupts off are pending");
+    reg(kPeCtrl, 0x3);
+    check(billy::g_raised == std::vector<uint32_t>{18, 19}, "pe: enabled while they are pending, both interrupts come");
+    reg(kPeCtrl, 0x3);
+    check(billy::g_raised.size() == 2, "pe: enabled again, no second ones");
     std::puts(g_failures ? "FAILED" : "all passed");
     return g_failures ? 1 : 0;
 }

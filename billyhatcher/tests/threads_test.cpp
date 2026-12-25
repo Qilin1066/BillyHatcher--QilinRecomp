@@ -136,7 +136,7 @@ constexpr uint32_t kFnHigh = 0x80004000u, kFnLowWaker = 0x80004010u, kFnCounter 
                    kFnReset = 0x80004120u, kFnRanInReset = 0x80004130u, kFnCancelledAlarm = 0x80004140u,
                    kFnRaiser = 0x80004150u, kFnRescheduler = 0x80004160u, kFnWhichAlarm = 0x80004170u,
                    kFnCancelInterrupted = 0x80004180u, kFnCancelledByAlarm = 0x80004190u, kFnSleeper = 0x800041A0u,
-                   kFnIdleLook = 0x800041B0u;
+                   kFnIdleLook = 0x800041B0u, kFnResumeCaller = 0x800041C0u;
 
 // A lifted loop as qilin lift emits it: each time round its back edge tests
 // the poll flag and, when it's set, calls the poll hook (a safe point).
@@ -196,6 +196,10 @@ void fn_cancelled(Cpu& c) {
 void fn_wake(Cpu& c) {  // an alarm handler that wakes the sleep queue's threads
     note("alarm-wakes");
     os(c, kWakeupThread, kSleepQueue);
+}
+void fn_resume_caller(Cpu& c) {  // resumes the thread it is given
+    note("resumer");
+    os(c, kResumeThread, c.r[3]);
 }
 void fn_cancelled_alarm(Cpu&) { note("FAIL a cancelled alarm fired"); }
 void fn_rescheduler(Cpu& c) {  // an interrupt's callback as the GBA library's: readies A, then asks for the switch
@@ -274,6 +278,7 @@ const rt::FunctionEntry kFunctions[] = {  // sorted at start-up
     {kFnSelf, fn_self},
     {kFnCancelled, fn_cancelled},
     {kFnWake, fn_wake},
+    {kFnResumeCaller, fn_resume_caller},
     {kFnInterrupt, fn_interrupt},
     {kFnNothing, fn_nothing},
     {kFnResumeA, fn_resume_a},
@@ -793,6 +798,32 @@ void test_safe_points(Cpu& c) {
            {"looping", "handler-done", "high 9", "loop-done"});
 }
 
+// A handler that suspends the thread it interrupted, or puts it to sleep: the handler runs to its
+// end, and only then does another thread run (OSSuspendThread, OSSleepThread).
+void test_interrupt_thread_calls(Cpu& c) {
+    create(c, kThreadA, kFnResumeCaller, os(c, kGetCurrentThread), kStackA, 20);
+    os(c, kResumeThread, kThreadA);
+    billy::post_interrupt([](Cpu& cc) {
+        os(cc, kSuspendThread, os(cc, kGetCurrentThread));
+        note("handler-returned");
+    });
+    os(c, kRestoreInterrupts, 1);  // arrives here
+    note("back");
+    join(c, kThreadA);
+    expect("a thread suspended by an interrupt's handler stops as the handler ends", {"handler-returned", "resumer", "back"});
+
+    create(c, kThreadA, kFnWake, 0, kStackA, 20);
+    os(c, kResumeThread, kThreadA);
+    billy::post_interrupt([](Cpu& cc) {
+        os(cc, kSleepThread, kSleepQueue);
+        note("handler-returned");
+    });
+    os(c, kRestoreInterrupts, 1);
+    note("back");
+    join(c, kThreadA);
+    expect("a thread put to sleep by an interrupt's handler sleeps as the handler ends", {"handler-returned", "alarm-wakes", "back"});
+}
+
 // SRAM's settings, as the game reads and writes them.
 void test_sram(Cpu& c) {
     note(std::to_string(os(c, kGetSoundMode)));  // stereo: set_console's
@@ -957,6 +988,7 @@ int main(int argc, char** argv) {
     test_alarm_order(c);
     test_interrupts(c);
     test_safe_points(c);
+    test_interrupt_thread_calls(c);
     test_sram(c);
     test_calendar(c);
     test_memory_map(c);

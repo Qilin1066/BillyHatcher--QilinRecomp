@@ -693,7 +693,10 @@ void OSSuspendThread(Cpu& c) {  // (thread) -> the suspend count before
             if (t->state != kWaiting) t->state = kReady;  // ready, but held until resumed
             requeue(t);  // (asleep while the scheduler was off: to its queue's tail)
             store(t);
-            if (g_scheduler_off > 0) return;  // SelectThread (801D8A7C) returns at once: it runs on
+            // With the scheduler off SelectThread (801D8A7C) returns at once: it runs on. Likewise in an
+            // interrupt's handler, whose end switches (preempt): switched here, the next thread ran as
+            // if inside the interrupt, and none was delivered to it.
+            if (g_scheduler_off > 0 || in_interrupt()) return;
             block(c);
             c.r[3] = static_cast<uint32_t>(was);
             return;
@@ -773,7 +776,7 @@ void OSReschedule(Cpu& c) { reschedule(c); }
 // With the scheduler off, SelectThread (801D8A7C) returns at once (Reschedule > 0, 801D8A9C):
 // a thread that sleeps or suspends itself runs on in that state until the scheduler, on again,
 // next selects (RunQueueHint stays set), unless it is woken or resumed first.
-void OSSleepThread(Cpu& c) { enqueue_self(c, object_address(c.r[3], kThreadQueueSize), g_scheduler_off <= 0); }
+void OSSleepThread(Cpu& c) { enqueue_self(c, object_address(c.r[3], kThreadQueueSize), g_scheduler_off <= 0 && !in_interrupt()); }  // (in a handler: at its end)
 void OSWakeupThread(Cpu& c) { wake_all(c, object_address(c.r[3], kThreadQueueSize)); }
 void OSInitThreadQueue(Cpu& c) {
     const uint32_t queue = object_address(c.r[3], kThreadQueueSize);

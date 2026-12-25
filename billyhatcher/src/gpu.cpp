@@ -244,6 +244,14 @@ struct PeEvent {
 std::vector<PeEvent> g_pe_events;  // the GPU thread adds, the guest's timer polls them
 std::mutex g_pe_lock;
 
+// The interrupts whose status and enable bits are both up, each once until GX acknowledges it: as one
+// arrives, and as its enable bit is written while it is pending already (it is a level: enabled only
+// then, it was never raised, and a game that waits for it stood still).
+void raise_pending_pe_interrupts() {
+    if (g_token_pending && (g_pe[kPeCtrl] & 1) && !g_token_raised) g_token_raised = true, raise_interrupt(18);    // __OS_INTERRUPT_PI_PE_TOKEN
+    if (g_finish_pending && (g_pe[kPeCtrl] & 2) && !g_finish_raised) g_finish_raised = true, raise_interrupt(19);  // __OS_INTERRUPT_PI_PE_FINISH
+}
+
 void hand_over();
 void poll_pe() {
     hand_over();  // what the guest has written reaches the GPU before the guest can wait on it
@@ -261,14 +269,11 @@ void poll_pe() {
         // last token, not one each that all read it and call the game's callback again.
         if (e.finish) {
             g_finish_pending = true;
-            if ((g_pe[kPeCtrl] & 2) && !g_finish_raised) g_finish_raised = true, raise_interrupt(19);  // __OS_INTERRUPT_PI_PE_FINISH
         } else {
             g_token = e.token;
-            if (e.interrupt) {
-                g_token_pending = true;
-                if ((g_pe[kPeCtrl] & 1) && !g_token_raised) g_token_raised = true, raise_interrupt(18);  // __OS_INTERRUPT_PI_PE_TOKEN
-            }
+            if (e.interrupt) g_token_pending = true;
         }
+        raise_pending_pe_interrupts();
     }
 }
 uint64_t pe_deadline() {
@@ -348,7 +353,12 @@ void call_display_list(Cpu& c, uint32_t address, uint32_t size, const uint8_t* c
     // caller's pointer) reaches the same memory.
     const uint32_t physical = address & 0x03FFFFE0u;
     size &= ~31u;
-    if (!gx::in_memory(physical, size)) rt::fatal(reported(c), "GX display list at %08X (%u bytes) is outside MEM1", address, size);
+    // One outside memory (a pointer the game never set) draws nothing: skipped, said once.
+    if (!gx::in_memory(physical, size)) {
+        static bool said = false;
+        if (!std::exchange(said, true)) rt::log("GX display list at %08X (%u bytes) is outside MEM1: skipped (said once)", address, size);
+        return;
+    }
     ++g_stats.display_lists;
     size_t used = 0;
     g_dl_address = physical, g_dl_copied = copy != nullptr;
@@ -1229,6 +1239,7 @@ void write_reg(Cpu& c, uint32_t a, uint32_t v, unsigned size) {
             if (v & 4) g_token_pending = g_token_raised = false;
             if (v & 8) g_finish_pending = g_finish_raised = false;
             g_pe[i] = static_cast<uint16_t>(v & 3);
+            raise_pending_pe_interrupts();
             return;
         }
         g_pe[i] = static_cast<uint16_t>(v);

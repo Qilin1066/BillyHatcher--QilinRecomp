@@ -85,6 +85,18 @@ void test_files() {
     CHECK(!ec && !fs::exists(from) && rt::read_file(to, text) && text == "new");
 }
 
+// A file made read-only (copied from a disc or an archive) is replaced like any other: on Windows its
+// attribute refused every rename over it.
+void test_read_only() {
+    const fs::path path = scratch / "read-only.ini";
+    CHECK(rt::write_file_atomically(path, "before"));
+    fs::permissions(path, fs::perms::owner_write | fs::perms::group_write | fs::perms::others_write, fs::perm_options::remove);
+    std::string bytes;
+    CHECK(rt::write_file_atomically(path, "after") && rt::read_file(path, bytes) && bytes == "after");
+    std::error_code ec;
+    fs::permissions(path, fs::perms::owner_write, fs::perm_options::add, ec);
+}
+
 void test_ppm() {
     // 4x2 RGBA, each pixel's red its x, green its y.
     std::vector<uint8_t> rgba;
@@ -159,6 +171,7 @@ int main() {
     fs::remove_all(scratch, ec);
     fs::create_directories(scratch);
     test_files();
+    test_read_only();
     test_ppm();
     test_options();
     test_environment();

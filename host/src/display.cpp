@@ -748,7 +748,15 @@ struct Display::Impl {
         sci.oldSwapchain = swapchain;
         VkSwapchainKHR next;
         const VkResult made = vkCreateSwapchainKHR(gpu.device, &sci, nullptr, &next);
-        if (surface_gone(made)) return recreate_surface();  // (the old swapchain is retired: it goes there)
+        // Some drivers refuse one for a moment on a desktop too: while the screen changes mode, another
+        // program holds it full screen, or the card's memory is full. The old one is retired all the
+        // same (it goes there); tried again at the next pictures, for as long as a lost surface is.
+        const bool refused = made == VK_ERROR_INITIALIZATION_FAILED || made == VK_ERROR_NATIVE_WINDOW_IN_USE_KHR ||
+                             made == VK_ERROR_OUT_OF_DEVICE_MEMORY || made == VK_ERROR_OUT_OF_HOST_MEMORY;
+        if (surface_gone(made) || refused) {
+            if (refused && surface_loss.losses() <= 1) say("the window's images were refused (%s): tried again", result_name(made));
+            return recreate_surface();
+        }
         check(made, "vkCreateSwapchainKHR");
         wait_all_presented();  // (the old swapchain's presents, and the semaphores they wait on)
         destroy_views();
@@ -1481,7 +1489,7 @@ bool Display::Impl::show(VkImage src, VkImageView view, uint32_t sw, uint32_t sh
         si.signalSemaphoreInfoCount = 1;
         si.pSignalSemaphoreInfos = &signal;
     }
-    check(vkQueueSubmit2(d.gpu.queue, 1, &si, d.done), "vkQueueSubmit2");
+    queue_submit(d.gpu, si, d.done);
     if (d.window) {
         VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
         pi.waitSemaphoreCount = 1;
@@ -1592,7 +1600,7 @@ static std::vector<uint8_t> read_image(const Gpu& gpu, VkCommandBuffer cmd, VkFe
     VkSubmitInfo2 si{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
     si.commandBufferInfoCount = 1;
     si.pCommandBufferInfos = &cbi;
-    check(vkQueueSubmit2(gpu.queue, 1, &si, done), "vkQueueSubmit2");
+    queue_submit(gpu, si, done);
     wait_fence(gpu, done, "the window's last picture");
     const auto* p = static_cast<const uint8_t*>(out.mapped);
     std::vector<uint8_t> pixels(p, p + out.size);
@@ -1633,7 +1641,7 @@ std::vector<uint8_t> Display::capture(uint32_t& width, uint32_t& height) {
     VkSubmitInfo2 si{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
     si.commandBufferInfoCount = 1;
     si.pCommandBufferInfos = &cbi;
-    check(vkQueueSubmit2(d.gpu.queue, 1, &si, d.done), "vkQueueSubmit2");
+    queue_submit(d.gpu, si, d.done);
     wait_fence(d.gpu, d.done, "the window's last picture");
     return read_image(d.gpu, d.cmd, d.done, d.shot);
 }

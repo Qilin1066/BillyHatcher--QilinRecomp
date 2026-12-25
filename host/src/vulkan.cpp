@@ -5,10 +5,12 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 
 #if defined(QILIN_IOS)
 #include "qilin/host/ios.hpp"
@@ -90,6 +92,32 @@ void check(VkResult r, const char* what) {
                            ? ": out of memory (a lower render resolution in the settings, F1, needs less)"
                            : "";
     die("Vulkan: %s failed with %s (%d)%s", what, result_name(r), static_cast<int>(r), hint);
+}
+
+// On Windows a submission is where a card another program has filled says so: what it draws with doesn't
+// fit all at once. Nothing of it has run then, and it may go through once the frames before are done, or
+// in a moment; only after three seconds is it an error.
+void queue_submit(const Gpu& gpu, const VkSubmitInfo2& info, VkFence fence, const std::function<void()>& make_room) {
+    constexpr int kTries = 60;
+    const auto short_of_memory = [](VkResult r) { return r == VK_ERROR_OUT_OF_DEVICE_MEMORY || r == VK_ERROR_OUT_OF_HOST_MEMORY; };
+    VkResult r = vkQueueSubmit2(gpu.queue, 1, &info, fence);
+    for (int k = 0; short_of_memory(r) && k < kTries; ++k) {
+        if (k == 0) {
+            // (It can be so at every frame for as long as the other program holds the memory.)
+            static std::atomic<int64_t> said{0};
+            const int64_t now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+            if (const int64_t before = said.load(); before == 0 || now - before >= 60) {
+                said = now;
+                note("%s has no memory for a frame's work just now: trying again for %d seconds (said once a minute)", gpu.name.c_str(), kTries / 20);
+            }
+            (void)vkQueueWaitIdle(gpu.queue);
+            if (make_room) make_room();
+        } else {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        r = vkQueueSubmit2(gpu.queue, 1, &info, fence);
+    }
+    check(r, "vkQueueSubmit2");
 }
 
 void note(const char* format, ...) {
