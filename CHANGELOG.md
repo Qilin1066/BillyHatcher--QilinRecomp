@@ -60,6 +60,7 @@
 - Full screen: a change of vsync chooses the display's mode again, and on a Mac's Retina display a mode at a quarter of the pixels is no longer taken.
 - Android: the touch controls step aside while a controller is used, and their size and strength can be set in the app.
 - Texture packs made for Dolphin load as they are, with their own file names (`tex1_...`).
+- Android: "Remove the game from this device" frees the disc copy's and the build's space; the saves stay.
 
 ### Floating point
 

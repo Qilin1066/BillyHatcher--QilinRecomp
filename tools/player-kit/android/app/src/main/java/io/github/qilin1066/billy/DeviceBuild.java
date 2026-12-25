@@ -262,6 +262,19 @@ final class DeviceBuild {
         }
     }
 
+    // Takes the disc's copy and the build off this device, to free its storage. The saves (files/qilin)
+    // stay, and the disc chosen again finds them. (A game still open keeps what it has open.)
+    static void removeGame(Context context) throws IOException, InterruptedException {
+        Path root = work(context);
+        withBuildLock(root, () -> {
+            Files.deleteIfExists(root.resolve("complete"));
+            Files.deleteIfExists(library(context).toPath());
+            clearJob(root.resolve("job"));
+            clearJob(root.resolve("objects"));
+            Files.deleteIfExists(LauncherActivity.discFile(context).toPath());
+        });
+    }
+
     // How many compilers run at once: one per core, no more than fit in the memory Android can still
     // give before it starts closing apps (this one among them).
     private static int compilersAtOnce(Context context, int files) throws IOException {

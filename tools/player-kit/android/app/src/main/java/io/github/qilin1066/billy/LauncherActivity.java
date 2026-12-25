@@ -29,7 +29,7 @@ import java.nio.file.StandardCopyOption;
 
 public final class LauncherActivity extends Activity {
     private static final int IMPORT = 1, EXPORT_LOG = 2, EXPORT_SAVES = 3, IMPORT_SAVES = 4;
-    private Button play, choose, log, stop, saves, restore;
+    private Button play, choose, log, stop, saves, restore, remove;
     // A disc image being copied in, by this process (the copy's thread outlives the activity when
     // the player goes back and opens the app again meanwhile).
     private static final java.util.concurrent.atomic.AtomicBoolean importing = new java.util.concurrent.atomic.AtomicBoolean();
@@ -209,6 +209,15 @@ public final class LauncherActivity extends Activity {
             .setPositiveButton("Choose the zip", (dialog, which) -> pick(new Intent(Intent.ACTION_OPEN_DOCUMENT)
                 .setType("application/zip").addCategory(Intent.CATEGORY_OPENABLE), IMPORT_SAVES))
             .show());
+        // The disc's copy and the build take gigabytes: they can be taken off the device, the saves kept.
+        remove = new Button(this); remove.setText("Remove the game from this device…"); remove.setAllCaps(false); view.addView(remove);
+        remove.setOnClickListener(v -> {
+            long mb = (discFile(this).length() + DeviceBuild.library(this).length()) >> 20;
+            new AlertDialog.Builder(this).setTitle("Remove the game?")
+                .setMessage("The disc image's copy and the build are taken off this device (about " + mb + " MB). The saves are kept: "
+                    + "choose the disc image again to play on where you were.")
+                .setNegativeButton("Cancel", null).setPositiveButton("Remove", (dialog, which) -> removeGame()).show();
+        });
         android.widget.ScrollView scroll = new android.widget.ScrollView(this);
         scroll.addView(view); setContentView(scroll);
         // Android 15 draws apps under the status bar, the navigation bar and a camera's cut-out.
@@ -306,7 +315,8 @@ public final class LauncherActivity extends Activity {
         // with the screen switched off, WorkService keeps it going.
         if (busy) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        choose.setEnabled(!busy); log.setEnabled(!busy); saves.setEnabled(!busy); restore.setEnabled(!busy);
+        choose.setEnabled(!busy); log.setEnabled(!busy); saves.setEnabled(!busy); restore.setEnabled(!busy); remove.setEnabled(!busy);
+        remove.setVisibility(discFile(this).isFile() ? android.view.View.VISIBLE : android.view.View.GONE);
         boolean copying = busy && importing.get(), builds = busy && building != null;
         stop.setText(builds ? "Stop build" : "Cancel copy");
         stop.setVisibility(copying || builds ? android.view.View.VISIBLE : android.view.View.GONE);
@@ -321,6 +331,21 @@ public final class LauncherActivity extends Activity {
         choose.setText(discFile(this).isFile() ? "Change game image" : "Choose game image");
         play.setText(DeviceBuild.installed(this) && !ready ? "Build game" : "Play");
         play.setEnabled(supported && imported);
+    }
+    private void removeGame() {
+        if (busy) return;
+        Context app = getApplicationContext();
+        stopBuild = false;
+        stopImport.set(false);
+        start("Removing the game…");
+        new Thread(() -> {
+            try {
+                DeviceBuild.removeGame(app);
+                finished(null, null);
+            } catch (Exception e) {
+                finished("Could not remove the game", said(e));
+            }
+        }, "game-remove").start();
     }
     private void buildGame() {
         if (busy) return;
