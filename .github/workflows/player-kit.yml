@@ -53,7 +53,7 @@ env:
 
 jobs:
   windows:
-    runs-on: avrea-ubuntu-24.04-2-vcpu
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
@@ -287,7 +287,7 @@ jobs:
   release:
     if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') }}
     needs: [windows, linux, macos, macos-intel]
-    runs-on: avrea-ubuntu-24.04-2-vcpu
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/download-artifact@v4
