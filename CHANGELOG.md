@@ -8,6 +8,8 @@
 - Android: when the app was ended in the middle of a copy or a build, it says so the next time it opens.
 - Android: a game that isn't whole on the storage is built again instead of being called ready.
 - Android: in split screen or an upright window the touch buttons are as wide as a thumb, where they had shrunk to half of that; the size you chose for them counts there too.
+- Memory cards: a file in the card's folder that can't be read at all (no right to it, a damaged disk) no longer keeps the game from making or importing saves. A message names the file and says to move it away.
+- Android: after Stop, the next build begins once the stopped program has really ended.
 
 ## [0.6.1] - 2026-12-25
 

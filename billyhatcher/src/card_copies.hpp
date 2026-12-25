@@ -27,6 +27,10 @@ struct Patience {
     }
 };
 
+// Why a file that is there gave no entry: another program holds it just now, so that it may be any save, or it
+// can't be read at all (rights, a damaged disk), which no waiting changes: that one stops nothing.
+enum class Unread { no, held, refused };
+
 inline std::string lower(std::string text) {
     for (char& ch : text)
         if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');

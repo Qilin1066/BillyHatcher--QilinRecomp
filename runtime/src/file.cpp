@@ -38,6 +38,44 @@ FILE* open_file_waiting(const std::filesystem::path& path, const char* mode, std
     return file;
 }
 
+bool held_for_now(const std::filesystem::path& path) {
+#if defined(_WIN32)
+    const auto passes = [](DWORD error) {
+        switch (error) {
+        case ERROR_SHARING_VIOLATION:
+        case ERROR_LOCK_VIOLATION:
+        case ERROR_TOO_MANY_OPEN_FILES:
+        case 362:  // ERROR_CLOUD_FILE_PROVIDER_NOT_RUNNING (by number: not in every SDK's winerror.h)
+        case 388:  // ERROR_CLOUD_FILE_NETWORK_UNAVAILABLE
+        case 389:  // ERROR_CLOUD_FILE_UNSUCCESSFUL
+        case 393:  // ERROR_CLOUD_FILE_REQUEST_ABORTED
+        case 398:  // ERROR_CLOUD_FILE_REQUEST_CANCELED
+        case 426:  // ERROR_CLOUD_FILE_REQUEST_TIMEOUT
+            return true;
+        default: return false;
+        }
+    };
+    const HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                                    FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return passes(GetLastError());
+    char byte = 0;
+    DWORD got = 0;
+    const bool now = ReadFile(file, &byte, 1, &got, nullptr) || passes(GetLastError());  // (readable again: let go since)
+    CloseHandle(file);
+    return now;
+#else
+    const auto passes = [](int error) {
+        return error == EINTR || error == EAGAIN || error == EBUSY || error == EMFILE || error == ENFILE || error == ENOMEM;
+    };
+    const int file = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (file < 0) return passes(errno);
+    char byte = 0;
+    const bool now = ::read(file, &byte, 1) >= 0 || passes(errno);
+    ::close(file);
+    return now;
+#endif
+}
+
 void rename_file(const std::filesystem::path& from, const std::filesystem::path& to, std::error_code& ec) {
 #if defined(_WIN32)
     ec.clear();

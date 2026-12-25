@@ -31,6 +31,10 @@ inline FILE* open_file(const std::filesystem::path& path, const char* mode) {
     return file;
 #endif
 }
+// Whether `path`, which could just now not be opened or read, may be readable in a moment: another program has it for
+// itself, a cloud program hasn't it here now, or this program has too many files open. False for one that waiting
+// doesn't help: no right to read it, a damaged disk, a dead link.
+bool held_for_now(const std::filesystem::path& path);
 inline bool seek_file(FILE* file, int64_t offset, int whence) {
 #if defined(_WIN32)
     return _fseeki64(file, offset, whence) == 0;

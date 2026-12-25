@@ -205,6 +205,15 @@ final class DeviceBuild {
             return child.waitFor();
         } catch (InterruptedException e) {
             child.destroyForcibly();
+            // The job's folder and the build's lock stay until the program has ended: a build begun at once met its files.
+            for (;;) {
+                try {
+                    child.waitFor();
+                    break;
+                } catch (InterruptedException repeated) {
+                    e.addSuppressed(repeated);
+                }
+            }
             throw e;
         }
     }
