@@ -5,6 +5,7 @@
 // the signal is blocked there while its handler runs); one on another thread
 // waits for the first report to end the program.
 #include "qilin/rt/report.hpp"
+#include "qilin/rt/writes_under_way.hpp"
 
 #include <cstdint>
 #include <atomic>
@@ -65,6 +66,7 @@ void begin_report() {
 // The whole of a crash's report, then the program's end.
 [[noreturn]] void report_and_end(const char* what) {
     report_crash(what);
+    (void)settle_writes();  // (a save another thread is writing isn't lost with this one)
     show_stop(what);
     std::_Exit(70);
 }

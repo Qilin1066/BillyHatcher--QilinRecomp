@@ -736,6 +736,7 @@ int main(int argc, char** argv) {
 #endif
         rt::log("starting Vulkan (%s)", offscreen ? "offscreen" : "windowed output");
         display = std::make_unique<qilin::host::Display>(o);
+        if (!offscreen) qilin::host::watch_session_end();  // (after SDL's video: it sets the program's DPI awareness first)
         if (!display->mode_note().empty()) rt::log("%s", display->mode_note().c_str());
         if (auto* w = static_cast<SDL_Window*>(display->sdl_window())) {
             if (const char* backend = SDL_GetCurrentVideoDriver()) rt::log("SDL video driver: %s", backend);
@@ -1024,6 +1025,7 @@ int main(int argc, char** argv) {
         billy::before_exit();
         rt::flush_log();
         std::fflush(nullptr);
+        qilin::host::quit_done();  // (Windows, signing out, waits for this)
         std::_Exit(0);  // guest threads are parked on host threads: no static destructors
     };
     const uint64_t input_lead_ns = [] {

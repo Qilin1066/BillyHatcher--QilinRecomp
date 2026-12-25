@@ -22,6 +22,7 @@
 #include <string>
 #include <thread>
 
+#include "qilin/rt/writes_under_way.hpp"
 #include "qilin/rt/file.hpp"
 #include "qilin/rt/report.hpp"
 #include "qilin/rt/system.hpp"
@@ -73,12 +74,36 @@ int deeper(int n) {
     g_sum = g_sum + frame[0];
     return below + frame[0];
 }
+int writes() {  // writes_under_way.hpp's own rules
+    namespace rt = qilin::rt;
+    using Clock = std::chrono::steady_clock;
+    int failures = 0;
+    const auto check = [&](bool ok, const char* what) {
+        std::printf("%s %s\n", ok ? "ok" : "FAIL", what);
+        if (!ok) ++failures;
+    };
+    const auto ms_since = [](Clock::time_point start) {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count();
+    };
+    using std::chrono::milliseconds;
+    check(rt::settle_writes(), "nothing is being written");
+    rt::write_posted();
+    auto start = Clock::now();
+    check(!rt::settle_writes(milliseconds(200)) && ms_since(start) >= 190 && ms_since(start) < 2000, "a write that never ends is waited for no longer than the limit");
+    {
+        const rt::WriteRunning running;
+        start = Clock::now();
+        check(!rt::settle_writes(milliseconds(5000)) && ms_since(start) < 2000, "the thread that crashed while it wrote doesn't wait for itself");
+    }
+    check(rt::settle_writes(), "and nothing is left after it");
+    return failures ? 1 : 0;
+}
 }  // namespace
 
 int main(int argc, char** argv) {
     namespace rt = qilin::rt;
     if (argc != 2) {
-        std::fprintf(stderr, "usage: qilin_crash_report_test overflow|fault|together|trap|library|abort|exception|memory|log|held|gone|threads\n");
+        std::fprintf(stderr, "usage: qilin_crash_report_test overflow|fault|together|trap|library|abort|exception|memory|log|held|gone|threads|saving|writes\n");
         return 2;
     }
     if (std::strcmp(argv[1], "log") == 0) {
@@ -143,7 +168,17 @@ int main(int argc, char** argv) {
         std::printf("%s a refused thread is said, and a needed one asked for again\n", ok ? "ok" : "FAIL");
         return ok ? 0 : 1;
     }
+    if (std::strcmp(argv[1], "writes") == 0) return writes();
     rt::install_crash_handler();
+    if (std::strcmp(argv[1], "saving") == 0) {
+        rt::write_posted();
+        std::thread([] {
+            const rt::WriteRunning running;
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            std::fputs("the save is written\n", stderr);
+            std::fflush(stderr);
+        }).detach();
+    }
     rt::set_build("the test's build 1.2.3");  // (named in the report, the platform after it)
     const bool overflow = std::strcmp(argv[1], "overflow") == 0, aborting = std::strcmp(argv[1], "abort") == 0,
                throwing = std::strcmp(argv[1], "exception") == 0, memory = std::strcmp(argv[1], "memory") == 0,

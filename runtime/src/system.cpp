@@ -2,6 +2,7 @@
 // Runtime code: no std::format (macOS 10.15, see CMakeLists.txt).
 #include "qilin/rt/system.hpp"
 #include "qilin/rt/report.hpp"
+#include "qilin/rt/writes_under_way.hpp"
 #include "guest_clock.hpp"
 
 #include <algorithm>
@@ -580,6 +581,7 @@ void fatal(Cpu* c, const char* format, ...) {
     if (show) show(text);
     else show_stop(text);
     if (const auto finish = g_finish_fatal.load(std::memory_order_acquire)) finish();
+    (void)settle_writes();  // (a save the game's thread is writing as another thread stops)
     std::_Exit(70);  // EX_SOFTWARE; other guest threads may be parked: no static destructors
 }
 

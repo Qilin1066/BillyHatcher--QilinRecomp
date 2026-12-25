@@ -56,6 +56,9 @@ int main() {
     check(!cache::write(root / "missing" / "cache", "bad") && read(path) == "newtail", "missing parent does not alter another cache");
     check(fs::remove(blocked), "remove blocked destination");
     check(cache::append(blocked, "retry") && read(blocked) == "retry", "failed destinations can be retried");
+    fs::permissions(blocked, fs::perms::owner_write | fs::perms::group_write | fs::perms::others_write, fs::perm_options::remove);
+    check(cache::write(blocked, "retry") && read(blocked) == "retry", "a read-only file is replaced");
+    fs::permissions(blocked, fs::perms::owner_write, fs::perm_options::add, ec);
     const std::string first(10000, 'a'), second(10000, 'b');
     bool first_ok = false, second_ok = false;
     std::thread a([&] { first_ok = cache::write(path, first); });

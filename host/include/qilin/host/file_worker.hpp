@@ -12,8 +12,11 @@
 // - wait() returns once every job posted before it has run (at exit, before a restart, and in the
 //   fatal handlers, so nothing asked for is lost).
 // - With no thread to be had (std::system_error), a job runs on the caller's thread, as before.
-// Header only: the settings code and its tests use it without another library.
+// - Each job counts as a file being written, so a crash waits for it (writes_under_way.hpp).
+// Header only, over qilin_rt.
 #pragma once
+
+#include "qilin/rt/writes_under_way.hpp"
 
 #include <chrono>
 #include <condition_variable>
@@ -68,6 +71,7 @@ public:
                 }
             }
             if (thread_.joinable()) {
+                qilin::rt::write_posted();
                 jobs_.push_back(Entry{std::move(job), slot});
                 job = nullptr;
             }
@@ -76,6 +80,7 @@ public:
             wake_.notify_one();
             return;
         }
+        qilin::rt::write_posted();
         note(run_job(job));  // (no thread: here)
     }
 
@@ -105,6 +110,7 @@ private:
     };
 
     static std::string run_job(const Job& job) {
+        const qilin::rt::WriteRunning running;
         try {
             return job();
         } catch (const std::exception& e) {

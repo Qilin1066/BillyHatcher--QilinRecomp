@@ -192,7 +192,8 @@ add_library(qilin_core STATIC recomp/src/dol_json.cpp recomp/src/decoder.cpp
     recomp/src/cfg.cpp recomp/src/lift.cpp recomp/src/idle.cpp recomp/src/rel.cpp)
 target_link_libraries(qilin_core PUBLIC qilin_dol PRIVATE qilin_warnings)
 
-add_library(qilin_rt STATIC runtime/src/memory.cpp runtime/src/system.cpp runtime/src/report.cpp runtime/src/file.cpp)
+add_library(qilin_rt STATIC runtime/src/memory.cpp runtime/src/system.cpp runtime/src/report.cpp runtime/src/file.cpp
+            runtime/src/writes_under_way.cpp)
 target_include_directories(qilin_rt PUBLIC runtime/include)
 target_link_libraries(qilin_rt PRIVATE qilin_warnings)
 if(ANDROID)
@@ -306,7 +307,7 @@ if(BUILD_TESTING)
              -P "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/download_test.cmake")
     set_tests_properties(qilin_download_test PROPERTIES TIMEOUT 60)
     add_executable(qilin_cache_file_test host/tests/cache_file_test.cpp host/src/cache_file.cpp)
-    target_include_directories(qilin_cache_file_test PRIVATE host/include)
+    target_include_directories(qilin_cache_file_test PRIVATE host/include runtime/include)
     target_link_libraries(qilin_cache_file_test PRIVATE qilin_warnings)
     add_test(NAME qilin_cache_file_test COMMAND qilin_cache_file_test)
     # A lost window surface, pictures that don't reach the window, a remembered place (window_watch.hpp).
@@ -318,9 +319,15 @@ if(BUILD_TESTING)
     find_package(Threads REQUIRED)
     add_executable(qilin_file_worker_test host/tests/file_worker_test.cpp)
     target_include_directories(qilin_file_worker_test PRIVATE host/include)
-    target_link_libraries(qilin_file_worker_test PRIVATE qilin_warnings Threads::Threads)
+    target_link_libraries(qilin_file_worker_test PRIVATE qilin_rt qilin_warnings Threads::Threads)
     add_test(NAME qilin_file_worker_test COMMAND qilin_file_worker_test)
     set_tests_properties(qilin_file_worker_test PROPERTIES TIMEOUT 60)
+    # Signing out of Windows, as its messages tell the program's hidden window (quit_request.hpp).
+    add_executable(qilin_quit_request_test host/tests/quit_request_test.cpp host/src/quit_request.cpp)
+    target_include_directories(qilin_quit_request_test PRIVATE host/include)
+    target_link_libraries(qilin_quit_request_test PRIVATE qilin_warnings Threads::Threads)
+    add_test(NAME qilin_quit_request_test COMMAND qilin_quit_request_test)
+    set_tests_properties(qilin_quit_request_test PROPERTIES TIMEOUT 60)
     # The F9 archive and its PNGs (capture.hpp), made on the file thread as on the one that presents.
     add_executable(qilin_capture_test host/tests/capture_test.cpp host/src/capture.cpp)
     target_include_directories(qilin_capture_test PRIVATE host/include)
@@ -396,6 +403,12 @@ if(BUILD_TESTING)
         add_test(NAME qilin_crash_report_test_trap COMMAND qilin_crash_report_test trap)
         set_tests_properties(qilin_crash_report_test_trap PROPERTIES TIMEOUT 30
             PASS_REGULAR_EXPRESSION "crashed: (an exception|an illegal instruction|a trap instruction)[^\n]*\n  .not on a guest thread: on the test's thread")
+        # A crash waits for the save another thread is writing (writes_under_way.hpp).
+        add_test(NAME qilin_crash_report_test_saving COMMAND qilin_crash_report_test saving)
+        set_tests_properties(qilin_crash_report_test_saving PROPERTIES TIMEOUT 30
+            PASS_REGULAR_EXPRESSION "crashed: .*the save is written")
+        add_test(NAME qilin_crash_report_test_writes COMMAND qilin_crash_report_test writes)
+        set_tests_properties(qilin_crash_report_test_writes PROPERTIES TIMEOUT 30)
         # The log's threads: a console that takes nothing, one that has gone; and threads refused.
         foreach(kind held gone threads)
             add_test(NAME qilin_crash_report_test_${kind} COMMAND qilin_crash_report_test ${kind})

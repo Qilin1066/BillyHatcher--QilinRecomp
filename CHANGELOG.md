@@ -43,6 +43,8 @@
 - Two waits that could last for ever are gone: a graphics interrupt that came before the game switched it on is delivered, and a thread stopped from inside an interrupt stops when the interrupt is over.
 - A list of drawing commands at an impossible address is skipped, with a line in the log, instead of ending the game.
 - Settings can be saved when their file is marked read-only (copied from a disc or an archive).
+- Signing out, restarting or shutting down Windows with the game open ends it properly: the save, the settings and the pipelines are kept. It was simply ended before.
+- A crash waits up to two seconds for a save that is being written at that moment.
 
 ### Floating point
 

@@ -1,4 +1,5 @@
 #include "qilin/host/cache_file.hpp"
+#include "qilin/rt/file.hpp"
 
 #include <array>
 #include <atomic>
@@ -30,16 +31,6 @@
 namespace qilin::host::cache_file {
 
 namespace {
-#if !defined(_WIN32)
-bool sync_descriptor(int fd) {
-    int result;
-    do {
-        result = fsync(fd);
-    } while (result == -1 && errno == EINTR);
-    return result == 0;
-}
-#endif
-
 bool valid_path(const std::filesystem::path& path) {
     return !path.empty() && path.native().find(std::filesystem::path::value_type{}) == std::filesystem::path::string_type::npos;
 }
@@ -110,12 +101,7 @@ bool replace(const std::filesystem::path& link, Write write_contents) {
     // Not kept across an exec, as qilin::rt::open_file's: a reset starts the game again in this process.
     (void)fcntl(fileno(file), F_SETFD, FD_CLOEXEC);
 #endif
-    bool ok = write_contents(file) && std::fflush(file) == 0;
-#ifdef _WIN32
-    if (ok) ok = _commit(_fileno(file)) == 0;
-#else
-    if (ok) ok = sync_descriptor(fileno(file));
-#endif
+    bool ok = write_contents(file) && rt::sync_file(file);  // (on macOS to the drive itself, as a save)
     if (std::fclose(file) != 0) ok = false;
     if (ok) {
 #ifdef _WIN32
@@ -123,14 +109,25 @@ bool replace(const std::filesystem::path& link, Write write_contents) {
         // replaces is held: by another writer's rename to the same name (two at once fail this way on
         // some volumes every time), a virus scanner or the search indexer reading the new file. Tried
         // again for up to a second, not for a folder in its place. (One such moment failed the write.)
+        // A read-only file in its place (settings copied from a disc, an archive or another PC) is replaced
+        // as on the other systems: it refused every save of the settings. Its attribute is put back if the
+        // replacement still fails.
+        DWORD cleared = 0;
         for (int tries = 0;; ++tries) {
             ok = MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
-            if (ok || tries == 100) break;
-            const DWORD error = GetLastError();
+            const DWORD error = ok ? 0 : GetLastError();
+            if (ok) break;
             const DWORD attributes = GetFileAttributesW(path.c_str());
-            if ((error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION && error != ERROR_LOCK_VIOLATION) ||
-                (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY)))
+            if (!cleared && error == ERROR_ACCESS_DENIED && attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_READONLY) &&
+                !(attributes & FILE_ATTRIBUTE_DIRECTORY) && SetFileAttributesW(path.c_str(), attributes & ~DWORD{FILE_ATTRIBUTE_READONLY})) {
+                cleared = attributes;
+                continue;
+            }
+            if (tries >= 100 || (error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION && error != ERROR_LOCK_VIOLATION) ||
+                (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY))) {
+                if (cleared) (void)SetFileAttributesW(path.c_str(), cleared);
                 break;
+            }
             Sleep(10);
         }
 #else
@@ -140,7 +137,7 @@ bool replace(const std::filesystem::path& link, Write write_contents) {
         if (ok) {
             const auto parent = path.has_parent_path() ? path.parent_path() : std::filesystem::path(".");
             const int directory = open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-            if (directory >= 0) { (void)sync_descriptor(directory); close(directory); }
+            if (directory >= 0) { (void)rt::sync_descriptor(directory); close(directory); }
         }
 #endif
     }
