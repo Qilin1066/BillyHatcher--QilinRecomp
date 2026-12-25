@@ -4,6 +4,8 @@ import argparse
 import hashlib
 from pathlib import Path
 import shutil
+import subprocess
+import sys
 import tempfile
 import zipfile
 
@@ -97,6 +99,7 @@ def main():
         shutil.copy2(a.build / "android-kit/lib/libbilly_android_kit.a", kit / "lib")
         shutil.copytree(root / "runtime/include", kit / "include")
         shutil.copy2(root / "host/src/dsp_core.hpp", kit / "include")
+        subprocess.run([sys.executable, root / "tools/player-kit/check-kit-includes.py", kit / "include"], check=True)
         shutil.copy2(root / "data/GEZE8P/plan.tsv", kit)  # the phone's build (DeviceRecipe: the USA disc)
         # Every release's plan, as `qilin lift --plans` takes it (build-apk.py): plans/<disc ID>/plan.tsv.
         for plan in sorted((root / "data").glob("*/plan.tsv")):

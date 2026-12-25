@@ -193,6 +193,18 @@ public final class LauncherActivity extends Activity {
             .show());
         android.widget.ScrollView scroll = new android.widget.ScrollView(this);
         scroll.addView(view); setContentView(scroll);
+        // Android 15 draws apps under the status bar, the navigation bar and a camera's cut-out.
+        scroll.setOnApplyWindowInsetsListener((v, insets) -> {
+            android.graphics.Insets bars = insets.getInsets(
+                android.view.WindowInsets.Type.systemBars() | android.view.WindowInsets.Type.displayCutout());
+            v.setPadding(bars.left, bars.top, bars.right, bars.bottom);
+            return android.view.WindowInsets.CONSUMED;
+        });
+        if (android.os.Build.VERSION.SDK_INT >= 35) {  // the bars' own icons, dark on this light screen
+            int dark = android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                | android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+            getWindow().getInsetsController().setSystemBarsAppearance(dark, dark);
+        }
         // A copy cut short by the app being closed or killed leaves its partial file, as large as the
         // disc image: deleted, unless this process is still copying.
         if (!importing.get()) clearIncoming(this);
