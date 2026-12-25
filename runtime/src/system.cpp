@@ -76,7 +76,7 @@ public:
         if (!started_) {
             try {
                 std::thread([this] { loop(); }).detach();
-            } catch (const std::system_error&) {
+            } catch (const std::exception&) {
                 return false;  // (asked for again at the next line)
             }
             started_ = true;
