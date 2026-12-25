@@ -5545,6 +5545,7 @@ void lost_device(host::Gpu& gpu) {
     {
         Target t(gpu);
         Gx g;
+        g.scratch = 0x00740000u;  // (its own: Gx's comment)
         scene(g);
         beside = t.finish(g);
         scene(g);
@@ -5568,7 +5569,7 @@ void lost_device(host::Gpu& gpu) {
     Target t(gpu);
     Gx g;
     scene(g);
-    check(t.finish(g) == beside, "a renderer made after a lost device draws the same");
+    check(t.finish(g, false) == beside, "a renderer made after a lost device draws the same");
 }
 }  // namespace
 
