@@ -711,6 +711,7 @@ Result<void> Image::Impl::open_wia() {
                                                                                      : chunk_size % kExceptionSpan == 0)
                               : chunk_size >= kExceptionSpan && chunk_size % kExceptionSpan == 0;
     if (!chunk_ok || chunk_size > kMaxChunk) return fail("a " + kind + " image with chunks of " + num(chunk_size) + " bytes");
+    if (n_parts && part_size < 0x30) return fail("its partition entries are too short (" + num(part_size) + " bytes)");
     if (n_groups > (1u << 24) || n_raw > (1u << 20) || n_parts > 64) return fail("a " + kind + " image with implausible table sizes");
     // Each chunk covers its own part of the disc, whole but at the ends of an area: a count far beyond
     // that (a damaged header) would have the tables ask for hundreds of megabytes before anything in
