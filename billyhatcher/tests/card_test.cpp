@@ -640,9 +640,9 @@ int main() {
         card.create = [&] { return static_cast<int>(create(0, name2, 0x2000, info2)); };
         card.first_byte = [&] { return wait(call("CARDReadAsync", info2, buffer2, 0x200, 0, done), 0) == 0 ? static_cast<int>(*rt::guest_ptr(buffer2)) : -1; };
         card.said = billy::take_card_problem;
-        card.import = [&](const fs::path& file, std::string& error) {
+        card.import = [&](const fs::path& file, std::string& why) {
             std::string said;
-            return billy::card_import(0, file, false, said, error);
+            return billy::card_import(0, file, false, said, why);
         };
         card.listed = [&](const std::string& file) -> std::string {
             using Copy = billy::CardSave::Copy;
