@@ -99,3 +99,19 @@ AMD FidelityFX Super Resolution 3.1.6's temporal upscaler and frame generation (
 - The enhancements (wider pictures through the perspective setter 8020CD80, the cameras' visibility test 800070E0 and the other readers of a camera's field of view (the life bars 8004C128, the doorways' frustum 8004FEA8, C_MTXLightPerspective, the lock-on cursor 800308D4), `enhance.cpp`, `hud.cpp` and `mtxtag.cpp`; pictures between frames through the camera look-at 8020CC6C and tagged matrix loads, `interp.cpp` and `mtxtag.cpp`) are checked in frame dumps. A true frame-rate unlock is out of reach: the game steps everything by a fixed 1/60 s.
 - The player kit's downloads (Windows, Linux, macOS with the iOS kit) are built by CI.
 - The pipeline seed (`billyhatcher/src/pipeline_seed.inc`) is empty: a first run compiles its pipelines as the game needs them.
+
+## Open work
+
+What the other Qilin recomps have and this one hasn't yet, and what each takes:
+
+- **Touch controls on iPad and iPhone.** Android's overlay (TouchControls, TouchLayout) needs a counterpart over SDL's view, feeding `touch.hpp` as `android_touch.cpp` does.
+- **Touch controls placed by the player's own finger.** Size and strength can be set; an editor over the overlay, with each control's place kept as a part of the screen, is left.
+- **The menu, and the Android app's own screens, in the player's language.** Every text gathered in one table first; the menu's font needs the languages' letters.
+- **Vsync changed without a new swapchain** (VK_EXT_swapchain_maintenance1's present modes): a change shows a short pause now.
+- **Brightness, contrast, gamma, saturation and an aid for colour blindness.** One more term in the last pass; the plain, CRT, SMAA and FSR paths all end in it and must agree.
+- **Night mode, mono and balance** in the sound, a small stage ahead of the queue.
+- **At most 30 pictures a second while a phone is hot,** from the system's thermal state: only the pictures between the game's frames can be left out.
+- **A damaged settings file replaced by the last good one.** It is written atomically, so it takes a failing disk; it is kept as `billy.ini.bad` and the defaults are used today.
+- **The host's own callers in a crash report,** beside the game's, which are there, and a note at the next start that the last one ended in a crash (on Android the app says so already).
+- **Fewer headers in the lifted files.** Measure one file's compile first: only if it pays.
+- **Known good dumps' sizes and checksums in `recomplauncher.json`,** once they are known from a verified source.
