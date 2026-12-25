@@ -4,12 +4,16 @@ script its messages name. Offline, no shader compiler.
 
   python3 tools/tests/shader_build_test.py
 """
+import http.client
+import io
 import os
 import pathlib
+import ssl
 import stat
 import sys
 import tempfile
 import unittest
+import urllib.error
 from unittest.mock import patch
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
@@ -64,6 +68,47 @@ class ShaderBuildTest(unittest.TestCase):
         # A script outside the tree is named by its file name, not a path that doesn't exist here.
         with patch.object(shaders.sys, "argv", [str(pathlib.Path(tempfile.gettempdir()).parent / "x" / "mk.py")]):
             self.assertEqual(shaders.script_name(self.root), "mk.py")
+
+    def test_download_tries_again(self):
+        class Answer:
+            def __init__(self, data):
+                self.data = data
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                return False
+
+            def read(self):
+                if isinstance(self.data, Exception):
+                    raise self.data
+                return self.data
+
+        def refused(code):
+            return urllib.error.HTTPError("https://example.invalid/a", code, "refused", None, None)
+
+        def tried(answers):
+            with patch.object(shaders.urllib.request, "urlopen", side_effect=answers) as urlopen, \
+                 patch.object(shaders.time, "sleep") as sleep, patch.object(shaders.sys, "stderr", io.StringIO()):
+                try:
+                    data = shaders.download("https://example.invalid/a")
+                except OSError as error:
+                    data = error
+                return data, urlopen.call_count, [call.args[0] for call in sleep.call_args_list]
+
+        # A busy server, a connection refused, one broken off in the middle: again, each time after a longer pause.
+        broken = http.client.IncompleteRead(b"par")
+        self.assertEqual(tried([refused(503), urllib.error.URLError(ConnectionResetError()), Answer(broken), Answer(b"whole")]),
+                         (b"whole", 4, [3, 10, 30]))
+        self.assertEqual(tried([refused(429), Answer(b"whole")]), (b"whole", 2, [3]))
+        # Not without end, and not for an answer that stays the same.
+        error, tries, _ = tried([refused(503)] * 9)
+        self.assertEqual((error.code, tries), (503, 4))
+        for lasting in (refused(404), refused(403), urllib.error.URLError(ssl.SSLCertVerificationError("not trusted"))):
+            error, tries, _ = tried([lasting] * 9)
+            self.assertIs(error, lasting)
+            self.assertEqual(tries, 1)
 
 
 if __name__ == "__main__":
