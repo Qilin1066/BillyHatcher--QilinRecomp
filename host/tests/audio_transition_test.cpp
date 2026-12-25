@@ -154,7 +154,7 @@ int main() {
     // new rate, the same time's worth at the same pitch (it was dropped), playing as it was.
     {
         constexpr double pi = 3.14159265358979323846;
-        for (const auto [from, to] : {std::pair{32028u, 48043u}, std::pair{48043u, 32028u}}) {
+        for (const auto& [from, to] : {std::pair{32028u, 48043u}, std::pair{48043u, 32028u}}) {
             const size_t n = from / 25;  // 40 ms
             std::vector<int16_t> tone(2 * n);
             for (size_t i = 0; i < n; ++i)

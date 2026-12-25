@@ -59,6 +59,7 @@
 - A picture shown smaller than it's drawn is averaged as light adds up: thin bright lines keep their brightness.
 - Full screen: a change of vsync chooses the display's mode again, and on a Mac's Retina display a mode at a quarter of the pixels is no longer taken.
 - Android: the touch controls step aside while a controller is used, and their size and strength can be set in the app.
+- Texture packs made for Dolphin load as they are, with their own file names (`tex1_...`).
 
 ### Floating point
 

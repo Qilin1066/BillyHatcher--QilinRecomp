@@ -277,11 +277,11 @@ int main() {
             return 1;
         }
     }
-    // The game stalls for 100 ms: the device runs dry, and that is counted (the log's 5-second report says it).
+    // The game stalls for 200 ms (more than the queue ever holds here): the device runs dry, and that is counted (the log's 5-second report says it).
     {
         AudioOut out;
         std::atomic<bool> stop{false};
-        std::thread producer([&] { play(out, stop, 200, 100); });
+        std::thread producer([&] { play(out, stop, 200, 200); });
         SDL_Delay(500);
         out.take_stats();
         SDL_Delay(1000);
@@ -289,10 +289,10 @@ int main() {
         stop.store(true);
         producer.join();
         if (s.empty == 0) {
-            std::printf("FAIL a 100 ms stall ran the queue dry without its being counted\n");
+            std::printf("FAIL a 200 ms stall ran the queue dry without its being counted\n");
             return 1;
         }
-        std::printf("a 100 ms stall: ran dry %u times, counted\n", s.empty);
+        std::printf("a 200 ms stall: ran dry %u times, counted\n", s.empty);
     }
     return 0;
 }

@@ -134,7 +134,7 @@ file(WRITE ${ipl_font_dir}/ipl_font.cpp.in
 configure_file(${ipl_font_dir}/ipl_font.cpp.in ${ipl_font_dir}/ipl_font.cpp COPYONLY)
 set(billy_runtime_sources
     save_history.cpp latency.cpp main.cpp boot.cpp os.cpp dvd.cpp vi.cpp threads.cpp gpu.cpp video.cpp pad.cpp
-    card.cpp exi.cpp ar.cpp later.cpp hw.cpp dsp.cpp recorder.cpp texture.cpp renderer.cpp
+    card.cpp exi.cpp ar.cpp later.cpp hw.cpp dsp.cpp recorder.cpp texture.cpp pack_names.cpp renderer.cpp
     interp.cpp mtxtag.cpp settings.cpp restart.cpp profile.cpp menu.cpp priority.cpp dsp_trace.cpp input.cpp
     enhance.cpp hud.cpp rel_module.cpp)
 # AMD FSR 3 (FidelityFX SDK v2.4.0, MIT; third_party/fsr3): the renderer's upscaler, frame generation and motion vectors.
@@ -261,7 +261,7 @@ if(BUILD_TESTING)
         add_test(NAME qilin_paths_profile_test COMMAND qilin_paths_test --profile)
     endif()
     add_executable(billyhatcher_render_test billyhatcher/tests/render_test.cpp ${billy_src}/recorder.cpp ${billy_src}/latency.cpp
-                   ${billy_src}/texture.cpp ${billy_src}/renderer.cpp ${billy_src}/priority.cpp ${billy_src}/gpu.cpp
+                   ${billy_src}/texture.cpp ${billy_src}/pack_names.cpp ${billy_src}/renderer.cpp ${billy_src}/priority.cpp ${billy_src}/gpu.cpp
                    ${billy_src}/interp.cpp ${billy_src}/mtxtag.cpp ${billy_src}/hud.cpp ${billy_src}/profile.cpp ${billy_fsr3_sources})
     target_include_directories(billyhatcher_render_test PRIVATE ${billy_src})
     target_link_libraries(billyhatcher_render_test PRIVATE qilin_dol qilin_host qilin_rt qilin_warnings)
@@ -462,10 +462,16 @@ if(BUILD_TESTING)
     endif()
     # The widened picture without the game: the setter's wrapper, which frames are wide, the HUD's placing.
     add_executable(billyhatcher_enhance_test billyhatcher/tests/enhance_test.cpp ${billy_src}/enhance.cpp ${billy_src}/hud.cpp
-                   ${billy_src}/recorder.cpp ${billy_src}/latency.cpp ${billy_src}/texture.cpp ${billy_src}/priority.cpp)
+                   ${billy_src}/recorder.cpp ${billy_src}/latency.cpp ${billy_src}/texture.cpp ${billy_src}/pack_names.cpp ${billy_src}/priority.cpp)
     target_include_directories(billyhatcher_enhance_test PRIVATE ${billy_src} host/include)
     target_link_libraries(billyhatcher_enhance_test PRIVATE qilin_dol qilin_rt qilin_host qilin_warnings)  # (texture.cpp's packs: PNG files)
     add_test(NAME billyhatcher_enhance_test COMMAND billyhatcher_enhance_test)
+
+    # Texture packs with the names packs made for Dolphin have.
+    add_executable(billyhatcher_pack_names_test billyhatcher/tests/pack_names_test.cpp ${billy_src}/pack_names.cpp)
+    target_include_directories(billyhatcher_pack_names_test PRIVATE ${billy_src} host/include)
+    target_link_libraries(billyhatcher_pack_names_test PRIVATE qilin_rt qilin_warnings)
+    add_test(NAME billyhatcher_pack_names_test COMMAND billyhatcher_pack_names_test)
 
     # Pictures between frames: which older state a state's texture matrices blend from (frames made by hand; no GPU).
     add_executable(billyhatcher_interp_test billyhatcher/tests/interp_test.cpp ${billy_src}/interp.cpp)

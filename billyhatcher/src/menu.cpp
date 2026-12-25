@@ -1472,7 +1472,7 @@ void Menu::display_page() {
     ImGui::BeginDisabled(!s_.texture_load);
     if (ImGui::Button("Reload texture pack")) reload_textures_ = true;
     ImGui::EndDisabled();
-    ImGui::TextDisabled("PNG files in textures/load in the data folder (or folders in it), drawn in place of the textures they are named after.");
+    ImGui::TextDisabled("PNG files in textures/load in the data folder (or folders in it), drawn in place of the textures they are named after; packs with Dolphin's names (tex1_...) work too.");
     ImGui::Checkbox("Dump textures", &s_.texture_dump);
     ImGui::TextDisabled("Each texture the game draws saved once to textures/dump, named <hash>_<format>_<width>x<height>.png.");
     ImGui::TextDisabled("Both take effect when the menu closes (loading switched on reads the folder again; Reload reads it again for "

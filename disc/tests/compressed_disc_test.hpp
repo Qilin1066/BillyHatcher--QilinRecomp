@@ -627,11 +627,14 @@ inline Source wii_sample(std::vector<WiiFile>* files = nullptr) {
     // The FST at 0x6000: root, opening.bnr, data/, data/big.bin, data/empty.txt, readme.txt.
     Bytes fst(6 * 12, 0);
     Bytes names;
+    names.reserve(64);
     const auto entry = [&](size_t i, bool dir, const char* name, uint32_t a, uint32_t b) {
         put32(fst, i * 12, (dir ? 0x01000000u : 0) | static_cast<uint32_t>(names.size()));
         put32(fst, i * 12 + 4, a);
         put32(fst, i * 12 + 8, b);
-        names.insert(names.end(), name, name + std::strlen(name) + 1);
+        // (One at a time: GCC 14 warns of an overflow in the range's insert that can't happen.)
+        for (const char* c = name; *c; ++c) names.push_back(static_cast<uint8_t>(*c));
+        names.push_back(0);
     };
     entry(0, true, "", 0, 6);
     names.clear();
