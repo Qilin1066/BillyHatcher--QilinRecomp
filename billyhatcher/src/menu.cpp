@@ -118,18 +118,36 @@ float menu_scale(SDL_Window* window) {
     return dpi;
 }
 // The style at that scale, made again from the start (ScaleAllSizes multiplies what is there).
-void scale_style(float dpi) {
+void scale_style(float dpi, unsigned percent) {
+    const float usual = 1.25f * float(std::clamp(percent, kMenuScaleLeast, kMenuScaleMost)) / 100.0f;
     ImGuiStyle style;
     ImGui::StyleColorsDark(&style);
-    style.ScaleAllSizes(1.25f * dpi);
-    style.FontScaleMain = 1.25f;
+    style.ScaleAllSizes(usual * dpi);
+    style.FontScaleMain = usual;
     style.FontScaleDpi = dpi;
     ImGui::GetStyle() = style;
 }
 // Again when the window has moved to a display with another scale (the menu's own Display
 // choice, a drag), or its display's scale was changed: the menu was left at the first one's.
-void follow_scale(SDL_Window* window, float& dpi) {
-    if (const float now = menu_scale(window); now != dpi) dpi = now, scale_style(now);
+// The menu's own size, `percent`, only once its slider is let go: it moved away under the mouse.
+void follow_scale(SDL_Window* window, float& dpi, unsigned percent, unsigned& scaled) {
+    if (ImGui::IsAnyItemActive()) percent = scaled;
+    if (const float now = menu_scale(window); now != dpi || percent != scaled) dpi = now, scaled = percent, scale_style(now, percent);
+}
+
+// A button that puts settings back, asked first: one press put everything back, with no way to undo it.
+bool ask_defaults(const char* button, const char* title, const char* question) {
+    if (ImGui::Button(button)) ImGui::OpenPopup(title);
+    bool yes = false;
+    if (ImGui::BeginPopupModal(title, nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoMove)) {
+        ImGui::TextUnformatted(question);
+        if (ImGui::Button("Keep mine")) ImGui::CloseCurrentPopup();
+        ImGui::SetItemDefaultFocus();
+        ImGui::SameLine();
+        if (ImGui::Button("Back to the defaults##yes")) yes = true, ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+    return yes;
 }
 
 // A binding as the menu shows it, a key as the keyboard's layout labels it: the settings keep SDL's
@@ -180,7 +198,7 @@ Menu::Menu(host::Display& display, Settings& settings, std::filesystem::path fol
     io.LogFilename = nullptr;
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
     dpi_ = window ? menu_scale(window) : 1.0f;
-    scale_style(dpi_);
+    scale_style(dpi_, scaled_for_ = s_.menu_scale);
 
     sdl_backend_ = window && ImGui_ImplSDL3_InitForVulkan(window);
     // Every controller works the menu, not only the first one SDL lists
@@ -245,7 +263,7 @@ Menu::Menu(host::Display& display, Settings& settings, std::filesystem::path fol
 
 // One pass's ImGui frame: the window's input and size through SDL, or (scripted, offscreen) the picture's size at 60 a second.
 void Menu::new_frame() {
-    follow_scale(static_cast<SDL_Window*>(display_.sdl_window()), dpi_);
+    follow_scale(static_cast<SDL_Window*>(display_.sdl_window()), dpi_, s_.menu_scale, scaled_for_);
     ImGui_ImplVulkan_NewFrame();
     if (sdl_backend_) {
         // SDL's ImGui backend shows the cursor again at every NewFrame: not while it is hidden for resting.
@@ -1003,6 +1021,10 @@ void Menu::controls_page() {
     percent("Trigger click (where L and R press)", s_.trigger_threshold, 5, 95);
     percent("Stick press threshold (a stick bound to a button)", s_.stick_threshold, 5, 95);
     percent("Rumble strength", s_.rumble_strength, 0, 100);
+    ImGui::SameLine();
+    ImGui::BeginDisabled(s_.rumble_strength == 0 || display_.controllers().empty());
+    if (ImGui::Button("Try it")) display_.set_rumble_strength(s_.rumble_strength), display_.try_rumble(-1);
+    ImGui::EndDisabled();
     display_.set_input_thresholds(s_.stick_threshold, s_.trigger_threshold);
 
     ImGui::SeparatorText("The GameCube controller's controls");
@@ -1104,7 +1126,8 @@ void Menu::controls_page() {
         ImGui::EndTable();
     }
     if (!note_.empty()) ImGui::TextUnformatted(note_.c_str());
-    if (ImGui::Button("Back to the defaults")) {
+    if (ask_defaults("Back to the defaults", "Back to the default controls?",
+                     ("Put every control of player " + std::to_string(player_ + 1) + " back to its default?").c_str())) {
         // (Keys the first player's defaults name leave whoever had them: a key presses one control.)
         default_controls(s_, player_);
         // The reset button too: a default (Return is Start) left on it as well would reset the game at a press.
@@ -1140,6 +1163,19 @@ void Menu::display_page() {
         ImGui::TextWrapped("Resume the game to compare. Untick Original to use your display settings.");
         return;
     }
+    [[maybe_unused]] const bool was_match = s_.match_refresh, was_vrr = s_.variable_refresh, was_vsync = s_.vsync;
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted("Presets:");
+    ImGui::SameLine();
+    if (ImGui::Button("Low-end")) picture_preset(s_, false);
+    ImGui::SameLine();
+    if (ImGui::Button("Desktop")) picture_preset(s_, true);
+    ImGui::SameLine();
+    if (ask_defaults("Picture back to the defaults", "Picture back to the defaults?",
+                     "Put every picture setting back to its default? The window, the display, the graphics device and the texture packs stay."))
+        picture_defaults(s_);
+    ImGui::TextDisabled("Low-end: 1x, 4:3 and the original frame rate. Desktop: the window's resolution, the screen's shape, 16x filtering, 4x MSAA\n"
+                        "and the display's refresh rate.");
 #if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)  // iPadOS and Android: the whole screen, always
     ImGui::SeparatorText("Window");
     bool full = display_.fullscreen();
@@ -1314,12 +1350,16 @@ void Menu::display_page() {
         ImGui::TextDisabled("(this graphics device can't wait for a frame to reach the screen)");
     }
     ImGui::Checkbox("Frame times (F3)", &s_.performance_overlay);
+    {
+        int size = int(std::clamp(s_.menu_scale, kMenuScaleLeast, kMenuScaleMost));
+        if (ImGui::SliderInt("Size of this menu", &size, int(kMenuScaleLeast), int(kMenuScaleMost), "%d%%", ImGuiSliderFlags_AlwaysClamp))
+            s_.menu_scale = unsigned(size);
+    }
 #if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)  // iPadOS and Android: the display's own refresh, no modes to choose
     ImGui::SeparatorText("Refresh rate");
-    const bool was_match = s_.match_refresh, was_vrr = s_.variable_refresh;
     ImGui::Checkbox("Fullscreen at a multiple of 60 Hz (120 Hz on a 144 Hz monitor)", &s_.match_refresh);
     ImGui::Checkbox("Variable refresh (G-Sync, FreeSync: on in the driver too)", &s_.variable_refresh);
-    if ((was_match != s_.match_refresh || was_vrr != s_.variable_refresh) && display_.fullscreen()) {
+    if ((was_match != s_.match_refresh || was_vrr != s_.variable_refresh || was_vsync != s_.vsync) && display_.fullscreen()) {
         display_.set_picture(picture_of(s_));
         display_.set_fullscreen(true);  // the mode for the new choice
     }
@@ -1328,6 +1368,9 @@ void Menu::display_page() {
     if (ImGui::Button("Look at the picture")) peek_ = true;
     ImGui::SameLine();
     ImGui::TextDisabled("(any key or button comes back)");
+    if (ImGui::Button("Save a screenshot")) take_screenshot();
+    ImGui::SameLine();
+    ImGui::TextDisabled("(the picture without this menu; F12 in the game)");
 
     ImGui::SeparatorText("Enhancements");
     const float limit = display_.gpu().max_anisotropy;

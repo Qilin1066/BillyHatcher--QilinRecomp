@@ -18,8 +18,13 @@ final class TouchControls extends View {
     private Insets safe = Insets.NONE;
     private TouchLayout layout;
     private boolean menu;
-    TouchControls(Context context, boolean enabled) {
+    // A controller is in use: nothing is drawn until the screen is touched again.
+    private boolean idle;
+    // The player's own size and strength of the controls (LauncherActivity's sliders), as parts of the usual.
+    private final float size, opacity;
+    TouchControls(Context context, boolean enabled, int sizePercent, int opacityPercent) {
         super(context); this.enabled=enabled;
+        size=Math.max(50,Math.min(150,sizePercent))/100f; opacity=Math.max(20,Math.min(100,opacityPercent))/100f;
         setContentDescription("Game controls and settings");
         setFocusable(false);
         setVisibility(enabled ? VISIBLE : INVISIBLE);
@@ -27,8 +32,13 @@ final class TouchControls extends View {
     private void rebuild() {
         release();
         if (getWidth() <= 0 || getHeight() <= 0) return;
-        layout = new TouchLayout(getWidth(),getHeight(),getResources().getDisplayMetrics().density,safe.left,safe.top,safe.right,safe.bottom);
+        layout = new TouchLayout(getWidth(),getHeight(),getResources().getDisplayMetrics().density,safe.left,safe.top,safe.right,safe.bottom,size);
         layout.mode(enabled,menu);
+    }
+    // A controller in use: the controls step aside, unless a finger is on them now.
+    void controllerUsed() {
+        if (idle || !enabled || (layout != null && layout.holding())) return;
+        idle=true; invalidate();
     }
     @Override public WindowInsets onApplyWindowInsets(WindowInsets insets) {
         safe=insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
@@ -53,6 +63,7 @@ final class TouchControls extends View {
         if (layout == null) return false;
         layout.mode(enabled,menu);
         int action=event.getActionMasked(), at=event.getActionIndex();
+        if (action == MotionEvent.ACTION_DOWN) idle=false;  // (and the touch is taken as ever)
         if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) {
             // The gesture's first finger is taken even off the controls (a thumb resting on the left
             // half beside the stick): Android sends a gesture's later fingers only to the view that
@@ -70,37 +81,38 @@ final class TouchControls extends View {
         send(); invalidate(); return true;
     }
     @Override public boolean performClick() { super.performClick(); return true; }
+    private int shade(int alpha, int red, int green, int blue) { return Color.argb(Math.round(alpha*opacity),red,green,blue); }
     private void circle(Canvas canvas, float x, float y, float radius, int fill) {
         paint.setStyle(Paint.Style.FILL); paint.setColor(fill);
         canvas.drawCircle(x,y,radius,paint);
-        paint.setStyle(Paint.Style.STROKE); paint.setStrokeWidth(1.5f*layout.scale); paint.setColor(Color.argb(210,240,240,245));
+        paint.setStyle(Paint.Style.STROKE); paint.setStrokeWidth(1.5f*layout.scale); paint.setColor(shade(210,240,240,245));
         canvas.drawCircle(x,y,radius,paint);
     }
     private void button(Canvas canvas, TouchLayout.Button b, boolean pressed) {
         // A green and B red, as on the controller; the rest grey.
-        int fill = pressed ? Color.argb(215,70,145,110)
-            : b.code == TouchLayout.A ? Color.argb(170,30,110,75)
-            : b.code == TouchLayout.B ? Color.argb(170,130,40,40) : Color.argb(145,24,28,35);
+        int fill = pressed ? shade(215,70,145,110)
+            : b.code == TouchLayout.A ? shade(170,30,110,75)
+            : b.code == TouchLayout.B ? shade(170,130,40,40) : shade(145,24,28,35);
         circle(canvas,b.x,b.y,b.radius,fill);
-        paint.setStyle(Paint.Style.FILL); paint.setColor(Color.argb(230,240,240,245));
+        paint.setStyle(Paint.Style.FILL); paint.setColor(shade(230,240,240,245));
         paint.setTextAlign(Paint.Align.CENTER); paint.setTextSize(b.radius*.6f);
         float width=paint.measureText(b.label);
         if (width > b.radius*1.5f) paint.setTextSize(paint.getTextSize()*b.radius*1.5f/width);
         canvas.drawText(b.label,b.x,b.y-(paint.ascent()+paint.descent())/2,paint);
     }
     private void knob(Canvas canvas, float x, float y) {
-        paint.setStyle(Paint.Style.FILL); paint.setColor(Color.argb(200,220,225,235));
+        paint.setStyle(Paint.Style.FILL); paint.setColor(shade(200,220,225,235));
         canvas.drawCircle(x,y,25*layout.scale,paint);
     }
     @Override protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
-        if (layout == null || !enabled || layout.menu) return;
-        circle(canvas,layout.stick.x,layout.stick.y,layout.stick.radius,Color.argb(145,24,28,35));
+        if (layout == null || !enabled || layout.menu || idle) return;
+        circle(canvas,layout.stick.x,layout.stick.y,layout.stick.radius,shade(145,24,28,35));
         knob(canvas,layout.stick.x+layout.stickX/100f*layout.stick.radius*.6f,layout.stick.y-layout.stickY/100f*layout.stick.radius*.6f);
         for (TouchLayout.Button b : layout.buttons) button(canvas,b,(layout.held & b.code) != 0);
         float[] drag=layout.cameraDrag();
         if (drag != null) {  // the camera's stick where its finger went down
-            circle(canvas,drag[0],drag[1],layout.camera.radius,Color.argb(90,24,28,35));
+            circle(canvas,drag[0],drag[1],layout.camera.radius,shade(90,24,28,35));
             knob(canvas,drag[0]+layout.cameraX/100f*layout.camera.radius,drag[1]-layout.cameraY/100f*layout.camera.radius);
         }
     }

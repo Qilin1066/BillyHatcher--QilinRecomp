@@ -37,7 +37,7 @@ bool same(const billy::Settings& a, const billy::Settings& b) {
         a.fsr != b.fsr || a.sharpness != b.sharpness || a.fsr3 != b.fsr3 || a.fsr3_frame_generation != b.fsr3_frame_generation || a.look != b.look || a.scanlines != b.scanlines || a.mask != b.mask ||
         a.scale != b.scale || a.anisotropy != b.anisotropy || a.msaa != b.msaa || a.lod_bias != b.lod_bias || a.true_color != b.true_color || a.vsync != b.vsync ||
         a.frame_rate != b.frame_rate || a.frame_rate_hz != b.frame_rate_hz || a.interpolation_delay != b.interpolation_delay || a.low_latency != b.low_latency || a.gpu != b.gpu ||
-        a.performance_overlay != b.performance_overlay || a.match_refresh != b.match_refresh ||
+        a.performance_overlay != b.performance_overlay || a.menu_scale != b.menu_scale || a.match_refresh != b.match_refresh ||
         a.variable_refresh != b.variable_refresh || a.volume != b.volume || a.mute_unfocused != b.mute_unfocused ||
         a.sound_output != b.sound_output || a.sound_device != b.sound_device || a.sound_latency_ms != b.sound_latency_ms || a.sound_exclusive != b.sound_exclusive || a.stick_deadzone != b.stick_deadzone ||
         a.stick_threshold != b.stick_threshold || a.trigger_threshold != b.trigger_threshold ||
@@ -558,6 +558,20 @@ int main(int argc, char** argv) {
     check(error_of("scale = 2\n").rfind("line 1: 'scale' comes before any [section]", 0) == 0, "a setting outside a section");
     check(error_of("[audio]\n").rfind("line 1: there's no section [audio]", 0) == 0, "an unknown section");
     check(error_has("[display\n", "a section is written [name]"), "a section left open");
+    check(error_has("[display]\nmenu_scale = 70\n", "menu_scale"), "a menu too small to read");
+    {
+        billy::Settings s = d;
+        billy::picture_preset(s, true);
+        check(s.msaa == 4 && s.anisotropy == 16 && s.scale == 0, "the desktop preset");
+        billy::picture_preset(s, false);
+        check(s.msaa == 1 && s.scale == 1 && s.aspect_w == 4 && s.frame_rate == billy::FrameRate::original, "the low-end one");
+        s.sharpness = 3, s.interpolation_delay = 4, s.match_refresh = false, s.scanlines = 1;
+        billy::picture_defaults(s);
+        check(same(s, d), "the picture back to the defaults");
+        s.fullscreen = true, s.menu_scale = 150;
+        billy::picture_defaults(s);
+        check(s.fullscreen && s.menu_scale == 150, "but not the window or the menu's size");
+    }
     check(error_has("[display]\nfullscreen\n", "expected name = value"), "a line that isn't a setting");
     {
         billy::Settings s = d;
@@ -568,7 +582,7 @@ int main(int argc, char** argv) {
         s.scaling = host::Scaling::integer, s.smooth = false, s.smaa = true, s.fsr = true, s.sharpness = 35, s.look = host::Look::crt;
         s.fsr3 = billy::Fsr3::balanced, s.fsr3_frame_generation = true;
         s.scanlines = 80, s.mask = 0, s.scale = 5, s.anisotropy = 8, s.draw_distance = 16, s.msaa = 8, s.true_color = false, s.vsync = false;
-        s.frame_rate = billy::FrameRate::unlimited, s.low_latency = false, s.gpu = "AMD Radeon RX 6600", s.performance_overlay = true;
+        s.frame_rate = billy::FrameRate::unlimited, s.low_latency = false, s.gpu = "AMD Radeon RX 6600", s.performance_overlay = true, s.menu_scale = 150;
         s.match_refresh = false, s.variable_refresh = true;
         s.texture_dump = true, s.texture_load = false;
         s.volume = 65, s.mute_unfocused = true, s.sound_output = host::SoundOutput::device, s.sound_device = "Speakers (Realtek Audio) #2"; s.sound_latency_ms = 15, s.sound_exclusive = true;

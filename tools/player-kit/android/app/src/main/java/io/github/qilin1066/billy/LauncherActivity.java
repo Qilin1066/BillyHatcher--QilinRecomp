@@ -115,6 +115,22 @@ public final class LauncherActivity extends Activity {
             if (PackageManager.FEATURE_VULKAN_HARDWARE_VERSION.equals(f.name)) best = Math.max(best, f.version);
         return best;
     }
+    // A slider for a percentage of the touch controls' looks (100: as they come), with its value in words.
+    private void percent(LinearLayout view, android.content.SharedPreferences preferences, String key, String name, int least, int most) {
+        TextView words = new TextView(this); view.addView(words);
+        android.widget.SeekBar bar = new android.widget.SeekBar(this); bar.setContentDescription(name); view.addView(bar);
+        int now = Math.max(least, Math.min(most, preferences.getInt(key, 100)));
+        words.setText(name + ": " + now + "%");
+        bar.setMax((most - least) / 5); bar.setProgress((now - least) / 5);
+        bar.setOnSeekBarChangeListener(new android.widget.SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(android.widget.SeekBar b, int step, boolean byPlayer) {
+                words.setText(name + ": " + (least + step * 5) + "%");
+                if (byPlayer) preferences.edit().putInt(key, least + step * 5).apply();
+            }
+            @Override public void onStartTrackingTouch(android.widget.SeekBar b) {}
+            @Override public void onStopTrackingTouch(android.widget.SeekBar b) {}
+        });
+    }
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         current = this;
@@ -160,6 +176,8 @@ public final class LauncherActivity extends Activity {
         CheckBox touch = new CheckBox(this); touch.setText("Use touch controls");
         touch.setChecked(preferences.getBoolean("touch", true)); view.addView(touch);
         touch.setOnCheckedChangeListener((button, checked) -> preferences.edit().putBoolean("touch", checked).apply());
+        percent(view, preferences, "touchSize", "Size of the touch controls", 50, 150);
+        percent(view, preferences, "touchOpacity", "Strength of the touch controls", 20, 100);
         Button help = new Button(this); help.setText("Controls & setup help"); help.setAllCaps(false); view.addView(help);
         help.setOnClickListener(v -> message("Playing Billy Hatcher",
             (DeviceBuild.installed(this)
@@ -167,7 +185,7 @@ public final class LauncherActivity extends Activity {
               : "Game image: choose the disc image used to create this app (ISO, GCM, CISO, GCZ, RVZ or WIA).\n\n")
             + "Touch controls: the stick at the bottom left moves Billy. A, B, X and Y sit as on a GameCube controller at the bottom right, with Z above them; L and R are at the sides and Start at the top. Drag anywhere else on the right half to turn the camera (the C-stick).\n\n"
             + "Tap Settings in-game for the touch-operated settings menu.\n\n"
-            + "Switch off touch controls to use a controller. Settings stays available either way.\n\n"
+            + "With a controller in use the touch controls disappear until you touch the screen again; they can be switched off as well. Settings stays available either way.\n\n"
             + "Android's Back opens and closes the settings menu (Quit the game is there). The game's reset and restoring a save close the game for a moment and open it again. Device testing is still needed."));
         log = new Button(this); log.setText("Save troubleshooting log"); log.setAllCaps(false); view.addView(log);
         log.setOnClickListener(v -> {

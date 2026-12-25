@@ -56,9 +56,9 @@ public final class TouchLayoutTest {
         check(!l.down(4,a.x,a.y) && !l.down(5,freeX,freeY), "the launcher's switch turns every control off");
         l.clear(); check(l.held == 0 && l.stickX == 0 && l.stickY == 0 && l.cameraY == 0, "cancel or the background can't leave anything held");
 
-        for (int[] size : new int[][] {{1280,720,2},{1920,1080,3},{2560,1600,2},{800,480,1},{2400,1080,3}}) {
+        for (int[] size : new int[][] {{1280,720,2},{1920,1080,3},{2560,1600,2},{800,480,1},{2400,1080,3}}) for (float chosen : new float[] {1f,.5f,1.25f,1.5f}) {
             float left=32, top=16, right=24, bottom=16;
-            l=new TouchLayout(size[0],size[1],size[2],left,top,right,bottom);
+            l=new TouchLayout(size[0],size[1],size[2],left,top,right,bottom,chosen);
             for (TouchLayout.Button o : l.buttons) {
                 check(o.x-o.radius >= left && o.x+o.radius <= size[0]-right && o.y-o.radius >= top && o.y+o.radius <= size[1]-bottom,
                       "buttons stay in the safe area");
@@ -68,6 +68,7 @@ public final class TouchLayoutTest {
             }
             TouchLayout.Button r=button(l,TouchLayout.R);
             check(r.y-r.radius >= top+56*size[2], "R is below the Settings button");
+            check(!l.holding(), "no finger on the controls yet");
             l.mode(true,false);
             l.down(1,l.stick.x,l.stick.y); l.move(1,l.stick.x+l.stick.radius,l.stick.y-l.stick.radius);
             check(l.stickX > 0 && l.stickY > 0 && Math.hypot(l.stickX,l.stickY) <= 101, "a diagonal keeps the stick's circular range");

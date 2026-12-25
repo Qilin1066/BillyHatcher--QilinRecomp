@@ -303,6 +303,7 @@ struct Display::Impl {
         uint32_t analog_held = 0;
         PadState state;
         RumbleOutput rumble;  // what it last took (rumble.hpp)
+        uint64_t trying_until = 0;  // try_rumble
         bool pressed = false;  // a button seen since it was opened (said once; it has joined)
         uint32_t consumed_buttons = 0, menu_tapped = 0;
         // Pressed in this poll's events, for the game: a press and its release both before the poll
@@ -391,6 +392,7 @@ struct Display::Impl {
     }
     // One whose removal the system never told of (a hub unplugged, a Bluetooth link dropped as the
     // computer slept) stayed at its place, dead, and its own return got another number.
+    void keep_trying_rumble();
     void close_disconnected_pads() {
         for (size_t i = pads.size(); i-- > 0;)
             if (!SDL_GamepadConnected(pads[i].pad)) close_pad(pads[i].id);
@@ -1274,6 +1276,7 @@ bool Display::poll() {
     }
     uint32_t b = 0;
     d.close_disconnected_pads();
+    d.keep_trying_rumble();
     for (Impl::Pad& pad : d.pads) {
         SDL_Gamepad* p = pad.pad;
         uint32_t held = 0;
@@ -1410,7 +1413,7 @@ PadState Display::pad_state(int place) const {
 // renewed every 100 ms while it's on, so a program that stops stops the rumble.
 void Display::rumble_pad(int place, bool on) {
     auto* pad = impl_->pad_at(place);
-    if (!pad) return;
+    if (!pad || pad->trying_until) return;
     const bool active = on && focused() && impl_->rumble_strength != 0;
     const auto strength = active ? static_cast<Uint16>(65535u * impl_->rumble_strength / 100u) : Uint16{0};
     pad->rumble.update(SDL_GetTicks(), strength, strength,
@@ -1418,7 +1421,25 @@ void Display::rumble_pad(int place, bool on) {
 }
 void Display::rumble_off() {
     for (auto& pad : impl_->pads)
-        if (pad.rumble.on()) pad.rumble.update(SDL_GetTicks(), 0, 0, [&](Uint16, Uint16) { return SDL_RumbleGamepad(pad.pad, 0, 0, 0); });
+        if (pad.rumble.on() && !pad.trying_until) pad.rumble.update(SDL_GetTicks(), 0, 0, [&](Uint16, Uint16) { return SDL_RumbleGamepad(pad.pad, 0, 0, 0); });
+}
+
+void Display::try_rumble(int place) {
+    const auto* const at = place < 0 ? nullptr : impl_->pad_at(place);
+    for (auto& pad : impl_->pads)
+        if (place < 0 || &pad == at) pad.trying_until = SDL_GetTicks() + 500;
+}
+// (Each poll: renewed as rumble_pad does, and stopped at the end, once the controller has taken that.)
+void Display::Impl::keep_trying_rumble() {
+    const uint64_t now = SDL_GetTicks();
+    for (Pad& pad : pads) {
+        if (!pad.trying_until) continue;
+        const bool active = now < pad.trying_until;
+        const auto strength = active ? static_cast<Uint16>(65535u * rumble_strength / 100u) : Uint16{0};
+        pad.rumble.update(now, strength, strength,
+                          [&](Uint16 low, Uint16 high) { return SDL_RumbleGamepad(pad.pad, low, high, low || high ? 250 : 0); });
+        if (!active) pad.trying_until = 0;  // (a stop refused is the next rumble_off's)
+    }
 }
 
 bool Display::Impl::show(VkImage src, VkImageView view, uint32_t sw, uint32_t sh, float aspect, uint32_t lines) {
@@ -1756,7 +1777,8 @@ static const SDL_DisplayMode* even_mode(SDL_DisplayID id, const Picture& p, std:
     SDL_DisplayMode** modes = SDL_GetFullscreenDisplayModes(id, &n);
     const SDL_DisplayMode* best = nullptr;
     for (int i = 0; modes && i < n; ++i)
-        if (modes[i]->w == desk->w && modes[i]->h == desk->h && even(*modes[i]) &&
+        // (At the desktop's pixel density too: a Retina desktop's 1x mode of the same size is a quarter of its pixels.)
+        if (modes[i]->w == desk->w && modes[i]->h == desk->h && modes[i]->pixel_density == desk->pixel_density && even(*modes[i]) &&
             (!best || modes[i]->refresh_rate > best->refresh_rate))
             best = modes[i];
     char line[320];

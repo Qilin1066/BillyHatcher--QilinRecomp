@@ -141,6 +141,7 @@ private:
     std::filesystem::path folder_;
     bool ok_ = false, opening_ = false, open_ = false, quit_ = false, close_asked_ = false;
     bool sdl_backend_ = false, vulkan_backend_ = false;
+    unsigned scaled_for_ = 100;  // the menu_scale it is drawn at
     float dpi_ = 1.0f;  // the display's scale the menu is drawn at
     bool first_start_ = false;  // the program's first: the hint is shown
     bool focus_next_ = false;   // opened: the settings take ImGui's focus, for a controller or the keyboard

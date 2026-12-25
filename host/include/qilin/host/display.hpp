@@ -100,6 +100,9 @@ public:
     // Rumble, on or off: on the controller at a place, or off on every one.
     void rumble_pad(int place, bool on);
     void rumble_off();
+    // Half a second of rumble on the controller at a place (or, below 0, on every one), while the game is
+    // paused too: the settings menu's button.
+    void try_rumble(int place);
     // Show a frame of RGBA8 pixels, at `aspect` (displayed width / height);
     // `lines`: the console picture's height in its own pixels (whole
     // multiples and the CRT's raster go by it). Black around it. False if the window could not accept the picture.

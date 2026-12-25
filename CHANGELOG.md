@@ -55,6 +55,10 @@
 - After a reset the launcher's run.log goes on, and a game in a very deep folder can restart (Windows).
 - Each graphics card keeps its own pipeline cache: on a computer with two, changing between them no longer throws the other's away.
 - The game pauses when the screens go dark, with "Pause when the computer has slept" on (Windows).
+- The settings menu can be made larger or smaller (75 to 200%), has picture presets (Low-end, Desktop), "Picture back to the defaults", "Save a screenshot" and a button to try the rumble; "Back to the defaults" for the controls asks first.
+- A picture shown smaller than it's drawn is averaged as light adds up: thin bright lines keep their brightness.
+- Full screen: a change of vsync chooses the display's mode again, and on a Mac's Retina display a mode at a quarter of the pixels is no longer taken.
+- Android: the touch controls step aside while a controller is used, and their size and strength can be set in the app.
 
 ### Floating point
 

@@ -241,6 +241,30 @@ Settings default_settings() {
     return s;
 }
 
+void picture_defaults(Settings& s) {
+    const Settings d = default_settings();
+    s.aspect_w = d.aspect_w, s.aspect_h = d.aspect_h;
+    s.hud = d.hud, s.hud_placement = d.hud_placement, s.hud_inset_x = d.hud_inset_x, s.hud_inset_y = d.hud_inset_y;
+    s.scaling = d.scaling, s.smooth = d.smooth, s.smaa = d.smaa, s.fsr = d.fsr, s.sharpness = d.sharpness;
+    s.look = d.look, s.scanlines = d.scanlines, s.mask = d.mask;
+    s.scale = d.scale, s.anisotropy = d.anisotropy, s.msaa = d.msaa, s.fsr3 = d.fsr3, s.fsr3_frame_generation = d.fsr3_frame_generation;
+    s.draw_distance = d.draw_distance, s.lod_bias = d.lod_bias, s.true_color = d.true_color;
+    s.vsync = d.vsync, s.low_latency = d.low_latency, s.match_refresh = d.match_refresh, s.variable_refresh = d.variable_refresh;
+    s.frame_rate = d.frame_rate, s.frame_rate_hz = d.frame_rate_hz, s.interpolation_delay = d.interpolation_delay;
+}
+
+void picture_preset(Settings& s, bool desktop) {
+    s.scale = desktop ? 0 : 1;
+    s.aspect_w = desktop ? 0 : 4, s.aspect_h = desktop ? 0 : 3;
+    s.anisotropy = desktop ? 16 : 1;
+    s.msaa = desktop ? 4 : 1;
+    s.draw_distance = 1;
+    s.smaa = s.fsr = s.fsr3_frame_generation = false;
+    s.fsr3 = Fsr3::off;
+    s.look = host::Look::plain;
+    s.frame_rate = desktop ? FrameRate::display : FrameRate::original;
+}
+
 void set_original_display(Settings& s, bool original) {
     if (original == bool(s.enhanced_display)) return;
     if (original) {
@@ -619,6 +643,8 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
                 if (!boolean(s.low_latency)) return false;
             } else if (name == "gpu") {
                 s.gpu = value;
+            } else if (name == "menu_scale") {
+                if (!number(s.menu_scale, kMenuScaleLeast, kMenuScaleMost)) return false;
             } else if (name == "performance_overlay") {
                 if (!boolean(s.performance_overlay)) return false;
             } else if (name == "match_refresh") {
@@ -633,7 +659,7 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
                 return fail("[display] has no '" + name +
                             "' (fullscreen monitor window aspect hud hud_placement hud_inset_x hud_inset_y scaling smooth smaa fsr sharpness fsr3 "
                             "fsr3_frame_generation look scanlines mask "
-                            "render_resolution anisotropy msaa draw_distance texture_lod_bias true_color vsync low_latency frame_rate interpolation_delay gpu performance_overlay "
+                            "render_resolution anisotropy msaa draw_distance texture_lod_bias true_color vsync low_latency frame_rate interpolation_delay gpu performance_overlay menu_scale "
                             "match_refresh variable_refresh texture_dump texture_load window_x window_y window_maximized pause_unfocused pause_asleep)");
             }
             return true;
@@ -868,6 +894,8 @@ std::string settings_text(const Settings& s) {
         "gpu = " + q(s.gpu) + "\n"
         "# Frame rate, 1% and 0.1% lows and recent frame times in a corner (F3 switches it).\n"
         "performance_overlay = " + b(s.performance_overlay) + "\n"
+        "# The size of the settings menu and of what is written over the picture, 75 to 200 percent.\n"
+        "menu_scale = " + std::to_string(s.menu_scale) + "\n"
         "# Fullscreen on a display whose refresh isn't a multiple of 60 Hz (75, 144, 165 Hz): switch to the\n"
         "# highest refresh at the same resolution that is (120 Hz on a 144 Hz monitor), so frames are even.\n"
         "match_refresh = " + b(s.match_refresh) + "\n"

@@ -94,6 +94,8 @@ enum class Hud : uint8_t { edges, middle, stretched };
 enum class HudPlacement : uint8_t { original, custom };
 inline constexpr unsigned kHudInsetMost = 25;  // percent of the picture's width or height
 
+inline constexpr unsigned kMenuScaleLeast = 75, kMenuScaleMost = 200;
+
 struct Settings {
     // [display]
     std::shared_ptr<const Settings> enhanced_display;  // set only during Original comparison
@@ -143,6 +145,7 @@ struct Settings {
     bool low_latency = true;          // with vsync: at most one frame waiting for the display
     std::string gpu;                  // the graphics device's name (empty: the best one)
     bool performance_overlay = false; // frame rate, 1% and 0.1% lows and frame times in a corner (F3 switches it)
+    unsigned menu_scale = 100;        // the menu's and the overlay's size, percent of the usual (kMenuScaleLeast-kMenuScaleMost)
     bool match_refresh = true;        // fullscreen: a refresh that's a multiple of 60 Hz when the desktop's isn't
     bool variable_refresh = false;    // a G-Sync/FreeSync/VRR display: no mode switch, no locking to the refresh
     bool texture_dump = false;        // texture packs: every texture the game draws saved to textures/dump in the data folder
@@ -178,6 +181,11 @@ Settings default_settings();
 // every player, the keyboard's for the first.
 void default_controls(Settings& s, unsigned player);
 void set_original_display(Settings& s, bool original);
+// The picture's settings back to their defaults: not the window, the display, the graphics device,
+// the texture packs or the menu's size.
+void picture_defaults(Settings& s);
+// Every enhancement at once: `desktop` for a computer with a graphics card of its own, else for a weak one.
+void picture_preset(Settings& s, bool desktop);
 // The picture as the display takes it.
 qilin::host::Picture picture_of(const Settings& s);
 // The shape asked for: width over height, or `screen` (the screen's own, at

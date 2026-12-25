@@ -38,8 +38,12 @@ final class TouchLayout {
     boolean menu, enabled;
     int held, stickX, stickY, cameraX, cameraY;
     TouchLayout(float width, float height, float density, float left, float top, float right, float bottom) {
+        this(width,height,density,left,top,right,bottom,1f);
+    }
+    // `size`: the player's own, as a part of the usual. Larger only as far as Z stays clear of R.
+    TouchLayout(float width, float height, float density, float left, float top, float right, float bottom, float size) {
         float w = width-left-right, h = height-top-bottom, edge = height-bottom, end = width-right;
-        scale = Math.min(density*1.1f, Math.min(w/800, h/420));
+        scale = Math.min(density*1.1f*size, Math.min(w/800, h/420)*Math.min(size,1.15f));
         float margin = 20*scale, face = 28*scale;
         stick = new Button("Move", STICK, left+96*scale, edge-104*scale, 74*scale);
         // A at the middle of the face buttons, as on the controller: B below
@@ -83,6 +87,7 @@ final class TouchLayout {
         pointers.remove(id);
         sample();
     }
+    boolean holding() { return !pointers.isEmpty(); }
     void clear() { pointers.clear(); held=stickX=stickY=cameraX=cameraY=0; }
     // The camera drag as {from x, from y, finger x, finger y}, for drawing; null without one.
     float[] cameraDrag() {
