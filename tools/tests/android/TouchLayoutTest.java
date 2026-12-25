@@ -73,6 +73,21 @@ public final class TouchLayoutTest {
             l.down(1,l.stick.x,l.stick.y); l.move(1,l.stick.x+l.stick.radius,l.stick.y-l.stick.radius);
             check(l.stickX > 0 && l.stickY > 0 && Math.hypot(l.stickX,l.stickY) <= 101, "a diagonal keeps the stick's circular range");
         }
+        // Half a screen and windows upright: every control a thumb wide (48 dp), apart, inside and clear of Settings.
+        for (int[] window : new int[][] {{400,360},{360,800},{340,340},{420,700},{380,336},{500,420}}) for (float density : new float[] {1.5f,2,3.5f}) {
+            l=new TouchLayout(window[0]*density,window[1]*density,density,0,0,0,0,1);
+            l.mode(true,false);
+            java.util.List<TouchLayout.Button> narrow=new java.util.ArrayList<>(java.util.Arrays.asList(l.buttons));
+            narrow.add(l.stick);
+            for (TouchLayout.Button spot : narrow) {
+                check(spot.radius*2 >= 47.4f*density,"a thumb wide in a narrow window: " + spot.label);
+                check(spot.x-spot.radius >= 0 && spot.x+spot.radius <= window[0]*density && spot.y-spot.radius >= 0 && spot.y+spot.radius <= window[1]*density,"inside a narrow window: " + spot.label);
+                check(spot.x+spot.radius < (window[0]-108)*density || spot.y-spot.radius > 56*density,"clear of Settings in a narrow window: " + spot.label);
+                for (TouchLayout.Button other : narrow) if (spot != other)
+                    check(Math.hypot(spot.x-other.x,spot.y-other.y) > spot.radius+other.radius,"apart in a narrow window: " + spot.label + " " + other.label);
+            }
+        }
+        check(new TouchLayout(800,720,2,0,0,0,0,.6f).stick.radius < new TouchLayout(800,720,2,0,0,0,0,1).stick.radius,"the player's size counts in a narrow window too");
         System.out.println("Touch layout: " + checks + " checks passed");
     }
 }

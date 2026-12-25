@@ -30,6 +30,9 @@ final class TouchLayout {
         float x, y;
         Pointer(Button button, float x, float y) { this.button = button; startX = x; startY = y; this.x = x; this.y = y; }
     }
+    // A window narrower than the controls' usual size asks for (split screen, a window upright): the same scale made
+    // them half a thumb wide. Android advises 48 dp for one, so there they keep that and stand closer together.
+    private static final float NARROW = .7f;
     final float scale;
     final Button stick, camera;
     final Button[] buttons;
@@ -43,24 +46,43 @@ final class TouchLayout {
     // `size`: the player's own, as a part of the usual. Larger only as far as Z stays clear of R.
     TouchLayout(float width, float height, float density, float left, float top, float right, float bottom, float size) {
         float w = width-left-right, h = height-top-bottom, edge = height-bottom, end = width-right;
-        scale = Math.min(density*1.1f*size, Math.min(w/800, h/420)*Math.min(size,1.15f));
-        float margin = 20*scale, face = 28*scale;
-        stick = new Button("Move", STICK, left+96*scale, edge-104*scale, 74*scale);
-        // A at the middle of the face buttons, as on the controller: B below
-        // and left of it, X to its right, Y above.
-        float ax = end-margin-face-80*scale, ay = edge-margin-face-30*scale;
-        // L and R clear of GameActivity's Settings button (48 dp from 8 dp down).
-        float shoulderY = top+Math.max(100*scale, 64*density+30*scale);
-        buttons = new Button[] {
-            new Button("A", A, ax, ay, 38*scale),
-            new Button("B", B, ax-80*scale, ay+30*scale, face),
-            new Button("X", X, ax+80*scale, ay-10*scale, face),
-            new Button("Y", Y, ax-10*scale, ay-80*scale, face),
-            new Button("Z", Z, ax+70*scale, ay-110*scale, 24*scale),
-            new Button("L", L, left+margin+30*scale, shoulderY, 30*scale),
-            new Button("R", R, end-margin-30*scale, shoulderY, 30*scale),
-            new Button("Start", START, left+w/2, top+margin+24*scale, 24*scale)
-        };
+        float fit = Math.min(w/800, h/420);
+        boolean narrow = fit > 0 && fit < NARROW*density;
+        // (Narrow: a dp, times the player's size, as far as 340 by 290 of them fit.)
+        float u = Math.min(density*size, Math.min(w/340, h/290));
+        scale = narrow ? .76f*u : Math.min(density*1.1f*size, fit*Math.min(size,1.15f));
+        if (narrow) {
+            // Each in dp from its corner; L and R at the sides above the rest, Settings in the corner over R.
+            stick = new Button("Move", STICK, left+64*u, edge-64*u, 56*u);
+            buttons = new Button[] {
+                new Button("A", A, end-86*u, edge-80*u, 30*u),
+                new Button("B", B, end-140*u, edge-44*u, 24*u),
+                new Button("X", X, end-30*u, edge-88*u, 24*u),
+                new Button("Y", Y, end-92*u, edge-142*u, 24*u),
+                new Button("Z", Z, end-34*u, edge-146*u, 24*u),
+                new Button("L", L, left+30*u, edge-200*u, 24*u),
+                new Button("R", R, end-30*u, edge-200*u, 24*u),
+                new Button("Start", START, left+w/2, top+32*u, 24*u)
+            };
+        } else {
+            float margin = 20*scale, face = 28*scale;
+            stick = new Button("Move", STICK, left+96*scale, edge-104*scale, 74*scale);
+            // A at the middle of the face buttons, as on the controller: B below
+            // and left of it, X to its right, Y above.
+            float ax = end-margin-face-80*scale, ay = edge-margin-face-30*scale;
+            // L and R clear of GameActivity's Settings button (48 dp from 8 dp down).
+            float shoulderY = top+Math.max(100*scale, 64*density+30*scale);
+            buttons = new Button[] {
+                new Button("A", A, ax, ay, 38*scale),
+                new Button("B", B, ax-80*scale, ay+30*scale, face),
+                new Button("X", X, ax+80*scale, ay-10*scale, face),
+                new Button("Y", Y, ax-10*scale, ay-80*scale, face),
+                new Button("Z", Z, ax+70*scale, ay-110*scale, 24*scale),
+                new Button("L", L, left+margin+30*scale, shoulderY, 30*scale),
+                new Button("R", R, end-margin-30*scale, shoulderY, 30*scale),
+                new Button("Start", START, left+w/2, top+margin+24*scale, 24*scale)
+            };
+        }
         // Its radius: how far a camera drag goes for the C-stick's whole tilt.
         camera = new Button("Camera", CAMERA, 0, 0, 60*scale);
         cameraLeft = left+w/2;

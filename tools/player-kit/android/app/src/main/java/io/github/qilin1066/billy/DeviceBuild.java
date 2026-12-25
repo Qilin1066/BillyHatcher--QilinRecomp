@@ -71,12 +71,7 @@ final class DeviceBuild {
 
     static boolean ready(Context context) {
         if (!installed(context)) return true;
-        try {
-            return library(context).length() > 0 &&
-                   readText(work(context).resolve("complete")).equals(inputId(context));
-        } catch (IOException e) {
-            return false;
-        }
+        return Durable.whole(library(context).toPath(), work(context).resolve("complete"), inputId(context));
     }
 
     private static void unpack(Context context, Path kit) throws IOException {
@@ -129,7 +124,17 @@ final class DeviceBuild {
                     java.util.concurrent.atomic.AtomicBoolean cancel) throws IOException, InterruptedException {
         long before = log(context).length();
         int code = start(context, directory, args, null, cancel);
-        if (code != 0) throw toolFailed(context, stage, code, logSince(context, before));
+        if (code == 0) return;
+        IOException failed = toolFailed(context, stage, code, logSince(context, before));
+        if (code == Durable.KILLED) throw new Durable.Killed(failed.getMessage());
+        throw failed;
+    }
+
+    // As run, for the long steps beside the compilers: one that Android ends for want of memory is started again (Durable).
+    // `into`: the folder it writes its files to, or null.
+    static void runAgain(Context context, Path directory, String stage, List<String> args, Path into)
+            throws IOException, InterruptedException {
+        Durable.again(stage, into, line -> appendLog(context, line), () -> run(context, directory, stage, args));
     }
 
     // What the build log says from a place on (its last 64 KB at most).
@@ -226,7 +231,10 @@ final class DeviceBuild {
                 said.toFile(), cancel);
             String text = readText(said);
             appendLog(context, text);
-            if (code == 0) Files.move(image.toPath(), disc.toPath(), StandardCopyOption.REPLACE_EXISTING);
+            if (code == 0) {
+                Durable.force(image.toPath());
+                Files.move(image.toPath(), disc.toPath(), StandardCopyOption.REPLACE_EXISTING);
+            }
             else if (code != 3) throw new IOException(DiscCheck.unpackProblem(text, disc.getPath(), code));  // (3: it needs none)
         } finally {
             Files.deleteIfExists(said);
@@ -399,7 +407,7 @@ final class DeviceBuild {
             "-landroid", "-llog", "-lOpenSLES", "--start-group", "-l:libc++_static.a",
             "-l:libc++abi.a", "-l:libunwind.a", kit.resolve("builtins.a").toString(),
             "--end-group", "-ldl", "-lm", "-lc", apiLib.resolve("crtend_so.o").toString()));
-        run(context, stage, "Native linker", link);
+        runAgain(context, stage, "Native linker", link, null);
         return output;
     }
 
@@ -506,14 +514,13 @@ final class DeviceBuild {
                 throw new IOException("Could not make the game runtime read-only.");
             // On the storage before the receipt that vouches for it: a phone that went off just after the
             // build could keep the receipt and a cut library, "Ready" and never starting.
-            try (FileChannel written = FileChannel.open(output, StandardOpenOption.READ)) {
-                written.force(true);
-            }
+            Durable.force(output);
+            String receipt = Durable.receipt(input, output);
             // The receipt goes first: a library without one is built again, never taken for the new one.
             Files.deleteIfExists(done);
             Files.move(output, library(context).toPath(), StandardCopyOption.REPLACE_EXISTING,
                 StandardCopyOption.ATOMIC_MOVE);
-            writeText(done, input);
+            writeText(done, receipt);
             cache.trim();
         } finally {
             clearJob(stage);

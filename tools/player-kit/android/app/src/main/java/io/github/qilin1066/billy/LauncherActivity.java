@@ -65,6 +65,7 @@ public final class LauncherActivity extends Activity {
             busyStatus = "";
             building = null;
             WorkService.end();
+            if (context != null) WorkNote.end(context.getFilesDir());
             // Built, or stopped by an error, while the player was in another app: said there too.
             if (!shown && !stopBuild && !stopImport.get() && context != null)
                 WorkService.done(context, title != null ? title : "Billy Hatcher", title != null ? text : done);
@@ -88,6 +89,7 @@ public final class LauncherActivity extends Activity {
         if (checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
             requestPermissions(new String[] {android.Manifest.permission.POST_NOTIFICATIONS}, 1);
         WorkService.begin(getApplicationContext(), text);
+        WorkNote.begin(getFilesDir(), building != null ? WorkNote.BUILD : WorkNote.COPY);
     }
     // Android's own screens for choosing a file: a few devices have none.
     private void pick(Intent intent, int request) {
@@ -236,6 +238,8 @@ public final class LauncherActivity extends Activity {
         // disc image: deleted, unless this process is still copying.
         if (!importing.get()) clearIncoming(this);
         update();
+        // A copy or a build that the app was ended in the middle of.
+        if (!busy && pendingMessage == null) pendingMessage = WorkNote.left(getFilesDir());
         if (pendingMessage != null) {
             String[] m = pendingMessage;
             pendingMessage = null;
