@@ -224,6 +224,8 @@ build/qilin-dsp lift path/to/main.dol -o dsp_ucode.cpp            # the DSP micr
 | `tools/player-kit/` | The downloads: the shared launcher (`launcher/`), the prebuilt runtime's CMake (`kit.cmake`), the game's details (`game.sh`), packaging and checks; the experimental Android kit (`android.cmake`, `android/`, `android-builder/`) |
 | `docs/` | The design (`design.md`) and where the code came from (`provenance.md`) |
 
+Before changing anything, read [docs/shared-lessons.md](docs/shared-lessons.md): how faults are found, how improvements are judged, and what each fault taught, for all 18 sister ports.
+
 ## Licence
 
 All rights reserved. No license is granted for this project's own code or documentation: nobody may use, copy, change or distribute it without the owner's explicit written permission ([LICENSE](LICENSE)). Previously released versions remain subject to the licenses under which they were distributed. [`docs/provenance.md`](docs/provenance.md) says what came from where, and the licences of the dependencies CMake fetches.
