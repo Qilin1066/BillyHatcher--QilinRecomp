@@ -32,6 +32,7 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -716,7 +717,11 @@ int main(int argc, char** argv) {
     unsigned renderer_scale = 1;
     // What the system's sound mixer and the like call the game (before SDL starts its video or sound).
     SDL_SetHint(SDL_HINT_APP_NAME, "Billy Hatcher and the Giant Egg");
-    if (!headless) {
+    // What was compiled since the last save, kept for next time (before_exit, from any thread).
+    static std::atomic<billy::Renderer*> pipelines_of{nullptr};
+    // The window, the device and what draws with it: at the start, and again after the device was lost
+    // (draw_again, below), when `again`.
+    const auto start_drawing = [&](bool again) {
         qilin::host::Gpu::prefer(settings.gpu);
         qilin::host::Display::Options o;
         o.title = "Billy Hatcher and the Giant Egg";
@@ -730,13 +735,13 @@ int main(int argc, char** argv) {
         o.maximized = settings.window_maximized;
         o.picture = billy::picture_of(settings);
 #if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)
-        if (!offscreen)
+        if (!offscreen && !again)
             if (const std::string why = qilin::host::begin_start(data); !why.empty())
                 rt::log("other programs' Vulkan overlays are left out of this run: %s (QILIN_VULKAN_LAYERS=on keeps them)", why.c_str());
 #endif
         rt::log("starting Vulkan (%s)", offscreen ? "offscreen" : "windowed output");
         display = std::make_unique<qilin::host::Display>(o);
-        if (!offscreen) qilin::host::watch_session_end();  // (after SDL's video: it sets the program's DPI awareness first)
+        if (!offscreen && !again) qilin::host::watch_session_end();  // (after SDL's video: it sets the program's DPI awareness first)
         if (!display->mode_note().empty()) rt::log("%s", display->mode_note().c_str());
         if (auto* w = static_cast<SDL_Window*>(display->sdl_window())) {
             if (const char* backend = SDL_GetCurrentVideoDriver()) rt::log("SDL video driver: %s", backend);
@@ -744,7 +749,7 @@ int main(int argc, char** argv) {
                 rt::log("display: %dx%d at %.2f Hz%s", m->w, m->h, double(m->refresh_rate), settings.variable_refresh ? " (variable refresh)" : "");
             menu = std::make_unique<billy::Menu>(*display, settings, data);
             if (menu->ok()) {
-                menu->set_starting(true);
+                menu->set_starting(!again);
                 menu->tick();
                 display->present_again();  // Give the window a picture before the renderer and audio initialise.
             }
@@ -775,15 +780,16 @@ int main(int argc, char** argv) {
         if (scale_override) scale = static_cast<unsigned>(std::clamp(*scale_override, 1, 8));
         rt::log("initialising the renderer on %s", display->device_name().c_str());
         renderer = std::make_unique<billy::Renderer>(display->gpu(), scale, settings.anisotropy, settings.msaa);
-        static billy::Renderer* saving = nullptr;  // what was compiled since the last save, kept for next time
-        saving = renderer.get();
-        billy::g_before_exit = [] { saving->save_now(); };
+        pipelines_of = renderer.get();
+        billy::g_before_exit = [] {
+            if (billy::Renderer* r = pipelines_of) r->save_now();
+        };
         billy::gx::set_rendering(true);
         scale = renderer->scale();  // (lower than asked where the GPU can't make an EFB that large)
         rt::log("drawing with %s, the EFB at %ux%s%s", display->device_name().c_str(), scale,
                 display->gpu().dynamic_blend ? "; blend state set per draw (no pipeline to build for a new one)" : "",
                 display->gpu().present_wait ? "; waits for each frame to reach the screen" : "");
-        {  // what a report needs: the driver, and the other programs' layers that load into every game
+        if (!again) {  // what a report needs: the driver, and the other programs' layers that load into every game
             const qilin::host::Gpu& gpu = display->gpu();
             rt::log("graphics driver: %s", gpu.driver.c_str());
             std::string overlays;
@@ -800,14 +806,15 @@ int main(int argc, char** argv) {
         renderer_scale = scale;
         if (menu) {
             menu->set_running_scale(scale);
-            if (!settings_problems.empty()) {
+            if (!again && !settings_problems.empty()) {
                 std::string text;
                 for (const std::string& line : settings_problems) text += (text.empty() ? "" : "\n") + line;
                 menu->notify(text);
             }
         }
-        apply_texture_packs();
-    }
+        if (!again) apply_texture_packs();
+    };
+    if (!headless) start_drawing(false);
     std::unique_ptr<qilin::host::AudioOut> audio;
     // (BILLY_AUDIO=1: sound without a window too, to test its queue; SDL_AUDIO_DRIVER=dummy plays to nowhere.)
     if ((!headless && !offscreen) || std::getenv("BILLY_AUDIO")) {
@@ -1049,8 +1056,103 @@ int main(int argc, char** argv) {
             billy::set_gc_pad(int(p), rest);
         }
     };
+    // The device lost while the game runs (the driver stopped or reset the GPU: a driver's fault or
+    // update, a graphics card overheating, the PC woken from sleep). Any call that draws throws
+    // host::DeviceLost on this thread, which ends the loop's pass; here the game is parked at its
+    // next retrace, a save under way let finish first, everything that drew made again on a new
+    // device, and the game goes on. Its textures are decoded again; pictures it had copied from the
+    // EFB before are gone until it copies them again. Lost again and again (kLosses in two minutes),
+    // or no device to be had: the player is told, and the program ends.
+    constexpr size_t kLosses = 3;
+    std::vector<std::chrono::steady_clock::time_point> losses;
+    uint32_t drawing_again_at = 0;  // the retrace it went on at
+    const bool windowed = display && display->sdl_window();
+    std::function<void()> live_step;        // the window held by the mouse (below)
+    const char* lost_while_held = nullptr;  // the device lost during it
+    const auto drop_frames = [] {
+        while (auto f = billy::gx::next_frame(0)) billy::gx::frame_dropped(*f), billy::gx::recycle_frame(std::move(f));
+    };
+    const auto draw_again = [&](const char* call) {
+        const auto now = std::chrono::steady_clock::now();
+        std::erase_if(losses, [now](auto t) { return now - t > std::chrono::minutes(2); });
+        losses.push_back(now);
+        rt::log("%s: VK_ERROR_DEVICE_LOST: the graphics driver stopped or reset the GPU (%zu in the last two minutes)", call, losses.size());
+        main_doing("starting to draw again after the graphics device was lost");
+        qilin::host::throw_lost(false);   // (no second one is caught while what is left of the first is cleared)
+        billy::gx::set_rendering(false);  // the game's frames are dropped, so nothing of it waits here
+        waiting_frame.reset(), waiting_since = 0;
+#if defined(QILIN_IOS) || defined(QILIN_ANDROID)
+        background_frames.clear();
+#endif
+        if (display) display->rumble_off();
+        rest_pads();
+        if (menu && menu->is_open()) menu->close_now();
+        const auto pass_until = [&](std::chrono::seconds most, const auto& done) {
+            const auto end = std::chrono::steady_clock::now() + most;
+            while (!done() && std::chrono::steady_clock::now() < end) {
+                drop_frames();
+                g_main_passes.fetch_add(1, std::memory_order_relaxed);
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+        };
+        pass_until(std::chrono::seconds(5), [] { return !billy::card_saving(kCardQuietNs); });
+        billy::request_background_pause(true);
+        if (audio) audio->set_paused(true);
+        pass_until(std::chrono::seconds(2), [] { return billy::game_parked(); });
+        // (One that takes longer is made now: the program may end below. Its callback still comes in its time.)
+        if (billy::game_parked()) (void)billy::card_finish_now();
+        drop_frames();
+        if (display && billy::remember_window(*display, settings)) billy::save_settings_later(data, settings);  // (the window made again as large)
+        pipelines_of = nullptr;
+        menu.reset();
+        renderer.reset();
+        display.reset();
+#if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)  // (these show every fatal error already)
+        // No device, or one lost as it is made: the end, by rt::fatal; the player sees why.
+        if (windowed)
+            rt::on_fatal([](const char* message) {
+                SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Billy Hatcher and the Giant Egg",
+                                         (std::string("The graphics driver stopped, and the game can't go on drawing. Your saves are safe: start the "
+                                                      "game again. If it keeps happening, update the graphics driver, or lower the render "
+                                                      "resolution in the settings.\n\n") + message).c_str(), nullptr);
+            });
+#endif
+        if (losses.size() >= kLosses) {
+            billy::before_exit();
+            rt::fatal(nullptr, "the graphics device was lost %zu times in two minutes: the game ends here (saves are kept)", losses.size());
+        }
+        std::this_thread::sleep_for(std::chrono::seconds(1));  // (a driver starting again needs a moment)
+        start_drawing(true);
+        billy::gx::textures_lost();  // (after it, so that no frame bringing the textures anew is dropped before frames are taken again)
+#if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)
+        rt::on_fatal(nullptr);
+#endif
+        if (windowed) display->set_live_resize(live_step);
+        lost_while_held = nullptr;
+        look_up_controls();
+        xfb_frame.clear();
+        newest_xfb = 0, newest_foretold = vi_pending = was_between = was_unlimited = false;
+        arrived_ns = next_present_ns = 0;
+        billy::interp::restart_cadence();
+        joined_pads = 0;
+        wait_control_release = true, analog_waiting = false;
+        drawing_again_at = billy::frame_count();
+        if (audio && !focus_paused) audio->set_paused(false);
+        billy::request_background_pause(false);
+        if (menu) menu->notify("The graphics driver stopped and was started again. The game goes on where it was.");
+        rt::log("drawing again after the lost device, %.1f s later", std::chrono::duration<double>(std::chrono::steady_clock::now() - now).count());
+        qilin::host::throw_lost(true);
+    };
+    // BILLY_TEST_DEVICE_LOST=<seconds of game time> (tests): there, the driver's answer to a frame is taken for a lost device.
+    double lose_at = rt::env_finite_real("BILLY_TEST_DEVICE_LOST").value_or(-1.0);
+    if (display) qilin::host::throw_lost(true);
     // A frame of the game drawn outside the pass below that times and shows it.
     const auto draw_apart = [&](std::unique_ptr<billy::gx::Frame> f) {
+        if (f->textures_age != billy::gx::textures_age()) {  // (recorded before the device was lost, with its textures)
+            billy::gx::frame_dropped(*f);
+            billy::gx::recycle_frame(std::move(f));
+            return;
+        }
         if (!f->confirming) ++taken;
         const uint64_t came = f->confirming ? 0 : billy::interp::frame_arrived(clock_ns());
         billy::enhance::frame_taken(f->serial);
@@ -1068,9 +1170,11 @@ int main(int argc, char** argv) {
     // While the window is moved or resized (Display::set_live_resize: Windows holds poll meanwhile), the
     // frames the game sends are drawn in order and what VI shows is presented, as a pass would: the game,
     // its pictures and its sound stood still for as long as the window was held.
-    if (display && renderer)
-        display->set_live_resize([&] {
-            g_main_passes.fetch_add(1, std::memory_order_relaxed);
+    // Run from inside SDL's event pump, which no exception may cross: a lost device waits for the poll's end.
+    live_step = [&] {
+        if (!display || !renderer || lost_while_held) return;
+        g_main_passes.fetch_add(1, std::memory_order_relaxed);
+        try {
             if (menu && menu->is_open()) {
                 display->present_again();
                 return;
@@ -1088,10 +1192,15 @@ int main(int argc, char** argv) {
                 renderer->set_shown(x);
                 if (display->present_image(x->image, x->view, x->width, x->height, billy::enhance::shown_aspect(), h)) picture_presented();
             }
-        });
-    for (;;) {
+        } catch (const qilin::host::DeviceLost& lost) {
+            lost_while_held = lost.call;
+        }
+    };
+    if (display && renderer) display->set_live_resize(live_step);
+    for (;;) try {
         g_main_passes.fetch_add(1, std::memory_order_relaxed);
         main_doing("the window's events, input and settings");
+        if (lose_at >= 0 && renderer && billy::frame_count() / 60.0 >= lose_at) lose_at = -1.0, renderer->lose_device();
         {  // What the game itself set in SRAM (os.hpp) goes into the settings file, as the console keeps it.
             const int stereo = billy::g_game_set_stereo.exchange(-1, std::memory_order_relaxed);
             const bool sound_changed = stereo >= 0 && settings.sound != unsigned(stereo);
@@ -1121,6 +1230,7 @@ int main(int argc, char** argv) {
             window_closed = false;
             if (!quit_by) leave("window closed");
         }
+        if (lost_while_held) throw qilin::host::DeviceLost{lost_while_held};
         if (!quit_by && qilin::host::quit_requested()) leave("asked to end by the system (Ctrl+C, a signal, or the session ending)");
         if (quit_by) leave("");  // (gone once the save is)
 #if defined(QILIN_IOS) || defined(QILIN_ANDROID)
@@ -1476,6 +1586,12 @@ int main(int argc, char** argv) {
                     if (vi_pending) return confirm_by > now ? (confirm_by - now) / 1000 : 0;
                     return input_due > now && input_due - now < 4'000'000 ? (input_due - now) / 1000 : 4000;
                 }() : 0, vi_ahead)) {
+                if (f->textures_age != billy::gx::textures_age()) {  // (recorded before the device was lost, with its textures)
+                    billy::gx::frame_dropped(*f);  // (else the game waits at each read of its copies, ever after)
+                    billy::gx::recycle_frame(std::move(f));
+                    waiting_since = 0;
+                    continue;
+                }
                 if (!f->confirming) ++taken;  // (BILLY_LATENCY numbers the passes' frames)
                 // When it came: taken now, or while the last pass waited to present. Before it is
                 // drawn (the time drawing takes, a pipeline's compile, moved every picture until the
@@ -1692,6 +1808,9 @@ int main(int argc, char** argv) {
                 steer_to_vblank();
                 if (menu) menu->frame_shown();  // (F9: a capture takes it)
             } else {
+                // (Just after a lost device: this frame buffer's picture isn't drawn again yet, and
+                // memory has none of it.)
+                if (!losses.empty() && !cpu_wrote && billy::frame_count() - drawing_again_at < 60) continue;
                 uint64_t s2 = sequence - 1;
                 if (billy::take_frame(&s2, 0, rgba, w, h)) {
                     renderer->set_shown(nullptr);
@@ -1756,6 +1875,8 @@ int main(int argc, char** argv) {
         // (A scripted menu still to come or showing: its pictures are asked for too, so the run waits for it.)
         if (leave_once_scripted && (!menu || !menu->scripted() || menu->script_finished()))
             leave("BILLY_DUMP_COUNT: the pictures asked for are dumped");
+    } catch (const qilin::host::DeviceLost& lost) {
+        draw_again(lost.call);
     }
 }
 

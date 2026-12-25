@@ -80,8 +80,16 @@ const char* result_name(VkResult r) {
     }
 }
 
+thread_local bool tl_throw_lost = false;
+bool throw_lost(bool on) {
+    const bool was = tl_throw_lost;
+    tl_throw_lost = on;
+    return was;
+}
+
 void check(VkResult r, const char* what) {
     if (r == VK_SUCCESS) return;
+    if (r == VK_ERROR_DEVICE_LOST && tl_throw_lost) throw DeviceLost{what};
     // What a player can do about the commonest: a driver that stopped is the driver's (or the
     // GPU's) failure, not something a restart of this program alone prevents next time.
     const char* hint = r == VK_ERROR_DEVICE_LOST

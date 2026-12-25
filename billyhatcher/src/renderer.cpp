@@ -1170,6 +1170,14 @@ struct Renderer::Impl {
     bool ahead_on = false;  // make_ahead is called
     // The recorder's thread.
     void make_ahead(gx::Frame& f) {
+        const bool before = host::throw_lost(true);
+        try {
+            make_textures(f);
+        } catch (const host::DeviceLost&) {  // (the main thread says it, at its next call; this frame isn't drawn)
+        }
+        host::throw_lost(before);
+    }
+    void make_textures(gx::Frame& f) {
         size_t total = 0;
         for (const gx::Texture& t : f.textures) total += t.rgba.size();
         const bool many = total && (f.textures.size() >= kAheadTextures || total >= kAheadBytes);
@@ -1560,6 +1568,7 @@ struct Renderer::Impl {
         submit(s);
     }
 
+    bool lose_device = false;  // (Renderer::lose_device)
     void submit(Slot& s) { submit(s.cmd, s.fence); }
     // `ticket`: the value cpu_timeline takes when the GPU has done this (and all before it); 0: none.
     void submit(VkCommandBuffer cmd, VkFence fence, uint64_t ticket = 0) {
@@ -1575,6 +1584,7 @@ struct Renderer::Impl {
         si.pCommandBufferInfos = &cbi;
         if (ticket) si.signalSemaphoreInfoCount = 1, si.pSignalSemaphoreInfos = &signal;
         host::queue_submit(gpu, si, fence, [this] { (void)give_back_spares(); });
+        if (lose_device) [[unlikely]] lose_device = false, check(VK_ERROR_DEVICE_LOST, "vkQueueSubmit2");
     }
 
     VkPipeline make_pipeline(VkShaderModule vs, VkShaderModule fs, VkPipelineLayout layout, bool vertices, VkPrimitiveTopology topology,
@@ -2037,6 +2047,13 @@ struct Renderer::Impl {
     // A worker: compiles queued pipelines, in order.
     void compile_specialized() {
         set_this_thread_priority(Priority::background);  // the ubershaders cover it meanwhile
+        host::throw_lost(true);
+        try {
+            compile_queued();
+        } catch (const host::DeviceLost&) {  // (the drawing thread says it, at its next call)
+        }
+    }
+    void compile_queued() {
         for (;;) {
             Job job;
             {
@@ -3772,6 +3789,17 @@ struct Renderer::Impl {
         why_not = -1;
     }
 
+    // render, for a caller that takes a lost device (host::DeviceLost): the frame is its again by
+    // then, the writer's thread done with it.
+    void render_whole(gx::Frame& f) {
+        try {
+            render(f);
+        } catch (const host::DeviceLost&) {
+            finish_writing();
+            throw;
+        }
+    }
+
     // The frame just drawn is kept, with the one before it, for render_between.
     void render_held(std::unique_ptr<gx::Frame> f) {
         // BILLY_INTERP_LOG: what the pictures between cost, every 600 frames (with interp.cpp's lines in its file).
@@ -3789,7 +3817,7 @@ struct Renderer::Impl {
         if (const gx::RealCopy r = gx::real_copy(); f->foretold && !f->copies.empty() && r.serial == f->serial)
             take_copy(f->copies.back(), r.copy), real_taken = r.serial;
         keep_replay = true;
-        render(*f);
+        render_whole(*f);
         keep_replay = false;
         if (held_prev) gx::recycle_frame(std::move(held_prev));
         held_prev = std::move(held);
@@ -4101,6 +4129,7 @@ void Renderer::save_now() {
     impl_->save_now(keys);
 }
 Renderer::~Renderer() { impl_->destroy(); }
+void Renderer::lose_device() { impl_->lose_device = true; }
 void Renderer::render_held(std::unique_ptr<gx::Frame> frame) {
     const uint64_t t0 = gx::now_ns();
     impl_->render_held(std::move(frame));
@@ -4124,7 +4153,7 @@ void Renderer::finish_copies() {
 }
 void Renderer::render(gx::Frame& frame) {
     const uint64_t t0 = gx::now_ns();
-    impl_->render(frame);
+    impl_->render_whole(frame);
     gx::RecorderStats& st = gx::recorder_stats();
     st.render_ns.fetch_add(gx::now_ns() - t0, std::memory_order_relaxed);
     st.rendered.fetch_add(1, std::memory_order_relaxed);

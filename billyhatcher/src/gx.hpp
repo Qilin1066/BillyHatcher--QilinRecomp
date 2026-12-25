@@ -651,6 +651,7 @@ struct Frame {
     bool alpha_target = true;       // the EFB has alpha (RGBA6_Z24)
     bool captured = false;          // the frame BILLY_DFF captured (main.cpp saves our picture of it)
     bool foretold = false;          // ended early, its copy to the frame buffer foretold (recorder.hpp's request_frame_end)
+    uint32_t textures_age = 0;      // texture.hpp's textures_age as it was recorded: the textures it draws with
     uint64_t serial = 0;            // the recorder's count of frames ended before it (recorder.hpp's real_copy)
     bool confirming = false;        // only the real copy of the frame before, which was foretold
     // The game peeks at the EFB's depth (texture.hpp's peek_z): the renderer keeps it for the CPU

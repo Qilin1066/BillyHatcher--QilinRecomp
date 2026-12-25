@@ -5505,6 +5505,46 @@ unsigned count_argument(int argc, char** argv, int at, unsigned fallback) {
     return *n;
 }
 
+// The device lost (Renderer::lose_device stands in for the driver): thrown to a caller that asked for it, the renderer
+// taken down, the frame recorded with its textures dropped, and the same picture from one made after it.
+namespace {
+void lost_device(host::Gpu& gpu) {
+    const auto scene = [](Gx& g) {
+        g.setup();
+        g.clear();
+        for (int i = 0; i < 6; ++i) quad(g, float(i) * 100, 40, float(i) * 100 + 90, 400, -0.5f, uint8_t(40 * i), uint8_t(255 - 40 * i), 90);
+    };
+    std::vector<uint8_t> beside;
+    {
+        Target t(gpu);
+        Gx g;
+        scene(g);
+        beside = t.finish(g);
+        scene(g);
+        t.renderer.lose_device();
+        const bool before = host::throw_lost(true);
+        bool thrown = false;
+        try {
+            t.finish(g, false);
+        } catch (const host::DeviceLost&) {
+            thrown = true;
+        }
+        host::throw_lost(before);
+        check(thrown, "a lost device is thrown to a caller that asked for it");
+        gx::textures_lost();
+        gx::record_copy(g.regs(), 1u << 14);
+        while (auto f = gx::next_frame(0)) {
+            check(f->textures_age != gx::textures_age(), "a frame with the textures of the renderer before says so");
+            gx::frame_dropped(*f), gx::recycle_frame(std::move(f));
+        }
+    }
+    Target t(gpu);
+    Gx g;
+    scene(g);
+    check(t.finish(g) == beside, "a renderer made after a lost device draws the same");
+}
+}  // namespace
+
 int main(int argc, char** argv) {
     qilin::set_running_build(qilin::pinned_build());  // (the places of GEZE8P, the build these tests are written for: builds.cpp)
     if (argc >= 2 && std::strcmp(argv[1], "--watch-test") == 0) return watch_test();  // (no GPU needed)
@@ -5581,6 +5621,11 @@ int main(int argc, char** argv) {
     gx::set_rendering(true);
     if (argc >= 2 && std::strcmp(argv[1], "--scaled-copy-test") == 0) {  // (a renderer at 2x of its own, in its own run)
         scaled_copy_filter(gpu);
+        gpu.destroy();
+        return g_failures ? 1 : 0;
+    }
+    if (argc >= 2 && std::strcmp(argv[1], "--lost-device") == 0) {
+        lost_device(gpu);
         gpu.destroy();
         return g_failures ? 1 : 0;
     }
@@ -5683,6 +5728,7 @@ int main(int argc, char** argv) {
         stream_begin(st), st.end_frame(), st.send();
         t.shown();
     }
+    lost_device(gpu);
     {
         // As on a GPU without the optional features (Apple's, through MoltenVK).
         host::Gpu without = gpu;

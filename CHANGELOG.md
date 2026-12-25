@@ -45,6 +45,7 @@
 - Settings can be saved when their file is marked read-only (copied from a disc or an archive).
 - Signing out, restarting or shutting down Windows with the game open ends it properly: the save, the settings and the pipelines are kept. It was simply ended before.
 - A crash waits up to two seconds for a save that is being written at that moment.
+- When the graphics driver stops or restarts while you play (a driver update, an overheating card, a PC woken from sleep), the game parks, lets a save finish, starts drawing again on the restarted driver and goes on where it was. Before, it ended there and what wasn't saved was lost. If it happens three times in two minutes, the game says so and closes.
 
 ### Floating point
 

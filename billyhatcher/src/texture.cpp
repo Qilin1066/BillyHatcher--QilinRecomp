@@ -1641,9 +1641,13 @@ std::deque<CpuCopy> g_cpu_submitted;                       // in the order submi
 TicketWait g_ticket_wait = nullptr;
 void* g_ticket_context = nullptr;
 uint64_t g_cpu_waits = 0, g_cpu_wait_ns = 0;
+unsigned g_ticket_waits = 0;  // threads in g_ticket_wait now
 
 // As the console writes a copy in RGBA8's layout (Z24X8's too: X, Z high | Z middle, low):
 // a 4x4 tile, alpha and red of each pixel, then green and blue. (Under g_cpu_lock.)
+void one_less(uint32_t dest) {  // of those outstanding (under g_cpu_lock)
+    if (auto it = g_cpu_outstanding.find(cpu_key(dest)); it != g_cpu_outstanding.end() && --it->second == 0) g_cpu_outstanding.erase(it);
+}
 void write_tile(const CpuCopy& c) {
     uint8_t* tile = rt::guest_ptr(0x80000000u | cpu_key(c.dest));
     for (uint32_t y = 0; c.rgba && y < c.height; ++y)  // (null: one the renderer couldn't read back)
@@ -1653,7 +1657,7 @@ void write_tile(const CpuCopy& c) {
             tile[2 * i] = px[3], tile[2 * i + 1] = px[0];
             tile[32 + 2 * i] = px[1], tile[32 + 2 * i + 1] = px[2];
         }
-    if (auto it = g_cpu_outstanding.find(cpu_key(c.dest)); it != g_cpu_outstanding.end() && --it->second == 0) g_cpu_outstanding.erase(it);
+    one_less(c.dest);
 }
 void reach(uint64_t ticket) {  // (under g_cpu_lock)
     const size_t before = g_cpu_submitted.size();
@@ -1680,13 +1684,20 @@ void cpu_copies_reached(uint64_t ticket) {
     std::lock_guard l(g_cpu_lock);
     reach(ticket);
 }
-void set_ticket_wait(TicketWait wait, void* context) {
+void frame_dropped(const Frame& frame) {
     std::lock_guard l(g_cpu_lock);
+    for (const Copy& c : frame.copies)
+        if (c.to_memory && !c.to_xfb) one_less(c.dest);
+    g_cpu_cv.notify_all();
+}
+void set_ticket_wait(TicketWait wait, void* context) {
+    std::unique_lock l(g_cpu_lock);
     g_ticket_wait = wait, g_ticket_context = context;
     if (!wait) {  // the renderer is gone: what it never drew won't come
         g_cpu_submitted.clear();
         g_cpu_outstanding.clear();
         g_cpu_cv.notify_all();
+        g_cpu_cv.wait(l, [] { return g_ticket_waits == 0; });  // (its semaphore is destroyed next; a wait has an end)
     }
 }
 bool await_cpu_copy(uint32_t dest, uint64_t timeout_ns) {
@@ -1716,9 +1727,11 @@ bool await_cpu_copy(uint32_t dest, uint64_t timeout_ns) {
         }
         const TicketWait wait = g_ticket_wait;
         void* context = g_ticket_context;
+        ++g_ticket_waits;
         l.unlock();
         const bool passed = wait(context, ticket, deadline - now);
         l.lock();
+        if (--g_ticket_waits == 0) g_cpu_cv.notify_all();
         if (passed) reach(ticket);
     }
     ++g_cpu_waits, g_cpu_wait_ns += now_ns() - t0;
@@ -1800,7 +1813,20 @@ void set_make_textures(MakeTextures make, void* context) {
     g_make = make, g_make_context = context;
 }
 
+// textures_lost: how often it was asked, and how often the recorder's thread has done it.
+namespace {
+std::atomic<uint32_t> g_age_asked{0};
+uint32_t g_age = 0;
+}  // namespace
+uint32_t textures_age() { return g_age_asked.load(std::memory_order_acquire); }
+void textures_lost() { g_age_asked.fetch_add(1, std::memory_order_release); }
+
 void textures_end_frame(Frame& frame) {
+    frame.textures_age = g_age;
+    if (const uint32_t asked = textures_age(); asked != g_age) [[unlikely]] {
+        g_age = asked;
+        g_cache.clear(), g_copies.clear();
+    }
     packs_end_frame(frame);
     {
         std::lock_guard l(g_make_lock);

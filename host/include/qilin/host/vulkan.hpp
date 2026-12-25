@@ -25,6 +25,14 @@ struct Gpu;
 [[noreturn]] void die(const char* format, ...);
 void check(VkResult r, const char* what);  // dies with the call's name and the error, by name
 const char* result_name(VkResult r);       // "VK_ERROR_DEVICE_LOST", or "an unknown result"
+// VK_ERROR_DEVICE_LOST (the driver stopped or reset the GPU) as check throws it on a thread that asked
+// for that with throw_lost(true): its caller makes the device again (main.cpp) or ends its thread's
+// work. On any other thread it ends the program, as every other error does. throw_lost gives back
+// what the thread had asked for before.
+struct DeviceLost {
+    const char* call;  // the call that said so (a literal)
+};
+bool throw_lost(bool on);
 // vkWaitForFences with an end (after Ridge Racer 7 QilinRecomp's): said in the log after 5 seconds, and after 30
 // the game stops naming what holds a GPU up. Without one a hung driver or another program's overlay left a frozen
 // window for good, with nothing said. For fences the GPU signals within a frame or so.

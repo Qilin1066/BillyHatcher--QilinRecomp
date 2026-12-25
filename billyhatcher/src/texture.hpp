@@ -51,6 +51,13 @@ void textures_end_frame(Frame& frame);
 // main thread, which is showing pictures meanwhile. Null: none; one at work is waited for.
 using MakeTextures = void (*)(void* context, Frame& frame);
 void set_make_textures(MakeTextures make, void* context);
+// Every texture the renderer had is gone (it was made again after its device was lost): from the
+// frame after the one being recorded, each is decoded and handed over again. What was only on the
+// GPU, the EFB's copies, stays lost until the game copies again. Frames recorded with the textures
+// of before (Frame::textures_age other than textures_age()) can't be drawn: main.cpp drops them.
+// Any thread.
+void textures_lost();
+uint32_t textures_age();
 // BP 0x66: the GPU's texture cache was invalidated (texture data may have changed).
 void textures_invalidated();
 
@@ -72,8 +79,12 @@ void cpu_copies_queued(const Frame& frame);
 void cpu_copy_submitted(uint32_t dest, uint64_t ticket, const uint8_t* rgba, uint32_t width, uint32_t height);
 // The renderer: the GPU has passed `ticket`: those copies go to guest memory now.
 void cpu_copies_reached(uint64_t ticket);
+// The main thread: a frame taken from the recorder goes back without being drawn (after a lost
+// device): its copies for the CPU won't come, and nothing waits for them.
+void frame_dropped(const Frame& frame);
 // How a waiting thread waits for the GPU to pass a ticket (the renderer's timeline
-// semaphore; true if it did within the time); null: no renderer.
+// semaphore; true if it did within the time); null: no renderer, and no thread is in the one
+// before any more on return.
 using TicketWait = bool (*)(void* context, uint64_t ticket, uint64_t timeout_ns);
 void set_ticket_wait(TicketWait wait, void* context);
 // The game's thread: every copy to `dest` handed to the renderer is in guest memory on
