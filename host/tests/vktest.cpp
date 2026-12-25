@@ -15,6 +15,7 @@
 
 #include <SDL3/SDL.h>
 
+#include "qilin/host/controller_history.hpp"
 #include "qilin/host/display.hpp"
 #include "qilin/host/vulkan.hpp"
 
@@ -98,6 +99,26 @@ int controller_key_test() {
     expect(plug("pad", "usb1"), "pad:1", "the first, its number in use");
     expect(plug("other", "usb2"), "other:0", "another kind at the second's port");
     expect(plug("pa", "usb2"), "pa:0", "a kind whose name begins the other's");
+    // The next start (controller_history.hpp), the second listed first: it has its own number, and the
+    // first's isn't taken by a third while the first is still to be opened. At ports not known before,
+    // the lowest free, as without a history.
+    using qilin::host::controller_path_fingerprint;
+    const std::filesystem::path folder = std::filesystem::temp_directory_path() / "qilin_vktest_controllers";
+    std::error_code ec;
+    std::filesystem::remove_all(folder, ec);
+    const std::string one = controller_path_fingerprint("usb1"), two = controller_path_fingerprint("usb2"), three = controller_path_fingerprint("usb3");
+    if (!qilin::host::remember_controller_path(folder, "pad:0", one) || !qilin::host::remember_controller_path(folder, "pad:1", two) ||
+        !qilin::host::remember_controller_path(folder, "pad:1", two) || qilin::host::remember_controller_path(folder, "pad/1", two))
+        std::printf("vktest: controller keys: not kept as they should be\n"), ++failures;
+    std::ofstream(folder / "other.txt") << "something else\n";
+    const auto kept = qilin::host::load_controller_paths(folder);
+    if (kept != qilin::host::ControllerPaths{{"pad:0", one}, {"pad:1", two}}) std::printf("vktest: controller keys: not read back\n"), ++failures;
+    std::filesystem::remove_all(folder, ec);
+    const std::vector<std::string> there{two, three, one}, none;
+    expect(qilin::host::controller_key("pad", two.c_str(), none, kept, there), "pad:1", "the second, listed first at the next start");
+    expect(qilin::host::controller_key("pad", three.c_str(), {"pad:1"}, kept, there), "pad:2", "a third before the first");
+    expect(qilin::host::controller_key("pad", one.c_str(), {"pad:1", "pad:2"}, kept, there), "pad:0", "the first, last");
+    expect(qilin::host::controller_key("pad", three.c_str(), none, kept, {three}), "pad:0", "one alone at another port");
     return failures;
 }
 

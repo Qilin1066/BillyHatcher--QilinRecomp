@@ -12,6 +12,7 @@
 
 #include <array>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <map>
 #include <memory>
@@ -41,6 +42,7 @@ public:
         bool fullscreen = false;              // borderless, at the desktop's mode
         std::string monitor;                  // the display's name; empty or missing: the main one
         Picture picture;
+        std::filesystem::path controller_history;  // the folder controller_history.hpp keeps; empty: for this run only
     };
     explicit Display(const Options& options);
     ~Display();
@@ -201,7 +203,9 @@ VkPresentModeKHR present_mode(const std::vector<VkPresentModeKHR>& modes, bool v
 // last opened at the same SDL path (`path`: its USB port, where SDL gives one) if none of those
 // `open` has it, else the lowest free. So two identical controllers without serials, unplugged and
 // plugged in again in the other order, keep their places. `last_paths`: each key's path when last opened.
+// `there`: the paths of every controller there is now: a number whose path is another one's isn't taken
+// from it by one the system lists first (at the start).
 std::string controller_key(const std::string& family, const char* path, const std::vector<std::string>& open,
-                           const std::map<std::string, std::string>& last_paths);
+                           const std::map<std::string, std::string>& last_paths, const std::vector<std::string>& there = {});
 
 }  // namespace qilin::host

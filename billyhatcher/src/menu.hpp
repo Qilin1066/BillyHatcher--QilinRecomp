@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "qilin/host/capture.hpp"
+#include "qilin/host/menu_preview_input.hpp"
 #include "qilin/host/display.hpp"
 #include "qilin/host/menu_shortcut.hpp"
 #include "card.hpp"
@@ -65,6 +66,8 @@ public:
     void tick();
     // After each new picture the main loop presents: a capture takes it.
     void frame_shown();
+    // The game is about to end: a capture under way is written with the pictures it has.
+    void finish_pending_capture();
     bool quit_requested() const { return quit_; }
     // Something the player should know (billy.ini had mistakes, say): shown at the bottom for a while.
     void notify(const std::string& text, uint64_t ms = 20000);
@@ -152,6 +155,7 @@ private:
     uint64_t banner_until_ = 0;
     // Setting a control by pressing it.
     unsigned player_ = 0;        // whose controls the page shows
+    qilin::MenuPreviewInput preview_input_;  // the press that ends "Look at the picture", until it is let go
     int capture_ = -1;           // the Control being set (kCaptureReset: the reset button), or -1
     static constexpr int kCaptureReset = int(kControlCount);
     uint64_t capture_until_ = 0;

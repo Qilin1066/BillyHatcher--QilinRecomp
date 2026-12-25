@@ -7,6 +7,7 @@
 // flight at a time (the fence is waited for before the next is recorded), so
 // the one descriptor set is rewritten for each.
 #include "qilin/host/display.hpp"
+#include "qilin/host/controller_history.hpp"
 #include "qilin/host/linux_pads.hpp"
 #include "qilin/host/window_watch.hpp"
 #include "qilin/host/analog.hpp"
@@ -327,7 +328,8 @@ struct Display::Impl {
     unsigned stick_threshold = 50, trigger_threshold = 50, rumble_strength = 100;
     std::array<std::string, kPlayerPlaces> selected;
     std::vector<std::string> joined;   // in the order each first had a button pressed
-    std::map<std::string, std::string> last_paths;  // a controller's key: its SDL path when last opened
+    ControllerPaths last_paths;  // a controller's key: its SDL path (a fingerprint of it) when last opened
+    bool history_warned = false;
     bool log_input = false;    // BILLY_INPUT_LOG: every change of the buttons
     uint32_t logged = 0;
 
@@ -352,13 +354,22 @@ struct Display::Impl {
         }
         std::vector<std::string> open;
         for (const Pad& existing : pads) open.push_back(existing.key);
-        const char* path = SDL_GetGamepadPath(pad);
-        key = controller_key(key, path, open, last_paths);
-        if (path && *path) last_paths[key] = path;
+        const auto fingerprint = [](const char* path) { return path && *path ? controller_path_fingerprint(path) : std::string(); };
+        const std::string path = fingerprint(SDL_GetGamepadPath(pad));
+        std::vector<std::string> there;
+        int count = 0;
+        if (SDL_JoystickID* ids = SDL_GetGamepads(&count)) {
+            for (int i = 0; i < count; ++i)
+                if (std::string at = fingerprint(SDL_GetGamepadPathForID(ids[i])); !at.empty()) there.push_back(std::move(at));
+            SDL_free(ids);
+        }
+        key = controller_key(key, path.c_str(), open, last_paths, there);
+        if (!path.empty()) last_paths[key] = path;
         Pad entry;
         entry.pad = pad; entry.id = id; entry.key = key;
         entry.faces = pad_faces(pad);
         pads.push_back(std::move(entry));
+        remember_chosen();
         const char* name = SDL_GetGamepadName(pad);
         say("controllers: \"%s\" connected (press a button to check it)", name ? name : "a controller");
     }
@@ -377,6 +388,24 @@ struct Display::Impl {
                 pads.erase(pads.begin() + static_cast<std::ptrdiff_t>(i));
                 return;
             }
+    }
+    // One whose removal the system never told of (a hub unplugged, a Bluetooth link dropped as the
+    // computer slept) stayed at its place, dead, and its own return got another number.
+    void close_disconnected_pads() {
+        for (size_t i = pads.size(); i-- > 0;)
+            if (!SDL_GamepadConnected(pads[i].pad)) close_pad(pads[i].id);
+    }
+    // The controllers chosen by name for a player, for the next start (controller_history.hpp).
+    void remember_chosen() {
+        if (options.controller_history.empty()) return;
+        for (const Pad& pad : pads) {
+            const auto at = last_paths.find(pad.key);
+            if (at == last_paths.end() || std::find(selected.begin(), selected.end(), pad.key) == selected.end()) continue;
+            if (!remember_controller_path(options.controller_history, pad.key, at->second) && !history_warned) {
+                history_warned = true;
+                say("controllers: which of two alike is whose can't be kept for the next start");
+            }
+        }
     }
     void open_all_pads() {
         int n = 0;
@@ -929,7 +958,7 @@ bool use_controller_db(const char* folder) {
 }
 
 std::string controller_key(const std::string& family, const char* path, const std::vector<std::string>& open,
-                           const std::map<std::string, std::string>& last_paths) {
+                           const std::map<std::string, std::string>& last_paths, const std::vector<std::string>& there) {
     const auto unused = [&](const std::string& key) { return std::find(open.begin(), open.end(), key) == open.end(); };
     const std::string numbered = family + ":";
     if (path && *path)
@@ -937,7 +966,11 @@ std::string controller_key(const std::string& family, const char* path, const st
             if (last == path && key.starts_with(numbered) && unused(key)) return key;
     for (unsigned index = 0;; ++index) {
         std::string key = numbered + std::to_string(index);
-        if (unused(key)) return key;
+        if (!unused(key)) continue;
+        if (const auto last = last_paths.find(key); last != last_paths.end() && (!path || last->second != path) &&
+                                                    std::find(there.begin(), there.end(), last->second) != there.end())
+            continue;  // (its own controller is there, not opened yet)
+        return key;
     }
 }
 
@@ -962,6 +995,7 @@ Display::Display(const Options& options) : impl_(std::make_unique<Impl>()) {
             say("controllers: \"%s\" is connected, but this account may not read it, so it isn't used; the steam-devices package has the udev "
                 "rules that allow it", name.c_str());
 #endif
+        d.last_paths = load_controller_paths(options.controller_history);
         d.open_all_pads();  // those already connected (not only the ones SDL announces later)
         const SDL_DisplayID on = display_named(options.monitor);
         SDL_PropertiesID props = SDL_CreateProperties();
@@ -1153,7 +1187,7 @@ bool Display::poll() {
         }
 #endif
         if (e.type == SDL_EVENT_JOYSTICK_ADDED && !SDL_IsGamepad(e.jdevice.which)) list_controllers();  // say why it isn't used
-        if (e.type == SDL_EVENT_GAMEPAD_ADDED) d.open_pad(e.gdevice.which);
+        if (e.type == SDL_EVENT_GAMEPAD_ADDED) d.close_disconnected_pads(), d.open_pad(e.gdevice.which);
         if (e.type == SDL_EVENT_GAMEPAD_REMOVED) d.close_pad(e.gdevice.which);
         if (e.type == SDL_EVENT_GAMEPAD_REMAPPED) d.remap_pad(e.gdevice.which);
         const bool local_key = (e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_KEY_UP) &&
@@ -1239,6 +1273,7 @@ bool Display::poll() {
         return true;
     }
     uint32_t b = 0;
+    d.close_disconnected_pads();
     for (Impl::Pad& pad : d.pads) {
         SDL_Gamepad* p = pad.pad;
         uint32_t held = 0;
@@ -1345,6 +1380,7 @@ void Display::set_player_controllers(const std::array<std::string, kPlayerPlaces
     if (impl_->selected == identities) return;
     rumble_off();
     impl_->selected = identities;
+    impl_->remember_chosen();
 }
 void Display::reset_player_order() { rumble_off(); impl_->joined.clear(); for (auto& pad : impl_->pads) pad.pressed = false; }
 bool Display::pad_connected(int place) const { return impl_->pad_at(place) != nullptr; }

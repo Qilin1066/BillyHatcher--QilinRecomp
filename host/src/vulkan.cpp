@@ -414,9 +414,13 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
             vkGetPhysicalDeviceQueueFamilyProperties(pd, &qn, nullptr);
             std::vector<VkQueueFamilyProperties> qs(qn);
             vkGetPhysicalDeviceQueueFamilyProperties(pd, &qn, qs.data());
+            // One that computes too, if any of those that draw and present does (FSR 3 and frame
+            // generation run there): a driver may list one that only draws before it.
             int family = -1;
-            for (uint32_t i = 0; i < qn && family < 0; ++i) {
-                if (!(qs[i].queueFlags & VK_QUEUE_GRAPHICS_BIT)) continue;
+            for (uint32_t k = 0; k < 2 * qn && family < 0; ++k) {
+                const uint32_t i = k % qn;
+                const VkQueueFlags wanted = VK_QUEUE_GRAPHICS_BIT | (k < qn ? VkQueueFlags{VK_QUEUE_COMPUTE_BIT} : VkQueueFlags{0});
+                if ((qs[i].queueFlags & wanted) != wanted) continue;
                 VkBool32 present = VK_TRUE;
                 // (A failed question leaves the answer unknown: taken as "presents" from its first value,
                 // a device that couldn't show the window was chosen, and the game stopped at its

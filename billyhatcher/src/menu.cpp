@@ -252,6 +252,7 @@ void Menu::new_frame() {
         if (display_.cursor_hidden()) ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
         else ImGui::GetIO().ConfigFlags &= ~ImGuiConfigFlags_NoMouseCursorChange;
         ImGui_ImplSDL3_NewFrame();
+        if (peek_ || preview_input_.waiting()) ImGui::GetIO().BackendFlags &= ~ImGuiBackendFlags_HasGamepad;
     } else {
         ImGuiIO& io = ImGui::GetIO();
         uint32_t w = 0, h = 0;
@@ -378,23 +379,28 @@ bool Menu::handle(const void* event) {
     if (!ok_) return false;
     // Back and Start together open the menu (alone, each is the game's); with the menu open, Start
     // alone closes it too. Neither reaches the game on the way (game_pad_buttons).
-    if (e.type == SDL_EVENT_WINDOW_FOCUS_LOST || e.type == SDL_EVENT_DID_ENTER_BACKGROUND) menu_shortcut_.clear();
+    if (e.type == SDL_EVENT_WINDOW_FOCUS_LOST || e.type == SDL_EVENT_DID_ENTER_BACKGROUND) menu_shortcut_.clear(), preview_input_.clear();
     if (e.type == SDL_EVENT_GAMEPAD_REMOVED || e.type == SDL_EVENT_GAMEPAD_REMAPPED) menu_shortcut_.remove(e.gdevice.which);
     bool pad_shortcut = false;
     if ((e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || e.type == SDL_EVENT_GAMEPAD_BUTTON_UP) &&
         (e.gbutton.button == SDL_GAMEPAD_BUTTON_BACK || e.gbutton.button == SDL_GAMEPAD_BUTTON_START))
         pad_shortcut = menu_shortcut_.button(e.gbutton.which, e.gbutton.button == SDL_GAMEPAD_BUTTON_START, e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN,
-                                             open_, display_.focused() && !peek_ && capture_ < 0, SDL_GetTicks());
+                                             open_, display_.focused() && !peek_ && !preview_input_.waiting() && capture_ < 0, SDL_GetTicks());
     if (!display_.focused() && (e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_KEY_UP ||
         e.type == SDL_EVENT_MOUSE_BUTTON_DOWN || e.type == SDL_EVENT_MOUSE_BUTTON_UP ||
         e.type == SDL_EVENT_MOUSE_MOTION || e.type == SDL_EVENT_MOUSE_WHEEL ||
         e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || e.type == SDL_EVENT_GAMEPAD_BUTTON_UP ||
         e.type == SDL_EVENT_GAMEPAD_AXIS_MOTION || e.type == SDL_EVENT_TEXT_INPUT)) return false;
-    // Looking at the picture: any key or button brings the menu back.
-    if (peek_ && (e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_MOUSE_BUTTON_DOWN || e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN)) {
+    // Looking at the picture: any key or button brings the menu back, as it is let go: held, it
+    // pressed whatever the menu had chosen there (Look at the picture again, mostly).
+    const auto preview = preview_input_.update(e, peek_);
+    if (preview.reveal) {
         peek_ = false;
-        return true;
+        ImGui::GetIO().ClearEventsQueue();
+        ImGui::GetIO().ClearInputKeys();
+        ImGui::GetIO().ClearInputMouse();
     }
+    if (preview.consume) return true;
     // Setting a control: the key pressed (pad inputs and clicks are read in tick).
     if (capture_ >= 0 && e.type == SDL_EVENT_KEY_DOWN) {
         if (!e.key.repeat) {
@@ -531,6 +537,7 @@ void Menu::toggle() {
 void Menu::close() {
     if (open_) save();
     open_ = opening_ = peek_ = false;
+    preview_input_.clear();
     capture_ = -1;
     drawn_ = false;
     ImGuiIO& io = ImGui::GetIO();
@@ -651,6 +658,12 @@ void Menu::frame_shown() {
     capture_last_frame_ms_ = SDL_GetTicks();
     take_capture_frame();
     if (--frames_wanted_ == 0) finish_capture();
+}
+
+void Menu::finish_pending_capture() {
+    if (!ok_ || !frames_wanted_) return;
+    if (frames_.empty()) take_capture_frame();
+    finish_capture();
 }
 
 void Menu::take_capture_frame() {

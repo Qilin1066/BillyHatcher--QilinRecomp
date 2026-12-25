@@ -227,7 +227,7 @@ int main() {
         check(sent == 3, "rumble: a stop isn't sent again");
         takes = false;
         for (uint64_t ms = 200; ms < 300; ms += 16) rumble.update(ms, 100, 100, send);
-        check(sent == 4 && !rumble.on(), "rumble: a refused start is asked again 100 ms later, not every frame");
+        check(sent == 4 && rumble.on(), "rumble: a refused start is asked again 100 ms later, not every frame");
         rumble.update(300, 100, 100, send);
         check(sent == 5, "rumble: and is asked again then");
         takes = true;
@@ -238,6 +238,22 @@ int main() {
         takes = true;
         rumble.update(420, 0, 0, send);
         check(sent == 8 && !rumble.on(), "rumble: a stop goes through while a refused start waits");
+    }
+    {  // A start refused may have started it all the same (its answer lost).
+        qilin::host::RumbleOutput rumble;
+        unsigned stops = 0;
+        bool takes = false;
+        const auto send = [&](uint16_t low, uint16_t) { stops += !low; return takes; };
+        rumble.update(0, 100, 100, send);
+        takes = true;
+        rumble.update(5, 0, 0, send);
+        check(stops == 1 && !rumble.on(), "rumble: stopped after a refused start too");
+        rumble.update(30, 0, 0, send);
+        check(stops == 1, "rumble: once");
+        takes = false;
+        rumble.update(200, 100, 100, send);
+        for (uint64_t ms = 201; ms < 5000; ++ms) rumble.update(ms, 0, 0, send);
+        check(stops == 26 && !rumble.on(), "rumble: a controller that refuses everything isn't asked to stop for ever");
     }
 
     if (failures) return EXIT_FAILURE;

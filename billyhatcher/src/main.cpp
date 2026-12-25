@@ -734,6 +734,7 @@ int main(int argc, char** argv) {
         o.y = settings.window_y == billy::Settings::kWindowCentered ? o.kCentered : settings.window_y;
         o.maximized = settings.window_maximized;
         o.picture = billy::picture_of(settings);
+        if (!offscreen) o.controller_history = data / "controller-paths";
 #if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)
         if (!offscreen && !again)
             if (const std::string why = qilin::host::begin_start(data); !why.empty())
@@ -1029,6 +1030,7 @@ int main(int argc, char** argv) {
         // The menu's changes saved, as its own Close saves them: the menu's Quit and the window
         // closed with the menu open lost them.
         if (menu && menu->is_open()) menu->close_now();
+        if (menu) menu->finish_pending_capture();  // (F9 just before: with the pictures it has)
         billy::before_exit();
         rt::flush_log();
         std::fflush(nullptr);
