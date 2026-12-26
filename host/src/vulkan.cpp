@@ -768,7 +768,10 @@ bool Image::try_create(Image& im, const Gpu& gpu, uint32_t width, uint32_t heigh
     VkMemoryRequirements req;
     vkGetImageMemoryRequirements(gpu.device, im.image, &req);
     const uint32_t type = gpu.memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    if (pool && pool->take(gpu, req, type, im.memory, im.pool_at)) {
+    // (One drawn into never shares: with NVIDIA's 581.80 on a GTX 1080 Ti, one bound into a block already in
+    // use, just after buffers were allocated, lost all that was drawn into it for as long as it lived. An
+    // uploaded one doesn't. An allocation costs about 0.75 ms more, once an image: they are kept and used again.)
+    if (pool && !(usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) && pool->take(gpu, req, type, im.memory, im.pool_at)) {
         im.pool = pool;
     } else {
         VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
