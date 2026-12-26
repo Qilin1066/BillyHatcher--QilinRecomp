@@ -426,6 +426,7 @@ struct Renderer::Impl {
     // there; the EFB's depth images then have views of both aspects to draw into.
     bool dual = false;  // dual-source blending used (BILLY_NO_DUAL_SOURCE=1: not, as on a GPU without it)
     bool stencil = false;
+    bool depth_resolves_alone = false;  // the depth's samples can be resolved without the stencil's (begin_pass)
     VkImageView efb_depth_rt = VK_NULL_HANDLE, efb_depth_between_rt = VK_NULL_HANDLE;
     uint32_t stencil_ref = 0;    // the last draw's mark (0: the stencil not cleared yet this pass)
     bool stencil_valid = false;  // the stencil's dynamic state is set on the command buffer
@@ -1465,6 +1466,12 @@ struct Renderer::Impl {
                     break;
                 }
             }
+            VkPhysicalDeviceDepthStencilResolveProperties alone{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_STENCIL_RESOLVE_PROPERTIES};
+            VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &alone};
+            vkGetPhysicalDeviceProperties2(gpu.physical, &p2);
+            // (BILLY_STENCIL_RESOLVE=1: as on a device that resolves the two together or not at all.)
+            const char* e = std::getenv("BILLY_STENCIL_RESOLVE");
+            depth_resolves_alone = alone.independentResolveNone && !(e && *e == '1');
         }
         gx::set_largest_texture(gpu.properties.limits.maxImageDimension2D);  // (texture packs' replacements)
         {  // the samples the EFB's colour, depth and stencil can all have
@@ -2587,6 +2594,9 @@ struct Renderer::Impl {
     // says is resolved at the end.
     // The stencil (the constant alpha's marks) is a planned pass's own: nothing of it is loaded or kept,
     // and its first mark clears it (begin_mark). Otherwise it goes with the depth, from pass to pass.
+    // Its samples resolved but not stored made an Apple M1's copies and peeks of the depth read old values,
+    // so it isn't resolved (nothing reads it), or where the depth can't be resolved alone, it is stored as
+    // the depth is.
     void begin_pass(VkCommandBuffer cmd, const VkRect2D& area, const PassUse& of_color, const PassUse& of_depth) {
         const bool ms = samples > 1;
         const auto attachment = [](const PassUse& u, VkImageView view) {
@@ -2607,13 +2617,15 @@ struct Renderer::Impl {
             color.resolveImageView = efb.view;
             color.resolveImageLayout = VK_IMAGE_LAYOUT_GENERAL;
         }
-        if (ms && (efb_resolve & kResolveDepth)) {  // (the stencil too, with it: the same mode, which every device allows)
+        if (ms && (efb_resolve & kResolveDepth)) {  // (SAMPLE_ZERO, which every device allows for the stencil too)
             depth.resolveMode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
             depth.resolveImageView = stencil ? efb_depth_rt : efb_depth.view;
             depth.resolveImageLayout = VK_IMAGE_LAYOUT_GENERAL;
         }
         VkRenderingAttachmentInfo marks = depth;
-        if (lazy) marks.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, marks.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE, stencil_ref = 0;
+        if (depth_resolves_alone) marks.resolveMode = VK_RESOLVE_MODE_NONE, marks.resolveImageView = VK_NULL_HANDLE;
+        if (lazy) marks.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, stencil_ref = 0;
+        if (lazy && marks.resolveMode == VK_RESOLVE_MODE_NONE) marks.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
         VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
         ri.flags = efb_secondary ? VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT : 0;
         ri.renderArea = area;

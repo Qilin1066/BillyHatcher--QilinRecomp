@@ -754,6 +754,9 @@ void clear_after_lines(Target& t, Gx& g) {
 // clear before it, and leaves unwritten what the next clear wipes. What is outside, or not
 // cleared, must be there afterwards all the same, from one frame to the next.
 void planned_passes(Target& t, Gx& g) {
+    const char* const how = std::getenv("BILLY_EFB_PASSES");
+    const bool whole = how && std::strcmp(how, "whole") == 0;  // (nothing is planned: the pictures alone are checked)
+    if (whole) std::printf("skip the passes' counts and bytes: BILLY_EFB_PASSES=whole\n");
     const auto copy = [&](uint32_t dest, uint32_t y, uint32_t height, uint32_t cmd) {
         g.BP(0x49, y << 10), g.BP(0x4A, 639u | ((height - 1) << 10));
         g.BP(0x4B, dest >> 5), g.BP(0x4D, 640 / 16), g.BP(0x4E, 256);
@@ -827,7 +830,7 @@ void planned_passes(Target& t, Gx& g) {
     const billy::EfbTraffic after = t.renderer.efb_traffic();
     const uint64_t passes = after.passes - before.passes, read = after.read - before.read, written = after.written - before.written;
     const uint64_t one = uint64_t{640} * 528 * 4 * t.renderer.scale() * t.renderer.scale();
-    check(is(at(px, 320, 264), 0, 0, 255) && passes == 1 && read == 0 && written == one,
+    check(is(at(px, 320, 264), 0, 0, 255) && (whole || (passes == 1 && read == 0 && written == one)),
           "a frame over a cleared EFB: " + std::to_string(passes) + " pass, " + std::to_string(read) + " bytes read, " + std::to_string(written) +
               " written (" + std::to_string(one) + ")");
     g.clear();
@@ -874,7 +877,7 @@ void planned_passes(Target& t, Gx& g) {
         copy(kXfb, 0, 528, kToXfb | kClears);
         px = t.shown();
         const uint64_t made = t.renderer.efb_traffic().passes - passes_before;
-        check(is(at(px, 300, 200), 0, 0, 0) && is(at(px, 624, 200), 0, 0, 255) && is(at(px, 300, 500), 0, 0, 255) && made == 3,
+        check(is(at(px, 300, 200), 0, 0, 0) && is(at(px, 624, 200), 0, 0, 255) && is(at(px, 300, 500), 0, 0, 255) && (whole || made == 3),
               "multisampling, a copy of a part that it clears: " + rgb(at(px, 300, 200)) + " | " + rgb(at(px, 624, 200)) + " | " + rgb(at(px, 300, 500)) + ", " +
                   std::to_string(made) + " passes");
         scissor(0, 0, 640, 528);
@@ -5912,6 +5915,31 @@ void lost_device(host::Gpu& gpu) {
     scene(g);
     check(t.finish(g, false) == beside, "a renderer made after a lost device draws the same");
 }
+// As on a GPU without dual-source blending: the EFB's depth has a stencil beside it, for the constant
+// alpha's second pass. What reads the depth and what draws with that pass, once more, with the samples
+// BILLY_MSAA says (the test of its own that runs it says 4).
+int without_dual_source(const host::Gpu& gpu) {
+    host::Gpu without = gpu;
+    without.dual_src_blend = false;
+    Target t(without);
+    Gx g;
+    g.setup();
+    planned_passes(t, g);
+    depth_copy(t, g);
+    t.finish(g, false);
+    Stream st;
+    depth_copies(t, st);
+    z_on_time(t, st);
+    z_peeks(t, st);
+    constant_alpha(t, st, "a second pass by stencil");
+    copy_depths(t, st);
+    pixel_formats(t, st);
+    stream_begin(st), st.end_frame(), st.send();
+    t.shown();
+    std::printf("%s\n", g_failures ? "FAILED" : "all passed");
+    return g_failures ? 1 : 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -5988,6 +6016,11 @@ int main(int argc, char** argv) {
     std::printf("device: %s (logic ops %s, wide lines %s, large points %s)\n", gpu.name.c_str(), gpu.logic_op ? "yes" : "no",
                 gpu.wide_lines ? "yes" : "no", gpu.large_points ? "yes" : "no");
     gx::set_rendering(true);
+    if (argc >= 2 && std::strcmp(argv[1], "--no-dual-source-test") == 0) {
+        const int code = without_dual_source(gpu);
+        gpu.destroy();
+        return code;
+    }
     if (argc >= 2 && std::strcmp(argv[1], "--scaled-copy-test") == 0) {  // (a renderer at 2x of its own, in its own run)
         scaled_copy_filter(gpu);
         gpu.destroy();
