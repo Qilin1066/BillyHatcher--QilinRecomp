@@ -10,7 +10,7 @@
 - Windows: when the connection breaks off during an update or another download, the launcher goes on from there. It took what had come for the whole file, refused it and began again from the start.
 - An update that was cut off is finished at a later start, once the new version's own files are seen to be whole, and its folder (over 1 GB, beside the game's) goes. The old launcher stayed with the new version, and the folder stayed for good.
 - An update that is cut off (the power, Task Manager) always leaves a "Play ..." file to start. In one short moment there was none.
-- Mac: the game draws again. A name in the shader is a reserved word to Apple's Metal, which refused the whole shader. Tested with the drawing tests on an Apple M1, not yet in the game.
+- Mac: the game draws again. A name in the shader is a reserved word to Apple's Metal, which refused the whole shader. Tested with the drawing tests on an Apple M1.
 - Mac: textures seen from far away use the level of detail the game asks for, and the texture LOD bias setting works. Metal ignored both. Tested with the drawing tests on an Apple M1.
 - The launcher's Update button finishes (launcher 43): the new version was put in place, but the launcher then stayed at "Unpacking and installing..." for good. 0.6.0 and 0.6.1 still do that when they update to this version: end the launcher (on Windows with Task Manager; restarting the computer does it too), then start it again, and the new version is there.
 - Files of up to 100 MB that earlier versions could leave in the data folder, when the game ended while it saved its compiled shaders, are removed.
