@@ -652,6 +652,12 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
                 if (!boolean(s.low_latency)) return false;
             } else if (name == "gpu") {
                 s.gpu = value;
+            } else if (name == "menu_language") {
+                bool known = value == "system";
+                if (known) s.menu_language = 0;
+                for (unsigned i = 0; i < std::size(kMenuLanguages); ++i)
+                    if (value == kMenuLanguages[i]) s.menu_language = i + 1, known = true;
+                if (!known) return fail("menu_language is system, english, german, french, spanish or italian");
             } else if (name == "menu_scale") {
                 if (!number(s.menu_scale, kMenuScaleLeast, kMenuScaleMost)) return false;
             } else if (name == "performance_overlay") {
@@ -668,7 +674,7 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
                 return fail("[display] has no '" + name +
                             "' (fullscreen monitor window aspect hud hud_placement hud_inset_x hud_inset_y scaling smooth smaa fsr sharpness fsr3 "
                             "fsr3_frame_generation look scanlines mask "
-                            "render_resolution anisotropy msaa draw_distance texture_lod_bias true_color vsync low_latency frame_rate interpolation_delay gpu performance_overlay menu_scale "
+                            "render_resolution anisotropy msaa draw_distance texture_lod_bias true_color vsync low_latency frame_rate interpolation_delay gpu performance_overlay menu_scale menu_language "
                             "match_refresh variable_refresh texture_dump texture_load window_x window_y window_maximized pause_unfocused pause_asleep)");
             }
             return true;
@@ -912,6 +918,8 @@ std::string settings_text(const Settings& s) {
         "performance_overlay = " + b(s.performance_overlay) + "\n"
         "# The size of the settings menu and of what is written over the picture, 75 to 200 percent.\n"
         "menu_scale = " + std::to_string(s.menu_scale) + "\n"
+        "# The menu's own language: system, english, german, french, spanish or italian.\n"
+        "menu_language = " + std::string(s.menu_language >= 1 && s.menu_language <= std::size(kMenuLanguages) ? kMenuLanguages[s.menu_language - 1] : "system") + "\n"
         "# Fullscreen on a display whose refresh isn't a multiple of 60 Hz (75, 144, 165 Hz): switch to the\n"
         "# highest refresh at the same resolution that is (120 Hz on a 144 Hz monitor), so frames are even.\n"
         "match_refresh = " + b(s.match_refresh) + "\n"

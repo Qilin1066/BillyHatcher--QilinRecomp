@@ -35,6 +35,12 @@
 #include "settings.hpp"
 #include "save_history.hpp"
 
+// A phone or tablet: the menu without what only a computer has (a window, screens to choose, F keys).
+// Defined by hand too, to draw that menu in a test (menu_layout_test.cpp).
+#if (defined(QILIN_IOS) || defined(QILIN_ANDROID)) && !defined(QILIN_MENU_HANDHELD)
+#define QILIN_MENU_HANDHELD 1
+#endif
+
 namespace billy {
 
 // The window's place, size and whether it is maximized into the settings, for the next start: true if
@@ -112,6 +118,7 @@ public:
     std::string take_shot() { return std::exchange(shot_, std::string{}); }
 
 private:
+    friend struct MenuLayoutTest;
     bool handle(const void* sdl_event);
     uint32_t game_pad_buttons(uint32_t controller, uint32_t buttons);  // Display::set_pad_filter: without the shortcut's
     void copy_details();
