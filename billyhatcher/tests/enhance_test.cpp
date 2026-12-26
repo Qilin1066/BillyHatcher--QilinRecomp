@@ -1046,6 +1046,30 @@ void test_rgba8_tiles() {
 
 }  // namespace
 
+// The lines a scaled copy makes in the frame buffer, as the games' own library counts them (GXGetNumXfbLines):
+// the first, then one each step / 256 of the rest, one more where a step between 128 and 256, halved until it
+// is odd, divides the height, and at most 1024. Rounded, 448 lines became 529 for 528, and 228 became 456 for 455.
+void test_frame_buffer_lines() {
+    static constexpr struct {
+        uint32_t height, step, lines;
+    } kCases[] = {{448, 217, 528}, {228, 128, 455}, {480, 240, 512}, {480, 256, 480}, {528, 100, 1024}};
+    for (const auto& k : kCases) {
+        Gx g;
+        g.setup();
+        g.BP(0x49, 0), g.BP(0x4A, 639u | ((k.height - 1) << 10)), g.BP(0x4B, 0x00500000u >> 5), g.BP(0x4D, 640 / 16), g.BP(0x4E, k.step);
+        const uint32_t cmd = (1u << 14) | (1u << 10);  // to the frame buffer, scaled
+        g.BP(0x52, cmd);
+        gx::record_copy(g.regs(), cmd);
+        uint32_t lines = 0;
+        while (auto f = gx::next_frame(0))
+            for (const auto& c : f->copies)
+                if (c.to_xfb) lines = c.dest_height;
+        const std::string what = std::to_string(k.height) + " lines copied at a step of " + std::to_string(k.step) + "/256 make " +
+                                 std::to_string(k.lines) + " (" + std::to_string(lines) + ")";
+        check(lines == k.lines, what.c_str());
+    }
+}
+
 int main() {
     qilin::set_running_build(qilin::pinned_build());  // (the places of GEZE8P, the build these tests are written for: builds.cpp)
     test_rgba8_tiles();
@@ -1063,6 +1087,7 @@ int main() {
     test_aspects();
     test_partial_matrix();
     test_texture_expiry();
+    test_frame_buffer_lines();
     if (g_failures) {
         std::printf("enhance_test: %d check(s) failed\n", g_failures);
         return 1;

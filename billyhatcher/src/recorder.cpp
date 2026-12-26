@@ -2885,11 +2885,18 @@ static Copy copy_state(const uint32_t* bp, uint32_t command) {
     c.clear_z = bp[0x51] & 0xFFFFFF;
     if (c.efb_rgb565) c.clear_z &= 0xFFFF00u;  // (a Z16 EFB keeps the top sixteen bits of the clear's depth, as of its draws')
     if (c.to_xfb) {
-        // The frame buffer's height after vertical scaling (BP 0x4E: 256 / scale).
-        // The hardware's count of lines: the first, then one each 256 / scale of the rest, whole.
-        const uint32_t yscale = bp[0x4E] & 0x1FF;
+        // The frame buffer's height after vertical scaling (BP 0x4E, the step: 256 / scale), as the games' own
+        // library counts it (GXGetNumXfbLines): the first line, then one each step / 256 of the rest, whole, and
+        // one more where a step between 128 and 256, halved until it is odd, divides the height. At most 1024.
+        // (Rounded, 448 lines at a step of 217 became 529 for 528.)
+        const uint32_t step = bp[0x4E] & 0x1FF, height = uint32_t(c.src[3]);
         c.dest_width = uint32_t(c.src[2]);
-        c.dest_height = ((command >> 10) & 1) && yscale ? (uint32_t(c.src[3]) - 1) * 256u / yscale + 1 : uint32_t(c.src[3]);
+        c.dest_height = height;
+        if (((command >> 10) & 1) && step) {
+            uint32_t lines = (height - 1) * 256u / step + 1;
+            if (step > 128 && step < 256 && height % (step >> std::countr_zero(step)) == 0) ++lines;
+            c.dest_height = std::min(lines, 1024u);
+        }
         c.texture = -1;
     } else {
         c.format = ((command >> 3) & 15) / 2 + (((command >> 3) & 1) * 8) + (((command >> 15) & 1) ? 0x100 : 0);  // + intensity flag
