@@ -201,6 +201,12 @@ bool inset_of(float left, float right, float top, float bottom, float x0, float 
 void set_widening_source(float (*source)()) { g_widening.store(source, std::memory_order_relaxed); }
 void set_shown_sink(void (*sink)(uint64_t, float)) { g_shown.store(sink, std::memory_order_relaxed); }
 void set_follows_world(bool (*source)(const gx::Frame&, const gx::Draw&)) { g_follows.store(source, std::memory_order_relaxed); }
+bool in_screen_space(uint32_t tag) {
+    static gx::Draw probe{};  // (the recorder's thread alone asks)
+    probe.tag = tag;
+    const auto screen = g_screen.load(std::memory_order_relaxed);
+    return tag && screen && screen(probe);
+}
 void set_screen_space(bool (*source)(const gx::Draw&)) { g_screen.store(source, std::memory_order_relaxed); }
 
 bool anchor_of(Place p, float left, float right, float x0, float x1, bool follows_world, float& anchor) {

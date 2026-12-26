@@ -713,7 +713,8 @@ void wake_frame_waiter();
 // vectors hold 10-20 MB, which allocated fresh each frame cost page faults
 // and copies as they grew.
 void recycle_frame(std::unique_ptr<Frame> frame);
-// The renderer is there to take frames (else they're dropped: --headless).
-void set_rendering(bool on);
+// The renderer is there to take frames (else they're dropped: --headless). `alone`: the thread that records
+// them takes them too (a log played again), so it never waits for room among them.
+void set_rendering(bool on, bool alone = false);
 
 }  // namespace billy::gx
