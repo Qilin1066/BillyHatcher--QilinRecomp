@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <vector>
 
 #include "qilin/host/display.hpp"
@@ -69,6 +70,64 @@ bool reaches(qilin::host::Display& d, uint32_t want) {
     }
     return false;
 }
+
+// A display made anew in another's place, as after a lost graphics device: the controllers stay open,
+// each with its id, and the players keep them in the order they joined.
+void another_display() {
+    qilin::host::Display::Options o;
+    o.width = 320, o.height = 180;
+    auto d = std::make_unique<qilin::host::Display>(o);
+    SDL_QuitSubSystem(SDL_INIT_GAMEPAD);  // (main's own start: only the display's is left, as in the game)
+    const SDL_JoystickID one = attach_pad("Kept controller one", 0x1209, 0x7101), two = attach_pad("Kept controller two", 0x1209, 0x7102);
+    if (!one || !two) return (void)SDL_InitSubSystem(SDL_INIT_GAMEPAD);  // (no virtual joysticks here: main says so)
+    const auto has = [&](SDL_JoystickID id) {
+        for (const auto& pad : d->controllers())
+            if (pad.id == id) return true;
+        return false;
+    };
+    SDL_Joystick *j1 = SDL_OpenJoystick(one), *j2 = SDL_OpenJoystick(two);
+    SDL_RaiseWindow(static_cast<SDL_Window*>(d->sdl_window()));
+    for (int i = 0; i < 100 && !d->focused(); ++i) {
+        d->poll();
+        SDL_Delay(10);
+    }
+    if (d->focused()) {
+        for (SDL_Joystick* j : {j2, j1}) {  // the second joins first
+            SDL_SetJoystickVirtualButton(j, SDL_GAMEPAD_BUTTON_EAST, true);
+            check(reaches(*d, qilin::host::kPadB), "a controller joins");
+            SDL_SetJoystickVirtualButton(j, SDL_GAMEPAD_BUTTON_EAST, false);
+            check(reaches(*d, 0), "and lets go");
+        }
+        const auto same = [&](const char* when) {
+            check(has(one) && has(two), when);
+            check(d->player_controller_name(0) == "Kept controller two" && d->player_controller_name(1) == "Kept controller one", when);
+            check(d->joined_pads() == 2, when);
+        };
+        same("two controllers, the second as player one");
+        for (int k = 0; k < 2; ++k) {
+            d->leave_pads();
+            d.reset();
+            check(SDL_JoystickConnected(j1) && SDL_JoystickConnected(j2), "the controllers go on without a display");
+            d = std::make_unique<qilin::host::Display>(o);
+            d->poll();
+            same("the next display has them with their ids and places");
+        }
+        SDL_RaiseWindow(static_cast<SDL_Window*>(d->sdl_window()));
+        for (int i = 0; i < 100 && !d->focused(); ++i) {
+            d->poll();
+            SDL_Delay(10);
+        }
+        SDL_SetJoystickVirtualButton(j1, SDL_GAMEPAD_BUTTON_EAST, true);
+        check(reaches(*d, qilin::host::kPadB) && d->pad_state(1).buttons == qilin::host::kPadB && d->pad_state(0).buttons == 0,
+              "and a press is that of the same player");
+        SDL_SetJoystickVirtualButton(j1, SDL_GAMEPAD_BUTTON_EAST, false);
+    }
+    check(SDL_InitSubSystem(SDL_INIT_GAMEPAD), "SDL's gamepads for the rest of the test");
+    SDL_CloseJoystick(j1), SDL_CloseJoystick(j2);
+    SDL_DetachVirtualJoystick(one), SDL_DetachVirtualJoystick(two);
+    d->poll();
+    check(!has(one) && !has(two), "unplugged after it, they are gone");
+}
 }  // namespace
 
 int main() {
@@ -95,6 +154,7 @@ int main() {
         return 77;
     }
     SDL_Vulkan_UnloadLibrary();
+    another_display();
     const SDL_JoystickID first = attach_pad("Virtual Xbox controller");
     if (!first) {
         std::printf("padtest: SDL has no virtual joysticks here: skipped\n");
