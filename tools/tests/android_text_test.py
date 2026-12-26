@@ -58,6 +58,8 @@ def main():
         for text in texts(path.read_text(encoding="utf-8")):
             if not is_text(text):
                 continue
+            parts = iter(range(9))
+            text = re.sub(r"%(?:\.\d)?[dsf]", lambda _: "{%d}" % next(parts), text)  # String.format's
             if text in unseen:
                 used.add(text)
                 continue

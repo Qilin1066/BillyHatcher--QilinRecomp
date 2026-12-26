@@ -88,7 +88,11 @@ final class TouchControls extends View {
         paint.setStyle(Paint.Style.STROKE); paint.setStrokeWidth(1.5f*layout.scale); paint.setColor(shade(210,240,240,245));
         canvas.drawCircle(x,y,radius,paint);
     }
+    // The buttons' labels in the player's language, looked up once each.
+    private final java.util.Map<String, String> words = new java.util.HashMap<>();
+    private String word(String label) { return words.computeIfAbsent(label, text -> Say.it(getContext(), text)); }
     private void button(Canvas canvas, TouchLayout.Button b, boolean pressed) {
+        String label = word(b.label);
         // A green and B red, as on the controller; the rest grey.
         int fill = pressed ? shade(215,70,145,110)
             : b.code == TouchLayout.A ? shade(170,30,110,75)
@@ -96,9 +100,9 @@ final class TouchControls extends View {
         circle(canvas,b.x,b.y,b.radius,fill);
         paint.setStyle(Paint.Style.FILL); paint.setColor(shade(230,240,240,245));
         paint.setTextAlign(Paint.Align.CENTER); paint.setTextSize(b.radius*.6f);
-        float width=paint.measureText(b.label);
+        float width=paint.measureText(label);
         if (width > b.radius*1.5f) paint.setTextSize(paint.getTextSize()*b.radius*1.5f/width);
-        canvas.drawText(b.label,b.x,b.y-(paint.ascent()+paint.descent())/2,paint);
+        canvas.drawText(label,b.x,b.y-(paint.ascent()+paint.descent())/2,paint);
     }
     private void knob(Canvas canvas, float x, float y) {
         paint.setStyle(Paint.Style.FILL); paint.setColor(shade(200,220,225,235));
