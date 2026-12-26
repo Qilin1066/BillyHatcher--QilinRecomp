@@ -67,6 +67,7 @@
 #include "qilin/host/computer.hpp"
 #include "qilin/host/file_worker.hpp"
 #include "qilin/host/paths.hpp"
+#include "qilin/host/player_language.hpp"
 #include "qilin/path.hpp"
 #include "qilin/rt/file.hpp"
 #include "qilin/rt/options.hpp"
@@ -693,6 +694,16 @@ int main(int argc, char** argv) {
     billy::g_before_exit_files = [] { (void)qilin::host::file_writes().wait(std::chrono::seconds(10)); };
     rt::on_fatal_exit([] { (void)qilin::host::file_writes().wait(std::chrono::seconds(5)); });
     billy::enhance::set_draw_distance(settings.draw_distance);
+    // No settings yet: the game in the computer's own language, if this disc has it.
+    if (settings.first_start && !headless && !offscreen) {
+        const qilin::Build& disc = billy::build::current();
+        const int own = qilin::host::players_language({"en", "de", "fr", "es", "it", "nl"}, [&](unsigned code) { return disc.offers_language(code); });
+        if (own >= 0 && unsigned(own) != settings.language) {
+            settings.language = unsigned(own);
+            billy::save_settings(data, settings);
+            rt::log("settings: the first start, in this computer's language (%d)", own);
+        }
+    }
     // SRAM's language and sound mode; progressive scan always on an NTSC build (its flag on, a component
     // cable in: vi.cpp takes the yes), the saved 50 or 60 Hz on a PAL one.
     billy::set_console(settings.language, settings.sound != 0, true, settings.eu_rgb60);

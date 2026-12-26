@@ -237,6 +237,9 @@ void default_controls(Settings& s, unsigned player) {
 
 Settings default_settings() {
     Settings s;
+#if defined(QILIN_ANDROID)
+    s.frame_rate = FrameRate::original;  // (pictures between frames are more than many phones can draw)
+#endif
     for (unsigned p = 0; p < kPlayers; ++p) default_controls(s, p);
     return s;
 }
@@ -369,6 +372,11 @@ void hud_insets(const Settings& s, float& across, float& down) {
 
 unsigned render_scale(const Settings& s, int height_pixels, int width_pixels, float aspect) {
     if (s.scale) return s.scale < 8 ? s.scale : 8;
+#if defined(QILIN_ANDROID)
+    // A phone's display says little about what its GPU can draw: at 1440 lines auto asked for 9 times the pixels.
+    (void)height_pixels, (void)width_pixels, (void)aspect;
+    return 1;
+#else
     if (height_pixels <= 0) return 3;
     if (s.scaling == host::Scaling::integer) {
         // (The smallest multiple that fills the window was drawn a size larger than whole multiples
@@ -381,6 +389,7 @@ unsigned render_scale(const Settings& s, int height_pixels, int width_pixels, fl
     }
     const int k = height_pixels / 480 + (height_pixels % 480 != 0);
     return unsigned(k < 1 ? 1 : k > 8 ? 8 : k);
+#endif
 }
 
 float fsr3_ratio(Fsr3 mode) {
@@ -866,7 +875,7 @@ std::string settings_text(const Settings& s) {
         "scanlines = " + std::to_string(s.scanlines) + "\n"
         "mask = " + std::to_string(s.mask) + "\n"
         "# The resolution the game is drawn at, as a multiple of the GameCube's 640x480: 1 to 8, or auto (the\n"
-        "# smallest that fills the window line for line, following the window's size). Higher is sharper and\n"
+        "# smallest that fills the window line for line, following the window's size; 1 on Android). Higher is sharper and\n"
         "# needs a faster GPU: the work grows with the square (8x is 64 times 1x's pixels). BILLY_SCALE in the\n"
         "# environment overrides it.\n"
         "render_resolution = " + (s.scale ? std::to_string(s.scale) : std::string("auto")) + "\n"
