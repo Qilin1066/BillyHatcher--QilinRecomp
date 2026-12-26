@@ -434,8 +434,91 @@ void test_native_turn() {
     CHECK(refused([](rt::Cpu& c) { c.r[4] = matrix; c.r[3] = c.r[4] + 12 * 40; c.r[6] = c.r[6] == 50 ? 50 : matrix + 12 * 40; }));
     CHECK(refused([](rt::Cpu& c) { (c.r[6] == 50 ? c.r[6] : c.r[7]) = 5; }));
 }
+// The movie player's colours (native_math.hpp) against its loop a pixel at a time, table by table. The routine gives
+// the last row of tiles to the original: `colours_model`, here.
+constexpr uint32_t kColourTables = 0x80030000u, kColourAlpha = kColourTables + 0x1400u;
+uint32_t g_colour_rows = 0;  // the rows of tiles the model was asked for
+void colours_model(rt::Cpu& c) {
+    const rt::Mem m{c.mem, c};
+    const auto word = [&](uint32_t at) { return rt::read32(m, at); };
+    const auto entry = [&](uint32_t table, uint8_t i) { return rt::fp::ffrom(word(kColourTables + 1024 * table + 4 * i)); };
+    const auto byte = [](float f) { return static_cast<uint8_t>(rt::fp::scale_and_clamp(f, 1.0f, 0.0f, 255.0f)); };
+    const uint32_t luma = word(c.r[3]), blue = word(c.r[3] + 4), red = word(c.r[3] + 8), width = word(c.r[3] + 12) / 4 * 4, chroma = word(c.r[3] + 16) / 2 * 2;
+    const uint32_t out = word(c.r[4]), rows = word(c.r[4] + 8) / 4, gap = (word(c.r[4] + 12) - word(c.r[3] + 12)) * 4 / 16 * 16 * 4;
+    for (uint32_t y = 0; y < rows * 4; ++y)
+        for (uint32_t x = 0; x < width; ++x) {
+            const uint8_t u = c.mem[blue + y / 2 * chroma + x / 2], v = c.mem[red + y / 2 * chroma + x / 2];
+            const float l = entry(4, c.mem[luma + y * width + x]);
+            uint8_t* const at = c.mem + out + y / 4 * (16 * width + gap) + x / 4 * 64 + y % 4 * 8 + x % 4 * 2;
+            at[0] = byte(rt::fp::ffrom(word(kColourAlpha))), at[1] = byte(l + entry(0, v));
+            at[32] = byte(l + (entry(1, v) + entry(3, u))), at[33] = byte(l + entry(2, u));
+        }
+    g_colour_rows = rows;
+    c.r[8] = rows;
+}
+void test_native_colours() {
+    constexpr uint32_t base = kColourTables, size = 0x40000u, from = base + 0x1800u, to = from + 32, stack = base + 0x2800u, planes = base + 0x3000u, texture = base + 0x20000u;
+    rt::GuestMemory mem;
+    const bool mapped = mem.reserve() && mem.commit(base, size);
+    CHECK(mapped);
+    if (!mapped) return;
+    rt::Cpu cpu{};
+    cpu.mem = mem.base();
+    const rt::Mem m{cpu.mem, cpu};
+    uint32_t seed = 815;
+    const auto random = [&] { return seed = seed * 1664525u + 1013904223u, seed >> 8; };
+    constexpr float factors[5] = {1.596f, -0.813f, 2.017f, -0.392f, 1.164f};  // (video's usual ones)
+    for (uint32_t t = 0; t < 5; ++t)
+        for (int i = 0; i < 256; ++i) rt::write32(m, base + 1024 * t + 4 * uint32_t(i), rt::fp::fbits(rt::fp::mul_s(factors[t], float(i - (t == 4 ? 16 : 128)))));
+    rt::write32(m, kColourAlpha, rt::fp::fbits(255.0f));
+    for (uint32_t at = planes; at < base + size; ++at) cpu.mem[at] = uint8_t(random());
+    const auto start = [&](uint32_t width, uint32_t height, uint32_t chroma, uint32_t out_width) {
+        cpu.r[1] = stack, cpu.r[3] = from, cpu.r[4] = to;
+        const uint32_t frame[] = {planes, planes + 0x10000u, planes + 0x16000u, width, chroma}, picture[] = {texture, 0, height, out_width};
+        for (uint32_t i = 0; i < std::size(frame); ++i) rt::write32(m, from + 4 * i, frame[i]);
+        for (uint32_t i = 0; i < std::size(picture); ++i) rt::write32(m, to + 4 * i, picture[i]);
+    };
+    static constexpr auto native = rt::try_native_movie_colours<colours_model, kColourTables, kColourAlpha>;
+    const auto now = [&] { return std::vector<uint8_t>(cpu.mem + base, cpu.mem + base + size); };
+    for (uint32_t round = 0; round < 40; ++round) {
+        const uint32_t width = 16 + random() % 180, height = 8 + random() % 120, chroma = round % 3 ? width / 2 + 2 : width + random() % 9, wider = round % 4 ? 0 : random() % 24;
+        start(width, height, chroma, width + wider);
+        const std::vector<uint8_t> before = now();
+        if (!native(cpu)) return;  // (no vectors here)
+        CHECK(g_colour_rows == 1 && cpu.r[8] == height / 4);
+        rt::write32_stack(m, stack - 288 + 8, 0);  // (the frame's count, which the model doesn't write)
+        const std::vector<uint8_t> written = now();
+        std::copy(before.begin(), before.end(), cpu.mem + base);
+        start(width, height, chroma, width + wider);
+        colours_model(cpu);
+        rt::write32_stack(m, stack - 288 + 8, 0);
+        CHECK(written == now());
+    }
+    // The texture right behind the last plane.
+    start(64, 64, 32, 64);
+    rt::write32(m, from + 8, texture - 32 * 32);
+    CHECK(native(cpu));
+    // What it leaves alone.
+    const auto refused = [&](uint32_t at, uint32_t value) {
+        start(64, 64, 32, 64);
+        const uint32_t was = rt::read32(m, at);
+        rt::write32(m, at, value);
+        const std::vector<uint8_t> before = now();
+        const bool no = !native(cpu) && before == now() && cpu.r[3] == from && cpu.r[4] == to;
+        rt::write32(m, at, was);
+        return no;
+    };
+    CHECK(refused(to + 8, 4));                                      // one row of tiles: the original's
+    CHECK(refused(to, texture + 4));                                // the original clears whole blocks of 32 bytes
+    CHECK(refused(to, planes + 64));                                // over what it reads
+    CHECK(refused(to, 0xC0000000u));                                // uncached
+    CHECK(refused(from + 12, 0xFFFFFFF0u));                         // a width below 0
+    CHECK(refused(base + 4 * 77, 0x3F800000u));                     // a table that isn't a line
+    CHECK(refused(base + 4096 + 4 * 17, 0x7F800000u));              // ... or has no factor
+}
 #else
 void test_native_turn() {}
+void test_native_colours() {}
 #endif
 
 void test_native_memory_model() {
@@ -2820,6 +2903,7 @@ int main() {
     test_native_memory_model();
     test_native_math();
     test_native_turn();
+    test_native_colours();
     test_dol();
     test_rel();
     test_decoder();

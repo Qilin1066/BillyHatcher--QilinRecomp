@@ -341,7 +341,176 @@ QILIN_OUTLINE bool turn_vertices(Cpu& c) {
     return true;
 }
 
+// The movie player's colours: a frame of luma (a byte a pixel) and two planes of chroma (a byte for 2x2 pixels)
+// into a texture of 4x4 tiles, 32 bytes of (alpha, red) and 32 of (green, blue) each. The original looks up five
+// tables of 256 floats, which the player fills with factor * (byte - 16) for luma and factor * (byte - 128) for
+// chroma, one rounding each. So here they are multiplied out, sixteen pixels at once, after a look that each table
+// holds just that.
+//
+// r3: luma, the plane for blue, the plane for red, width, the chroma's bytes a row; r4: the texture, -, height, the
+// texture's width. The last row of tiles is given to the original, by copies of the two under its frame: it leaves
+// the registers and the frame as it does after them all. (It asks here again, and hears no: one row.)
+constexpr int kLumaZero = 16, kChromaZero = 128;
+#if QILIN_PS_IMPL == 1
+using Bytes16 = __m128i;
+QILIN_INLINE Bytes16 bytes16(const uint8_t* p) { return _mm_loadu_si128(reinterpret_cast<const __m128i*>(p)); }
+QILIN_INLINE Bytes16 bytes8(const uint8_t* p) { return _mm_loadl_epi64(reinterpret_cast<const __m128i*>(p)); }
+// Eight bytes (the low half, or the high), less `zero`, times k.
+template <bool high>
+QILIN_INLINE void times(Bytes16 b, int zero, F4 k, F4* out) {
+    const __m128i none = _mm_setzero_si128();
+    const __m128i h = _mm_sub_epi16(high ? _mm_unpackhi_epi8(b, none) : _mm_unpacklo_epi8(b, none), _mm_set1_epi16(static_cast<short>(zero)));
+    out[0] = mul(_mm_cvtepi32_ps(_mm_srai_epi32(_mm_unpacklo_epi16(h, h), 16)), k);
+    out[1] = mul(_mm_cvtepi32_ps(_mm_srai_epi32(_mm_unpackhi_epi16(h, h), 16)), k);
+}
+QILIN_INLINE F4 low_twice(F4 v) { return _mm_unpacklo_ps(v, v); }
+QILIN_INLINE F4 high_twice(F4 v) { return _mm_unpackhi_ps(v, v); }
+// As psq_st to bytes does, for numbers an int holds: towards zero, and the nearest there is.
+QILIN_INLINE Bytes16 to_bytes(const F4* v) {
+    return _mm_packus_epi16(_mm_packs_epi32(_mm_cvttps_epi32(v[0]), _mm_cvttps_epi32(v[1])), _mm_packs_epi32(_mm_cvttps_epi32(v[2]), _mm_cvttps_epi32(v[3])));
+}
+// a0 b0 a1 b1 ..., eight bytes to each of four tiles.
+QILIN_INLINE void put_tiles(uint8_t* out, Bytes16 a, Bytes16 b) {
+    const __m128i low = _mm_unpacklo_epi8(a, b), high = _mm_unpackhi_epi8(a, b);
+    _mm_storel_epi64(reinterpret_cast<__m128i*>(out), low);
+    _mm_storel_epi64(reinterpret_cast<__m128i*>(out + 64), _mm_unpackhi_epi64(low, low));
+    _mm_storel_epi64(reinterpret_cast<__m128i*>(out + 128), high);
+    _mm_storel_epi64(reinterpret_cast<__m128i*>(out + 192), _mm_unpackhi_epi64(high, high));
+}
+QILIN_INLINE bool same_bits(F4 a, F4 b) { return _mm_movemask_epi8(_mm_cmpeq_epi32(_mm_castps_si128(a), _mm_castps_si128(b))) == 0xFFFF; }
+#else
+using Bytes16 = uint8x16_t;
+QILIN_INLINE Bytes16 bytes16(const uint8_t* p) { return vld1q_u8(p); }
+QILIN_INLINE Bytes16 bytes8(const uint8_t* p) { return vcombine_u8(vld1_u8(p), vdup_n_u8(0)); }
+template <bool high>
+QILIN_INLINE void times(Bytes16 b, int zero, F4 k, F4* out) {
+    const int16x8_t h = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(high ? vget_high_u8(b) : vget_low_u8(b))), vdupq_n_s16(static_cast<int16_t>(zero)));
+    out[0] = mul(vcvtq_f32_s32(vmovl_s16(vget_low_s16(h))), k);
+    out[1] = mul(vcvtq_f32_s32(vmovl_s16(vget_high_s16(h))), k);
+}
+QILIN_INLINE F4 low_twice(F4 v) { return vzip1q_f32(v, v); }
+QILIN_INLINE F4 high_twice(F4 v) { return vzip2q_f32(v, v); }
+QILIN_INLINE Bytes16 to_bytes(const F4* v) {
+    return vcombine_u8(vqmovun_s16(vcombine_s16(vqmovn_s32(vcvtq_s32_f32(v[0])), vqmovn_s32(vcvtq_s32_f32(v[1])))),
+                       vqmovun_s16(vcombine_s16(vqmovn_s32(vcvtq_s32_f32(v[2])), vqmovn_s32(vcvtq_s32_f32(v[3])))));
+}
+QILIN_INLINE void put_tiles(uint8_t* out, Bytes16 a, Bytes16 b) {
+    const uint8x16_t low = vzip1q_u8(a, b), high = vzip2q_u8(a, b);
+    vst1_u8(out, vget_low_u8(low)), vst1_u8(out + 64, vget_high_u8(low));
+    vst1_u8(out + 128, vget_low_u8(high)), vst1_u8(out + 192, vget_high_u8(high));
+}
+QILIN_INLINE bool same_bits(F4 a, F4 b) { return vminvq_u32(vceqq_u32(vreinterpretq_u32_f32(a), vreinterpretq_u32_f32(b))) == 0xFFFFFFFFu; }
+#endif
+
+struct Colours {
+    F4 luma, red, green_red, green_blue, blue;  // the factors
+    Bytes16 alpha;
+};
+// Four tiles in a row: four rows of sixteen pixels, two of eight for the chroma.
+QILIN_INLINE void four_tiles(const Colours& k, const uint8_t* y, uint32_t y_row, const uint8_t* blue, const uint8_t* red, uint32_t chroma_row, uint8_t* out) {
+    for (uint32_t half = 0; half < 2; ++half, y += 2 * size_t{y_row}, blue += chroma_row, red += chroma_row, out += 16) {
+        F4 r[2], b[2], from_red[2], from_blue[2];
+        const Bytes16 u = bytes8(blue), v = bytes8(red);
+        times<false>(v, kChromaZero, k.red, r), times<false>(u, kChromaZero, k.blue, b);
+        times<false>(v, kChromaZero, k.green_red, from_red), times<false>(u, kChromaZero, k.green_blue, from_blue);
+        const F4 g[2] = {add(from_red[0], from_blue[0]), add(from_red[1], from_blue[1])};
+        for (uint32_t row = 0; row < 2; ++row) {
+            const Bytes16 l = bytes16(y + size_t{row} * y_row);
+            F4 luma[4];
+            times<false>(l, kLumaZero, k.luma, luma), times<true>(l, kLumaZero, k.luma, luma + 2);
+            const auto with = [&](const F4* c) {
+                const F4 all[4] = {add(luma[0], low_twice(c[0])), add(luma[1], high_twice(c[0])), add(luma[2], low_twice(c[1])), add(luma[3], high_twice(c[1]))};
+                return to_bytes(all);
+            };
+            put_tiles(out + 8 * row, k.alpha, with(r));
+            put_tiles(out + 8 * row + 32, with(g), with(b));
+        }
+    }
+}
+// `tables`: red, green from red, blue, green from blue, luma, 1 KiB each; `alpha_at`: the float every alpha is. Both
+// where the module holds them at the placement it was lifted for.
+template <uint32_t tables, uint32_t alpha_at, void (*original)(Cpu&)>
+QILIN_OUTLINE bool movie_colours(Cpu& c) {
+    const Mem m{c.mem, c};
+    const uint32_t from = c.r[3], to = c.r[4], sp = c.r[1], table = tables + g_rel_delta[1], alpha = alpha_at + g_rel_delta[0];
+    constexpr uint32_t frame = 288, copies = 48, table_size = 5 * 1024;
+    const auto slow = [](uint32_t at, uint32_t size) { return is_slow(at) || is_slow_n(at, size); };
+    if (slow(from, 20) || slow(to, 16) || slow(sp - frame - copies, frame + copies) || slow(table, table_size) || slow(alpha, 4)) return false;
+    const uint32_t luma_at = read32_stack(m, from), blue_at = read32_stack(m, from + 4), red_at = read32_stack(m, from + 8);
+    const uint32_t width = read32_stack(m, from + 12), chroma = read32_stack(m, from + 16);
+    const uint32_t out_at = read32_stack(m, to), height = read32_stack(m, to + 8), out_width = read32_stack(m, to + 12);
+    if (width - 16 > 4096 - 16 || height - 8 > 4096 - 8 || chroma - 8 > 4096 - 8 || out_width - width > 4096 || out_at % 32) return false;
+    const uint32_t across = width / 4, down = height / 4, y_row = 4 * across, chroma_row = chroma / 2 * 2;
+    const uint32_t y_step = 4 * y_row, chroma_step = 2 * chroma_row, out_step = 64 * across + (((out_width - width) << 2) & 0xFFFFFFF0u) * 4;
+    struct Range {
+        uint32_t at, size;
+    };
+    const Range written{out_at, down * out_step};
+    const uint32_t chroma_size = (2 * down - 1) * chroma_row + 2 * across;  // (to the last byte read: the texture may lie right behind)
+    const Range read[] = {{luma_at, down * y_step}, {blue_at, chroma_size}, {red_at, chroma_size}, {from, 20}, {to, 16}, {table, table_size}, {alpha, 4}, {sp - frame - copies, frame + copies}};
+    if (slow(written.at, written.size)) return false;
+    for (const Range& r : read)
+        if (slow(r.at, r.size) || r.at - written.at < written.size || written.at - r.at < r.size) return false;
+
+    // The tables: each what its factor makes of every byte.
+    float factor[5];
+    for (uint32_t t = 0; t < 5; ++t) {
+        const int zero = t == 4 ? kLumaZero : kChromaZero;
+        const uint32_t at = table + 1024 * t;
+        const float k = float_at(m, at + 4 * static_cast<uint32_t>(zero + 1));
+        const float size = k < 0 ? -k : k;
+        if (!(size > 1.0f / 1024 && size < 1024.0f)) return false;
+        F4 number = make4(static_cast<float>(-zero), static_cast<float>(1 - zero), static_cast<float>(2 - zero), static_cast<float>(3 - zero));
+        for (uint32_t i = 0; i < 256; i += 4, number = add(number, set4(4.0f)))
+            if (!same_bits(mul(number, set4(k)), row(m, at + 4 * i))) return false;
+        factor[t] = k;
+    }
+    const float a = float_at(m, alpha);
+    if (!(a > -1024.0f && a < 1024.0f)) return false;
+    const F4 all_alpha[4] = {set4(a), set4(a), set4(a), set4(a)};
+    const Colours k{set4(factor[4]), set4(factor[0]), set4(factor[1]), set4(factor[3]), set4(factor[2]), to_bytes(all_alpha)};
+
+    for (uint32_t t = 0; t < down - 1; ++t) {
+        const uint8_t* const y = m.base + luma_at + size_t{t} * y_step;
+        const uint8_t* const blue = m.base + blue_at + size_t{t} * chroma_step;
+        const uint8_t* const red = m.base + red_at + size_t{t} * chroma_step;
+        uint8_t* const out = m.base + out_at + size_t{t} * out_step;
+        uint32_t x = 0;
+        for (; x + 4 <= across; x += 4) four_tiles(k, y + 4 * x, y_row, blue + 2 * x, red + 2 * x, chroma_row, out + 64 * x);
+        if (const uint32_t rest = across - x) {
+            uint8_t luma[64] = {}, first[16] = {}, second[16] = {}, tiles[256];
+            for (uint32_t r = 0; r < 4; ++r) std::memcpy(luma + 16 * r, y + 4 * x + size_t{r} * y_row, 4 * rest);
+            for (uint32_t r = 0; r < 2; ++r) {
+                std::memcpy(first + 8 * r, blue + 2 * x + size_t{r} * chroma_row, 2 * rest);
+                std::memcpy(second + 8 * r, red + 2 * x + size_t{r} * chroma_row, 2 * rest);
+            }
+            four_tiles(k, luma, 16, first, second, 8, tiles);
+            std::memcpy(out + 64 * x, tiles, 64 * rest);
+        }
+    }
+
+    const uint32_t copy = sp - frame - copies;
+    uint8_t before[copies];
+    std::memcpy(before, m.base + copy, copies);
+    std::memcpy(m.base + copy, m.base + from, 20);
+    std::memcpy(m.base + copy + 32, m.base + to, 16);
+    write32_stack(m, copy, luma_at + (down - 1) * y_step);
+    write32_stack(m, copy + 4, blue_at + (down - 1) * chroma_step);
+    write32_stack(m, copy + 8, red_at + (down - 1) * chroma_step);
+    write32_stack(m, copy + 32, out_at + (down - 1) * out_step);
+    write32_stack(m, copy + 40, 4);
+    c.r[3] = copy, c.r[4] = copy + 32;
+    original(c);
+    std::memcpy(m.base + copy, before, copies);
+    c.r[8] = down;  // (the count of rows, which it keeps in its frame too)
+    write32_stack(m, sp - frame + 8, down);
+    return true;
+}
+
 }  // namespace native
+
+template <void (*original)(Cpu&), uint32_t tables, uint32_t alpha_at>
+QILIN_INLINE bool try_native_movie_colours(Cpu& c) { return native::movie_colours<tables, alpha_at, original>(c); }
 
 template <void (*original)(Cpu&)>
 QILIN_INLINE bool try_native_turn(Cpu& c) { return native::turn_vertices<native::Turn::plain, original>(c); }
@@ -447,6 +616,8 @@ template <void (*original)(Cpu&)>
 QILIN_INLINE bool try_native_turn_weighted(Cpu&) { return false; }
 template <void (*original)(Cpu&)>
 QILIN_INLINE bool try_native_turn_added(Cpu&) { return false; }
+template <void (*original)(Cpu&), uint32_t tables, uint32_t alpha_at>
+QILIN_INLINE bool try_native_movie_colours(Cpu&) { return false; }
 #endif
 
 }  // namespace qilin::rt

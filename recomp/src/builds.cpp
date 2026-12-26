@@ -289,6 +289,11 @@ constexpr MemoryRoutine kGeze8pMemory[] = {
     {"turn_vertices_added", 0x1B4, "bc0b5acf6bcbc7393bf601363159a11de262afbeea37da0fc4a26126298768a4", "try_native_turn_added<{}>"},
 };
 
+// The movie module's: a frame's colours (native_math.hpp), with where its tables and its alpha are.
+constexpr MemoryRoutine kGeze8pMovie[] = {
+    {"movie_colours", 0x4E0, "666e0414ba0cd7c2666f3bfdd75c88fbc650a1db5590d7f5d00349131c6e6568", "try_native_movie_colours<{}, 0x808DB040u, 0x80F22A28u>"},
+};
+
 // The OS's language codes, one bit each (builds.hpp).
 constexpr uint8_t kEnglish = 1u << 0;
 constexpr uint8_t kPalLanguages = 1u << 0 | 1u << 1 | 1u << 2 | 1u << 3 | 1u << 4;  // English, German, French, Spanish, Italian
@@ -309,6 +314,7 @@ constexpr Build kBuilds[] = {
         .default_language = 0,
         .card_game_codes = "GEZE GEZP GEZJ",
         .movie_sha256 = "975f22daf14337f79133478412659a4f4b5f863c79a33181f3e50d685fbbaf46",
+        .movie_routines = kGeze8pMovie,
     },
     {
         .disc_id = "GEZP8P",
