@@ -84,6 +84,7 @@
 #include "qilin/host/screen_rest.hpp"
 #include "qilin/host/quit_request.hpp"
 #include "qilin/host/start_mark.hpp"
+#include "qilin/host/thread_priority.hpp"
 #include <SDL3/SDL_hints.h>
 #include <SDL3/SDL_messagebox.h>
 #include <SDL3/SDL_timer.h>
@@ -450,6 +451,7 @@ int main(int argc, char** argv) {
     timeBeginPeriod(1);
 #endif
     billy::tune_process();  // Windows 11: no throttling when the window is hidden or covered
+    qilin::host::raise_through_desktop();  // (Linux: where the player has no right to one)
     // The main loop presents frames: ahead of shader compiles and cache saves.
     billy::set_this_thread_priority(billy::Priority::high);
     bool headless = false, offscreen = false;

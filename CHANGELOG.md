@@ -32,6 +32,7 @@
 - The launcher's Update button finishes. 0.6.0 and 0.6.1 still stay at "Unpacking and installing..." when updating to this version, though it is in place by then: end the launcher (on Windows with Task Manager, or restart the computer) and start it again.
 - The launcher waits longer for an antivirus that is still reading the game it has just built, and tries once more when one is in the way, where the build used to fail.
 - The launcher says so when its folder is on a drive that was taken out during a build, or when the drive with the temporary files is the full one.
+- Linux, Steam Deck, Mac and Android: on a device busy with other programs the game's work goes first, as it already did on Windows. On Android the system is also told how much time the game's pictures need, so that it gives them fast enough processor cores.
 - Building leaves less on the disk: the recompiled code goes once the game is built (not on a Mac), and on Linux no second copy of it stays in your home folder.
 - "Room on the disk" in the launcher also shows the download itself and what updates that didn't finish left beside it, which can be removed there.
 - The launcher's line on which file to choose is in German, French, Spanish and Italian too.

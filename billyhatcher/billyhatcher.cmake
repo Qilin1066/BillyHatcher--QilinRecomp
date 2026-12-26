@@ -90,7 +90,7 @@ include(cmake/pinned_sources.cmake)
 qilin_fetch_pinned_sources("${CMAKE_CURRENT_SOURCE_DIR}/host/shaders/post/third_party.txt" "${QILIN_POST_SOURCES}")
 
 add_library(qilin_host STATIC host/src/vulkan.cpp host/src/display.cpp host/src/post.cpp host/src/fsr_constants.cpp
-            host/src/capture.cpp host/src/audio.cpp host/src/wasapi.cpp host/src/paths.cpp host/src/image.cpp
+            host/src/capture.cpp host/src/audio.cpp host/src/thread_priority_desktop.cpp host/src/wasapi.cpp host/src/paths.cpp host/src/image.cpp
             host/src/computer.cpp host/src/quit_request.cpp host/src/start_mark.cpp)
 target_include_directories(qilin_host PUBLIC host/include PRIVATE ${QILIN_POST_SOURCES} runtime/include)  # (qilin/path.hpp)
 target_link_libraries(qilin_host PUBLIC qilin_volk qilin_rt PRIVATE SDL3::SDL3-static qilin_warnings)
@@ -140,6 +140,7 @@ set(billy_runtime_sources
 set(billy_fsr3_sources fsr3/fsr3_upscale.cpp fsr3/fsr3_fg.cpp fsr3/fsr3_inputs.cpp)
 list(TRANSFORM billy_fsr3_sources PREPEND ${billy_src}/)
 list(TRANSFORM billy_runtime_sources PREPEND ${billy_src}/)
+list(APPEND billy_runtime_sources ${CMAKE_CURRENT_SOURCE_DIR}/host/src/thread_priority.cpp)
 list(APPEND billy_runtime_sources ${billy_fsr3_sources})
 list(APPEND billy_runtime_sources ${CMAKE_CURRENT_SOURCE_DIR}/host/src/dsp_core.cpp ${CMAKE_CURRENT_SOURCE_DIR}/host/src/dsp_ax.cpp ${ipl_font_dir}/ipl_font.cpp)
 list(APPEND billy_runtime_sources ${CMAKE_CURRENT_SOURCE_DIR}/recomp/src/rel.cpp)  # (linking the movie module again: rel_module.cpp)
@@ -270,7 +271,7 @@ if(BUILD_TESTING)
         add_test(NAME qilin_paths_profile_test COMMAND qilin_paths_test --profile)
     endif()
     add_executable(billyhatcher_render_test billyhatcher/tests/render_test.cpp ${billy_src}/recorder.cpp ${billy_src}/latency.cpp
-                   ${billy_src}/texture.cpp ${billy_src}/pack_names.cpp ${billy_src}/renderer.cpp ${billy_src}/priority.cpp ${billy_src}/gpu.cpp
+                   ${billy_src}/texture.cpp ${billy_src}/pack_names.cpp ${billy_src}/renderer.cpp ${billy_src}/priority.cpp host/src/thread_priority.cpp ${billy_src}/gpu.cpp
                    ${billy_src}/interp.cpp ${billy_src}/mtxtag.cpp ${billy_src}/hud.cpp ${billy_src}/profile.cpp ${billy_fsr3_sources})
     target_include_directories(billyhatcher_render_test PRIVATE ${billy_src})
     target_link_libraries(billyhatcher_render_test PRIVATE qilin_dol qilin_host qilin_rt qilin_warnings)
@@ -353,7 +354,7 @@ if(BUILD_TESTING)
     endif()
 
     add_executable(billyhatcher_threads_test billyhatcher/tests/threads_test.cpp ${billy_src}/threads.cpp ${billy_src}/os.cpp
-                   ${billy_src}/restart.cpp ${billy_src}/priority.cpp ${ipl_font_dir}/ipl_font.cpp)  # (os.cpp's __OSReadROM)
+                   ${billy_src}/restart.cpp ${billy_src}/priority.cpp host/src/thread_priority.cpp ${ipl_font_dir}/ipl_font.cpp)  # (os.cpp's __OSReadROM)
     target_include_directories(billyhatcher_threads_test PRIVATE ${billy_src} host/include)  # (priority.cpp: phone_cores.hpp)
     target_link_libraries(billyhatcher_threads_test PRIVATE qilin_dol qilin_rt qilin_warnings)
     add_test(NAME billyhatcher_threads_test COMMAND billyhatcher_threads_test)
@@ -443,7 +444,7 @@ if(BUILD_TESTING)
     endforeach()
 
     # The DVD replacements over a small synthetic disc image (later.cpp: DVDCancelAsync's callback).
-    add_executable(billyhatcher_dvd_test billyhatcher/tests/dvd_test.cpp ${billy_src}/dvd.cpp ${billy_src}/later.cpp ${billy_src}/priority.cpp)
+    add_executable(billyhatcher_dvd_test billyhatcher/tests/dvd_test.cpp ${billy_src}/dvd.cpp ${billy_src}/later.cpp ${billy_src}/priority.cpp host/src/thread_priority.cpp)
     target_include_directories(billyhatcher_dvd_test PRIVATE ${billy_src} host/include)  # (priority.cpp: phone_cores.hpp)
     target_link_libraries(billyhatcher_dvd_test PRIVATE qilin_dol qilin_rt qilin_disc qilin_warnings Threads::Threads)  # (dvd.cpp's reader thread)
     add_test(NAME billyhatcher_dvd_test COMMAND billyhatcher_dvd_test)
@@ -501,7 +502,7 @@ if(BUILD_TESTING)
     endif()
     # The widened picture without the game: the setter's wrapper, which frames are wide, the HUD's placing.
     add_executable(billyhatcher_enhance_test billyhatcher/tests/enhance_test.cpp ${billy_src}/enhance.cpp ${billy_src}/hud.cpp
-                   ${billy_src}/recorder.cpp ${billy_src}/latency.cpp ${billy_src}/texture.cpp ${billy_src}/pack_names.cpp ${billy_src}/priority.cpp)
+                   ${billy_src}/recorder.cpp ${billy_src}/latency.cpp ${billy_src}/texture.cpp ${billy_src}/pack_names.cpp ${billy_src}/priority.cpp host/src/thread_priority.cpp)
     target_include_directories(billyhatcher_enhance_test PRIVATE ${billy_src} host/include)
     target_link_libraries(billyhatcher_enhance_test PRIVATE qilin_dol qilin_rt qilin_host qilin_warnings)  # (texture.cpp's packs: PNG files)
     add_test(NAME billyhatcher_enhance_test COMMAND billyhatcher_enhance_test)
@@ -518,3 +519,11 @@ if(BUILD_TESTING)
     target_link_libraries(billyhatcher_interp_test PRIVATE qilin_dol qilin_rt qilin_warnings)
     add_test(NAME billyhatcher_interp_test COMMAND billyhatcher_interp_test)
 endif()
+
+# The threads a picture waits for, ahead of the rest (thread_priority.hpp).
+add_executable(qilin_thread_priority_test host/tests/thread_priority_test.cpp host/src/thread_priority.cpp)
+target_include_directories(qilin_thread_priority_test PRIVATE host/include)
+target_link_libraries(qilin_thread_priority_test PRIVATE qilin_warnings Threads::Threads ${CMAKE_DL_LIBS})
+add_test(NAME qilin_thread_priority_test COMMAND qilin_thread_priority_test)
+add_test(NAME qilin_thread_priority_off_test COMMAND qilin_thread_priority_test off)
+set_tests_properties(qilin_thread_priority_off_test PROPERTIES ENVIRONMENT "QILIN_PRIORITY=normal")

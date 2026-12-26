@@ -16,6 +16,7 @@
 #include <vector>
 #include <atomic>
 
+#include "qilin/host/thread_priority.hpp"
 #include "qilin/rt/options.hpp"
 
 #include "build.hpp"
@@ -168,6 +169,7 @@ void poll_retrace() {
         g_late.worst_us = std::max(g_late.worst_us, late_us);
         if (late_us >= 1000) ++g_late.late_1ms;
         if (late_us >= 4000) ++g_late.late_4ms;
+        qilin::host::report_game_work(static_cast<int64_t>(period * 1000000 / (kTimerHz / 1000)));  // (Android: what the frame took)
         if (late >= period) {  // a whole frame behind: start again from now
             ++g_late.resyncs;
             g_next_retrace = now + period;
