@@ -92,25 +92,8 @@ final class DeviceBuild {
                 }
             }
         }
-        writeText(kit.resolve("compiler-id"), compilerId(context, kit));
+        ObjectKeys.writeId(tool(context, "qilin_clang").toPath(), kit);
         writeText(marker, version);
-    }
-
-    // What the compiled files depend on besides themselves: the compiler, and every header it may read,
-    // by their contents (an app update that brings the same ones keeps the files).
-    private static String compilerId(Context context, Path kit) throws IOException {
-        List<String> parts = new ArrayList<>(List.of(ObjectCache.digest(tool(context, "qilin_clang").toPath())));
-        for (String folder : List.of("include", "clang/include", "sysroot/usr/include")) {
-            List<Path> headers;
-            try (Stream<Path> found = Files.walk(kit.resolve(folder))) {
-                headers = found.filter(Files::isRegularFile).sorted().collect(Collectors.toList());
-            }
-            for (Path header : headers) {
-                parts.add(kit.relativize(header).toString());
-                parts.add(ObjectCache.digest(header));
-            }
-        }
-        return ObjectCache.key(parts);
     }
 
     static void run(Context context, Path directory, String stage, List<String> args)
@@ -318,22 +301,10 @@ final class DeviceBuild {
         List<String> flags = new ArrayList<>(List.of("--target=" + PLATFORM,
             "-std=c++23", "-O2", "-DNDEBUG", "-fPIC", "-ffp-contract=off", "-w", "-nostdinc"));
         flags.addAll(DeviceRecipe.compilerFlags());
-        List<String> common = new ArrayList<>(flags);
-        if (cache != null) {
-            common.add(readText(kit.resolve("compiler-id")));
-            try (Stream<Path> entries = Files.list(generated)) {
-                for (Path header : entries.filter(file -> file.toString().endsWith(".hpp")).sorted().collect(Collectors.toList())) {
-                    common.add(header.getFileName().toString());
-                    common.add(ObjectCache.digest(header));
-                }
-            }
-        }
+        final ObjectKeys known = cache == null ? null : new ObjectKeys(flags, kit, generated);
         for (int i = 0; i < sources.size(); ++i) {
-            if (cache != null) {
-                List<String> parts = new ArrayList<>(common);
-                parts.add(sources.get(i).getFileName().toString());
-                parts.add(ObjectCache.digest(sources.get(i)));
-                keys[i] = ObjectCache.key(parts);
+            if (known != null) {
+                keys[i] = known.key(sources.get(i));
                 Path kept = cache.find(keys[i]);
                 if (kept != null) {
                     objects[i] = kept.toString();

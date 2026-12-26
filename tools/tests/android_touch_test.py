@@ -33,6 +33,11 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run([a.java,'-cp',tmp,'io.github.qilin1066.billy.ImportCopyTest'],check=True)
     # (The compiled files a stopped build goes on from, and the phone's Vulkan version in words.)
     subprocess.run([a.java,'-cp',tmp,'io.github.qilin1066.billy.ObjectCacheTest'],check=True)
+    # What a kept file is known by: never taken for other flags, another compiler, header or source (ObjectKeys).
+    subprocess.run([a.javac,'-encoding','UTF-8','-cp',tmp,'-d',tmp,
+                    str(root/'tools/player-kit/android/app/src/main/java/io/github/qilin1066/billy/ObjectKeys.java'),
+                    str(root/'tools/tests/android/ObjectKeysTest.java')],check=True)
+    subprocess.run([a.java,'-cp',tmp,'io.github.qilin1066.billy.ObjectKeysTest'],check=True)
     subprocess.run([a.java,'-cp',tmp,'io.github.qilin1066.billy.VulkanSupportTest'],check=True)
     # (The saves zip: written, read back, and what it refuses.)
     subprocess.run([a.java,'-cp',tmp,'io.github.qilin1066.billy.SaveArchiveTest'],check=True)
