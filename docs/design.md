@@ -58,7 +58,7 @@ Each guest thread runs on a host thread of its own and exactly one runs at a tim
 
 ## Routines done natively
 
-A few of the game's own routines are lifted and also written out in C++ (`native_memory.hpp`: copies, fills, string length and compare; `native_math.hpp`: the SDK's `PSMTXCopy`, `PSMTXConcat`, `PSMTXTransApply` and `PSMTXMultVec`). Each is chosen by its place, its size and the SHA-256 of its code (`recomp/src/builds.cpp`), never by name. The matrix routines compute four lanes at a time, with one test for the whole routine that every result is an ordinary number; otherwise nothing has been written and the lifted original runs. Memory and every register come out bit for bit the same.
+A few of the game's own routines are lifted and also written out in C++ (`native_memory.hpp`: copies, fills, string length and compare; `native_math.hpp`: the SDK's `PSMTXCopy`, `PSMTXConcat`, `PSMTXTransApply` and `PSMTXMultVec`, and the game library's three loops that turn a model's vertices by a matrix). Each is chosen by its place, its size and the SHA-256 of its code (`recomp/src/builds.cpp`), never by name. The matrix routines compute four lanes at a time, with one test for the whole routine that every result is an ordinary number; otherwise nothing has been written and the lifted original runs. The vertex loops test each vertex: the original is called for one with another result, and for the last two, which leaves the registers as it does. Memory and every register come out bit for bit the same.
 
 ## Display lists kept decoded
 

@@ -12,7 +12,9 @@
 // loads and stores would show, and a CPU without the fused multiply-add.
 #pragma once
 
+#include <algorithm>
 #include <cstring>
+#include <initializer_list>
 
 #include "qilin/rt/cpu.hpp"
 
@@ -212,7 +214,141 @@ QILIN_INLINE void concat_frame(Cpu& c, Mem m) {
     write64_stack(m, sp - 24, fp::bits(c.ps0[31]));
 }
 
+// Six halves of 16 bits, a vertex's position and normal, as floats (times k): (x, y, z, nx) and (ny, nz, _, _),
+// or split between the two.
+struct Halves {
+    F4 a, b;
+};
+#if QILIN_PS_IMPL == 1
+QILIN_INLINE __m128i swap_halves(__m128i x) { return _mm_or_si128(_mm_slli_epi16(x, 8), _mm_srli_epi16(x, 8)); }
+template <bool split>
+QILIN_INLINE Halves halves(Mem m, uint32_t at, F4 k) {
+    int32_t last;
+    std::memcpy(&last, m.base + at + 8, 4);
+    const __m128i x = swap_halves(_mm_unpacklo_epi64(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(m.base + at)), _mm_cvtsi32_si128(last)));
+    const __m128i y = split ? _mm_srli_si128(x, 6) : _mm_unpackhi_epi64(x, x);
+    const auto floats = [&](__m128i h) { return mul(_mm_cvtepi32_ps(_mm_srai_epi32(_mm_unpacklo_epi16(h, h), 16)), k); };
+    return {floats(x), floats(y)};
+}
+// ... and back, as psq_st does (towards zero, and the nearest there is; ps::store_ints says how).
+QILIN_INLINE void put_halves(Mem m, uint32_t at, F4 a, F4 b, F4 k) {
+    const auto whole = [&](F4 v) {
+        const F4 x = mul(v, k);
+        return _mm_add_epi32(_mm_cvttps_epi32(x), _mm_cmpgt_epi32(_mm_castps_si128(x), _mm_set1_epi32(0x4EFFFFFF)));
+    };
+    const __m128i h = swap_halves(_mm_packs_epi32(whole(a), whole(b)));
+    const uint64_t low = static_cast<uint64_t>(_mm_cvtsi128_si64(h)), high = static_cast<uint64_t>(_mm_cvtsi128_si64(_mm_unpackhi_epi64(h, h)));
+#else
+template <bool split>
+QILIN_INLINE Halves halves(Mem m, uint32_t at, F4 k) {
+    uint32_t last;
+    std::memcpy(&last, m.base + at + 8, 4);
+    const int16x8_t x = vreinterpretq_s16_u8(vrev16q_u8(vcombine_u8(vld1_u8(m.base + at), vcreate_u8(last))));
+    const int16x4_t y = split ? vget_low_s16(vextq_s16(x, x, 3)) : vget_high_s16(x);
+    const auto floats = [&](int16x4_t h) { return mul(vcvtq_f32_s32(vmovl_s16(h)), k); };
+    return {floats(vget_low_s16(x)), floats(y)};
+}
+QILIN_INLINE void put_halves(Mem m, uint32_t at, F4 a, F4 b, F4 k) {
+    const int16x8_t h = vcombine_s16(vqmovn_s32(vcvtq_s32_f32(mul(a, k))), vqmovn_s32(vcvtq_s32_f32(mul(b, k))));
+    const uint64x2_t x = vreinterpretq_u64_u8(vrev16q_u8(vreinterpretq_u8_s16(h)));
+    const uint64_t low = vgetq_lane_u64(x, 0), high = vgetq_lane_u64(x, 1);
+#endif
+    // (Three of the first four, three of the second.)
+    const uint64_t six = (low & 0xFFFFFFFFFFFFu) | high << 48;
+    const uint32_t rest = static_cast<uint32_t>(high >> 16);
+    std::memcpy(m.base + at, &six, 8);
+    std::memcpy(m.base + at + 8, &rest, 4);
+}
+
+// The game library's three loops that turn a model's vertices by a matrix (r3: twelve floats, its three columns and
+// the translation). A vertex is six 16-bit numbers, position and normal (r5; quantized by GQR2). `plain`:
+// the results one after another (r4). With the other two each vertex has an entry of two halves (r6: a
+// place, and a weight quantized by GQR3): `weighted` multiplies by the weight, `added` adds that to the
+// vertex at the place among the results.
+//
+// The loops load ahead and leave their registers full of it. So the last two vertices are given to the
+// original, which leaves everything as it does after them all, and so is each vertex where a result isn't
+// ordinary. (It asks here again, and hears no: too few.)
+enum class Turn { plain, weighted, added };
+constexpr uint32_t kFewestTurned = 6;
+template <Turn how, void (*original)(Cpu&)>
+QILIN_OUTLINE bool turn_vertices(Cpu& c) {
+    constexpr unsigned count_in = how == Turn::plain ? 6 : 7;
+    const uint32_t vertices = c.r[count_in], matrix = c.r[3], out = c.r[4], in = c.r[5], entries = c.r[6];
+    const uint32_t g = c.gqr[2], w = c.gqr[3];
+    if (vertices - kFewestTurned > 0x10000u - kFewestTurned || !gqr0_floats(c) || (g & 0x00070007u) != 0x00070007u || !fused_here()) return false;
+    if constexpr (how != Turn::plain) {
+        if (((w >> 16) & 7) != 7) return false;
+    }
+    struct Range {
+        uint32_t at, size;
+    };
+    const auto slow = [](const Range& r) { return is_slow(r.at) || is_slow_n(r.at, r.size); };
+    // What is read (one vertex and entry past the last too), and the frame.
+    const Range read[] = {{matrix, 48}, {in, 12 * vertices + 12}, {how == Turn::plain ? matrix : entries, how == Turn::plain ? 48 : 4 * vertices + 4}, {c.r[1] - 128, 128}};
+    for (const Range& r : read)
+        if (slow(r)) return false;
+    const Mem m{c.mem, c};
+    Range written{out, 12 * vertices};
+    if constexpr (how == Turn::added) {
+        uint32_t least = 0xFFFF, most = 0;
+        for (uint32_t v = 0; v < vertices; ++v) {
+            const uint32_t place = read16(m, entries + 4 * v);
+            least = std::min(least, place), most = std::max(most, place);
+        }
+        written = {out + 12 * least, 12 * (most - least) + 12};
+    }
+    if (slow(written)) return false;
+    for (const Range& r : read)
+        if (r.at - written.at < written.size || written.at - r.at < r.size) return false;
+
+    const F4 x = vec(m, matrix, 0.0f), y = vec(m, matrix + 12, 0.0f), z = vec(m, matrix + 24, 0.0f), moved = vec(m, matrix + 36, 0.0f);
+    const F4 from = set4(fp::pow2f(-fp::signed_scale((g >> 24) & 63))), to = set4(fp::pow2f(fp::signed_scale((g >> 8) & 63)));
+    const float weight_from = fp::pow2f(-fp::signed_scale((w >> 24) & 63));
+    const auto by_original = [&](uint32_t v, uint32_t many) {
+        if constexpr (how != Turn::added) c.r[4] = out + 12 * v;
+        c.r[5] = in + 12 * v;
+        if constexpr (how != Turn::plain) c.r[6] = entries + 4 * v;
+        c.r[count_in] = many;
+        original(c);
+    };
+    for (uint32_t v = 0; v < vertices - 2; ++v) {
+        const Halves s = halves<false>(m, in + 12 * v, from);
+        Ordinary ok;
+        const F4 p0 = fma(x, lane<0>(s.a), moved), p1 = fma(y, lane<1>(s.a), p0), p2 = fma(z, lane<2>(s.a), p1);
+        const F4 n0 = mul(x, lane<3>(s.a)), n1 = fma(y, lane<0>(s.b), n0), n2 = fma(z, lane<1>(s.b), n1);
+        ok.mid(p0), ok.mid(p1), ok.mid(n0), ok.mid(n1);
+        F4 p = p2, n = n2;
+        uint32_t at = out + 12 * v;
+        if constexpr (how != Turn::plain) {
+            const uint32_t entry = entries + 4 * v;
+            const F4 weight = set4(static_cast<float>(static_cast<int16_t>(read16(m, entry + 2))) * weight_from);
+            ok.mid(p), ok.mid(n);
+            if constexpr (how == Turn::weighted) {
+                p = mul(p, weight), n = mul(n, weight);
+            } else {
+                at = out + 12 * read16(m, entry);
+                const Halves there = halves<true>(m, at, from);
+                p = fma(p, weight, there.a), n = fma(n, weight, there.b);
+            }
+        }
+        ok.last(p), ok.last(n);
+        if (ok.all()) [[likely]] put_halves(m, at, p, n, to);
+        else by_original(v, 1);
+    }
+    by_original(vertices - 2, 2);
+    c.r[count_in] = vertices - 1;
+    return true;
+}
+
 }  // namespace native
+
+template <void (*original)(Cpu&)>
+QILIN_INLINE bool try_native_turn(Cpu& c) { return native::turn_vertices<native::Turn::plain, original>(c); }
+template <void (*original)(Cpu&)>
+QILIN_INLINE bool try_native_turn_weighted(Cpu& c) { return native::turn_vertices<native::Turn::weighted, original>(c); }
+template <void (*original)(Cpu&)>
+QILIN_INLINE bool try_native_turn_added(Cpu& c) { return native::turn_vertices<native::Turn::added, original>(c); }
 
 // PSMTXCopy(src, dst)
 QILIN_INLINE bool try_native_mtx_copy(Cpu& c) {
@@ -305,6 +441,12 @@ template <uint32_t unit_at>
 QILIN_INLINE bool try_native_mtx_concat(Cpu&) { return false; }
 QILIN_INLINE bool try_native_mtx_trans_apply(Cpu&) { return false; }
 QILIN_INLINE bool try_native_mtx_mult_vec(Cpu&) { return false; }
+template <void (*original)(Cpu&)>
+QILIN_INLINE bool try_native_turn(Cpu&) { return false; }
+template <void (*original)(Cpu&)>
+QILIN_INLINE bool try_native_turn_weighted(Cpu&) { return false; }
+template <void (*original)(Cpu&)>
+QILIN_INLINE bool try_native_turn_added(Cpu&) { return false; }
 #endif
 
 }  // namespace qilin::rt

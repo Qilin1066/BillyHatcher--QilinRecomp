@@ -52,7 +52,7 @@ struct MemoryRoutine {
     std::string_view place;
     uint32_t size;
     std::string_view digest;  // SHA-256 of its bytes
-    const char* helper;       // the try_native_ function the lifter calls
+    const char* helper;       // the try_native_ function the lifter calls ({} in it: the lifted function's name)
 };
 
 // The console the build is for: what VI and the boot ROM report (vi.cpp, boot.cpp).
