@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- Windows: the start is a little shorter. The graphics driver is loaded while the window is made, not after it (0.13 s on the computer this was measured on).
 - "Previous saves": after the clock of your computer was ahead and then set right, the copies made since are listed under the date they were made on. They stood under a date still to come.
 - The launcher's download line and building time are wholly in German, French, Spanish and Italian: the time left and the seconds were in English.
 - "The image is damaged" is said only when the image is. A full drive or a folder that can't be written to is named for what it is.
