@@ -1711,7 +1711,8 @@ void between_frames(Target& t, Stream& st) {
     if (half.empty()) return check(false, "no picture between the two frames");
     // At 0.5 the camera is at 0.2. The mover is at -1.5: x = 320 + 64 * -1.7 = 211.2 (the frames: 192 and 230.4).
     const Blob mover = blob(half, 100, 20, 300, 130);
-    check(std::abs(mover.x - 211.2) < 1.0 && mover.n > 800, "half way, a moving object is half way: x " + num(mover.x) + " (211.2)");
+    // (Over 800 pixels as drawn without multisampling; with 2x those half covered at its edges are half white, not lit.)
+    check(std::abs(mover.x - 211.2) < 1.0 && mover.n > 700, "half way, a moving object is half way: x " + num(mover.x) + " (211.2)");
     // The bar is 64 pixels long: at 85 degrees it stands (blending the matrices' entries would leave a speck).
     const Blob bar = blob(half, 380, 20, 520, 150);
     check(bar.h > 45 && bar.w < 20 && std::abs(bar.x - (320 + 64 * 1.8)) < 1.5, "half way through a half turn, a bar stands on end: " +
@@ -2058,14 +2059,17 @@ void widened(Target& t, Stream& st) {
                          std::to_string(ys) + " lines (" + std::to_string(px.size() / 4 / (528 * ys)) + " wide)");
         if (!sized) continue;
         const auto at2 = [&](unsigned x, unsigned y, unsigned sub = 0) { return px.data() + (size_t(y * ys + ys / 2) * w + x * xs + sub) * 4; };
+        // (What it covers in all: with multisampling its edges may each take part of a column.)
         int line = 0;
-        for (unsigned c = 495 * xs; c < 506 * xs; ++c) line += px[(size_t(100 * ys) * w + c) * 4 + 1] > 128;
+        for (unsigned c = 495 * xs; c < 506 * xs; ++c) line += px[(size_t(100 * ys) * w + c) * 4 + 1];
+        line = (line + 127) / 255;
         check(line == int(ys), std::string(k.name) + ": a one-pixel line is " + std::to_string(line) + " columns wide (" + std::to_string(ys) + ")");
         // The copy's edge was at column 101, 37 texels into it: red up to 336, blue from 337, in every column of each.
         // Multisampled, the last column before the edge may hold up to half blue: GX's pixel centre
         // (7/12 of a pixel: recorder.cpp's pixel_center) moves the edge a twelfth of a console pixel
         // left, past a sample or two of that column where the columns are a half or a third as wide.
-        const auto edge_mix = [&](const uint8_t* p) { return p[1] <= 8 && std::abs(p[0] + p[2] - 255) <= 8 && p[2] <= 136; };
+        // (Red and blue are five bits each in the copy: half and half, with 2x, is 123 and 123.)
+        const auto edge_mix = [&](const uint8_t* p) { return p[1] <= 8 && std::abs(p[0] + p[2] - 255) <= 10 && p[2] <= 136; };
         bool edge = true;
         for (unsigned sub = 0; sub < xs; ++sub)
             edge = edge && (near(at2(336, 330, sub), 255, 0, 0, 8) || (t.renderer.msaa() > 1 && sub == xs - 1 && edge_mix(at2(336, 330, sub)))) &&
