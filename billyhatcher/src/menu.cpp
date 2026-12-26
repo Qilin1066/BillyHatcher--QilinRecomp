@@ -50,7 +50,23 @@ constexpr uint64_t kHintMs = 10000;    // how long the hint shows at the start
 constexpr uint64_t kBannerMs = 6000;   // and a capture's file name
 constexpr uint64_t kCaptureMs = 6000;  // how long a control waits to be pressed
 constexpr unsigned kCaptureFrames = 4; // F9: this many pictures in a row
+#if defined(QILIN_ANDROID)
+constexpr const char* kHint = "The Settings button or Back (controller: Back + Start): settings";  // (GameActivity.java's)
+constexpr const char* kKeys = "The Settings button or Back (controller: Back + Start): this menu.";
+#elif defined(QILIN_IOS)
+constexpr const char* kHint = "Controller: Back + Start (keyboard: F1 or Esc): settings";
+constexpr const char* kKeys = "Controller: Back + Start (keyboard: F1 or Esc): this menu.";
+#else
 constexpr const char* kHint = "F1 or Esc (controller: Back + Start): settings";
+constexpr const char* kKeys = "F1 or Esc (controller: Back + Start): this menu. F3: frame times. F9: capture frames for a report. F11 or Alt+Enter: full screen. F12: a screenshot.";
+#endif
+#if defined(QILIN_ANDROID)
+constexpr const char* kAutoScale = "Auto (the console's own size: %ux)";
+constexpr const char* kAutoScaleSays = "Auto is the console's own size. The GPU's work grows with the square.";
+#else
+constexpr const char* kAutoScale = "Auto (the window's size: %ux now)";
+constexpr const char* kAutoScaleSays = "Auto follows the window's height. The GPU's work grows with the square.";
+#endif
 // What an option that needs the game patched says beside it (enhance.hpp).
 constexpr const char* kNeedsAspect = "(not yet: needs the game's cameras, culling and HUD patched; the picture is 4:3)";
 constexpr const char* kNeedsFrameRate = "(not yet: the game's matrices can't be matched from one frame to the next, so no pictures can be drawn between its frames)";
@@ -1153,7 +1169,7 @@ void Menu::controls_page() {
                        "sticks, L or R is analogue; a key or button there presses all the way. A key presses one control.");
     ImGui::TextWrapped("Reset is the console's button: held while pressed, and the game's own reset follows (back to its start; anything "
                        "not yet saved is lost). Unused by default for that reason.");
-    ImGui::TextDisabled("F1 or Esc (controller: Back + Start): this menu. F3: frame times. F9: capture frames for a report. F11 or Alt+Enter: full screen. F12: a screenshot.");
+    ImGui::TextDisabled("%s", kKeys);
 }
 
 void Menu::display_page() {
@@ -1249,7 +1265,7 @@ void Menu::display_page() {
     {
         // The render resolution, with the size it gives.
         const auto name = [&](unsigned k) {
-            if (k == 0) std::snprintf(label, sizeof label, "Auto (the window's size: %ux now)", running_scale_);
+            if (k == 0) std::snprintf(label, sizeof label, kAutoScale, running_scale_);
             else std::snprintf(label, sizeof label, k == 1 ? "%ux, %ux%u (the original)" : "%ux, %ux%u", k, 640 * k, 480 * k);
             return label;
         };
@@ -1259,8 +1275,8 @@ void Menu::display_page() {
                 if (ImGui::Selectable(name(k), s_.scale == k)) s_.scale = k;
             ImGui::EndCombo();
         }
-        ImGui::TextDisabled(s_.scale == 0 ? "Auto follows the window's height. The GPU's work grows with the square."
-                                          : "The GPU's work grows with the square: 4x is 16 times the pixels of 1x.");
+        ImGui::TextDisabled("%s", s_.scale == 0 ? kAutoScaleSays
+                                                : "The GPU's work grows with the square: 4x is 16 times the pixels of 1x.");
     }
     int mode = int(s_.scaling);
     ImGui::RadioButton("Whole multiples (sharpest)", &mode, int(host::Scaling::integer));

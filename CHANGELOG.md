@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+- The first time you start the game, its language is your system's, if your disc has it. It was always English. A language you have chosen stays.
+- Android: with nothing set, the picture is drawn at the game's own size and frame rate, which asks far less of the phone. Both can be raised in the settings menu; what you have set stays.
+- Phones and tablets: a new installation pauses the game when a call or another app comes over it. The setting is in the menu, as before.
+- Phones and tablets: the hint at the start and the list of keys name what a phone has (Back, a controller's Back + Start) instead of F1 and F11.
+- Steam Deck: in game mode the game starts full screen. Its small window was enlarged and blurred.
+- When the game stops with an error, the launcher offers "Save crash report": one file with the logs and your newest F9 capture, to send with a report. Nothing is sent by itself.
+- Android: another game's disc image is refused after its first bytes, with its name. It was copied whole first.
 - Sound: on a Bluetooth headset whose microphone is in use, and other devices of a low sample rate, music and voices no longer have a harsh hiss or ringing over them. Every other device sounds exactly as before.
 - "Previous saves" lists each copy under the date it was made on, also after your computer's clock was ahead and then set right.
 - Memory cards: a file in the card's folder that can't be read (no right to it, a damaged disk) no longer keeps the game from making or importing saves. A message names the file and says to move it away.

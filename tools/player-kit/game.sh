@@ -55,6 +55,8 @@ write_game_txt() {
         printf 'step.2={qilin} lift main.dol --out {gen} --plans {kit}/plans --files 32 --movie-disc {input}\n'
         printf 'step.3={tool:qilin-dsp} lift main.dol --out {gen}/dsp_ucode.cpp\n'
         printf 'compile_memory_mb=1500\nbuild_space_mb=2048\ncache_mb=2048\nrun_args={input}\n'
+        # "Save crash report" once the game stopped with an error, with its newest F9 capture (its data folder's).
+        printf 'crash_report=1\ncrash_captures=captures\n'
         printf 'compiler=%s\n' "$3"
         if [ -n "${4:-}" ]; then printf 'compiler_args=%s\n' "$4"; fi
     } | if [ "${GAME_TXT_CRLF:-0}" = 1 ]; then sed 's/$/\r/'; else cat; fi > "$1"
