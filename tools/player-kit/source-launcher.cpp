@@ -230,6 +230,8 @@ std::expected<fs::path, std::string> install_update(const Kit& kit, const Releas
 
 void clean_after_update(const Kit&) {}
 bool restore_cut_off_update(const fs::path&) { return false; }  // (nothing is swapped here)
+std::vector<fs::path> update_leftovers(const Kit&) { return {}; }  // (nor left beside it)
+std::string remove_update_leftovers(const Kit&) { return {}; }
 
 // The relaunch after an update: build-billy.ps1 waits for this launcher to
 // close, builds the launcher again from the new code and opens it.
