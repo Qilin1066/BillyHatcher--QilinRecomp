@@ -1149,6 +1149,7 @@ int main(int argc, char** argv) {
         pipelines_of = nullptr;
         menu.reset();
         renderer.reset();
+        if (display) display->leave_pads();  // (the players keep their controllers and places)
         display.reset();
 #if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)  // (these show every fatal error already)
         // No device, or one lost as it is made: the end, by rt::fatal; the player sees why.
@@ -1178,7 +1179,6 @@ int main(int argc, char** argv) {
         newest_xfb = 0, newest_foretold = vi_pending = was_between = was_unlimited = false;
         arrived_ns = next_present_ns = 0;
         billy::interp::restart_cadence();
-        joined_pads = 0;
         wait_control_release = true, analog_waiting = false;
         drawing_again_at = billy::frame_count();
         if (audio && !focus_paused) audio->set_paused(false);
