@@ -288,6 +288,9 @@ int main() {
         bool kept = false;
         for (const auto& item : billy::save_backups(folder)) kept |= read(item.file) == "after the clock went back";
         check(kept, "is kept, not pruned at once as the oldest");
+        const auto by_clock = billy::save_backups(folder);
+        check(!by_clock.empty() && read(by_clock.front().file) == "after the clock went back" && by_clock.front().label.find("2200-") == std::string::npos,
+              "is offered first, under the date it was made at and not the one it is named by");
         // A copy cut short by a crash left its .tmp under the name the set-back clock gives next.
         std::ofstream(folder / "save-backups" / "card-a/GEZE8P-save.gci.history" / "00007258118400000002-000000.bak.tmp", std::ios::binary) << "cut short";
         write("after a copy was cut short");

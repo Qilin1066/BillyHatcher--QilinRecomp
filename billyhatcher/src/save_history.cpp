@@ -1,4 +1,5 @@
 #include "save_history.hpp"
+#include "file_time.hpp"
 #include "qilin/path.hpp"
 #include "qilin/rt/file.hpp"
 #include <utility>
@@ -438,6 +439,7 @@ std::vector<SaveBackup> save_backups(const fs::path& folder) {
             int64_t ticks = 0;
             const char* stamp_end = stamp.data() + stamp.size();
             const auto parsed = std::from_chars(stamp.data(), stamp_end, ticks);
+            ticks = qilin::kept_at(it->path(), ticks);
             const char* label = "Unknown date";
             char formatted[64]{};
             if (parsed.ec == std::errc{} && parsed.ptr == stamp_end && ticks >= 0 && std::in_range<std::time_t>(ticks / 1000000)) {

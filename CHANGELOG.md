@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- "Previous saves": after the clock of your computer was ahead and then set right, the copies made since are listed under the date they were made on. They stood under a date still to come.
 - The launcher's download line and building time are wholly in German, French, Spanish and Italian: the time left and the seconds were in English.
 - "The image is damaged" is said only when the image is. A full drive or a folder that can't be written to is named for what it is.
 - Windows: with a very long folder path, the launcher finds the files of a disc's folder, on a network drive too.
