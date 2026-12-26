@@ -1395,8 +1395,8 @@ int main(int argc, char** argv) {
                 continue;
             }
         }
-#if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)
-        // [display] pause_unfocused: another window has the focus, the game parks (its time stopped, its
+#if !defined(QILIN_IOS)  // (iPadOS: out of the front is the background, above)
+        // [display] pause_unfocused: another window (Android: another app) has the focus, the game parks (its time stopped, its
         // sound paused) as for the menu, the last picture kept on screen; back when it has the focus again
         // (the controls held then are let go first). Not before the first picture, nor while a save is waited for.
         if (display && display->sdl_window()) {

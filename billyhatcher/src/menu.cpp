@@ -1220,6 +1220,8 @@ void Menu::display_page() {
     }
     ImGui::Checkbox("Pause when another window has the focus", &s_.pause_unfocused);
     ImGui::Checkbox("Pause when the computer has slept", &s_.pause_asleep);
+#elif defined(QILIN_ANDROID)  // (iPadOS holds an app out of the front by itself)
+    ImGui::Checkbox("Pause when another app is in front", &s_.pause_unfocused);  // (split screen, the notifications, a call's screen)
 #endif
 
     ImGui::SeparatorText("Picture");
