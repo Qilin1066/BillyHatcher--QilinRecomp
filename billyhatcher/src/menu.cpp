@@ -26,6 +26,7 @@
 #include "enhance.hpp"
 #include "menu_language.hpp"
 #include "menu_widgets.hpp"
+#include "pad_words.hpp"
 #include "os.hpp"
 #include "save_history.hpp"
 #include "video.hpp"
@@ -300,6 +301,7 @@ Menu::Menu(host::Display& display, Settings& settings, std::filesystem::path fol
 // One pass's ImGui frame: the window's input and size through SDL, or (scripted, offscreen) the picture's size at 60 a second.
 void Menu::new_frame() {
     follow_scale(static_cast<SDL_Window*>(display_.sdl_window()), dpi_, s_.menu_scale, scaled_for_);
+    qilin::text::name_buttons();
     ImGui_ImplVulkan_NewFrame();
     if (sdl_backend_) {
         // SDL's ImGui backend shows the cursor again at every NewFrame: not while it is hidden for resting.

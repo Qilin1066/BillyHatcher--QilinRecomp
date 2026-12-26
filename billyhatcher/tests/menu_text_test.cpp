@@ -288,6 +288,18 @@ void test_messages() {
        "billy.ini: 2 Zeilen waren nicht lesbar und stehen wieder auf dem Standard:\n  line 3: vsync ist true oder false\n  ... (der Rest steht im Protokoll)");
 }
 
+// The names on the player's controller stand in for an Xbox 360 pad's (pad_words.hpp).
+void test_button_names() {
+    namespace say = qilin::text;
+    static constexpr say::ButtonWords kPad{"Create + Options"};
+    const Language before = say::g_language.exchange(Language::English);
+    say::g_buttons = &kPad;
+    check(say::say("(controller: Back + Start)") == "(controller: Create + Options)", "a controller's own Back and Start");
+    say::g_buttons = nullptr;
+    check(say::say("Back + Start") == "Back + Start", "an Xbox 360 pad's names");
+    say::g_language = before;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -311,6 +323,7 @@ int main(int argc, char** argv) {
     test_table();
     test_code(folder, {argv + 2, argv + argc});
     test_messages();
+    test_button_names();
     ImGui::EndFrame();
     ImGui::DestroyContext();
     std::printf("%s: %zu phrases\n", g_failures ? "FAILED" : "ok", std::size(kPhrases));
