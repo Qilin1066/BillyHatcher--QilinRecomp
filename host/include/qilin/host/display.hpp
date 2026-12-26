@@ -70,6 +70,9 @@ public:
     struct Controller { std::string key, name; uint32_t id; };
     std::vector<Controller> controllers() const;
     void set_player_controllers(const std::array<std::string, kPlayerPlaces>& identities);
+    // Just before this display goes and another is made in its place (after a lost graphics device): the
+    // controllers stay open, each with its id and its player's place, and the next display takes them over.
+    void leave_pads();
     void reset_player_order();
     int joined_pads() const;  // how many have had a button pressed
     bool pad_connected(int place) const;
