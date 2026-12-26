@@ -379,6 +379,25 @@ if(BUILD_TESTING)
     set_tests_properties(billyhatcher_settings_folder_test PROPERTIES PASS_REGULAR_EXPRESSION "billy.ini is a folder, not the settings file"
                          FAIL_REGULAR_EXPRESSION "FAIL")
 
+    # The settings menu in its languages: every text has its phrase (menu_text.hpp), and every page fits a
+    # computer's window and, drawn as a phone or tablet has it, theirs. No window and no graphics card.
+    if(NOT QILIN_IOS AND NOT ANDROID)
+        add_executable(billyhatcher_menu_text_test billyhatcher/tests/menu_text_test.cpp)
+        target_include_directories(billyhatcher_menu_text_test PRIVATE ${billy_src})
+        target_link_libraries(billyhatcher_menu_text_test PRIVATE qilin_imgui qilin_warnings)
+        add_test(NAME billyhatcher_menu_text_test COMMAND billyhatcher_menu_text_test ${CMAKE_SOURCE_DIR}/billyhatcher/src ${CMAKE_SOURCE_DIR}/host ${CMAKE_SOURCE_DIR}/runtime)
+        foreach(test billyhatcher_menu_layout_test billyhatcher_menu_layout_phone_test)
+            add_executable(${test} billyhatcher/tests/menu_layout_test.cpp ${billy_src}/settings.cpp ${billy_src}/save_history.cpp)
+            target_include_directories(${test} PRIVATE ${billy_src})
+            target_link_libraries(${test} PRIVATE qilin_host qilin_imgui qilin_dol qilin_rt SDL3::SDL3-static qilin_warnings)
+            add_test(NAME ${test} COMMAND ${test})
+        endforeach()
+        target_compile_definitions(billyhatcher_menu_layout_phone_test PRIVATE QILIN_MENU_HANDHELD=1)
+        if(NOT MSVC)  # menu.cpp's Vulkan structures, {sType} with the rest zeroed
+            set_source_files_properties(billyhatcher/tests/menu_layout_test.cpp PROPERTIES COMPILE_OPTIONS -Wno-missing-field-initializers)
+        endif()
+    endif()
+
     add_executable(billyhatcher_card_test billyhatcher/tests/card_test.cpp ${billy_src}/card.cpp ${billy_src}/later.cpp
                    ${billy_src}/save_history.cpp)
     target_include_directories(billyhatcher_card_test PRIVATE ${billy_src} host/include)
