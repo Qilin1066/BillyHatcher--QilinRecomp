@@ -1,0 +1,32 @@
+# android_text_test.py: texts of the Android app that no player reads in the app: the logs' and reports', the self-test's,
+# names, and faults of the app's own kit.
+Invalid path in the compiler kit
+ at a time (
+ kept from an earlier build)\n
+: its compiler was ended for want of memory; again on its own\n
+QILIN STAND-IN
+Self-test compiler version
+Self-test disc reader
+The disc reader read a different main.dol from the stand-in disc.
+Self-test recompiler
+Self-test audio recompiler
+The self-test linked an empty library.
+Preparing the game on this device\n
+Could not make the game runtime read-only.
+Billy Hatcher and the Giant Egg (USA)
+one part 
+\"message\": \"
+ was ended by Android for want of memory: started again\n
+Android doesn't say how the game ended
+quota exceeded
+ failed: No space left on device
+Android 13+ · ARM64 · Vulkan 1.3
+SELFTEST OK\n
+SELFTEST FAILED: 
+Billy Hatcher and the Giant Egg
+EIO (
+ENODEV (
+ENXIO (
+ENOTCONN (
+Android refused the service
+Android refused the notification

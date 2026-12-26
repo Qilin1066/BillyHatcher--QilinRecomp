@@ -55,7 +55,7 @@ public final class LauncherActivity extends Activity {
         main.post(() -> {
             busyStatus = text;
             WorkService.say(text);
-            if (current != null && busy) current.status.setText(text);
+            if (current != null && busy) current.status.setText(Say.it(current, text));
         });
     }
     private static void finished(String title, String text) {
@@ -120,13 +120,13 @@ public final class LauncherActivity extends Activity {
     // A slider for a percentage of the touch controls' looks (100: as they come), with its value in words.
     private void percent(LinearLayout view, android.content.SharedPreferences preferences, String key, String name, int least, int most) {
         TextView words = new TextView(this); view.addView(words);
-        android.widget.SeekBar bar = new android.widget.SeekBar(this); bar.setContentDescription(name); view.addView(bar);
+        android.widget.SeekBar bar = new android.widget.SeekBar(this); bar.setContentDescription(Say.it(this, name)); view.addView(bar);
         int now = Math.max(least, Math.min(most, preferences.getInt(key, 100)));
-        words.setText(name + ": " + now + "%");
+        words.setText(Say.it(LauncherActivity.this, name + ": " + now + "%"));
         bar.setMax((most - least) / 5); bar.setProgress((now - least) / 5);
         bar.setOnSeekBarChangeListener(new android.widget.SeekBar.OnSeekBarChangeListener() {
             @Override public void onProgressChanged(android.widget.SeekBar b, int step, boolean byPlayer) {
-                words.setText(name + ": " + (least + step * 5) + "%");
+                words.setText(Say.it(LauncherActivity.this, name + ": " + (least + step * 5) + "%"));
                 if (byPlayer) preferences.edit().putInt(key, least + step * 5).apply();
             }
             @Override public void onStartTrackingTouch(android.widget.SeekBar b) {}
@@ -141,17 +141,17 @@ public final class LauncherActivity extends Activity {
         int pad = Math.round(20 * getResources().getDisplayMetrics().density);
         view.setPadding(pad, pad, pad, pad);
         TextView title = new TextView(this);
-        title.setText("Billy Hatcher"); title.setTextSize(28);
+        title.setText(Say.it(this, "Billy Hatcher")); title.setTextSize(28);
         title.setTypeface(null, android.graphics.Typeface.BOLD); view.addView(title);
         TextView notice = new TextView(this);
-        notice.setText("Experimental Android build\nAndroid 13+ · ARM64 · Vulkan 1.3");
+        notice.setText(Say.it(this, "Experimental Android build\nAndroid 13+ · ARM64 · Vulkan 1.3"));
         notice.setTextSize(14); notice.setPadding(0, 8, 0, pad); view.addView(notice);
         status = new TextView(this); status.setTextSize(18);
         status.setTypeface(null, android.graphics.Typeface.BOLD); view.addView(status);
         TextView instruction = new TextView(this);
-        instruction.setText(DeviceBuild.installed(this)
+        instruction.setText(Say.it(this, DeviceBuild.installed(this)
             ? "Choose your own USA game image. The app will copy it and build the game on this device."
-            : "Choose the same USA game image you used on your PC. It is saved on this phone, so allow space for a full copy.");
+            : "Choose the same USA game image you used on your PC. It is saved on this phone, so allow space for a full copy."));
         instruction.setPadding(0, 8, 0, 12); view.addView(instruction);
         choose = new Button(this); choose.setAllCaps(false); view.addView(choose);
         choose.setOnClickListener(v -> {
@@ -159,7 +159,7 @@ public final class LauncherActivity extends Activity {
             pick(i, IMPORT);
         });
         // A copy of a large image from a slow drive takes minutes: it can be stopped, and nothing changes.
-        stop = new Button(this); stop.setText("Cancel copy"); stop.setAllCaps(false); view.addView(stop);
+        stop = new Button(this); stop.setText(Say.it(this, "Cancel copy")); stop.setAllCaps(false); view.addView(stop);
         stop.setOnClickListener(v -> {
             if (importing.get()) stopImport.set(true);
             else if (building != null) {
@@ -169,18 +169,18 @@ public final class LauncherActivity extends Activity {
             stop.setEnabled(false);
             progress("Stopping…");
         });
-        play = new Button(this); play.setText("Play"); play.setAllCaps(false); view.addView(play);
+        play = new Button(this); play.setText(Say.it(this, "Play")); play.setAllCaps(false); view.addView(play);
         play.setOnClickListener(v -> {
             if (DeviceBuild.ready(this)) startGame(80);
             else buildGame();
         });
         android.content.SharedPreferences preferences = getSharedPreferences("controls", MODE_PRIVATE);
-        CheckBox touch = new CheckBox(this); touch.setText("Use touch controls");
+        CheckBox touch = new CheckBox(this); touch.setText(Say.it(this, "Use touch controls"));
         touch.setChecked(preferences.getBoolean("touch", true)); view.addView(touch);
         touch.setOnCheckedChangeListener((button, checked) -> preferences.edit().putBoolean("touch", checked).apply());
         percent(view, preferences, "touchSize", "Size of the touch controls", 50, 150);
         percent(view, preferences, "touchOpacity", "Strength of the touch controls", 20, 100);
-        Button help = new Button(this); help.setText("Controls & setup help"); help.setAllCaps(false); view.addView(help);
+        Button help = new Button(this); help.setText(Say.it(this, "Controls & setup help")); help.setAllCaps(false); view.addView(help);
         help.setOnClickListener(v -> message("Playing Billy Hatcher",
             (DeviceBuild.installed(this)
               ? "Game image: choose your own GEZE8P, GEZP8P or GEZJ8P image (ISO, GCM, CISO, GCZ, RVZ or WIA, or a ZIP or 7Z with one in it) and tap Build game. USA revision 0 is verified. The app copies it, so it needs that much free space. The build goes on while you use another app or the screen is off, and a notification says when it is done; stopped halfway, it goes on from there.\n\n"
@@ -188,8 +188,8 @@ public final class LauncherActivity extends Activity {
             + "Touch controls: the stick at the bottom left moves Billy. A, B, X and Y sit as on a GameCube controller at the bottom right, with Z above them; L and R are at the sides and Start at the top. Drag anywhere else on the right half to turn the camera (the C-stick).\n\n"
             + "Tap Settings in-game for the touch-operated settings menu.\n\n"
             + "With a controller in use the touch controls disappear until you touch the screen again; they can be switched off as well. Settings stays available either way.\n\n"
-            + "Android's Back opens and closes the settings menu (Quit the game is there). The game's reset and restoring a save close the game for a moment and open it again. Device testing is still needed."));
-        log = new Button(this); log.setText("Save troubleshooting log"); log.setAllCaps(false); view.addView(log);
+            + "Android's Back opens and closes the settings menu (Quit the game is there). The game's reset and restoring a save close the game for a moment and open it again."));
+        log = new Button(this); log.setText(Say.it(this, "Save troubleshooting log")); log.setAllCaps(false); view.addView(log);
         log.setOnClickListener(v -> {
             if (!logFile().isFile()) { message("No log yet", "Build or start the game first."); return; }
             pick(new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("text/plain")
@@ -197,28 +197,28 @@ public final class LauncherActivity extends Activity {
         });
         // The saves (the memory cards, the previous saves and the settings) in one zip the player keeps:
         // uninstalling the app, or a new phone, lost them all.
-        saves = new Button(this); saves.setText("Export saves"); saves.setAllCaps(false); view.addView(saves);
+        saves = new Button(this); saves.setText(Say.it(this, "Export saves")); saves.setAllCaps(false); view.addView(saves);
         saves.setOnClickListener(v -> {
             if (!saveFolder(this).isDirectory()) { message("No saves yet", "Play the game first."); return; }
             pick(new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("application/zip")
                 .addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_TITLE, "billy-hatcher-saves.zip"), EXPORT_SAVES);
         });
-        restore = new Button(this); restore.setText("Import saves"); restore.setAllCaps(false); view.addView(restore);
-        restore.setOnClickListener(v -> new AlertDialog.Builder(this).setTitle("Import saves")
-            .setMessage("Replace this phone's saves with those in a saves zip exported by this app? Saves the zip doesn't hold are kept. "
-                + "Quit the game first if it is open (Settings, Quit).")
-            .setNegativeButton("Cancel", null)
-            .setPositiveButton("Choose the zip", (dialog, which) -> pick(new Intent(Intent.ACTION_OPEN_DOCUMENT)
+        restore = new Button(this); restore.setText(Say.it(this, "Import saves")); restore.setAllCaps(false); view.addView(restore);
+        restore.setOnClickListener(v -> new AlertDialog.Builder(this).setTitle(Say.it(this, "Import saves"))
+            .setMessage(Say.it(this, "Replace this phone's saves with those in a saves zip exported by this app? Saves the zip doesn't hold are kept. "
+                + "Quit the game first if it is open (Settings, Quit)."))
+            .setNegativeButton(Say.it(this, "Cancel"), null)
+            .setPositiveButton(Say.it(this, "Choose the zip"), (dialog, which) -> pick(new Intent(Intent.ACTION_OPEN_DOCUMENT)
                 .setType("application/zip").addCategory(Intent.CATEGORY_OPENABLE), IMPORT_SAVES))
             .show());
         // The disc's copy and the build take gigabytes: they can be taken off the device, the saves kept.
-        remove = new Button(this); remove.setText("Remove the game from this device…"); remove.setAllCaps(false); view.addView(remove);
+        remove = new Button(this); remove.setText(Say.it(this, "Remove the game from this device…")); remove.setAllCaps(false); view.addView(remove);
         remove.setOnClickListener(v -> {
             long mb = (discFile(this).length() + DeviceBuild.library(this).length()) >> 20;
-            new AlertDialog.Builder(this).setTitle("Remove the game?")
-                .setMessage("The disc image's copy and the build are taken off this device (about " + mb + " MB). The saves are kept: "
-                    + "choose the disc image again to play on where you were.")
-                .setNegativeButton("Cancel", null).setPositiveButton("Remove", (dialog, which) -> removeGame()).show();
+            new AlertDialog.Builder(this).setTitle(Say.it(this, "Remove the game?"))
+                .setMessage(Say.it(this, "The disc image's copy and the build are taken off this device (about " + mb + " MB). The saves are kept: "
+                    + "choose the disc image again to play on where you were."))
+                .setNegativeButton(Say.it(this, "Cancel"), null).setPositiveButton(Say.it(this, "Remove"), (dialog, which) -> removeGame()).show();
         });
         android.widget.ScrollView scroll = new android.widget.ScrollView(this);
         scroll.addView(view); setContentView(scroll);
@@ -296,7 +296,7 @@ public final class LauncherActivity extends Activity {
         if (busy) return;
         play.setEnabled(false);
         if (looks > 0 && gameRunning()) {
-            status.setText("The last game is still ending…");
+            status.setText(Say.it(this, "The last game is still ending…"));
             waiting = () -> startGame(looks - 1);
             play.postDelayed(waiting, 100);
             return;
@@ -330,7 +330,7 @@ public final class LauncherActivity extends Activity {
                     java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.APPEND);
             } catch (java.io.IOException ignored) {}
             String shown = result.trim();
-            main.post(() -> { busy = false; busyStatus = ""; if (current != null) { current.update(); current.status.setText(shown); } });
+            main.post(() -> { busy = false; busyStatus = ""; if (current != null) { current.update(); current.status.setText(Say.it(this, shown)); } });
         }, "self-test").start();
     }
     private static File saveFolder(Context c) { return new File(c.getFilesDir(), "qilin"); }
@@ -353,19 +353,19 @@ public final class LauncherActivity extends Activity {
         choose.setEnabled(!busy); log.setEnabled(!busy); saves.setEnabled(!busy); restore.setEnabled(!busy); remove.setEnabled(!busy);
         remove.setVisibility(discFile(this).isFile() ? android.view.View.VISIBLE : android.view.View.GONE);
         boolean copying = busy && importing.get(), builds = busy && building != null;
-        stop.setText(builds ? "Stop build" : "Cancel copy");
+        stop.setText(Say.it(this, builds ? "Stop build" : "Cancel copy"));
         stop.setVisibility(copying || builds ? android.view.View.VISIBLE : android.view.View.GONE);
         stop.setEnabled(copying && !stopImport.get() || builds && !stopBuild);
-        if (busy) { play.setEnabled(false); status.setText(busyStatus); return; }
+        if (busy) { play.setEnabled(false); status.setText(Say.it(this, busyStatus)); return; }
         int vulkan = vulkanVersion();
         boolean supported = VulkanSupport.enough(vulkan);
         boolean imported = discFile(this).isFile();
         boolean ready = imported && DeviceBuild.ready(this), away = !imported && storageAway();
         if (away) choose.setEnabled(false);
-        status.setText(!supported ? VulkanSupport.status(vulkan)
-            : ready ? "Ready to play" : imported ? "Ready to build your game" : away ? STORAGE_AWAY : "Choose your game to get started");
-        choose.setText(discFile(this).isFile() ? "Change game image" : "Choose game image");
-        play.setText(DeviceBuild.installed(this) && !ready ? "Build game" : "Play");
+        status.setText(Say.it(this, !supported ? VulkanSupport.status(vulkan)
+            : ready ? "Ready to play" : imported ? "Ready to build your game" : away ? STORAGE_AWAY : "Choose your game to get started"));
+        choose.setText(Say.it(this, discFile(this).isFile() ? "Change game image" : "Choose game image"));
+        play.setText(Say.it(this, DeviceBuild.installed(this) && !ready ? "Build game" : "Play"));
         play.setEnabled(supported && imported);
     }
     private void removeGame() {
@@ -432,7 +432,7 @@ public final class LauncherActivity extends Activity {
     private void message(String title, String text) {
         // A build or copy can end after Android has closed this screen: no dialog on a closed screen.
         if (isFinishing() || isDestroyed()) return;
-        new AlertDialog.Builder(this).setTitle(title).setMessage(text).setPositiveButton("OK", null).show();
+        new AlertDialog.Builder(this).setTitle(Say.it(this, title)).setMessage(Say.it(this, text)).setPositiveButton("OK", null).show();
     }
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
