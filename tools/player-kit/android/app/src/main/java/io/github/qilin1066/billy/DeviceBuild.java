@@ -33,8 +33,8 @@ final class DeviceBuild {
     private static final boolean X86_64 = System.getProperty("os.arch", "").contains("x86_64");
     private static final String TRIPLE = X86_64 ? "x86_64-linux-android" : "aarch64-linux-android";
     private static final String PLATFORM = TRIPLE + "33";
-    // One compiler's peak for one lifted file (the desktop kit's compile_memory_mb: game.sh).
-    private static final long COMPILE_MEMORY_MB = 1500;
+    // At most this many compilers at once: a phone's small cores and its heat gain little past that.
+    private static final int MAX_COMPILERS = 6;
 
     private DeviceBuild() {}
 
@@ -292,13 +292,11 @@ final class DeviceBuild {
         });
     }
 
-    // How many compilers run at once: one per core, no more than fit in the memory Android can still
-    // give before it starts closing apps (this one among them).
-    private static int compilersAtOnce(Context context, int files) throws IOException {
+    // The memory the compilers may take: what Android can still give before it starts closing apps (this one among them).
+    private static CompileRoom compileRoom(Context context) {
         ActivityManager.MemoryInfo memory = new ActivityManager.MemoryInfo();
         context.getSystemService(ActivityManager.class).getMemoryInfo(memory);
-        long fit = (memory.availMem - memory.threshold) / (COMPILE_MEMORY_MB << 20);
-        return (int) Math.max(1, Math.min(Math.min(fit, files), Runtime.getRuntime().availableProcessors()));
+        return new CompileRoom(memory.availMem - memory.threshold);
     }
 
     // The generated code compiled and linked with the runtime into libmain.so in the stage folder:
@@ -314,7 +312,7 @@ final class DeviceBuild {
         String clang = tool(context, "qilin_clang").getPath();
         Path include = kit.resolve("sysroot/usr/include");
         // Several at a time, the largest first, as many as the cores and the free memory allow (one
-        // compiler's peak is COMPILE_MEMORY_MB).
+        // compiler takes what its file's size says: CompileRoom).
         String[] objects = new String[sources.size()], keys = new String[sources.size()];
         List<Integer> order = new ArrayList<>();
         List<String> flags = new ArrayList<>(List.of("--target=" + PLATFORM,
@@ -346,7 +344,9 @@ final class DeviceBuild {
         }
         final int kept = sources.size() - order.size();
         order.sort(java.util.Comparator.comparingLong((Integer i) -> -sources.get(i).toFile().length()));
-        int jobs = compilersAtOnce(context, Math.max(1, order.size()));
+        final CompileRoom room = compileRoom(context);
+        final int jobs = order.isEmpty() ? 1 : room.atOnce(sources.get(order.get(order.size() / 2)).toFile().length(),
+            Math.min(Math.min(MAX_COMPILERS, order.size()), Runtime.getRuntime().availableProcessors()));
         appendLog(context, "\nCompiling " + order.size() + " files, " + jobs + " at a time (" + kept + " kept from an earlier build)\n");
         progress.accept("Compiling " + kept + " of " + sources.size() + " files…");
         ExecutorService pool = Executors.newFixedThreadPool(jobs);
@@ -368,7 +368,14 @@ final class DeviceBuild {
                 String name = sources.get(i).getFileName().toString();
                 commands.set(i, compile);
                 compiles.submit(() -> {
-                    if (!compileOne(context, stage, name, compile)) return i;
+                    int taken = room.enter(sources.get(i).toFile().length());
+                    boolean whole = true;
+                    try {
+                        whole = compileOne(context, stage, name, compile);
+                    } finally {
+                        room.leave(taken, !whole);
+                    }
+                    if (!whole) return i;
                     if (cache != null) objects[i] = cache.keep(keys[i], new java.io.File(object).toPath()).toString();
                     return -1;
                 });
