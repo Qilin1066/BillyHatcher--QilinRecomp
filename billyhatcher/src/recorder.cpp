@@ -1213,7 +1213,8 @@ void build_lights(const uint32_t* xf, State& s) {
 
 void build_xf_regs(const uint32_t* xf, State& s) {
     // Projection.
-    const float* p = reinterpret_cast<const float*>(xf + 0x1020);
+    float p[6];
+    std::memcpy(p, xf + 0x1020, sizeof p);  // (by their bits: words read through a float pointer, a compiler may take them for unset)
     float m[16] = {};
     if (xf[0x1026] == 0) {  // perspective
         m[0] = p[0], m[2] = p[1], m[5] = p[2], m[6] = p[3], m[10] = p[4], m[11] = p[5], m[14] = -1.0f;
