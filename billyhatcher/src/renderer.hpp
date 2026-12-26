@@ -102,6 +102,10 @@ public:
     // request_scale is, between two frames (the GPU idle, the EFB made again with its picture).
     void set_msaa(unsigned samples);
     unsigned msaa() const;      // what set_msaa asked for, after the device's limit
+    // Whether a cut-out whose depth is tested before texturing has its alpha test made for each sample too
+    // (smoothed edges). Not on Apple's: Metal ignores the shader's sample mask where the early tests are on.
+    // BILLY_EARLY_COVER=0 takes their way elsewhere, to test it.
+    static bool early_cover();
     unsigned samples() const;   // those drawn with (less than msaa() for want of graphics memory)
     unsigned max_msaa() const;  // the device's most (1: none)
     // AMD FSR 3 (docs/design.md, "FSR 3"): `ratio` 0 off, 1 anti-aliasing alone (native), 1.5,

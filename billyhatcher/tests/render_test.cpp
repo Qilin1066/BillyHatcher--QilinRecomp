@@ -3077,6 +3077,38 @@ void steep_cutout(Target& t, Gx& g) {
     t.renderer.set_msaa(before);
 }
 
+// A cut-out whose depth is tested, and written, before texturing (BP 0x43 bit 6).
+void early_edge(Target& t, Gx& g) {
+    const unsigned before = t.renderer.msaa();
+    // The test's edge along a slope of alpha, on black: the same picture wherever Z is, smoothed with multisampling and
+    // hard without. With red behind it, none shows through where Z came first: the dropped samples kept their depth.
+    // (Hard with it too, so unlike, where Renderer::early_cover says no: Metal.)
+    for (const unsigned samples : {1u, 2u, 4u, 8u}) {
+        t.renderer.set_msaa(samples);
+        if (t.renderer.msaa() != samples) continue;
+        const auto edge = [&](bool early, bool behind) {
+            g.BP(0x43, early ? 1u << 6 : 0u), g.BP(0xF3, 128u | (4u << 16) | (7u << 19));
+            draw(g, 0x80, {{100, 200, -0.2f, 0, 255, 0, 0}, {600, 200, -0.2f, 0, 255, 0, 40}, {600, 220, -0.2f, 0, 255, 0, 255}, {100, 220, -0.2f, 0, 255, 0, 215}});
+            g.BP(0x43, 0), g.BP(0xF3, (7u << 16) | (7u << 19));
+            if (behind) quad(g, 100, 200, 600, 220, -0.5f, 255, 0, 0);
+            return t.finish(g);
+        };
+        const auto late = edge(false, false), first = edge(true, false), over = edge(true, true);
+        int mixed = 0, differ = 0, red = 0;
+        for (int y = 201; y < 219; ++y)
+            for (int x = 101; x < 599; ++x) {
+                mixed += at(first, x, y)[1] > 0 && at(first, x, y)[1] < 255;
+                differ += std::memcmp(at(late, x, y), at(first, x, y), 3) != 0;
+                red += at(over, x, y)[0] > 0;
+            }
+        const bool smooth = samples > 1 && billy::Renderer::early_cover();
+        check((smooth ? mixed >= 100 && mixed <= 1500 : mixed <= (samples > 1 ? 10 : 0)) && (differ == 0 || (samples > 1 && !smooth)) && red == 0,
+              "a cut-out's edge with Z before the TEV, " + std::to_string(samples) + "x: " + std::to_string(mixed) + " pixels mixed, " + std::to_string(differ) +
+                  " unlike Z after it, " + std::to_string(red) + " with red from behind");
+    }
+    t.renderer.set_msaa(before);
+}
+
 // FSR 3's motion pass draws the scene's triangles over the scene's own depth, by another vertex shader:
 // its positions must be gx.vert's to the last bit. Here gx.vert writes the depth of a few hundred
 // overlapping triangles under matrices with no round numbers, and the motion pass must then find
@@ -6066,6 +6098,7 @@ int main(int argc, char** argv) {
         coordinates_across(t, st, gpu.large_points && gpu.max_point_size >= 16.0f);
         cover_counts(t, g);
         steep_cutout(t, g);
+        early_edge(t, g);
         motion_pass(gpu);
         stream_begin(st), st.end_frame(), st.send();
         t.shown();
