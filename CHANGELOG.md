@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- The game needs less of the processor, with the same pictures and sound: models that don't change are prepared once and kept, and the console's matrix routines run faster. Preparing a picture of a stage takes about 30% less time, one of the title about half.
 - Sound: on a Bluetooth headset whose microphone is in use, and other devices of a low sample rate, music and voices no longer have a harsh hiss or ringing over them. Every other device sounds exactly as before.
 - "Previous saves" lists each copy under the date it was made on, also after your computer's clock was ahead and then set right.
 - Memory cards: a file in the card's folder that can't be read (no right to it, a damaged disk) no longer keeps the game from making or importing saves. A message names the file and says to move it away.

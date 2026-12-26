@@ -43,6 +43,7 @@
 #include "gx.hpp"
 #include "hud.hpp"
 #include "hw.hpp"
+#include "kept_geometry.hpp"
 #include "os.hpp"
 #include "recorder.hpp"
 #include "renderer.hpp"
@@ -911,6 +912,145 @@ void strips_and_lists(Target& t, Gx& g) {
 
 // A texture of one I8 value, 8x4 (one tile), in guest memory.
 void i8_texture(uint32_t phys, uint8_t value) { std::memset(rt::guest_ptr(0x80000000u | phys), value, 32); }
+
+// A display list's run of primitives kept decoded (record_kept_run), in each of the compact vertex
+// layouts, with normals of its own and without: from its second time it comes from the geometry kept for
+// all frames, with the vertices and the picture decoding it gives; one whose array elements or commands
+// were written is decoded anew, and kept again some frames later; and a vertex without a normal has the
+// last one sent, kept or not.
+void kept_runs(Target& t, Gx& g) {
+    const char* const off = std::getenv("BILLY_KEEP_LISTS");
+    const bool keeps = !(off && *off == '0') && !std::getenv("BILLY_FULL_VERTICES");
+    constexpr uint32_t kPlaces = 0x00680000u, kNormals = 0x00682000u, kColours = 0x00684000u;
+    const auto word = [](uint32_t at_, uint32_t w) {
+        for (uint32_t b = 0; b < 4; ++b) rt::guest_ptr(0x80000000u | at_)[b] = uint8_t(w >> (24 - 8 * b));
+    };
+    struct Kind {
+        uint8_t layout;
+        const char* name;
+    };
+    int sent = 0;
+    for (const Kind kind : {Kind{gx::kLayoutLit, "lit"}, Kind{gx::kLayoutGround, "ground"}, Kind{gx::kLayoutTiny, "tiny"}, Kind{gx::kLayoutSmall, "small"}}) {
+        const std::string of = std::string(" (") + kind.name + ")";
+        const bool lit = kind.layout == gx::kLayoutLit, ground = kind.layout == gx::kLayoutGround, small = kind.layout == gx::kLayoutSmall;
+        g.setup();
+        // Position by an 8-bit index; lit: a normal and the colour so too; ground: the colour; the others: the
+        // colour direct, and three texture coordinates of two bytes for the small one.
+        g.CP(0x50, (2u << 9) | (lit ? 2u << 11 : 0u) | (lit || ground ? 2u << 13 : 1u << 13));
+        g.CP(0x60, small ? 1u | (1u << 2) | (1u << 4) : 0u);
+        g.CP(0x70, 1u | (4u << 1) | (4u << 10) | (5u << 14) | (1u << 21));
+        g.CP(0x80, 1u | (1u << 9));
+        g.CP(0xA0, kPlaces), g.CP(0xB0, 12), g.CP(0xA1, kNormals), g.CP(0xB1, 12), g.CP(0xA2, kColours), g.CP(0xB2, 4);
+        const auto place = [&](uint32_t i, float x, float y) { word(kPlaces + 12 * i, f2u(x)), word(kPlaces + 12 * i + 4, f2u(y)), word(kPlaces + 12 * i + 8, f2u(-0.5f)); };
+        // Four squares side by side, a primitive each.
+        std::vector<uint8_t> list;
+        size_t each = 0;
+        for (uint32_t q = 0; q < 4; ++q) {
+            const float x = 40.0f + 100.0f * float(q);
+            place(4 * q, x, 40), place(4 * q + 1, x + 60, 40), place(4 * q + 2, x + 60, 100), place(4 * q + 3, x, 100);
+            const uint8_t red = uint8_t(50 * (q + 1));
+            word(kColours + 4 * q, uint32_t{red} << 24 | 0x641EFFu);
+            const size_t begin = list.size();
+            list.insert(list.end(), {0x80, 0, 4});
+            for (uint32_t v = 0; v < 4; ++v) {
+                word(kNormals + 12 * (4 * q + v), f2u(float(v))), word(kNormals + 12 * (4 * q + v) + 4, f2u(float(q))), word(kNormals + 12 * (4 * q + v) + 8, f2u(1.0f));
+                list.push_back(uint8_t(4 * q + v));
+                if (lit) list.push_back(uint8_t(4 * q + v));
+                if (lit || ground) list.push_back(uint8_t(q));
+                else list.insert(list.end(), {red, 100, 30, 255});
+                if (small) list.insert(list.end(), {uint8_t(v), 1, 2, uint8_t(q), 4, 5});
+            }
+            each = list.size() - begin;
+        }
+        // A frame of the run, every byte its draws give the vertex shader in `bytes`.
+        uint32_t serial = 1000;
+        std::vector<uint8_t> bytes;
+        const auto frame = [&](bool may_keep, bool& kept) {
+            gx::RunDrawn run{};
+            kept = may_keep && gx::record_kept_run(g.regs(), list.data(), list.size(), 0x00690000u, ++serial, run);
+            if (kept) check(run.bytes == list.size() && run.primitives == 4 && run.vertices == 16, "a kept run is its four primitives" + of);
+            else
+                for (size_t at_ = 0; at_ < list.size(); at_ += each) gx::record_primitive(g.regs(), list[at_], &list[at_ + 3], 4);
+            g.BP(0x49, 0), g.BP(0x4A, 639u | (527u << 10)), g.BP(0x4B, kXfb >> 5), g.BP(0x4D, 640 / 16), g.BP(0x4E, 256), g.BP(0x52, 1u << 14);
+            gx::record_copy(g.regs(), 1u << 14);
+            bytes.clear();
+            const auto add = [&](const void* p, size_t n) { bytes.insert(bytes.end(), static_cast<const uint8_t*>(p), static_cast<const uint8_t*>(p) + n); };
+            std::vector<uint8_t> px;
+            while (auto f = gx::next_frame(0)) {
+                for (const gx::Draw& d : f->draws) {
+                    if (d.index_count != 24) continue;  // (the clear's)
+                    check(d.pipeline.small_vertices == kind.layout && (d.kept != 0) == kept, "the run's draw is of its layout" + of);
+                    gx::with_vertices(*f, d, [&](const auto* v) {
+                        for (uint32_t i = 0; i < d.index_count; ++i) add(&v[gx::indices_of(*f, d)[d.first_index + i]], sizeof *v);
+                    });
+                    add(&d.constants, sizeof d.constants);
+                }
+                t.renderer.render(*f);
+                gx::recycle_frame(std::move(f));
+            }
+            px = t.read(t.renderer.xfb(kXfb));
+            g.clear();
+            return px;
+        };
+        const auto same = [&](const std::vector<uint8_t>& px, const char* what) {
+            const std::vector<uint8_t> had = bytes;
+            bool kept;
+            check(px == frame(false, kept), std::string("the picture of ") + what + " is the one decoding gives" + of);
+            check(had == bytes && !bytes.empty(), std::string("the vertices of ") + what + " are the ones decoding gives" + of);
+        };
+        bool kept;
+        auto px = frame(true, kept);
+        check(!kept && near(at(px, 70, 70), 50, 100, 30) && near(at(px, 370, 70), 200, 100, 30), "a run's first time is decoded" + of);
+        frame(true, kept), frame(true, kept);  // (the kept geometry makes its first room, for vertices and then for indices)
+        for (int i = 0; i < 3; ++i) {
+            px = frame(true, kept);
+            check(kept == keeps, "a run's next times come from the kept geometry" + of);
+        }
+        same(px, "a kept run");
+        // Another normal sent before it: the vertices without one have it, and what is kept isn't wrong.
+        // (One no run before this had: a run is kept for each of a few normals.)
+        for (int times = 0; times < 2; ++times) {
+            const float n = float(++sent) / 16.0f;
+            const uint32_t vcd[2] = {g.cp[0x50], g.cp[0x60]};
+            g.CP(0x50, (2u << 9) | (2u << 11) | (1u << 13)), g.CP(0x60, 0);
+            word(kNormals + 12 * 100, f2u(n));
+            std::vector<uint8_t> one = {0x90, 0, 3};
+            for (int v = 0; v < 3; ++v) one.insert(one.end(), {0, 100, 0, 0, 0, 0});  // (a triangle of no size)
+            gx::record_primitive(g.regs(), one[0], &one[3], 3);
+            g.CP(0x50, vcd[0]), g.CP(0x60, vcd[1]);
+            frame(true, kept);
+            check(!kept || lit || ground, "a run whose vertices hold the last normal isn't drawn with another" + of);
+            for (int i = 0; i < 3; ++i) px = frame(true, kept);
+            check(kept == keeps, "and is kept with it" + of);
+            same(px, "a run after another normal");
+        }
+        // One place moved down: this frame already shows it.
+        place(2, 100, 200), place(3, 40, 200);
+        px = frame(true, kept);
+        check(!kept && near(at(px, 70, 150), 50, 100, 30), "a run whose array was written is decoded anew" + of);
+        for (int i = 0; i < 4; ++i) px = frame(true, kept);
+        check(kept == keeps && near(at(px, 70, 150), 50, 100, 30), "and kept again some frames later" + of);
+        same(px, "the run kept again");
+        // Its first primitive names the second square's places instead.
+        for (uint32_t v = 0; v < 4; ++v) list[3 + v * ((each - 3) / 4)] = uint8_t(4 + v);
+        px = frame(true, kept);
+        check(!kept && near(at(px, 70, 70), 0, 0, 0), "a run whose commands changed is decoded anew" + of);
+        for (int i = 0; i < 6; ++i) px = frame(true, kept);
+        check(kept == keeps, "and kept again" + of);
+        same(px, "the run with new commands");
+        // Room for more than there is: the renderer makes its buffers anew.
+        if (keeps) {
+            gx::kept_geometry().place(gx::KeptGeometry::row_of(kind.layout), 1u << 16);
+            for (int k = 0; k < 4; ++k) check(frame(true, kept) == px && kept, "a kept run as its room grows, and after" + of);
+        }
+        // A decal (GXSetCoPlanar): its depth is the triangle's before it, primitive by primitive.
+        g.BP(0x00, (1u << 4) | (1u << 19));
+        gx::RunDrawn run{};
+        check(!gx::record_kept_run(g.regs(), list.data(), list.size(), 0x00690000u, ++serial, run), "a decal's run isn't kept" + of);
+        g.BP(0x00, 1u << 4);
+    }
+    g.CP(0x80, 0);
+}
 
 void z_textures(Target& t, Gx& g) {
     for (int early = 0; early < 2; ++early) {
@@ -5828,6 +5968,8 @@ int main(int argc, char** argv) {
         clear_after_lines(t, g);
         planned_passes(t, g);
         strips_and_lists(t, g);
+        kept_runs(t, g);  // (before any vertex has a tangent: the ones after it carry it on, and none is kept)
+        g.setup();
         z_textures(t, g);
         depth_copy(t, g);
         copy_memory_rewritten(t, g);

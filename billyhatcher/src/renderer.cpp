@@ -36,6 +36,7 @@
 #include "qilin/host/cache_file.hpp"
 #include "qilin/host/phone_cores.hpp"
 #include "interp.hpp"
+#include "kept_geometry.hpp"
 #include "recorder.hpp"
 #include "priority.hpp"
 #include "texture.hpp"
@@ -200,6 +201,7 @@ struct Slot {
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;
     Buffer vertices, indices, states, staging;
+    std::vector<Buffer> old_buffers;  // kept geometry's this frame outgrew, which frames before it may still read: gone once its fence has passed
     std::vector<Buffer> ahead_staging;  // make_ahead's, whose texels its frame's commands copy
     // FSR 3: the frame's blocks, then those of last frame's matrices and their table (the scene's motion).
     Buffer before;
@@ -803,12 +805,11 @@ struct Renderer::Impl {
         vkCmdBeginRendering(cmd, &ri);
         const uint32_t at = 0;
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, motion_layout, 0, 1, &before_set, 1, &at);
-        vkCmdBindIndexBuffer(cmd, s.indices.buffer, 0, VK_INDEX_TYPE_UINT32);
         vkCmdSetDepthTestEnable(cmd, VK_TRUE);
         vkCmdSetDepthWriteEnable(cmd, VK_FALSE);
         vkCmdSetDepthCompareOp(cmd, VK_COMPARE_OP_LESS_OR_EQUAL);
         set_stencil(cmd, Stencil::kOff, 0);
-        int bound = -1;
+        int bound = -1, bound_geometry = -1;
         for (size_t pi = 0; pi <= scene.end; ++pi) {
             if (scene.draws[pi] != 3) continue;
             const gx::Draw& d = f.draws[f.packets[pi].index];
@@ -819,11 +820,9 @@ struct Renderer::Impl {
             const uint8_t layout = std::min<uint8_t>(d.pipeline.small_vertices, gx::kLayoutLit);
             if (int(layout) != bound) {
                 vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, motion_pipelines[layout]);
-                const VkBuffer buffers[2] = {s.vertices.buffer, s.vertices.buffer};
-                const VkDeviceSize offsets[2] = {vertices_at(layout), second_at(layout)};
-                vkCmdBindVertexBuffers(cmd, 0, 2, buffers, offsets);
                 bound = layout;
             }
+            if (geometry_of(d) != bound_geometry) bind_geometry(cmd, s, d), bind_indices(cmd, s, d), bound_geometry = geometry_of(d);
             vkCmdSetViewport(cmd, 0, 1, &vp);
             vkCmdSetScissor(cmd, 0, 1, &r);
             vkCmdSetCullMode(cmd, VkCullModeFlags(d.cull));
@@ -1128,6 +1127,22 @@ struct Renderer::Impl {
     static bool has_constants(uint8_t layout) { return layout == gx::kLayoutGround || layout == gx::kLayoutLit; }
     // What binding 1 reads: zeros, or for ground and lit draws their constants (by instance: the draw's firstInstance, ground_instance).
     VkDeviceSize second_at(uint8_t layout) const { return has_constants(layout) ? constants_at : zeros_at; }
+    // The kept geometry (kept_geometry.hpp), a buffer a row, for the frames of every slot: what a frame's
+    // draws name in it is never written while they may be drawn.
+    Buffer kept[gx::KeptGeometry::kRows];
+    gx::KeptGeometry::Held kept_held;
+    // The buffers a draw's vertices (with binding 1's: second_at) and indices are in; and which of them, to
+    // bind them only as it changes.
+    void bind_geometry(VkCommandBuffer cmd, const Slot& s, const gx::Draw& d) const {
+        const uint8_t layout = d.pipeline.small_vertices;
+        const VkBuffer buffers[2] = {d.kept ? kept[gx::KeptGeometry::row_of(layout)].buffer : s.vertices.buffer, s.vertices.buffer};
+        const VkDeviceSize offsets[2] = {d.kept ? 0 : vertices_at(layout), second_at(layout)};
+        vkCmdBindVertexBuffers(cmd, 0, 2, buffers, offsets);
+    }
+    void bind_indices(VkCommandBuffer cmd, const Slot& s, const gx::Draw& d) const {
+        vkCmdBindIndexBuffer(cmd, d.kept ? kept[gx::KeptGeometry::kIndices].buffer : s.indices.buffer, 0, VK_INDEX_TYPE_UINT32);
+    }
+    static uint8_t geometry_of(const gx::Draw& d) { return uint8_t(d.pipeline.small_vertices | d.kept << 4); }
     std::vector<uint32_t> ground_instance;  // this frame's draws': their constants' place (ground and lit draws; 0 for the rest)
     double spec_ms = 0;      // time the worker spent compiling (under spec_lock)
     uint64_t spec_count = 0;
@@ -2416,7 +2431,8 @@ struct Renderer::Impl {
         *where = {on_gpu, 0};
     }
     unsigned moves_said = 0;  // (the first few said)
-    bool on_gpu_mapped(Buffer& b, VkDeviceSize size, VkBufferUsageFlags usage) {
+    // (`for_frame`: a frame's buffer. One that finds no room says so, and none is tried after it.)
+    bool on_gpu_mapped(Buffer& b, VkDeviceSize size, VkBufferUsageFlags usage, bool for_frame = true) {
         constexpr VkMemoryPropertyFlags kWant = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                                                 VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
         VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
@@ -2434,6 +2450,7 @@ struct Renderer::Impl {
         if (mai.memoryTypeIndex == ~0u || vkAllocateMemory(gpu.device, &mai, nullptr, &b.memory) != VK_SUCCESS) {
             vkDestroyBuffer(gpu.device, b.buffer, nullptr);
             b = {};
+            if (!for_frame) return false;
             no_gpu_mapped = true;
             rt::log("render: the GPU reads the frames' vertices and states from the host's memory from now on (none of its own is mapped, or it is full)");
             return false;
@@ -2442,6 +2459,27 @@ struct Renderer::Impl {
         check(vkBindBufferMemory(gpu.device, b.buffer, b.memory, 0), "vkBindBufferMemory");
         check(vkMapMemory(gpu.device, b.memory, 0, VK_WHOLE_SIZE, 0, &b.mapped), "vkMapMemory");
         return true;
+    }
+
+    // The kept geometry up to what `f` draws of it, into memory both on the GPU and mapped where there is
+    // such, else the host's. Returns the bytes written: once a run, not once a frame. (A longer buffer is
+    // written anew, and the one before goes when this slot comes round again: every frame that read it,
+    // and every picture between, has been waited for by then.)
+    size_t upload_kept(Slot& s, const gx::Frame& f) {
+        for (Buffer& b : s.old_buffers) b.destroy(gpu);
+        s.old_buffers.clear();
+        uint8_t* to[gx::KeptGeometry::kRows];
+        for (unsigned r = 0; r < gx::KeptGeometry::kRows; ++r) {
+            const VkDeviceSize bytes = VkDeviceSize{f.kept[r]} * gx::KeptGeometry::kBytes[r];
+            if (kept[r].size < bytes) {
+                if (kept[r].size) s.old_buffers.push_back(kept[r]), kept[r] = {};
+                const VkBufferUsageFlags usage = r == gx::KeptGeometry::kIndices ? VK_BUFFER_USAGE_INDEX_BUFFER_BIT : VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+                if (no_gpu_mapped || !on_gpu_mapped(kept[r], bytes, usage, false)) kept[r] = Buffer::host_visible(gpu, bytes, usage);
+                kept_held.room[r] = 0;
+            }
+            to[r] = static_cast<uint8_t*>(kept[r].mapped);
+        }
+        return gx::kept_geometry().copy(f, kept_held, to);
     }
 
     // ---- a frame
@@ -3645,10 +3683,11 @@ struct Renderer::Impl {
             write_buffers(f, s);
         else
             post_writing(f, s);
+        const size_t kept_bytes = upload_kept(s, f);
         {
             auto& st = gx::recorder_stats();
             st.upload_ns.fetch_add(gx::now_ns() - upload0, std::memory_order_relaxed);  // (this thread's part; write_buffers adds its own)
-            st.upload_bytes.fetch_add(vertex_bytes + f.indices.size() * 4 + state_bytes, std::memory_order_relaxed);
+            st.upload_bytes.fetch_add(vertex_bytes + f.indices.size() * 4 + state_bytes + kept_bytes, std::memory_order_relaxed);
             st.upload_state_bytes.fetch_add(state_bytes, std::memory_order_relaxed);
         }
 
@@ -3686,7 +3725,7 @@ struct Renderer::Impl {
         VkPrimitiveTopology last_topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
         bool topology_valid = false;
         bool need_bind = true;
-        uint8_t bound_small = 0;
+        uint8_t bound_geometry = 0;  // (geometry_of; with need_bind: none yet)
         // BILLY_PROBE=x,y (EFB pixels, at 1x): for the frame BILLY_DFF
         // captured, read that pixel's colour and depth after every packet and
         // log the packets that change it, with their state. For finding which
@@ -3849,14 +3888,12 @@ struct Renderer::Impl {
                 set_dynamic_blend(rec, db.key);  // kept across GX pipelines; copies and clears reset it below
                 blend_key = db.key, blend_set = true;
             }
-            if (need_bind || d.pipeline.small_vertices != bound_small) {
-                const VkBuffer buffers[2] = {s.vertices.buffer, s.vertices.buffer};
-                const VkDeviceSize offsets[2] = {vertices_at(d.pipeline.small_vertices), second_at(d.pipeline.small_vertices)};
-                vkCmdBindVertexBuffers(rec, 0, 2, buffers, offsets);
-                bound_small = d.pipeline.small_vertices;
+            if (need_bind || geometry_of(d) != bound_geometry) {
+                if (need_bind || d.kept != bound_geometry >> 4) bind_indices(rec, s, d);
+                bind_geometry(rec, s, d);
+                bound_geometry = geometry_of(d);
             }
             if (const uint32_t at = s.constants_of[d.state] * uint32_t(sizeof(gx::DrawConstants)); need_bind || at != bound_constants) {
-                if (need_bind) vkCmdBindIndexBuffer(rec, s.indices.buffer, 0, VK_INDEX_TYPE_UINT32);
                 vkCmdBindDescriptorSets(rec, VK_PIPELINE_BIND_POINT_GRAPHICS, gx_layout, 0, 1, &states_set, 1, &at);
                 bound_constants = at, need_bind = false;
             }
@@ -4269,6 +4306,7 @@ struct Renderer::Impl {
             Slot& s = *each;
             for (Spare& g : s.garbage) g.image.destroy(gpu);
             for (Buffer& b : s.ahead_staging) b.destroy(gpu);
+            for (Buffer& b : s.old_buffers) b.destroy(gpu);
             s.vertices.destroy(gpu);
             s.indices.destroy(gpu);
             s.states.destroy(gpu);
@@ -4280,6 +4318,7 @@ struct Renderer::Impl {
             vkDestroyFence(gpu.device, s.fence, nullptr);
             vkDestroyCommandPool(gpu.device, s.pool, nullptr);
         }
+        for (Buffer& b : kept) b.destroy(gpu);
         for (VkDescriptorPool p : texture_pools) vkDestroyDescriptorPool(gpu.device, p, nullptr);
         for (auto& [k, t] : textures) t.image.destroy(gpu);
         if (efb_depth_sampler) vkDestroySampler(gpu.device, efb_depth_sampler, nullptr);

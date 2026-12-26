@@ -39,6 +39,7 @@
 // one also in the top or bottom third by a share of its height, through the
 // same copy of the projection (a translation added to rows 0 and 1).
 #include "hud.hpp"
+#include "kept_geometry.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -166,15 +167,11 @@ void extent(const gx::Frame& f, const gx::Draw& d, const gx::State& s, const V* 
     if (d.direct)
         for (uint32_t i = from; i < end; ++i) one(v[d.first_index + i]);
     else
-        for (uint32_t i = from; i < end; ++i) one(v[f.indices[d.first_index + i]]);
+        for (const uint32_t* ix = gx::indices_of(f, d) + d.first_index; from < end; ++from) one(v[ix[from]]);
 }
 // The same for any of the vertex layouts.
 void extent_of(const gx::Frame& f, const gx::Draw& d, const gx::State& s, float lo[2], float hi[2], uint32_t from = 0, uint32_t count = ~0u) {
-    if (d.pipeline.small_vertices == gx::kLayoutGround) extent(f, d, s, f.ground.data(), lo, hi, from, count);
-    else if (d.pipeline.small_vertices == gx::kLayoutLit) extent(f, d, s, f.lit.data(), lo, hi, from, count);
-    else if (d.pipeline.small_vertices == gx::kLayoutTiny) extent(f, d, s, f.tiny.data(), lo, hi, from, count);
-    else if (d.pipeline.small_vertices) extent(f, d, s, f.small.data(), lo, hi, from, count);
-    else extent(f, d, s, f.vertices.data(), lo, hi, from, count);
+    gx::with_vertices(f, d, [&](const auto* v) { extent(f, d, s, v, lo, hi, from, count); });
 }
 
 }  // namespace

@@ -56,6 +56,18 @@ The European SDK differs where Mario Kart's European one does: no `VIGetDTVStatu
 
 Each guest thread runs on a host thread of its own and exactly one runs at a time; the scheduler (`threads.cpp`) hands the guest CPU over where the guest OS would switch. Interrupts (the retrace, the DSP, the disc, the pixel engine) arrive at safe points. The retrace is a timed interrupt from the host clock at the console's 59.94 Hz, or locked to the display's refresh where that is close enough. The game's time base runs from a monotonic guest clock that stands still while the game is parked (the settings menu).
 
+## Routines done natively
+
+A few of the game's own routines are lifted and also written out in C++ (`native_memory.hpp`: copies, fills, string length and compare; `native_math.hpp`: the SDK's `PSMTXCopy`, `PSMTXConcat`, `PSMTXTransApply` and `PSMTXMultVec`). Each is chosen by its place, its size and the SHA-256 of its code (`recomp/src/builds.cpp`), never by name. The matrix routines compute four lanes at a time, with one test for the whole routine that every result is an ordinary number; otherwise nothing has been written and the lifted original runs. Memory and every register come out bit for bit the same.
+
+## Display lists kept decoded
+
+Nearly every vertex the game draws is in a display list made as a model was loaded, the same ones each picture (a stage: 64,400 of 65,400). A run (the primitives of one vertex format that follow each other in a list) is decoded once, at its second time, and its vertices and triangle indices stay in the GPU's buffers for all frames (`recorder.cpp`, `record_kept_run`; `kept_geometry.hpp`; `Draw::kept`). Each time one is drawn its commands are compared with a copy, and the vertex arrays' elements it names are known unwritten by the write watch the textures use, or compared where that watch has seen a write to their pages. One that changed is decoded as before and waits longer each time to be kept again.
+
+All four compact vertex layouts are kept, a buffer each. What a vertex takes from the commands before the run must be known: a vertex without a normal has the last one sent, which `GroundVertex` leaves to the draw (`Draw::constants`), so such a run is kept once and drawn with any normal; in the two larger layouts that normal, and the matrix indices, are part of what the run is found by. Runs of the full layout, decals (GXSetCoPlanar), runs of fewer than 12 vertices and everything in a DFF capture are decoded each time. Runs drawn one after another under one state are one draw where their indices lie one after another.
+
+`BILLY_KEEP_LISTS=0` keeps none, to compare; `BILLY_CHECK_DECODE=1` decodes each kept run again and stops at a difference.
+
 ## The movie module
 
 The disc holds a relocatable module, `movie_module.rel`, which the game loads and links itself, wherever its heap has room for the module and its BSS. The build reads it from the disc, verifies its SHA-256, links it at one placement (`recomp/src/rel.*`) and lifts it with the DOL. Wherever the lifted module code forms an address in the module or its BSS (the `addis` of a high half that the module's own relocations patch), it adds `qilin::rt::g_rel_delta`, the distance from the lifted placement to where the game linked it.

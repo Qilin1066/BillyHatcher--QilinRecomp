@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <iterator>
 #include <memory>
 #include <new>
 #include <type_traits>
@@ -106,6 +107,7 @@ static_assert(sizeof(LitVertex) == 36);
 // PipelineKey::small_vertices: which of the five a draw's vertices are.
 constexpr uint8_t kLayoutFull = 0, kLayoutSmall = 1, kLayoutTiny = 2, kLayoutGround = 3, kLayoutLit = 4;
 constexpr uint8_t kLayouts = 5;
+constexpr unsigned kKeptRows = kLayouts;  // the kept geometry's rows (kept_geometry.hpp): the four compact layouts' vertices, and the indices
 
 // Which attributes the vertex format had (the shaders' lighting and texgen
 // rules depend on it).
@@ -331,6 +333,7 @@ struct Draw {
     uint32_t has;          // Has bits
     uint32_t first_index, index_count;  // indexed draws; direct ones: the first vertex, and how many
     uint8_t direct = 0;    // 0 indexed; 1 the vertices in order, as a list; 2 as a strip (no indices to write or upload)
+    uint8_t kept = 0;      // its indices and vertices are the kept geometry's (kept_geometry.hpp), not the frame's (indexed, a compact layout)
     PipelineKey pipeline;
     uint32_t shape;        // shape id (shape_words)
     uint8_t cull;          // Vulkan cull mode
@@ -638,6 +641,7 @@ struct Frame {
     PodBuffer<GroundVertex> ground;  // ... kLayoutGround
     PodBuffer<LitVertex> lit;           // ... kLayoutLit
     PodBuffer<uint32_t> indices;
+    uint32_t kept[kKeptRows] = {};  // how much of each row of the kept geometry its draws may name
     States states;
     std::vector<StateInfo> state_info;  // one for each state
     std::vector<Load> loads;
@@ -662,7 +666,7 @@ struct Frame {
     // Empty again, keeping the vectors' capacity (recycle_frame). A new
     // member must be reset here too.
     void clear() {
-        vertices.clear(), small.clear(), tiny.clear(), ground.clear(), lit.clear(), indices.clear(), states.clear(), draws.clear(), copies.clear(), packets.clear();
+        vertices.clear(), small.clear(), tiny.clear(), ground.clear(), lit.clear(), indices.clear(), std::fill(std::begin(kept), std::end(kept), 0u), states.clear(), draws.clear(), copies.clear(), packets.clear();
         state_info.clear(), loads.clear(), views.clear();
         textures.clear(), made_textures.reset(), released.clear();
         alpha_target = true;

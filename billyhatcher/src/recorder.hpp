@@ -22,6 +22,17 @@ struct Registers {
 void record_primitive(const Registers& r, uint8_t opcode, const uint8_t* data, uint32_t count);
 // The same for the command decoder, numbered `serial` (set_primitive_serial) in the same call.
 void record_primitive(const Registers& r, uint8_t opcode, const uint8_t* data, uint32_t count, uint32_t serial);
+// The run of primitives at `p` (`left` bytes to the end of its display list, at physical `address`),
+// if it is kept decoded and nothing it was made from has changed: drawn whole, and what it was in
+// `drawn`. False, and nothing done, if not: its primitives are recorded one by one. To be asked where
+// a run begins (after another command, or a primitive of another format). `serial` as record_primitive's.
+struct RunDrawn {
+    size_t bytes = 0;
+    uint32_t primitives = 0, vertices = 0;
+    uint32_t last_count = 0;  // the last primitive's vertices and opcode
+    uint8_t last_op = 0;
+};
+bool record_kept_run(const Registers& r, const uint8_t* p, size_t left, uint32_t address, uint32_t serial, RunDrawn& drawn);
 // State changed (all of it, as far as the recorder knows, the CP's registers
 // too): the next draw snapshots it again.
 void state_changed();
