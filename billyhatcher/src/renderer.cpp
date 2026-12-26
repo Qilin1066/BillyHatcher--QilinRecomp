@@ -2583,6 +2583,8 @@ struct Renderer::Impl {
         r.offset.y -= above, r.extent.height += uint32_t(above + below);
         return shared_part(r, {{0, 0}, {efb.width, efb.height}});
     }
+    // What a copy reads of the EFB, as efb_resolve has it.
+    static unsigned reads_of(const gx::Copy& c) { return c.from_depth && !c.to_xfb ? kResolveDepth : kResolveColor; }
     // The part of the EFB a pass has to cover, besides what it draws, for `reads` (kResolve...) of `where` to
     // be resolved at its end.
     VkRect2D need_resolved(unsigned reads, const VkRect2D& where) const {
@@ -2671,7 +2673,7 @@ struct Renderer::Impl {
     void begin_planned(VkCommandBuffer cmd, const gx::Frame& f, size_t at) {
         VkRect2D area = joined(owed_color ? efb_rect(owed_color->src) : VkRect2D{}, owed_depth ? efb_rect(owed_depth->src) : VkRect2D{});
         const gx::Copy* next = nullptr;  // the copy that ends it
-        VkRect2D read{{0, 0}, {efb.width, efb.height}};  // (what ends it reads)
+        VkRect2D read{};  // (what ends it reads and isn't resolved yet)
         const size_t read_at = f.z_at > int32_t(at) ? size_t(f.z_at) : SIZE_MAX;  // (a depth the CPU reads: everything is written back for it)
         for (size_t i = at; i < f.packets.size() && i != read_at; ++i) {
             const gx::Packet& pk = f.packets[i];
@@ -2680,10 +2682,15 @@ struct Renderer::Impl {
                 if (d.scissor[2] > 0 && d.scissor[3] > 0) area = joined(area, efb_rect(d.scissor));
                 continue;
             }
-            if (pk.kind == gx::Packet::kCopy) next = &f.copies[pk.index], read = read_by(*next);
+            if (pk.kind == gx::Packet::kCopy) next = &f.copies[pk.index];
+            for (; i < f.packets.size() && i != read_at && f.packets[i].kind == gx::Packet::kCopy; ++i) {  // (what ends it reads: see resolve_need)
+                const gx::Copy& c = f.copies[f.packets[i].index];
+                read = joined(read, need_resolved(efb_resolve & reads_of(c), read_by(c)));
+                if (c.clear) break;
+            }
             break;
         }
-        area = joined(area, need_resolved(efb_resolve, read));
+        area = joined(area, next ? read : need_resolved(efb_resolve, {{0, 0}, {efb.width, efb.height}}));
         // What the next copy clears before anything else reads it needn't be written back, but
         // for what the copy itself reads (with multisampling, resolved in the pass: never the samples).
         const bool ends = next && next->clear && covers(efb_rect(next->src), area), reads_depth = next && next->from_depth && !next->to_xfb;
@@ -3813,6 +3820,9 @@ struct Renderer::Impl {
         // pass that ends at packet i or after, from after the depth kept at i (when z_at is i);
         // resolve_need[n]: the depth kept after the last packet, or nothing. The pass begun before
         // packet i, before the depth kept there, ends there if it is: resolve_from(i).
+        // A copy (or conversion) right after another, with nothing drawn or cleared between them, has what it
+        // reads resolved by the same pass, not by one of its own that draws nothing: an Apple M1 read old
+        // depth after such a pass where the stencil had to be resolved with it (BILLY_STENCIL_RESOLVE=1).
         // BILLY_MSAA_RESOLVE_ALL=1: every pass resolves both (to check these against).
         static const bool resolve_all = [] { const char* e = std::getenv("BILLY_MSAA_RESOLVE_ALL"); return e && *e && *e != '0'; }();
         const size_t n_packets = f.packets.size();
@@ -3820,16 +3830,19 @@ struct Renderer::Impl {
             resolve_need.resize(n_packets + 1);
             uint8_t next = f.z_at >= 0 && size_t(f.z_at) >= n_packets ? kResolveDepth : 0;
             resolve_need[n_packets] = next;
+            uint8_t after = next;  // (what is read after packet i before anything is drawn or cleared)
             for (size_t i = n_packets; i-- > 0;) {
                 const gx::Packet& pk = f.packets[i];
                 if (pk.kind == gx::Packet::kCopy) {
                     const gx::Copy& c = f.copies[pk.index];
-                    next = c.from_depth && !c.to_xfb ? kResolveDepth : kResolveColor;
-                } else if (pk.kind == gx::Packet::kConvert) {
-                    next = kResolveColor;
+                    next = after = uint8_t(reads_of(c) | (c.clear ? 0u : after));
+                } else if (pk.kind == gx::Packet::kConvert) {  // (it makes the colour anew)
+                    next = after = uint8_t(kResolveColor | (after & kResolveDepth));
+                } else {
+                    after = 0;
                 }
                 resolve_need[i] = next;
-                if (f.z_at == int32_t(i)) next = kResolveDepth;
+                if (f.z_at == int32_t(i)) next = after = uint8_t(kResolveDepth | after);
             }
         }
         const auto resolve_from = [&](size_t i) {
