@@ -579,7 +579,17 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
             }
         }
 #if defined(__APPLE__)
-        if (has_extension(g.physical, "VK_KHR_portability_subset")) dext.push_back("VK_KHR_portability_subset");
+        // (Its structure type's name is only there with every beta extension on, which changes volk's tables.)
+        VkPhysicalDevicePortabilitySubsetFeaturesKHR fsubset{static_cast<VkStructureType>(1000163000)};
+        if (has_extension(g.physical, "VK_KHR_portability_subset")) {
+            dext.push_back("VK_KHR_portability_subset");
+            // What Metal has of it, all asked for: a feature left out counts as missing.
+            VkPhysicalDeviceFeatures2 subset{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &fsubset};
+            vkGetPhysicalDeviceFeatures2(g.physical, &subset);
+            g.sampler_lod_bias = fsubset.samplerMipLodBias == VK_TRUE;
+            fsubset.pNext = f13.pNext;
+            f13.pNext = &fsubset;
+        }
 #endif
         VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &f2};
         dci.queueCreateInfoCount = 1;

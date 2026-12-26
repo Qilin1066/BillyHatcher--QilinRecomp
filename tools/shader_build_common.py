@@ -21,6 +21,24 @@ _ARRAY = re.compile(r"inline constexpr uint32_t (\w+)\[\] = \{([^}]*)\};")
 _WORDS = re.compile(r"(?:\s*0x[0-9a-fA-F]{8}\s*,)+\s*")
 
 
+# C++'s reserved words that GLSL lets a shader use as names. Metal's language is C++, and MoltenVK passes a
+# name on as it is: Metal then refuses the whole shader (`register`, in six games' Mac releases).
+_CPP_WORDS = frozenset("""alignas alignof and and_eq asm auto bitand bitor catch char char8_t char16_t char32_t class
+    compl concept consteval constexpr constinit const_cast co_await co_return co_yield decltype delete dynamic_cast
+    enum explicit export extern friend goto inline long mutable namespace new noexcept not not_eq nullptr operator or
+    or_eq private protected public register reinterpret_cast requires short signed sizeof static static_assert
+    static_cast template this thread_local throw try typedef typeid typename union unsigned using virtual volatile
+    wchar_t xor xor_eq""".split())
+
+
+def refuse_cpp_name(instruction, label):
+    """Refuse an OpName or OpMemberName whose name is a reserved word in C++."""
+    text = b"".join(struct.pack("<I", w) for w in instruction[2 if instruction[0] & 0xFFFF == 5 else 3:])
+    name = text.split(b"\0", 1)[0].decode("utf-8", "replace").split("(", 1)[0]
+    if name in _CPP_WORDS:
+        raise ValueError(f"{label}: `{name}` is a reserved word in C++, so Apple's Metal refuses the shader: rename it")
+
+
 def checked_words(words, label):
     if len(words) <= 5 or words[0] != 0x07230203 or words[3] == 0 or words[4] != 0:
         raise ValueError(f"{label}: invalid SPIR-V header")
@@ -29,6 +47,8 @@ def checked_words(words, label):
         count = words[offset] >> 16
         if count == 0 or count > len(words) - offset:
             raise ValueError(f"{label}: incomplete SPIR-V instruction at word {offset}")
+        if words[offset] & 0xFFFF in (5, 6):  # OpName, OpMemberName
+            refuse_cpp_name(words[offset:offset + count], label)
         offset += count
     return words
 
