@@ -12,6 +12,7 @@
 - Android: another game's disc image (.iso, .rvz) is refused after its first bytes, with the code on its disc. It was copied whole first.
 - The game needs less of the processor, with the same pictures and sound: models that don't change are prepared once and kept, and the console's matrix routines run faster. Preparing a picture of a stage takes about 30% less time, one of the title about half.
 - The game's own three loops that move the vertices of its animated models take about half to a third of the time, with the same result to the last bit.
+- Pictures of many small parts take less work: a test picture of 1,080 parts, each with its own material and place, is prepared in 11 to 28% less time.
 - Sound: on a Bluetooth headset whose microphone is in use, and other devices of a low sample rate, music and voices no longer have a harsh hiss or ringing over them. Every other device sounds exactly as before.
 - "Previous saves" lists each copy under the date it was made on, also after your computer's clock was ahead and then set right.
 - Memory cards: a file in the card's folder that can't be read (no right to it, a damaged disk) no longer keeps the game from making or importing saves. A message names the file and says to move it away.

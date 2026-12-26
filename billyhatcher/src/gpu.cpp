@@ -726,6 +726,15 @@ constexpr std::array<uint8_t, 256> kCommands = [] {
     return t;
 }();
 
+// The BP registers whose writes count though the value is there already: the copies, the draw done and its
+// tokens, the TMEM loads, the textures' invalidation, what a frame's end is foretold from, and the write mask.
+constexpr std::array<bool, 256> kBpActs = [] {
+    std::array<bool, 256> t{};
+    for (unsigned reg = 0x43; reg < 0x70; ++reg) t[reg] = true;
+    t[0xFE] = true;
+    return t;
+}();
+
 // An XF load reaching past XF's registers (0x1057): the words there are dropped. Said once.
 void xf_past_end(uint32_t address, uint32_t words) {
     static bool said = false;
@@ -859,8 +868,10 @@ void decode(Cpu& c, const uint8_t* data, size_t size, size_t& used, bool in_disp
                     if (n == 0) return stop();
                     break;
                 }
-                g_bp_from[p[n + 1]] = in_display_list ? g_dl_address + uint32_t(at + n) : 0;
-                on_bp(c, p[n + 1], be32(p + n + 1) & 0xFFFFFFu);
+                const uint32_t w = be32(p + n + 1), reg = w >> 24, value = w & 0xFFFFFFu;
+                g_bp_from[reg] = in_display_list ? g_dl_address + uint32_t(at + n) : 0;
+                // (What a game's material code writes is mostly there already: nothing to do, then.)
+                if (g_bp[reg] != value || g_bp[0xFE] || kBpActs[reg]) on_bp(c, reg, value);
                 n += 5;
             } while (!dff && n < left && p[n] == 0x61);
             break;
@@ -1011,8 +1022,11 @@ std::vector<ListCopy> g_lists_in;   // handed over with the bursts, not yet take
 std::vector<uint8_t> g_list_bytes_in;
 
 // A list's commands, as the decoder takes them: a command cut off at its end ends it, and a call
-// in it is passed over.
+// in it is passed over. (Nearly all are primitives, short strips in one format: these first, and a
+// format's vertex size asked for once until a CP register is written. Comparing the list with the one
+// kept from the last time, to pass over an unchanged one whole, took as long as this.)
 void ListScan::walk_list(const uint8_t* d, size_t size) {
+    unsigned sizes[8] = {};  // (0: not asked for)
     for (size_t used = 0; used < size;) {
         const uint8_t op = d[used];
         const size_t left = size - used, h = head_size(op);
@@ -1022,10 +1036,17 @@ void ListScan::walk_list(const uint8_t* d, size_t size) {
         }
         if (left < h) return;
         size_t n = h;
-        if (op == 0x10) n += 4u * ((d[used + 2] & 0xFu) + 1);
-        else if (op >= 0x80) n += size_t{static_cast<uint32_t>(d[used + 1] << 8 | d[used + 2])} * vertex(op & 7);
+        if (op >= 0x80) {
+            unsigned& each = sizes[op & 7];
+            if (each == 0) each = vertex(op & 7);
+            n += size_t{static_cast<uint32_t>(d[used + 1] << 8 | d[used + 2])} * each;
+        } else if (op == 0x00) {  // (padding: eight at a time)
+            for (uint64_t w; n + 8 <= left && (std::memcpy(&w, d + used + n, 8), w == 0);) n += 8;
+        } else if (op == 0x10) {
+            n += 4u * ((d[used + 2] & 0xFu) + 1);
+        }
         if (left < n) return;
-        if (op == 0x08) set_cp(d[used + 1], be32(d + used + 2));
+        if (op == 0x08) set_cp(d[used + 1], be32(d + used + 2)), std::memset(sizes, 0, sizeof sizes);
         used += n;
     }
 }

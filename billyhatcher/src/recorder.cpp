@@ -1099,9 +1099,10 @@ static_assert(blocks_of(kPartAll) == (1u << States::kBlocks) - 1 && blocks_of(kP
 // The state as last built: each new one is made from it, then kept in the frame's blocks.
 State g_built{};
 // Within the parts, what was written since the last state: XF words [g_pos_lo, g_pos_hi) of the position
-// matrices, and BP registers by bit. A state then copies those alone (most draws load a matrix or two
-// and change a few colours).
+// matrices, the normal matrices' rows [g_normal_lo, g_normal_hi), and BP registers by bit. A state then
+// copies those alone (most draws load a matrix or two and change a few colours).
 uint32_t g_pos_lo = 0, g_pos_hi = 256;
+uint32_t g_normal_lo = 0, g_normal_hi = 32;
 uint64_t g_bp_dirty[4] = {~0ull, ~0ull, ~0ull, ~0ull};
 // The groups of build_bp_derived's results, by the registers they're made from; g_derived: those whose
 // registers changed since the last state was built.
@@ -1118,6 +1119,7 @@ void build_bp_derived(const Registers& r, State& s, uint32_t groups = ~0u);
 void build_whole(const Registers& r, State& s) {
     build_state(r, s, kPartAll);
     g_pos_lo = 256, g_pos_hi = 0;
+    g_normal_lo = 32, g_normal_hi = 0;
     std::fill(std::begin(g_bp_dirty), std::end(g_bp_dirty), 0ull);
     g_derived = 0;
 }
@@ -1138,7 +1140,7 @@ uint32_t blocks_if_changed(const State& s, const F& field, const F& before) {
 // build_state(r, s, parts) on the state last built, copying only what was written. Returns the blocks
 // that may have changed (to be compared) in `maybe`, and those that certainly did in the result.
 uint32_t build_changed(const Registers& r, State& s, uint32_t parts, uint32_t& maybe) {
-    maybe = blocks_of(parts & (kPartNormal | kPartPost | kPartLights | kPartXfRegs));
+    maybe = blocks_of(parts & (kPartPost | kPartLights | kPartXfRegs));
     uint32_t known = 0;
     if ((parts & kPartPos) && g_pos_lo < g_pos_hi) {  // (floats by their bits, a block's part at a time)
         constexpr uint32_t kWords = States::kBlock / 4;
@@ -1150,7 +1152,12 @@ uint32_t build_changed(const Registers& r, State& s, uint32_t parts, uint32_t& m
             lo = hi;
         }
     }
-    build_state(r, s, parts & (kPartNormal | kPartPost | kPartLights));
+    if (parts & kPartNormal)
+        for (uint32_t i = g_normal_lo; i < g_normal_hi; ++i)
+            if (std::memcmp(s.nrmmtx[i], r.xf + 0x400 + 3 * i, 12) != 0)
+                std::memcpy(s.nrmmtx[i], r.xf + 0x400 + 3 * i, 12), known |= 1u << (offsetof(State, nrmmtx) / States::kBlock + i / (States::kBlock / 16));
+    static_assert(offsetof(State, nrmmtx) % States::kBlock == 0);
+    build_state(r, s, parts & (kPartPost | kPartLights));
     if (parts & kPartXfRegs) build_xf_regs(r.xf, s);
     if (parts & kPartBp)
         for (unsigned w = 0; w < 4; ++w)
@@ -1183,6 +1190,7 @@ uint32_t build_changed(const Registers& r, State& s, uint32_t parts, uint32_t& m
         }
     }
     g_pos_lo = 256, g_pos_hi = 0;
+    g_normal_lo = 32, g_normal_hi = 0;
     std::fill(std::begin(g_bp_dirty), std::end(g_bp_dirty), 0ull);
     g_derived = 0;
     return known;
@@ -1639,11 +1647,12 @@ void xf_changed(uint32_t address, uint32_t count) {
     // A position matrix written in part, across two slots or without a tag is no longer the load
     // its slot had (pictures between frames would move it as that load's object moved); a whole
     // load's matrix_loaded follows this call and names the new one.
-    for (unsigned slot = 0; slot < kMatrixSlots; ++slot)
-        if (overlaps(slot * 12, (slot + 1) * 12)) g_slot_load[slot] = kNoLoad;
+    for (unsigned slot = address / 12; slot < kMatrixSlots && slot * 12 < end; ++slot) g_slot_load[slot] = kNoLoad;
     uint32_t parts = 0;
     if (overlaps(0x000, 0x100)) parts |= kPartPos, g_pos_lo = std::min(g_pos_lo, address), g_pos_hi = std::max(g_pos_hi, std::min(end, 0x100u));
-    if (overlaps(0x400, 0x460)) parts |= kPartNormal;
+    if (overlaps(0x400, 0x460))
+        parts |= kPartNormal, g_normal_lo = std::min(g_normal_lo, (std::max(address, 0x400u) - 0x400) / 3),
+                              g_normal_hi = std::max(g_normal_hi, (std::min(end, 0x460u) - 0x400 + 2) / 3);
     if (overlaps(0x500, 0x600)) parts |= kPartPost;
     if (overlaps(0x600, 0x680)) parts |= kPartLights;
     if (overlaps(0x1000, 0x1060)) parts |= kPartXfRegs;
