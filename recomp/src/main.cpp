@@ -775,7 +775,11 @@ int cmd_lift(const Args& a) {
         input.rel_ha = rel_ha;
         input.relocatable = in_module(start);
         const char* native = a.full_sync || input.relocatable ? nullptr : native_helper(dol, build, f);
-        if (native) input.native_entry = std::format("    if ({}(c)) return;\n", native);
+        if (native) {
+            std::string helper = native;  // ("<{}>": it calls the lifted original too)
+            if (const size_t at = helper.find("{}"); at != std::string::npos) helper.replace(at, 2, fn_name(f.start));
+            input.native_entry = std::format("    if ({}(c)) return;\n", helper);
+        }
         if (small_data_fixed && start == main_at)  // (the lift's small data bases: the runtime's, once, as the game starts)
             input.native_entry += std::format("    if (c.r[2] != 0x{:08X}u || c.r[13] != 0x{:08X}u) [[unlikely]] c.hooks->trap(c, 0x{:08X}u, \"r2 or r13 isn't the small data base the program was lifted with\");\n",
                                               r2_value, r13_value, start);

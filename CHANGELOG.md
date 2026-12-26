@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- When the graphics driver stops or restarts while you play, each player keeps the same controller. Two players could find theirs swapped afterwards, by who pressed a button first.
 - The first time you start the game, its language is your system's, if your disc has it. It was always English. A language you have chosen stays.
 - Android: with nothing set, the picture is drawn at the game's own size and frame rate, which asks far less of the phone. Both can be raised in the settings menu; what you have set stays.
 - Phones and tablets: a new installation pauses the game when a call or another app comes over it. The setting is in the menu, as before.
@@ -10,6 +11,7 @@
 - When the game stops with an error, the launcher offers "Save crash report": one file with the logs and your newest F9 capture, to send with a report. Nothing is sent by itself.
 - Android: another game's disc image is refused after its first bytes, with its name. It was copied whole first.
 - The game needs less of the processor, with the same pictures and sound: models that don't change are prepared once and kept, and the console's matrix routines run faster. Preparing a picture of a stage takes about 30% less time, one of the title about half.
+- The game's own three loops that move the vertices of its animated models take about half to a third of the time, with the same result to the last bit.
 - Sound: on a Bluetooth headset whose microphone is in use, and other devices of a low sample rate, music and voices no longer have a harsh hiss or ringing over them. Every other device sounds exactly as before.
 - "Previous saves" lists each copy under the date it was made on, also after your computer's clock was ahead and then set right.
 - Memory cards: a file in the card's folder that can't be read (no right to it, a damaged disk) no longer keeps the game from making or importing saves. A message names the file and says to move it away.
@@ -32,7 +34,6 @@
 - Linux: building the game takes less time and much less room.
 - Mac: Apple's Metal accepts the game's shader again. It had refused it, and nothing was drawn.
 - Mac: textures seen from far away have the detail the game asks for, and the texture LOD bias setting works. Metal ignored both.
-- Mac, iPad and iPhone: with MSAA on, pictures with parts cut out of them no longer have those parts filled in where the game tests the depth first.
 - Billy's shadow, or another picture the game draws first and then lays over the scene, no longer goes missing now and then on an NVIDIA graphics card.
 - Android: when memory is short and Android ends a part of the build, that part is started again, up to twice, instead of the whole build stopping.
 - Android: a copy or a build that was cut off is told of when you next open the app.

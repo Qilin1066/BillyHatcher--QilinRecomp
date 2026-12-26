@@ -331,6 +331,113 @@ void test_native_math() {
     }
 }
 
+#if defined(QILIN_NATIVE_MATH)
+// The loops that turn a model's vertices (native_math.hpp) against the console's arithmetic, a number at a
+// time in the original's order. The routines give the last vertices, and those with numbers that aren't
+// ordinary, to the original: `turn_model`, here.
+template <rt::native::Turn how>
+void turn_model(rt::Cpu& c) {
+    using rt::native::Turn;
+    const rt::Mem m{c.mem, c};
+    const auto get = [&](uint32_t at) { return rt::fp::ffrom(rt::read32(m, at)); };
+    uint32_t& count = c.r[how == Turn::plain ? 6 : 7];
+    const float from = rt::fp::pow2f(-rt::fp::signed_scale((c.gqr[2] >> 24) & 63)), to = rt::fp::pow2f(rt::fp::signed_scale((c.gqr[2] >> 8) & 63));
+    const float weight_from = rt::fp::pow2f(-rt::fp::signed_scale((c.gqr[3] >> 24) & 63));
+    const auto half = [&](uint32_t at, float k) { return float(int16_t(rt::read16(m, at))) * k; };
+    for (; count; --count, c.r[5] += 12) {
+        uint32_t out = c.r[4];
+        float weight = 1.0f, v[6], r[6];
+        if constexpr (how != Turn::plain) weight = half(c.r[6] + 2, weight_from);
+        if constexpr (how == Turn::added) out += 12 * rt::read16(m, c.r[6]);
+        else c.r[4] += 12;
+        for (uint32_t i = 0; i < 6; ++i) v[i] = half(c.r[5] + 2 * i, from);
+        for (uint32_t i = 0; i < 6; ++i) {
+            const uint32_t row = i % 3;
+            const float* const a = v + i - row;
+            float s = i < 3 ? rt::fp::madd_s(get(c.r[3] + 4 * row), a[0], get(c.r[3] + 36 + 4 * row), false) : rt::fp::mul_s(get(c.r[3] + 4 * row), a[0]);
+            s = rt::fp::madd_s(get(c.r[3] + 12 + 4 * row), a[1], s, false);
+            s = rt::fp::madd_s(get(c.r[3] + 24 + 4 * row), a[2], s, false);
+            if constexpr (how == Turn::weighted) s = rt::fp::mul_s(s, weight);
+            if constexpr (how == Turn::added) s = rt::fp::madd_s(s, weight, half(out + 2 * i, from), false);
+            r[i] = s;
+        }
+        for (uint32_t i = 0; i < 6; ++i) rt::write16(m, out + 2 * i, uint32_t(rt::fp::scale_and_clamp(r[i], to, -32768.0f, 32767.0f)));
+        if constexpr (how != Turn::plain) c.r[6] += 4;
+    }
+    c.ctr = 0;
+}
+void test_native_turn() {
+    using rt::native::Turn;
+    constexpr uint32_t base = 0x80020000u, matrix = base, in = base + 0x100u, entries = base + 0x1000u, out = base + 0x2000u, stack = base + 0x7F00u;
+    constexpr uint32_t vertices = 200, places = 300;
+    rt::GuestMemory mem;
+    const bool mapped = mem.reserve() && mem.commit(base, 0x8000);
+    CHECK(mapped);
+    if (!mapped) return;
+    rt::Cpu cpu{};
+    cpu.mem = mem.base();
+    const rt::Mem m{cpu.mem, cpu};
+    uint32_t seed = 4711;
+    const auto random = [&] { return seed = seed * 1664525u + 1013904223u, seed >> 8; };
+    const auto start = [&](Turn how, uint32_t many) {
+        cpu = rt::Cpu{};
+        cpu.mem = mem.base();
+        cpu.gqr[2] = 0x08070807u, cpu.gqr[3] = 0x0E070E07u;
+        cpu.r[1] = stack, cpu.r[3] = matrix, cpu.r[4] = out, cpu.r[5] = in;
+        cpu.r[how == Turn::plain ? 7 : 6] = entries, cpu.r[how == Turn::plain ? 6 : 7] = many;
+    };
+    constexpr uint32_t kOdd[] = {0x7FC00000u, 0xFFC00000u, 0x7F800000u, 0xFF800000u, 0x00000001u, 0x00800000u, 0x7F7FFFFFu, 0x80000000u};
+    constexpr std::integral_constant<Turn, Turn::plain> plain;
+    constexpr std::integral_constant<Turn, Turn::weighted> weighted;
+    constexpr std::integral_constant<Turn, Turn::added> added;
+    for (uint32_t round = 0; round < 60; ++round) {
+        for (uint32_t i = 0; i < 12; ++i) rt::write32(m, matrix + 4 * i, rt::fp::fbits((float(random() % 2001) - 1000.0f) * (i < 9 ? 1e-3f : round % 5 ? 0.05f : 5.0f)));  // (past 16 bits too)
+        if (round % 6 == 5) rt::write32(m, matrix + random() % 12 * 4, kOdd[random() % std::size(kOdd)]);
+        for (uint32_t at = in; at < out + 12 * places; at += 2) rt::write16(m, at, random() % 7 ? random() : 0);
+        for (uint32_t v = 0; v <= vertices; ++v) rt::write16(m, entries + 4 * v, random() % places), rt::write16(m, entries + 4 * v + 2, random() % 0x4001u);
+        const std::vector<uint8_t> before(cpu.mem + base, cpu.mem + base + 0x8000);
+        const auto both = [&](auto kind, bool (*native)(rt::Cpu&)) -> bool {
+            constexpr Turn how = decltype(kind)::value;
+            std::copy(before.begin(), before.end(), cpu.mem + base);
+            const uint32_t many = rt::native::kFewestTurned + random() % (vertices - rt::native::kFewestTurned);
+            start(how, many);
+            if (!native(cpu)) return false;  // (no fused instruction here)
+            const std::vector<uint8_t> written(cpu.mem + base, cpu.mem + base + 0x8000);
+            const rt::Cpu after = cpu;
+            std::copy(before.begin(), before.end(), cpu.mem + base);
+            start(how, many);
+            turn_model<how>(cpu);
+            CHECK(std::equal(written.begin(), written.end(), cpu.mem + base));
+            CHECK(after.r[4] == cpu.r[4] && after.r[5] == cpu.r[5] && after.r[how == Turn::plain ? 6 : 7] == many - 1);
+            return true;
+        };
+        if (!both(plain, rt::try_native_turn<turn_model<Turn::plain>>)) return;
+        both(weighted, rt::try_native_turn_weighted<turn_model<Turn::weighted>>);
+        both(added, rt::try_native_turn_added<turn_model<Turn::added>>);
+    }
+    // What they leave alone.
+    const std::vector<uint8_t> before(cpu.mem + base, cpu.mem + base + 0x8000);
+    const auto refused = [&](auto change) -> bool {
+        const auto one = [&](auto kind, bool (*native)(rt::Cpu&)) -> bool {
+            constexpr Turn how = decltype(kind)::value;
+            start(how, 50);
+            change(cpu);
+            return !native(cpu) && std::equal(before.begin(), before.end(), cpu.mem + base);
+        };
+        return one(plain, rt::try_native_turn<turn_model<Turn::plain>>) &&
+               one(weighted, rt::try_native_turn_weighted<turn_model<Turn::weighted>>) &&
+               one(added, rt::try_native_turn_added<turn_model<Turn::added>>);
+    };
+    CHECK(refused([](rt::Cpu& c) { c.gqr[2] = 0x08060807u; }));
+    CHECK(refused([](rt::Cpu& c) { c.gqr[2] = 0; }));
+    CHECK(refused([](rt::Cpu& c) { c.r[4] = 0xC0000000u; }));
+    CHECK(refused([](rt::Cpu& c) { c.r[4] = matrix; c.r[3] = c.r[4] + 12 * 40; c.r[6] = c.r[6] == 50 ? 50 : matrix + 12 * 40; }));
+    CHECK(refused([](rt::Cpu& c) { (c.r[6] == 50 ? c.r[6] : c.r[7]) = 5; }));
+}
+#else
+void test_native_turn() {}
+#endif
+
 void test_native_memory_model() {
     // Windows of MEM1, one ending where it does (an access past it faults).
     struct Window {
@@ -2695,6 +2802,7 @@ int main() {
     test_native_memory();
     test_native_memory_model();
     test_native_math();
+    test_native_turn();
     test_dol();
     test_rel();
     test_decoder();

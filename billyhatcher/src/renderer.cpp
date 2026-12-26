@@ -2585,8 +2585,10 @@ struct Renderer::Impl {
 
     // A pass into the EFB over `area`. With multisampling, into the samples, and what efb_resolve
     // says is resolved at the end.
-    // The stencil (the constant alpha's marks) is a planned pass's own: nothing of it is loaded or kept,
-    // and its first mark clears it (begin_mark). Otherwise it goes with the depth, from pass to pass.
+    // The stencil (the constant alpha's marks) is a planned pass's own: its first mark clears it
+    // (begin_mark), and nothing of it need be loaded or kept. With multisampling it is loaded, kept and
+    // resolved as the depth is, all the same: with operations of its own there, copies and peeks of the
+    // depth read old values on an Apple M1. Otherwise it goes with the depth, from pass to pass.
     void begin_pass(VkCommandBuffer cmd, const VkRect2D& area, const PassUse& of_color, const PassUse& of_depth) {
         const bool ms = samples > 1;
         const auto attachment = [](const PassUse& u, VkImageView view) {
@@ -2613,7 +2615,8 @@ struct Renderer::Impl {
             depth.resolveImageLayout = VK_IMAGE_LAYOUT_GENERAL;
         }
         VkRenderingAttachmentInfo marks = depth;
-        if (lazy) marks.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, marks.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE, stencil_ref = 0;
+        if (lazy) stencil_ref = 0;
+        if (lazy && !ms) marks.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, marks.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
         VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
         ri.flags = efb_secondary ? VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT : 0;
         ri.renderArea = area;
