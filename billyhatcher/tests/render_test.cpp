@@ -3080,6 +3080,51 @@ void steep_cutout(Target& t, Gx& g) {
     t.renderer.set_msaa(before);
 }
 
+// Constant alpha (BP 0x42) with every kind of blending, over a depth that hides the draw on the right: the colour
+// blends by the TEV's alpha, and the EFB's alpha is the constant where the draw is seen, there alone. Colours are in
+// red; then green is added by the EFB's alpha, which shows it (six bits: 90 is 89). `exact` false: a device without
+// dual-source blending, where a blend by the source's alpha keeps that alpha (64 is 65).
+void constant_alpha_ways(Target& t, Gx& g, bool exact, const char* how) {
+    constexpr uint32_t kOn = 1u << 3 | 1u << 4;  // colour and alpha written
+    struct Way {
+        const char* name;
+        uint32_t blend;
+        int red;
+        bool by_source;
+    };
+    constexpr Way kWays[] = {{"no blending", 0, 100, false},
+                             {"added", 1u | 1u << 5 | 1u << 8, 150, false},
+                             {"by the source's alpha", 1u | 5u << 5 | 4u << 8, 62, true},
+                             {"by both alphas", 1u | 7u << 5 | 4u << 8, 45, true},
+                             {"subtracted", 1u | 1u << 11, 0, false}};
+    const auto rect = [&](float x0, float x1, float z, uint8_t r, uint8_t gr, uint8_t a) {
+        draw(g, 0x80, {{x0, 100, z, r, gr, 0, a}, {x1, 100, z, r, gr, 0, a}, {x1, 200, z, r, gr, 0, a}, {x0, 200, z, r, gr, 0, a}});
+    };
+    for (const Way& w : kWays) {
+        g.BP(0x43, 1), g.BP(0x41, kOn);  // RGBA6_Z24
+        rect(100, 300, -0.5f, 48, 0, 150), rect(200, 300, -0.1f, 48, 0, 150);
+        g.BP(0x42, 1u << 8 | 90u), g.BP(0x41, kOn | w.blend);
+        rect(100, 300, -0.3f, 100, 0, 64);
+        g.BP(0x42, 0), g.BP(0x40, 0), g.BP(0x41, 1u | 1u << 3 | 1u << 5 | 6u << 8);  // by the EFB's alpha, added
+        rect(100, 300, -0.3f, 0, 255, 255);
+        g.BP(0x40, 1u | 3u << 1 | 1u << 4), g.BP(0x41, 1u << 3), g.BP(0x43, 0);
+        const auto px = t.finish(g);
+        const uint8_t *seen = at(px, 150, 150), *hidden = at(px, 250, 150);
+        check(near(seen, w.red, exact || !w.by_source ? 89 : 65, 0, 5) && near(hidden, 48, 150, 0, 5),
+              std::string("a constant alpha, ") + w.name + ", " + how + ": " + rgb(seen) + " | behind " + rgb(hidden));
+    }
+}
+
+// Frames that end with nothing drawn or copied since the one before: the picture stays, and what comes after is drawn.
+void nothing_drawn(Target& t, Gx& g) {
+    quad(g, 100, 100, 200, 200, -0.5f, 10, 200, 30);
+    const auto first = t.finish(g, false), second = t.finish(g, false), third = t.finish(g, true);
+    check(near(at(first, 150, 150), 10, 200, 30) && first == second && second == third, "two frames in a row with nothing drawn keep the picture");
+    quad(g, 100, 100, 200, 200, -0.5f, 200, 10, 30);
+    const auto after = t.finish(g);
+    check(near(at(after, 150, 150), 200, 10, 30) && near(at(after, 50, 150), 0, 0, 0), "and the next is drawn");
+}
+
 // A cut-out whose depth is tested, and written, before texturing (BP 0x43 bit 6).
 void early_edge(Target& t, Gx& g) {
     const unsigned before = t.renderer.msaa();
@@ -6229,6 +6274,8 @@ int main(int argc, char** argv) {
         cover_counts(t, g);
         steep_cutout(t, g);
         early_edge(t, g);
+        constant_alpha_ways(t, g, true, "as the device blends");
+        nothing_drawn(t, g);
         motion_pass(gpu);
         stream_begin(st), st.end_frame(), st.send();
         t.shown();
