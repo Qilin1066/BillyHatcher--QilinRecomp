@@ -6,10 +6,15 @@ import android.os.Handler;
 import android.os.Looper;
 import android.graphics.Insets;
 import android.graphics.Color;
+import android.graphics.Rect;
 import android.content.res.ColorStateList;
+import android.hardware.display.DisplayManager;
 import android.view.InputDevice;
+import android.view.Display;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
+import android.view.Surface;
+import android.view.SurfaceHolder;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
 import android.widget.Button;
@@ -28,6 +33,38 @@ public final class GameActivity extends SDLActivity {
     private TouchControls controls;
     private Button settings;
     private final Handler handler = new Handler(Looper.getMainLooper());
+    // The game's word (main.cpp): the pictures a second it shows, 0 for as many as the screen does. The screen's own rate
+    // then follows where it can do so unseen: 60 pictures a second on a screen at 90 come unevenly, and one at 120 only
+    // empties the battery.
+    private static final int PICTURE_RATE=0x8001;
+    private int pictureRate;
+    private void askPictureRate() {
+        Surface surface=mSurface.getHolder().getSurface();
+        if (surface.isValid()) surface.setFrameRate(pictureRate,Surface.FRAME_RATE_COMPATIBILITY_DEFAULT);
+    }
+    @Override protected boolean onUnhandledMessage(int command,Object value) {
+        if (command!=PICTURE_RATE || !(value instanceof Integer)) return false;
+        pictureRate=(Integer)value;
+        if (mSurface!=null) askPictureRate();
+        return true;
+    }
+    // SDL reads the screen's rate only when the surface changes, and the game times its frames by it.
+    private float screenRate;
+    private final DisplayManager.DisplayListener screens=new DisplayManager.DisplayListener() {
+        @Override public void onDisplayAdded(int display) {}
+        @Override public void onDisplayRemoved(int display) {}
+        @Override public void onDisplayChanged(int display) {
+            Display screen=getDisplay();
+            if (screen==null || screen.getDisplayId()!=display || mSurface==null) return;
+            float rate=screen.getRefreshRate();
+            Rect picture=mSurface.getHolder().getSurfaceFrame(), whole=getWindowManager().getMaximumWindowMetrics().getBounds();
+            if (Math.abs(rate-screenRate)<0.5f || picture.isEmpty() || !mSurface.getHolder().getSurface().isValid()) return;
+            screenRate=rate;
+            nativeSetScreenResolution(picture.width(),picture.height(),whole.width(),whole.height(),
+                getResources().getConfiguration().densityDpi/160f,rate);
+            onNativeResize();
+        }
+    };
     private final Runnable refresh = new Runnable() {
         @Override public void run() {
             if (controls == null || isFinishing()) return;
@@ -54,6 +91,11 @@ public final class GameActivity extends SDLActivity {
         boolean enabled = chosen.getBoolean("touch", true);
         nativeConfigure(enabled);
         controls = new TouchControls(this, enabled, chosen.getInt("touchSize", 100), chosen.getInt("touchOpacity", 100));
+        if (mSurface!=null) mSurface.getHolder().addCallback(new SurfaceHolder.Callback() {
+            @Override public void surfaceCreated(SurfaceHolder holder) { askPictureRate(); }  // (a new one after each time away)
+            @Override public void surfaceChanged(SurfaceHolder holder,int format,int width,int height) {}
+            @Override public void surfaceDestroyed(SurfaceHolder holder) {}
+        });
         mLayout.addView(controls, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         float density=getResources().getDisplayMetrics().density;
         settings=new Button(this); settings.setText("Settings"); settings.setAllCaps(false); settings.setTextSize(12);
@@ -73,10 +115,15 @@ public final class GameActivity extends SDLActivity {
     }
     @Override protected void onResume() {
         super.onResume();
-        if (controls != null) { nativeResumed(true); handler.post(refresh); }
+        if (controls != null) {
+            nativeResumed(true);
+            handler.post(refresh);
+            getSystemService(DisplayManager.class).registerDisplayListener(screens, handler);
+        }
     }
     @Override protected void onPause() {
         handler.removeCallbacks(refresh);
+        getSystemService(DisplayManager.class).unregisterDisplayListener(screens);
         if (controls != null) { controls.release(); nativeResumed(false); }
         super.onPause();
     }

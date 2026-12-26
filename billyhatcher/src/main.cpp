@@ -219,6 +219,16 @@ void match_retrace_to_display(qilin::host::Display& display) {
                 : display_hz > 0                     ? " (the display's refresh isn't near a multiple of it: frames are uneven)"
                                                      : "");
 }
+#if defined(QILIN_ANDROID)
+// Once a second: tells GameActivity the rate the screen is asked to follow (host/pacing.hpp's wished_refresh), when it changed.
+static void wish_refresh(bool between_frames, double own_hz, double game_hz) {
+    static int told = 0;
+    if (const int rate = qilin::host::wished_refresh(between_frames, own_hz, game_hz); rate != told && SDL_SendAndroidMessage(0x8001, rate)) {
+        told = rate;
+        qilin::rt::log("display: asked Android for %d pictures a second (0: as the screen does)", rate);
+    }
+}
+#endif
 }  // namespace
 
 // Passes of the main loop, for the watchdog, and what the loop is doing (a phrase that lives
@@ -1680,6 +1690,10 @@ int main(int argc, char** argv) {
             static auto next_match = std::chrono::steady_clock::time_point{};
             if (const auto t = std::chrono::steady_clock::now(); t >= next_match) {
                 next_match = t + std::chrono::seconds(1);
+#if defined(QILIN_ANDROID)
+                wish_refresh(settings.frame_rate != billy::FrameRate::original,
+                             settings.frame_rate == billy::FrameRate::sixty ? 60.0 : settings.frame_rate == billy::FrameRate::custom ? double(settings.frame_rate_hz) : 0.0, 60);
+#endif
                 match_retrace_to_display(*display);
                 // And the render resolution follows the settings and, on auto, the window (looked at
                 // once a second, so a window being dragged to a new size settles first).

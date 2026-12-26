@@ -16,7 +16,8 @@ enum class Priority { background, high };
 
 // Sets the calling thread's priority. True if the system took it. On Windows
 // `high` also joins the multimedia scheduler's "Games" class (MMCSS), so the
-// thread isn't held back behind background work.
+// thread isn't held back behind background work. On Android `background` also
+// keeps the thread to the slower cores, where there are such (phone_cores.hpp).
 bool set_this_thread_priority(Priority p);
 
 // Once, at start: Windows 11 throttles a process whose window is hidden or

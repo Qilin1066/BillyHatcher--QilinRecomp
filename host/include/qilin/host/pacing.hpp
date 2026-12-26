@@ -42,6 +42,15 @@ inline RetraceRate retrace_rate(uint32_t refresh_num, uint32_t refresh_den, bool
     return r;
 }
 
+// The pictures a second a phone's screen is asked to follow (0: no wish, the system's own choice), in whole hertz. At the
+// game's own rate, that: a 90 Hz screen shows 60 pictures a second unevenly, one for a refresh and the next for two, and one
+// at 120 Hz refreshes twice for each. With pictures between the game's at a rate of the player's own (`own_hz`), that; at the
+// display's (0), no wish.
+inline int wished_refresh(bool between_frames, double own_hz, double game_hz) {
+    const double hz = between_frames ? own_hz : game_hz;
+    return hz > 0 ? int(std::lround(hz)) : 0;
+}
+
 // Whether a mode's refresh shows the console's frames evenly (fullscreen
 // picks such a mode where the desktop's isn't one).
 inline bool even_refresh(double hz) {

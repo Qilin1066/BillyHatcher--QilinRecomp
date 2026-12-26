@@ -3,8 +3,10 @@
 #include "qilin/host/frame_times.hpp"
 #include "qilin/host/audio.hpp"
 #include "qilin/host/pacing.hpp"
+#include "qilin/host/phone_cores.hpp"
 #include "qilin/host/rumble.hpp"
 
+#include <initializer_list>
 #include <cmath>
 #include <limits>
 #include <cstdio>
@@ -114,6 +116,18 @@ int main() {
         (void)got;
     }
 
+    // What a phone's screen is asked for (pacing.hpp), and its cores for background work (phone_cores.hpp).
+    {
+        using qilin::host::wished_refresh, qilin::host::background_cpus;
+        check(wished_refresh(false, 0, 60000.0 / 1001) == 60 && wished_refresh(false, 90, 50) == 50, "the game's own rate: its own, whatever the player's number says");
+        check(wished_refresh(true, 0, 59.94) == 0 && wished_refresh(true, 90, 59.94) == 90, "between frames: the player's number, or no wish");
+        const auto cpus = [](std::initializer_list<uint32_t> speeds) { return background_cpus(std::span(speeds.begin(), speeds.size())); };
+        check(cpus({300, 300, 300, 300, 300, 300, 1024, 1024}) == 0x3F, "two fast cores of eight: the six others");
+        check(cpus({250, 250, 250, 250, 800, 800, 800, 1024}) == 0x0F, "one fastest, three fast: the four slow ones");
+        check(cpus({500, 500, 1024, 1024, 1024, 1024}) == 0x03, "four fast of six: the two slow ones");
+        check(cpus({1000, 1000, 1000, 1000}) == 0 && cpus({500, 1000}) == 0 && cpus({}) == 0, "all alike, or too few: anywhere");
+        check(cpus({300, 0, 300, 300, 1024, 1024}) == 0, "a speed not known: anywhere");
+    }
     // The retrace rate for a display (pacing.hpp): the console's own 59.94 Hz unless the display's
     // refresh is a whole multiple of it to within half a percent, when the display's is followed.
     {

@@ -1,6 +1,8 @@
 // Host thread priorities (priority.hpp).
 #include "priority.hpp"
 
+#include "qilin/host/phone_cores.hpp"
+
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -54,6 +56,7 @@ bool set_this_thread_priority(Priority p) {
 #elif defined(__APPLE__)
     return pthread_set_qos_class_self_np(p == Priority::high ? QOS_CLASS_USER_INTERACTIVE : QOS_CLASS_UTILITY, 0) == 0;
 #else
+    if (p == Priority::background) qilin::host::keep_to_slower_cpus();  // (on Android)
     const id_t tid = static_cast<id_t>(syscall(SYS_gettid));  // per thread on Linux
     return setpriority(PRIO_PROCESS, tid, p == Priority::high ? -5 : 10) == 0;
 #endif
