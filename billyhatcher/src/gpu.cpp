@@ -76,6 +76,7 @@ constexpr uint32_t kFifoAddress = 0x03FFFFE0u;
 // ---- the decoder's state
 std::array<uint32_t, 256> g_cpmem{};  // CP registers set by LOAD_CP_REG (VCD at 0x50/0x60, VAT at 0x70/0x80/0x90 + n)
 std::array<uint32_t, 256> g_bp{};     // BP registers (24-bit)
+bool g_bp_masked = false;             // BP 0xFE written since the last BP write: the next one is masked
 std::vector<uint32_t> g_xf(0x1058);   // XF memory and registers
 Stats g_stats;
 
@@ -307,14 +308,15 @@ thread_local bool tl_gpu_thread = false;
 Cpu* reported(Cpu& c) { return tl_gpu_thread ? nullptr : &c; }
 
 void on_bp(Cpu& c, uint32_t reg, uint32_t value) {
-    // A BP write is masked by the mask register (0xFE), which then resets.
+    // A BP write is masked by the mask register (0xFE), which then resets to every bit. A mask of 0
+    // writes nothing (it was taken for no mask at all, and wrote every bit).
     const uint32_t before = g_bp[reg];
     if (reg != 0xFE) {
-        const uint32_t mask = g_bp[0xFE] ? g_bp[0xFE] : 0xFFFFFFu;
+        const uint32_t mask = g_bp_masked ? g_bp[0xFE] : 0xFFFFFFu;
         g_bp[reg] = (g_bp[reg] & ~mask) | (value & mask);
-        g_bp[0xFE] = 0;
+        g_bp[0xFE] = 0, g_bp_masked = false;
     } else {
-        g_bp[0xFE] = value;
+        g_bp[0xFE] = value, g_bp_masked = true;
         return;
     }
     gx::bp_written(reg, g_bp[reg], g_bp[reg] != before);
@@ -489,6 +491,7 @@ struct LoadedDff {
     uint32_t u32(uint64_t at) const { uint32_t v = 0; if (at <= file.size() && file.size() - at >= 4) std::memcpy(&v, file.data() + at, 4); return v; }
     void registers() const {
         for (int b = 0; b < 256; ++b) g_bp[size_t(b)] = u32(bp_at + 4ull * b), g_cpmem[size_t(b)] = u32(cp_at + 4ull * b);
+        g_bp_masked = g_bp[0xFE] != 0;
         cp_written();
     }
 };
@@ -871,7 +874,7 @@ void decode(Cpu& c, const uint8_t* data, size_t size, size_t& used, bool in_disp
                 const uint32_t w = be32(p + n + 1), reg = w >> 24, value = w & 0xFFFFFFu;
                 g_bp_from[reg] = in_display_list ? g_dl_address + uint32_t(at + n) : 0;
                 // (What a game's material code writes is mostly there already: nothing to do, then.)
-                if (g_bp[reg] != value || g_bp[0xFE] || kBpActs[reg]) on_bp(c, reg, value);
+                if (g_bp[reg] != value || g_bp_masked || kBpActs[reg]) on_bp(c, reg, value);
                 n += 5;
             } while (!dff && n < left && p[n] == 0x61);
             break;

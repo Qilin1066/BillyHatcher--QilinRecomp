@@ -5261,17 +5261,20 @@ void repeated_writes() {
     st.bp(0xF4, 0x123456u), draw();
     st.bp(0xFE, 0x0000FFu), st.bp(0xF4, 0xABCDEFu), draw();                       // one byte of it
     st.bp(0xFE, 0x0000FFu), st.bp(0xF4, 0x1234EFu), st.bp(0xF4, 0x654321u), draw();  // nothing new, but the mask is used up
+    st.bp(0xFE, 0), st.bp(0xF4, 0x111111u), st.bp(0xE0, color + 2), draw();        // none of it (the colour: a draw of its own)
+    st.bp(0xFE, 0), st.bp(0xF4, 0x654321u), st.bp(0xF4, 0x222222u), draw();        // nor here, and used up as well
     st.end_frame();
     st.send();
     const auto f = gx::next_frame(0);
-    if (!f || f->draws.size() != 6) return check(false, "repeated register writes: six draws");
+    if (!f || f->draws.size() != 8) return check(false, "repeated register writes: eight draws");
     struct Want {
         int32_t color, konst;
         uint32_t z;
     };
-    static constexpr Want wants[6] = {{0x22, 0x11, 0}, {0x22, 0x12, 0}, {0x23, 0x12, 0}, {0x23, 0x12, 0x123456}, {0x23, 0x12, 0x1234EF}, {0x23, 0x12, 0x654321}};
+    static constexpr Want wants[8] = {{0x22, 0x11, 0}, {0x22, 0x12, 0}, {0x23, 0x12, 0}, {0x23, 0x12, 0x123456}, {0x23, 0x12, 0x1234EF}, {0x23, 0x12, 0x654321},
+                                    {0x24, 0x12, 0x654321}, {0x24, 0x12, 0x222222}};
     bool right = true;
-    for (size_t i = 0; i < 6; ++i) {
+    for (size_t i = 0; i < 8; ++i) {
         const gx::State s = f->states[f->draws[i].state];
         right &= s.tev_regs[0][0] == wants[i].color && s.konst[0][0] == wants[i].konst && s.bp[0xF4 / 4][0xF4 % 4] == wants[i].z;
     }
