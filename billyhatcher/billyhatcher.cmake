@@ -346,7 +346,7 @@ if(BUILD_TESTING)
 
     add_executable(billyhatcher_threads_test billyhatcher/tests/threads_test.cpp ${billy_src}/threads.cpp ${billy_src}/os.cpp
                    ${billy_src}/restart.cpp ${billy_src}/priority.cpp ${ipl_font_dir}/ipl_font.cpp)  # (os.cpp's __OSReadROM)
-    target_include_directories(billyhatcher_threads_test PRIVATE ${billy_src})
+    target_include_directories(billyhatcher_threads_test PRIVATE ${billy_src} host/include)  # (priority.cpp: phone_cores.hpp)
     target_link_libraries(billyhatcher_threads_test PRIVATE qilin_dol qilin_rt qilin_warnings)
     add_test(NAME billyhatcher_threads_test COMMAND billyhatcher_threads_test)
     # The thread model's tests: 0.3 s on an idle computer, 107 s measured (2026-12-17, Wii Sports) while a
