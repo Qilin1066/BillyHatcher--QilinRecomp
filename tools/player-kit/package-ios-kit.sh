@@ -85,9 +85,7 @@ mkdir -p "$out/lib" "$out/include/qilin/rt" "$out/xcode"
 cp "$build/ios-kit/lib/libbilly_ios_kit.a" "$out/lib/"
 cp "$build/ios-kit/build-flags.txt" "$out/"
 # What the lifted code includes, as the desktop kit's include/ (kit.cmake's install).
-cp "$root"/runtime/include/qilin/rt/*.hpp "$out/include/qilin/rt/"
-cp "$root/host/src/dsp_core.hpp" "$out/include/"
-python3 "$here/check-kit-includes.py" "$out/include"
+python3 "$here/check-kit-includes.py" --copy "$out/include"
 cp -R "$here/ios/QilinGame.xcodeproj" "$here/ios/Assets.xcassets" "$here/ios/Info.plist" "$here/ios/QilinGame.xcconfig" \
       "$here/ios/app.c" "$out/xcode/"
 # The icon: the launcher's artwork (the project has none of its own).

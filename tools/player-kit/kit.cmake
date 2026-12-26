@@ -169,6 +169,5 @@ foreach(plan IN LISTS kit_plans)
 endforeach()
 # What the lifted code includes: the runtime's headers (qilin lift's output) and
 # the DSP core's (qilin-dsp's).
-file(GLOB kit_headers ${CMAKE_SOURCE_DIR}/runtime/include/qilin/rt/*.hpp)
-install(FILES ${kit_headers} DESTINATION kit/include/qilin/rt COMPONENT player)
-install(FILES ${CMAKE_SOURCE_DIR}/host/src/dsp_core.hpp DESTINATION kit/include COMPONENT player)
+include(${CMAKE_SOURCE_DIR}/tools/player-kit/kit-headers.cmake)
+qilin_install_kit_headers(player)

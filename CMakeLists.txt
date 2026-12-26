@@ -514,6 +514,8 @@ if(BUILD_TESTING)
         # The pinned files' downloads, against a server of the test's own: refused, wrong, gone.
         add_test(NAME qilin_fetch_file_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/fetch_file_test.py --cmake ${CMAKE_COMMAND})
         set_tests_properties(qilin_fetch_file_test PROPERTIES TIMEOUT 300)
+        # The headers a kit gives the player's compiler: every one the lifted code reads, and no other.
+        add_test(NAME qilin_kit_headers_test COMMAND Python3::Interpreter -B ${CMAKE_CURRENT_SOURCE_DIR}/tools/player-kit/check-kit-includes.py)
         add_test(NAME qilin_fp_check COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/recomp/tests/fp/fp_check.py
                  $<TARGET_FILE:qilin_fp_eval> --cases 40000)
         # BILLY_PROFILE's report naming lifted functions without a PDB (a synthetic image).
