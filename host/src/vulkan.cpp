@@ -483,6 +483,14 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
         // be asked for.
         f13.shaderTerminateInvocation = VK_TRUE;
         for (const auto& r : kRequired13) f13.*r.f13 = VK_TRUE;
+        // The shaders' discard is SPIR-V's demote to a helper invocation (glslang's for Vulkan 1.3): a
+        // feature every 1.3 device has, but one to enable (VUID-VkShaderModuleCreateInfo-pCode-08740).
+        {
+            VkPhysicalDeviceVulkan13Features has13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+            VkPhysicalDeviceFeatures2 q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &has13};
+            vkGetPhysicalDeviceFeatures2(g.physical, &q);
+            f13.shaderDemoteToHelperInvocation = has13.shaderDemoteToHelperInvocation;
+        }
         // Timeline semaphores (every 1.2 device has them): the renderer's copies the CPU reads.
         VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &f13};
         f12.timelineSemaphore = VK_TRUE;
