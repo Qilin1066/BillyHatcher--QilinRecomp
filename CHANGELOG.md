@@ -9,6 +9,7 @@
 - The folder of an update that was cut off (over 1 GB, beside the game's) goes at a later start, once the game's own files are whole. It stayed for good.
 - An update that is cut off (the power, Task Manager) always leaves a "Play ..." file to start. In one short moment there was none.
 - The launcher's Update button finishes (launcher 43): the new version was put in place, but the launcher then stayed at "Unpacking and installing..." for good. 0.6.0 and 0.6.1 still do that when they update to this version: end the launcher (on Windows with Task Manager; restarting the computer does it too), then start it again, and the new version is there.
+- Files of up to 100 MB that earlier versions could leave in the data folder, when the game ended while it saved its compiled shaders, are removed.
 - Sound: on a device of a low rate (a Bluetooth headset while its microphone is in use, some old or simple devices), music and voices no longer have a harsh ringing over them. Tones such a device can't play came back as false ones; they are now taken out first. Every other device gets exactly the sound it did.
 - The download has the full licence texts of the Vulkan headers beside the page that names them.
 - Android: when the phone runs short of memory and ends the recompiler or the linker, the build starts that step again, up to twice, instead of stopping.

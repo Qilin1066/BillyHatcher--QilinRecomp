@@ -2187,7 +2187,15 @@ void record_pixel_format(uint32_t from, uint32_t to) {
         said = true;
     }
     if (to > 1) return;
-    if (from != 2 && held != to) g_frame->packets.push_back({Packet::kConvert, held == 0 ? 0u : 1u});
+    if (from != 2 && held != to) {
+        std::vector<Packet>& packets = g_frame->packets;
+        // RGB8 read as RGBA6 and back with nothing in between is what it was: neither is made. (Punch-Out's
+        // frames start so, for one. Not the other way round: true colour keeps more than RGBA6's bits.)
+        // Nor with a depth the CPU reads in between, which is told by its place among the packets.
+        const bool unread = g_frame->z_at != int32_t(packets.size());
+        if (to == 0 && unread && !packets.empty() && packets.back().kind == Packet::kConvert && packets.back().index == 0) packets.pop_back();
+        else packets.push_back({Packet::kConvert, held == 0 ? 0u : 1u});
+    }
     held = to;
 }
 

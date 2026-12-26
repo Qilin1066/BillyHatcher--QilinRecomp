@@ -749,6 +749,88 @@ void clear_after_lines(Target& t, Gx& g) {
     g.BP(0x43, 0);
 }
 
+// The EFB's passes (renderer.cpp's begin_planned): one covers only what is drawn, starts from the
+// clear before it, and leaves unwritten what the next clear wipes. What is outside, or not
+// cleared, must be there afterwards all the same, from one frame to the next.
+void planned_passes(Target& t, Gx& g) {
+    const auto copy = [&](uint32_t dest, uint32_t y, uint32_t height, uint32_t cmd) {
+        g.BP(0x49, y << 10), g.BP(0x4A, 639u | ((height - 1) << 10));
+        g.BP(0x4B, dest >> 5), g.BP(0x4D, 640 / 16), g.BP(0x4E, 256);
+        g.BP(0x52, cmd);
+        gx::record_copy(g.regs(), cmd);
+    };
+    const auto scissor = [&](uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) {
+        g.BP(0x20, (342u + y0) | ((342u + x0) << 12)), g.BP(0x21, (342u + y1 - 1) | ((342u + x1 - 1) << 12));
+    };
+    const auto is = [](const uint8_t* p, int r, int gr, int b) { return std::abs(p[0] - r) <= 1 && std::abs(p[1] - gr) <= 1 && std::abs(p[2] - b) <= 1; };
+    constexpr uint32_t kToXfb = 1u << 14, kClears = 1u << 11, kTexture = 3u << 3;
+    g.BP(0x4F, 0), g.BP(0x50, 0), g.BP(0x51, 0xFFFFFF);
+    // A frame of white at half depth, whose copy clears the first 448 lines (black, far); then one that
+    // draws a small square in them, further away than the white.
+    quad(g, 0, 0, 640, 528, -0.5f, 255, 255, 255);
+    copy(kXfb, 0, 448, kToXfb | kClears);
+    t.shown();
+    scissor(100, 100, 200, 200);
+    quad(g, 0, 0, 640, 528, -0.8f, 200, 0, 0);
+    scissor(0, 0, 640, 528);
+    copy(kXfb, 0, 528, kToXfb);
+    auto px = t.shown();
+    check(is(at(px, 150, 150), 200, 0, 0) && is(at(px, 50, 50), 0, 0, 0) && is(at(px, 400, 440), 0, 0, 0) && is(at(px, 400, 480), 255, 255, 255),
+          "a clear of part of the EFB, carried into the next frame: drawn " + rgb(at(px, 150, 150)) + ", cleared " + rgb(at(px, 50, 50)) +
+              ", below it as it was " + rgb(at(px, 400, 480)));
+    // Two copies with nothing drawn between: the second reads what the first cleared, and the one after
+    // finds only the colour cleared (BP 0x40's update bit: the depth), so a quad behind stays hidden.
+    g.clear();
+    quad(g, 0, 0, 640, 528, -0.5f, 0, 0, 255);
+    const uint32_t zmode = g.bp[0x40], blend = g.bp[0x41];
+    g.BP(0x40, zmode & ~(1u << 4));
+    copy(g.scratch, 0, 528, kTexture | kClears);
+    copy(g.scratch, 0, 528, kTexture);
+    g.BP(0x40, zmode);
+    quad(g, 0, 0, 320, 528, -0.8f, 0, 255, 0);  // (behind the blue's depth)
+    quad(g, 320, 0, 640, 528, -0.2f, 0, 255, 0);
+    copy(kXfb, 0, 528, kToXfb);
+    px = t.shown();
+    check(is(at(px, 160, 264), 0, 0, 0) && is(at(px, 480, 264), 0, 255, 0),
+          "a clear of the colour alone keeps the depth for the next pass: behind " + rgb(at(px, 160, 264)) + ", in front " + rgb(at(px, 480, 264)));
+    // Clears of different parts one after another, of the depth alone and of the colour alone, with
+    // nothing drawn between: each holds where the later ones don't reach. (White at half depth; the
+    // depth of the upper half cleared to far, the colour of the lower half to red, then the depth of
+    // the first 100 lines to near: a green quad at 0.8 shows in lines 100 to 263 only.)
+    g.clear();
+    quad(g, 0, 0, 640, 528, -0.5f, 255, 255, 255);
+    g.BP(0x41, blend & ~(3u << 3));
+    copy(g.scratch, 0, 264, kTexture | kClears);
+    g.BP(0x41, blend), g.BP(0x40, zmode & ~(1u << 4));
+    g.BP(0x4F, 255);
+    copy(g.scratch, 264, 264, kTexture | kClears);
+    g.BP(0x40, zmode), g.BP(0x41, blend & ~(3u << 3)), g.BP(0x51, 0);
+    copy(g.scratch, 0, 100, kTexture | kClears);
+    g.BP(0x41, blend), g.BP(0x4F, 0), g.BP(0x51, 0xFFFFFF);
+    quad(g, 0, 0, 640, 528, -0.8f, 0, 255, 0);
+    copy(kXfb, 0, 528, kToXfb);
+    px = t.shown();
+    check(is(at(px, 320, 50), 255, 255, 255) && is(at(px, 320, 180), 0, 255, 0) && is(at(px, 320, 400), 255, 0, 0),
+          "clears of different parts, nothing drawn between: " + rgb(at(px, 320, 50)) + " | " + rgb(at(px, 320, 180)) + " | " + rgb(at(px, 320, 400)));
+    // What it is for: a frame that draws over a cleared EFB reads none of it back, and writes only
+    // the colour, the depth being cleared by the frame's copy. (Not with multisampling.)
+    g.clear();
+    quad(g, 0, 0, 640, 528, -0.5f, 0, 0, 255);
+    copy(kXfb, 0, 528, kToXfb | kClears);
+    t.shown();
+    const billy::EfbTraffic before = t.renderer.efb_traffic();
+    quad(g, 0, 0, 640, 528, -0.5f, 0, 0, 255);
+    copy(kXfb, 0, 528, kToXfb | kClears);
+    px = t.shown();
+    const billy::EfbTraffic after = t.renderer.efb_traffic();
+    const uint64_t passes = after.passes - before.passes, read = after.read - before.read, written = after.written - before.written;
+    const uint64_t one = uint64_t{640} * 528 * 4 * t.renderer.scale() * t.renderer.scale();
+    check(is(at(px, 320, 264), 0, 0, 255) && (t.renderer.msaa() > 1 || (passes == 1 && read == 0 && written == one)),
+          "a frame over a cleared EFB: " + std::to_string(passes) + " pass, " + std::to_string(read) + " bytes read, " + std::to_string(written) +
+              " written (" + std::to_string(one) + ")");
+    g.clear();
+}
+
 // Triangle strips and lists are drawn as Vulkan strips and lists, without
 // indices: a strip's alternate triangles must keep GX's winding (with culling
 // on, all of the strip shows, or none), and a list's triangles all show.
@@ -5219,6 +5301,9 @@ int render_dff(const char* path, const char* out, unsigned loops) {
     });
     if (!shown_w || shown_w > kReadW || shown_h > kReadH) rt::fatal(nullptr, "--render-dff: %s has no picture that fits", path);
     const std::vector<uint8_t> px = display.read_back();
+    if (const billy::EfbTraffic e = renderer.efb_traffic(); e.frames)
+        std::printf("the EFB's passes, a frame: %.1f, reading %.2f MB and writing %.2f MB of it\n", double(e.passes) / double(e.frames),
+                    double(e.read) / double(e.frames) / 1048576.0, double(e.written) / double(e.frames) / 1048576.0);
     FILE* fp = std::fopen(out, "wb");
     if (!fp) rt::fatal(nullptr, "--render-dff: %s can't be written", out);
     std::fprintf(fp, "P6\n%u %u\n255\n", shown_w, shown_h);
@@ -5686,6 +5771,7 @@ int main(int argc, char** argv) {
         if (gpu.logic_op) logic_ops(t, g, false, "the GPU's");
         lines_and_points(t, g, "the GPU's");
         clear_after_lines(t, g);
+        planned_passes(t, g);
         strips_and_lists(t, g);
         z_textures(t, g);
         depth_copy(t, g);
