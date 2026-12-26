@@ -467,6 +467,18 @@ const char* native_helper(const Dol& dol, const Build* build, const Function& f)
     return nullptr;
 }
 
+// The same for the movie module's code, by its bytes as linked.
+const char* movie_helper(const RelImage& movie, const Build* build, const Function& f) {
+    if (!build) return nullptr;
+    for (const DolSection& section : movie.sections) {
+        if (!section.text || f.start < section.address || f.end > section.address + section.size) continue;
+        const auto bytes = std::span{movie.file}.subspan(section.offset + (f.start - section.address), f.end - f.start);
+        for (const MemoryRoutine& routine : build->movie_routines)
+            if (bytes.size() == routine.size && sha256_hex(bytes) == routine.digest) return routine.helper;
+    }
+    return nullptr;
+}
+
 // The pinned build's plan moved to a build found by shape: each boundary inside the code lies as
 // far from where its function was found as it did in the pinned build (sdk_match.hpp's
 // boundaries); one outside the text (MEM1's bounds) stays. A boundary whose function wasn't found
@@ -776,7 +788,7 @@ int cmd_lift(const Args& a) {
         input.small_data_fixed = small_data_fixed, input.r2_value = r2_value, input.r13_value = r13_value;
         input.rel_ha = rel_ha;
         input.relocatable = in_module(start);
-        const char* native = a.full_sync || input.relocatable ? nullptr : native_helper(dol, build, f);
+        const char* native = a.full_sync ? nullptr : input.relocatable ? movie_helper(*movie, build, f) : native_helper(dol, build, f);
         if (native) {
             std::string helper = native;  // ("<{}>": it calls the lifted original too)
             if (const size_t at = helper.find("{}"); at != std::string::npos) helper.replace(at, 2, fn_name(f.start));

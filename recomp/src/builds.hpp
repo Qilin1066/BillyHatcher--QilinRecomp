@@ -81,6 +81,9 @@ struct Build {
     std::string_view card_game_codes;
     // movie_module.rel's SHA-256 on this disc (rel.hpp); empty: any, as lifted.
     std::string_view movie_sha256;
+    // The module's routines with a native fast path: found by their bytes alone, as linked where
+    // it is lifted (their place's name is only for the reader).
+    std::span<const MemoryRoutine> movie_routines = {};
 
     bool checked() const { return !sha256.empty(); }
     bool offers_language(unsigned code) const { return code < 8 && (languages >> code & 1u) != 0; }
