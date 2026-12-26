@@ -21,7 +21,6 @@
 #include <bit>
 #include <chrono>
 #include <cmath>
-#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -36,6 +35,7 @@
 #include "hud.hpp"
 #include "qilin/path.hpp"
 #include "qilin/rt/file.hpp"
+#include "qilin/rt/fine_condition.hpp"
 #include "qilin/rt/system.hpp"
 #include "texture.hpp"
 
@@ -1467,7 +1467,7 @@ void bind_textures(const Registers& r, Draw& d) {
 // Never destroyed: the GPU thread (detached) may be waiting in submit() at exit,
 // where glibc's pthread_cond_destroy would block (see gpu.cpp).
 std::mutex& g_queue_lock = *new std::mutex;
-std::condition_variable& g_queue_cv = *new std::condition_variable;
+qilin::rt::FineCondition& g_queue_cv = *new qilin::rt::FineCondition;
 std::deque<std::unique_ptr<Frame>> g_queue;
 bool g_rendering = false;
 
