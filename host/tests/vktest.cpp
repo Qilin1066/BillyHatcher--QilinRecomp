@@ -117,7 +117,7 @@ int controller_key_test() {
     // first's isn't taken by a third while the first is still to be opened. At ports not known before,
     // the lowest free, as without a history.
     using qilin::host::controller_path_fingerprint;
-    const std::filesystem::path folder = std::filesystem::temp_directory_path() / "qilin_vktest_controllers";
+    const std::filesystem::path folder = (std::filesystem::temp_directory_path() / "qilin_vktest_controllers").concat("-" + std::to_string(std::random_device{}()));
     std::error_code ec;
     std::filesystem::remove_all(folder, ec);
     const std::string one = controller_path_fingerprint("usb1"), two = controller_path_fingerprint("usb2"), three = controller_path_fingerprint("usb3");

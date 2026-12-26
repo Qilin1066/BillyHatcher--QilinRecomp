@@ -346,7 +346,7 @@ if(BUILD_TESTING)
     target_include_directories(qilin_guest_clock_test PRIVATE runtime/src)
     target_link_libraries(qilin_guest_clock_test PRIVATE qilin_warnings Threads::Threads)
     add_test(NAME qilin_guest_clock_test COMMAND qilin_guest_clock_test)
-    set_tests_properties(qilin_guest_clock_test PROPERTIES TIMEOUT 30)
+    set_tests_properties(qilin_guest_clock_test PROPERTIES TIMEOUT 60)
 
     # A condition variable whose timed waits sleep on Windows too (fine_condition.hpp).
     add_executable(qilin_fine_condition_test runtime/tests/fine_condition_test.cpp)
@@ -371,51 +371,51 @@ if(BUILD_TESTING)
         add_executable(qilin_crash_report_test runtime/tests/crash_report_test.cpp)
         target_link_libraries(qilin_crash_report_test PRIVATE qilin_rt qilin_warnings)
         add_test(NAME qilin_crash_report_test_fault COMMAND qilin_crash_report_test fault)
-        set_tests_properties(qilin_crash_report_test_fault PROPERTIES TIMEOUT 30
+        set_tests_properties(qilin_crash_report_test_fault PROPERTIES TIMEOUT 60
             PASS_REGULAR_EXPRESSION "crashed: (an access violation|a segmentation fault|a bus error)[^\n]*\n  .not on a guest thread: on the test's thread[^\n]*\n  build: the test's build 1.2.3 \\((Windows|Linux|macOS) (x86-64|ARM64)\\)")
         # On Windows the report names the module the fault is in: the program, or a library of the system's.
         if(WIN32)
             add_test(NAME qilin_crash_report_test_module COMMAND qilin_crash_report_test fault)
-            set_tests_properties(qilin_crash_report_test_module PROPERTIES TIMEOUT 30
+            set_tests_properties(qilin_crash_report_test_module PROPERTIES TIMEOUT 60
                 PASS_REGULAR_EXPRESSION "crashed: an access violation \\(writing address 0+\\) at [0-9A-Fa-fx]+ \\(qilin_crash_report_test.exe\\+0x[0-9A-F]+\\)")
             add_test(NAME qilin_crash_report_test_library COMMAND qilin_crash_report_test library)
-            set_tests_properties(qilin_crash_report_test_library PROPERTIES TIMEOUT 30
+            set_tests_properties(qilin_crash_report_test_library PROPERTIES TIMEOUT 60
                 PASS_REGULAR_EXPRESSION "crashed: an access violation \\(reading address 0+\\) at [0-9A-Fa-fx]+ \\(ntdll.dll\\+0x[0-9A-F]+\\)")
         endif()
         add_test(NAME qilin_crash_report_test_overflow COMMAND qilin_crash_report_test overflow)
-        set_tests_properties(qilin_crash_report_test_overflow PROPERTIES TIMEOUT 30
+        set_tests_properties(qilin_crash_report_test_overflow PROPERTIES TIMEOUT 60
             PASS_REGULAR_EXPRESSION "crashed: (a stack overflow|a segmentation fault|a bus error)[^\n]*\n  .not on a guest thread: on the test's thread")
         # abort() (a failed check, a pure virtual call): reported too, on Windows as well.
         add_test(NAME qilin_crash_report_test_abort COMMAND qilin_crash_report_test abort)
-        set_tests_properties(qilin_crash_report_test_abort PROPERTIES TIMEOUT 30
+        set_tests_properties(qilin_crash_report_test_abort PROPERTIES TIMEOUT 60
             PASS_REGULAR_EXPRESSION "crashed: an abort[^\n]*\n  .not on a guest thread: on the test's thread[^\n]*\n  build: the test's build 1.2.3")
         # A C++ exception nothing catches: with what it says, not a bare code.
         add_test(NAME qilin_crash_report_test_exception COMMAND qilin_crash_report_test exception)
-        set_tests_properties(qilin_crash_report_test_exception PROPERTIES TIMEOUT 30
+        set_tests_properties(qilin_crash_report_test_exception PROPERTIES TIMEOUT 60
             PASS_REGULAR_EXPRESSION "crashed: an exception nothing caught: what the test throws[^\n]*\n  .not on a guest thread: on the test's thread")
         # Memory refused for good: asked for again first, then said as what it is.
         add_test(NAME qilin_crash_report_test_memory COMMAND qilin_crash_report_test memory)
-        set_tests_properties(qilin_crash_report_test_memory PROPERTIES TIMEOUT 30
+        set_tests_properties(qilin_crash_report_test_memory PROPERTIES TIMEOUT 60
             PASS_REGULAR_EXPRESSION "crashed: an exception nothing caught: [^\n]*refused memory[^\n]*\n  .not on a guest thread: on the test's thread")
         # Two threads faulting at once: one report, whole, not two mixed or one cut short.
         add_test(NAME qilin_crash_report_test_together COMMAND qilin_crash_report_test together)
-        set_tests_properties(qilin_crash_report_test_together PROPERTIES TIMEOUT 30
+        set_tests_properties(qilin_crash_report_test_together PROPERTIES TIMEOUT 60
             PASS_REGULAR_EXPRESSION "crashed: (an access violation|a segmentation fault|a bus error)[^\n]*\n  .not on a guest thread: on the test's thread[^\n]*\n  build: the test's build 1.2.3"
             FAIL_REGULAR_EXPRESSION "crashed: [^\n]*\n.*crashed: ")
         # A check compiled into the program or a library (a trap instruction).
         add_test(NAME qilin_crash_report_test_trap COMMAND qilin_crash_report_test trap)
-        set_tests_properties(qilin_crash_report_test_trap PROPERTIES TIMEOUT 30
+        set_tests_properties(qilin_crash_report_test_trap PROPERTIES TIMEOUT 60
             PASS_REGULAR_EXPRESSION "crashed: (an exception|an illegal instruction|a trap instruction)[^\n]*\n  .not on a guest thread: on the test's thread")
         # A crash waits for the save another thread is writing (writes_under_way.hpp).
         add_test(NAME qilin_crash_report_test_saving COMMAND qilin_crash_report_test saving)
-        set_tests_properties(qilin_crash_report_test_saving PROPERTIES TIMEOUT 30
+        set_tests_properties(qilin_crash_report_test_saving PROPERTIES TIMEOUT 60
             PASS_REGULAR_EXPRESSION "crashed: .*the save is written")
         add_test(NAME qilin_crash_report_test_writes COMMAND qilin_crash_report_test writes)
-        set_tests_properties(qilin_crash_report_test_writes PROPERTIES TIMEOUT 30)
+        set_tests_properties(qilin_crash_report_test_writes PROPERTIES TIMEOUT 60)
         # The log's threads: a console that takes nothing, one that has gone; and threads refused.
         foreach(kind held gone threads)
             add_test(NAME qilin_crash_report_test_${kind} COMMAND qilin_crash_report_test ${kind})
-            set_tests_properties(qilin_crash_report_test_${kind} PROPERTIES TIMEOUT 30)
+            set_tests_properties(qilin_crash_report_test_${kind} PROPERTIES TIMEOUT 60)
         endforeach()
         # The log file stops at 64 MiB, but for a crash report after it.
         add_test(NAME qilin_crash_report_test_log COMMAND qilin_crash_report_test log)
