@@ -5,13 +5,14 @@
 - When the graphics driver stops or restarts while you play, each player keeps the same controller. Two players could find theirs swapped afterwards, by who pressed a button first.
 - The first time you start the game, its language is your system's, if your disc has it. It was always English. A language you have chosen stays.
 - Android: with nothing set, the picture is drawn at the game's own size and frame rate, which asks far less of the phone. Both can be raised in the settings menu; what you have set stays.
-- Phones and tablets: a new installation pauses the game when a call or another app comes over it. The setting is in the menu, as before.
+- Android: a new installation pauses the game while another app is in front: in split screen, under the notifications, on a call's screen. It goes on when you are back. "Pause when another app is in front" in the menu turns this on or off.
 - Phones and tablets: the hint at the start and the list of keys name what a phone has (Back, a controller's Back + Start) instead of F1 and F11.
 - Steam Deck: in game mode the game starts full screen. Its small window was enlarged and blurred.
 - When the game stops with an error, the launcher offers "Save crash report": one file with the logs and your newest F9 capture, to send with a report. Nothing is sent by itself.
-- Android: another game's disc image is refused after its first bytes, with its name. It was copied whole first.
+- Android: another game's disc image (.iso, .rvz) is refused after its first bytes, with the code on its disc. It was copied whole first.
 - The game needs less of the processor, with the same pictures and sound: models that don't change are prepared once and kept, and the console's matrix routines run faster. Preparing a picture of a stage takes about 30% less time, one of the title about half.
 - The game's own three loops that move the vertices of its animated models take about half to a third of the time, with the same result to the last bit.
+- Pictures of many small parts take less work: a test picture of 1,080 parts, each with its own material and place, is prepared in 11 to 28% less time.
 - Sound: on a Bluetooth headset whose microphone is in use, and other devices of a low sample rate, music and voices no longer have a harsh hiss or ringing over them. Every other device sounds exactly as before.
 - "Previous saves" lists each copy under the date it was made on, also after your computer's clock was ahead and then set right.
 - Memory cards: a file in the card's folder that can't be read (no right to it, a damaged disk) no longer keeps the game from making or importing saves. A message names the file and says to move it away.
