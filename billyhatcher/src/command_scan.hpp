@@ -60,6 +60,13 @@ struct CommandScan {
                 continue;
             }
             if (have == 0) {
+                // A BP write, most of the stream (a material's come in runs), has nothing to report:
+                // passed where it lies, or up to the piece's end and the rest with the next one.
+                if (p[i] == 0x61) {
+                    if (n - i >= 5) i += 5;
+                    else skip = 5 - (n - i), i = n;
+                    continue;
+                }
                 command_at = at + i;
                 const unsigned h = head_size(p[i]);
                 if (h == 0) {
