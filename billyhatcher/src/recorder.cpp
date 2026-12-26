@@ -2258,8 +2258,9 @@ QILIN_RECORDER_OUT_OF_LINE void check_run(const Registers& r, const KeptRun& k, 
 }  // namespace
 
 bool record_kept_run(const Registers& r, const uint8_t* p, size_t left, uint32_t address, uint32_t serial, RunDrawn& drawn) {
-    // (Nor a decal of GXSetCoPlanar's: each primitive's depth is worked out from the triangle before it.)
-    if (!g_keep_runs || g_dff_use || ((p[0] >> 3) & 7) > 4 || ((r.bp[0x00] >> 19) & 1)) return false;
+    // (Nor a decal of GXSetCoPlanar's: each primitive's depth is worked out from the triangle before it. Nor
+    // what an orthographic projection draws: hud.cpp places a flat draw by its primitives, joined as they were.)
+    if (!g_keep_runs || g_dff_use || ((p[0] >> 3) & 7) > 4 || ((r.bp[0x00] >> 19) & 1) || r.xf[0x1026] != 0) return false;
     const unsigned vat = p[0] & 7;
     use_format(r, vat);
     const Format& fmt = g_kept.fmt;

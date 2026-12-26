@@ -934,6 +934,9 @@ void kept_runs(Target& t, Gx& g) {
         const std::string of = std::string(" (") + kind.name + ")";
         const bool lit = kind.layout == gx::kLayoutLit, ground = kind.layout == gx::kLayoutGround, small = kind.layout == gx::kLayoutSmall;
         g.setup();
+        // A perspective projection that lands what is half a unit ahead where setup's flat one does.
+        g.XFf(0x1020, 1.0f / 640.0f), g.XFf(0x1021, 1.0f), g.XFf(0x1022, -1.0f / 528.0f), g.XFf(0x1023, -1.0f);
+        g.XFf(0x1024, 0.0f), g.XFf(0x1025, -0.25f), g.XF(0x1026, 0);
         // Position by an 8-bit index; lit: a normal and the colour so too; ground: the colour; the others: the
         // colour direct, and three texture coordinates of two bytes for the small one.
         g.CP(0x50, (2u << 9) | (lit ? 2u << 11 : 0u) | (lit || ground ? 2u << 13 : 1u << 13));
@@ -1048,6 +1051,8 @@ void kept_runs(Target& t, Gx& g) {
         gx::RunDrawn run{};
         check(!gx::record_kept_run(g.regs(), list.data(), list.size(), 0x00690000u, ++serial, run), "a decal's run isn't kept" + of);
         g.BP(0x00, 1u << 4);
+        g.XF(0x1026, 1);
+        check(!gx::record_kept_run(g.regs(), list.data(), list.size(), 0x00690000u, ++serial, run), "a flat run isn't kept" + of);
     }
     g.CP(0x80, 0);
 }
