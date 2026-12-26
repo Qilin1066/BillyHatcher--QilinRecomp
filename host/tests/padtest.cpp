@@ -105,6 +105,13 @@ void another_display() {
         };
         same("two controllers, the second as player one");
         for (int k = 0; k < 2; ++k) {
+            // The wait for a graphics card between the two: the window answers, and its close button ends the wait.
+            if (k == 1) {
+                SDL_Event close{};
+                close.type = SDL_EVENT_QUIT;
+                SDL_PushEvent(&close);
+                check(d->wait_for_card([](unsigned) { return true; }) == qilin::host::Display::CardWait::Closed, "closed while waiting for a card");
+            }
             d->leave_pads();
             d.reset();
             check(SDL_JoystickConnected(j1) && SDL_JoystickConnected(j2), "the controllers go on without a display");

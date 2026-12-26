@@ -10,7 +10,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <thread>
+#include <utility>
 
 #if defined(QILIN_IOS)
 #include "qilin/host/ios.hpp"
@@ -617,9 +619,74 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
     return g;
 }
 
+// An instance done with. It stays until the next one is: NVIDIA's driver is unloaded with the last instance,
+// also while a thread of its own is still busy with a device just ended, and the game crashed there.
+static void let_go_of_instance(VkInstance instance) {
+    static std::mutex lock;
+    static VkInstance kept = VK_NULL_HANDLE;
+    const std::lock_guard l(lock);
+    if (const VkInstance before = std::exchange(kept, instance)) vkDestroyInstance(before, nullptr);
+}
+
+bool Gpu::offered([[maybe_unused]] bool software) {
+    static int refused = [] {
+        const char* n = std::getenv("QILIN_TEST_NO_CARD");
+        return n ? std::atoi(n) : 0;
+    }();
+    if (refused > 0) return --refused, false;
+#if defined(QILIN_IOS)
+    return true;  // (linked in)
+#else
+    if (volkInitialize() != VK_SUCCESS) return false;
+    VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+    app.apiVersion = VK_API_VERSION_1_3;
+    VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+    ici.pApplicationInfo = &app;
+#if defined(__APPLE__)
+    const char* const portability = VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME;
+    std::vector<VkExtensionProperties> known;
+    (void)detail::enumerate(known, [](uint32_t* count, VkExtensionProperties* entries) {
+        return vkEnumerateInstanceExtensionProperties(nullptr, count, entries);
+    });
+    if (std::any_of(known.begin(), known.end(), [&](const auto& e) { return std::strcmp(e.extensionName, portability) == 0; })) {
+        ici.flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+        ici.enabledExtensionCount = 1;
+        ici.ppEnabledExtensionNames = &portability;
+    }
+#endif
+    VkInstance instance = VK_NULL_HANDLE;
+    if (vkCreateInstance(&ici, nullptr, &instance) != VK_SUCCESS) return false;
+    volkLoadInstance(instance);
+    bool found = false;
+    std::vector<VkPhysicalDevice> cards;
+    if (detail::enumerate(cards, [&](uint32_t* count, VkPhysicalDevice* entries) {
+            return vkEnumeratePhysicalDevices(instance, count, entries);
+        }) == VK_SUCCESS)
+        for (const VkPhysicalDevice card : cards) {
+            VkPhysicalDeviceProperties about;
+            vkGetPhysicalDeviceProperties(card, &about);
+            if (found || about.apiVersion < VK_API_VERSION_1_3 || (about.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU && !software)) continue;
+            // (A card may be listed before its driver takes work: a device is made on it to see.)
+            const float priority = 1.0f;
+            VkDeviceQueueCreateInfo queue_info{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
+            queue_info.queueCount = 1;
+            queue_info.pQueuePriorities = &priority;
+            VkDeviceCreateInfo device_info{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+            device_info.queueCreateInfoCount = 1;
+            device_info.pQueueCreateInfos = &queue_info;
+            VkDevice made = VK_NULL_HANDLE;
+            if (vkCreateDevice(card, &device_info, nullptr, &made) != VK_SUCCESS) continue;
+            found = true;
+            if (const auto end = reinterpret_cast<PFN_vkDestroyDevice>(vkGetDeviceProcAddr(made, "vkDestroyDevice"))) end(made, nullptr);
+        }
+    let_go_of_instance(instance);
+    return found;
+#endif
+}
+
 void Gpu::destroy() {
     if (device) vkDestroyDevice(device, nullptr);
-    if (instance) vkDestroyInstance(instance, nullptr);
+    if (instance) let_go_of_instance(instance);
     device = VK_NULL_HANDLE;
     instance = VK_NULL_HANDLE;
 }

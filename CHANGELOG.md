@@ -5,6 +5,8 @@
 - The settings menu, its notices and its questions speak German, French, Spanish and Italian as well as English: your system's language, or the one you choose under "The menu's language" on the Game page. If a wording reads wrong in your language, tell us and it is corrected.
 - Long texts and buttons in the settings menu stay inside the window, on small screens too.
 - Phones and tablets: the settings menu leaves out what only a computer has (F keys, muting for another window, sizes typed into the settings file).
+- When the graphics driver is away for a while (an update can take a minute), the window waits for it and can be closed. The game ended if the driver wasn't back within a second.
+- Windows: a texture pack's picture in a folder with half a character in its name (rare) is passed over; it ended the game.
 - When the graphics driver stops or restarts while you play, each player keeps the same controller. Two players could find theirs swapped afterwards, by who pressed a button first.
 - The first time you start the game, its language is your system's, if your disc has it. It was always English. A language you have chosen stays.
 - Android: with nothing set, the picture is drawn at the game's own size and frame rate, which asks far less of the phone. Both can be raised in the settings menu; what you have set stays.
