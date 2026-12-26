@@ -352,6 +352,7 @@ struct Display::Impl {
         return kept;
     }
     bool pads_left = false;  // left for the next display: SDL's gamepads aren't stopped with this one
+    void let_go_of_card();
     bool history_warned = false;
     bool log_input = false;    // BILLY_INPUT_LOG: every change of the buttons
     uint32_t logged = 0;
@@ -1151,9 +1152,9 @@ Display::Display(const Options& options) : impl_(std::make_unique<Impl>()) {
 #endif
 }
 
-Display::~Display() {
-    Impl& d = *impl_;
-    if (d.app_watched) SDL_RemoveEventWatch(Impl::app_event_watch, &d);
+// Everything of the graphics device, and it: the window stays.
+void Display::Impl::let_go_of_card() {
+    Impl& d = *this;
     if (d.gpu.device) {
         vkDeviceWaitIdle(d.gpu.device);
         d.staging.destroy(d.gpu);
@@ -1179,11 +1180,18 @@ Display::~Display() {
         if (d.swapchain) vkDestroySwapchainKHR(d.gpu.device, d.swapchain, nullptr);
     }
     if (d.surface) vkDestroySurfaceKHR(d.gpu.instance, d.surface, nullptr);
+    d.surface = VK_NULL_HANDLE;
 #if defined(QILIN_IOS)
     if (g_metal_view) SDL_Metal_DestroyView(g_metal_view);
     g_metal_view = nullptr;
 #endif
     d.gpu.destroy();
+}
+
+Display::~Display() {
+    Impl& d = *impl_;
+    if (d.app_watched) SDL_RemoveEventWatch(Impl::app_event_watch, &d);
+    d.let_go_of_card();
     while (!d.pads.empty()) d.close_pad(d.pads.back().id);
     if (d.window) {
         if (d.live_watch) SDL_RemoveEventWatch(d.live_watch, &d);
@@ -1429,6 +1437,25 @@ void Display::set_player_controllers(const std::array<std::string, kPlayerPlaces
     rumble_off();
     impl_->selected = identities;
     impl_->remember_chosen();
+}
+Display::CardWait Display::wait_for_card(const std::function<bool(unsigned none_yet)>& step) {
+    using clock = std::chrono::steady_clock;
+    Impl& d = *impl_;
+    const bool software = d.gpu.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU;
+    d.let_go_of_card();
+    const auto from = clock::now();
+    auto look = from + std::chrono::seconds(1);  // (a driver starting again needs a moment)
+    for (unsigned none = 0;;) {
+        if (!poll() || !step(none)) return CardWait::Closed;
+        if (clock::now() >= look) {
+            if (Gpu::offered(software)) return CardWait::Back;
+            if (++none == 1 && d.window)
+                SDL_SetWindowTitle(d.window, (std::string(SDL_GetWindowTitle(d.window)) + " (waiting for the graphics driver)").c_str());
+            if (!d.window && clock::now() - from > std::chrono::seconds(90)) return CardWait::None;
+            look = clock::now() + std::chrono::seconds(1);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
 }
 void Display::leave_pads() {
     Impl& d = *impl_;

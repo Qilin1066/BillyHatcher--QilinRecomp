@@ -154,6 +154,11 @@ struct Gpu {
                       VkSurfaceKHR (*make_surface)(VkInstance, void*) = nullptr, void* surface_arg = nullptr,
                       VkSurfaceKHR* surface_out = nullptr);
     void destroy();
+    // Whether a graphics card takes work just now: after a lost device its driver may be away for a while
+    // (being updated, or started again). `software`: the processor counts too (it drew before). Asked
+    // with an instance of its own, so not while a Gpu is in use. QILIN_TEST_NO_CARD=<n> (tests): the
+    // first n answers are no.
+    static bool offered(bool software);
 
     // The device to use when it's there (by its name; empty: the best one).
     // Set before create.

@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- When the graphics driver is away for a while (an update can take a minute), the window waits for it and can be closed. The game ended if the driver wasn't back within a second.
+- Windows: a texture pack's picture in a folder with half a character in its name (rare) is passed over; it ended the game.
 - When the graphics driver stops or restarts while you play, each player keeps the same controller. Two players could find theirs swapped afterwards, by who pressed a button first.
 - The first time you start the game, its language is your system's, if your disc has it. It was always English. A language you have chosen stays.
 - Android: with nothing set, the picture is drawn at the game's own size and frame rate, which asks far less of the phone. Both can be raised in the settings menu; what you have set stays.
