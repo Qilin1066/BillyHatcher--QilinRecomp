@@ -193,6 +193,7 @@ add_library(qilin_core STATIC recomp/src/dol_json.cpp recomp/src/decoder.cpp
 target_link_libraries(qilin_core PUBLIC qilin_dol PRIVATE qilin_warnings)
 
 add_library(qilin_rt STATIC runtime/src/memory.cpp runtime/src/system.cpp runtime/src/report.cpp runtime/src/file.cpp
+            runtime/src/fine_condition.cpp
             runtime/src/writes_under_way.cpp)
 target_include_directories(qilin_rt PUBLIC runtime/include)
 target_link_libraries(qilin_rt PRIVATE qilin_warnings)
@@ -350,6 +351,12 @@ if(BUILD_TESTING)
     target_link_libraries(qilin_guest_clock_test PRIVATE qilin_warnings Threads::Threads)
     add_test(NAME qilin_guest_clock_test COMMAND qilin_guest_clock_test)
     set_tests_properties(qilin_guest_clock_test PROPERTIES TIMEOUT 30)
+
+    # A condition variable whose timed waits sleep on Windows too (fine_condition.hpp).
+    add_executable(qilin_fine_condition_test runtime/tests/fine_condition_test.cpp)
+    target_link_libraries(qilin_fine_condition_test PRIVATE qilin_rt qilin_warnings Threads::Threads)
+    add_test(NAME qilin_fine_condition_test COMMAND qilin_fine_condition_test)
+    set_tests_properties(qilin_fine_condition_test PROPERTIES TIMEOUT 60)
 
     # The runtime's file helpers and option parsing (saves, settings, frame dumps, BILLY_* values).
     add_executable(qilin_rt_file_test runtime/tests/file_options_test.cpp)
