@@ -289,6 +289,11 @@ if(BUILD_TESTING)
         add_test(NAME billyhatcher_render_test_msaa COMMAND billyhatcher_render_test)
         set_tests_properties(billyhatcher_render_test_msaa PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1500 ENVIRONMENT "BILLY_MSAA=4")
         list(APPEND billy_drawing_tests billyhatcher_render_test_msaa)
+        # What reads the depth and the constant alpha, as on a GPU without dual-source blending (many
+        # phones): the depth has a stencil beside it there.
+        add_test(NAME billyhatcher_no_dual_source_test COMMAND billyhatcher_render_test --no-dual-source-test)
+        set_tests_properties(billyhatcher_no_dual_source_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600 ENVIRONMENT "BILLY_MSAA=4")
+        list(APPEND billy_drawing_tests billyhatcher_no_dual_source_test)
     endif()
     add_test(NAME billyhatcher_scaled_copy_test COMMAND billyhatcher_render_test --scaled-copy-test)  # (the deflicker filter at 2x)
     set_tests_properties(billyhatcher_scaled_copy_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1500)
