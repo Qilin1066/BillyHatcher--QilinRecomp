@@ -1769,6 +1769,23 @@ void test_fp_single_mode() {
     // mtspr GQR3,r4; blr (a setter): written to the Cpu, and no local that nothing reads.
     const Lifted setter = fn({0x7C93E3A6u, 0x4E800020u});
     CHECK(setter.ok && setter.code.contains("c.gqr[3] = r4;") && !setter.code.contains("gqr3"));
+    // Stores to the write-gather pipe, known by their address: lis r4,0xCC01; stb r0,-0x8000(r4); lwz r5,0(r3);
+    // stw r5,-0x8000(r4); blr: one run, and the pipe goes on, if it must, before the load.
+    const std::initializer_list<uint32_t> pipe_words = {0x3C80CC01u, 0x98048000u, 0x80A30000u, 0x90A48000u, 0x4E800020u};
+    const Lifted piped = fn(pipe_words);
+    CHECK(piped.ok && piped.code.contains("    pipe = pipe_at();\n    pipe_put8(pipe, r0);\n    pipe_before(c, pipe, r3 + 0u);\n    r5 = read32(m, r3 + 0u);\n"
+                                          "    pipe_put32(pipe, r5);\n    pipe_end(c, pipe);\n"));
+    // Without the lis nothing says where r4 points: the ordinary store. So too where a path comes in without it
+    // (beq over the lis), and everywhere when asked (qilin lift --no-pipe-runs).
+    CHECK(!fn({0x98048000u, 0x90A48000u, 0x4E800020u}).code.contains("pipe"));
+    CHECK(!fn({0x41820008u, 0x3C80CC01u, 0x98048000u, 0x4E800020u}).code.contains("pipe"));
+    LiftInput apart;
+    apart.start = 0x80003000;
+    for (uint32_t a = apart.start; uint32_t w : pipe_words) apart.insns.emplace_back(a, ppc::decode(w)), a += 4;
+    apart.pipe_runs = false;
+    CHECK(lift(apart).ok && !lift(apart).code.contains("pipe"));
+    // stwu r5,-0x8000(r4); stw r0,0(r4): the base moved to the pipe's address itself, still known.
+    CHECK(fn({0x3C80CC01u, 0x94A48000u, 0x90040000u, 0x4E800020u}).code.contains("pipe_put32(pipe, r5); r4 = ea; }\n    pipe_put32(pipe, r0);\n    pipe_end(c, pipe);"));
     // lwz r3,8(r1); stw r3,12(r1); lwz r5,-16(r1); lwz r4,0(r3); lwzx r6,r1,r4; blr: the stack's
     // accesses go without the slow range's test; through any other register, or indexed, with it.
     const Lifted stack = fn({0x80610008u, 0x9061000Cu, 0x80A1FFF0u, 0x80830000u, 0x7CC1202Eu, 0x4E800020u});

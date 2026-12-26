@@ -214,6 +214,58 @@ inline PipeWrite g_pipe_write = nullptr;
 // addresses (rel.hpp's ha_relocations); the host sets them when the game links the module.
 inline uint32_t g_rel_delta[2] = {0, 0};
 inline bool is_pipe(uint32_t a) { return (a & ~31u) == 0xCC008000u; }
+// What the pipe has gathered and not yet sent on: it goes 32 bytes at a time, so between two
+// instructions fewer than that wait here. The lifter writes the stores it knows to be the pipe's,
+// and that follow each other, into this straight (lift.cpp, pipe_runs): from pipe_at, one after
+// the other through a local pointer, and pipe_end takes note of them. Hence the room past 32.
+// g_pipe_send sends the whole bursts gathered and leaves the rest.
+inline constexpr unsigned kPipeBurst = 32, kPipeRun = 128;  // (a run's most bytes)
+inline uint8_t g_pipe_bytes[kPipeBurst + kPipeRun];
+inline unsigned g_pipe_fill = 0;
+using PipeSend = void (*)(Cpu&);
+QILIN_OUTLINE void pipe_send_plain(Cpu& c) {  // without a pipe set: each word to the hooks, as any hardware store
+    uint8_t bytes[sizeof g_pipe_bytes];
+    const unsigned n = g_pipe_fill & ~3u, rest = g_pipe_fill - n;
+    std::memcpy(bytes, g_pipe_bytes, g_pipe_fill);
+    std::memcpy(g_pipe_bytes, bytes + n, rest), g_pipe_fill = rest;
+    for (unsigned i = 0; i < n; i += 4)
+        c.hooks->write(c, 0xCC008000u, uint32_t{bytes[i]} << 24 | uint32_t{bytes[i + 1]} << 16 | uint32_t{bytes[i + 2]} << 8 | bytes[i + 3], 4);
+}
+inline PipeSend g_pipe_send = pipe_send_plain;
+QILIN_INLINE uint8_t* pipe_at() { return g_pipe_bytes + g_pipe_fill; }
+QILIN_INLINE void pipe_put8(uint8_t*& pipe, uint32_t v) { *pipe++ = static_cast<uint8_t>(v); }
+QILIN_INLINE void pipe_put16(uint8_t*& pipe, uint32_t v) {
+    const uint16_t s = std::byteswap(static_cast<uint16_t>(v));
+    std::memcpy(pipe, &s, 2), pipe += 2;
+}
+QILIN_INLINE void pipe_put32(uint8_t*& pipe, uint32_t v) {
+    const uint32_t s = std::byteswap(v);
+    std::memcpy(pipe, &s, 4), pipe += 4;
+}
+QILIN_INLINE void pipe_put64(uint8_t*& pipe, uint64_t v) {
+    const uint64_t s = std::byteswap(v);
+    std::memcpy(pipe, &s, 8), pipe += 8;
+}
+QILIN_INLINE void pipe_end(Cpu& c, const uint8_t* pipe) {
+    if ((g_pipe_fill = static_cast<unsigned>(pipe - g_pipe_bytes)) >= kPipeBurst) g_pipe_send(c);
+}
+QILIN_OUTLINE uint8_t* pipe_pause(Cpu& c, const uint8_t* pipe) {
+    pipe_end(c, pipe);
+    return pipe_at();
+}
+// Before any access to memory inside a run: the bursts that are full go first, as they would have
+// (a burst is a write to memory itself, and with FIT_GPU_THREAD=0 the GPU reads memory as it
+// takes one), and where the access may be a hardware register's, everything is noted too.
+QILIN_INLINE void pipe_before(Cpu& c, uint8_t*& pipe) {
+    if (pipe - g_pipe_bytes >= std::ptrdiff_t{kPipeBurst}) pipe = pipe_pause(c, pipe);
+}
+QILIN_INLINE void pipe_before(Cpu& c, uint8_t*& pipe, uint32_t a) {
+    if (int(pipe - g_pipe_bytes >= std::ptrdiff_t{kPipeBurst}) | int(a - (kSlowFrom - 7) < kSlowSize + 7)) [[unlikely]] pipe = pipe_pause(c, pipe);
+}
+// After a store that may have been a hardware register's: it can have been the pipe's own, or its reset.
+QILIN_INLINE void pipe_after(uint8_t*& pipe, uint32_t a) {
+    if (a - (kSlowFrom - 7) < kSlowSize + 7) [[unlikely]] pipe = pipe_at();
+}
 
 // Plain memory in the slow range, for an access wholly inside it: the uncached
 // mirror of MEM1 (0xC0000000), the same memory as 0x80000000. The address in
@@ -2173,6 +2225,38 @@ QILIN_INLINE void psq_load_v_stack(Mem m, uint32_t ea, unsigned i, uint32_t g, b
     }
     psq_load_v(m, ea, i, g, w, q);
 }
+// psq_st to the write-gather pipe inside a run of stores to it (pipe_at): floats, which is what a
+// matrix is sent as, straight on; another type (the GQR says, at run time) the general way.
+QILIN_INLINE void psq_pipe(Mem m, uint8_t*& pipe, uint32_t ea, unsigned i, uint32_t g, bool w, double ps0, double ps1) {
+    if ((g & 7) == 0) [[likely]] {
+        pipe_put32(pipe, fp::store_single_ftz(ps0));
+        if (!w) pipe_put32(pipe, fp::store_single_ftz(ps1));
+        return;
+    }
+    pipe_end(m.c, pipe);
+    psq_store(m, ea, i, g, w, ps0, ps1);
+    pipe = pipe_at();
+}
+QILIN_INLINE void psq_pipe_s(Mem m, uint8_t*& pipe, uint32_t ea, unsigned i, uint32_t g, bool w, float ps0, float ps1) {
+    if ((g & 7) == 0) [[likely]] {
+        pipe_put32(pipe, psq_bits_s(ps0));
+        if (!w) pipe_put32(pipe, psq_bits_s(ps1));
+        return;
+    }
+    pipe_end(m.c, pipe);
+    psq_store_s(m, ea, i, g, w, ps0, ps1);
+    pipe = pipe_at();
+}
+QILIN_INLINE void psq_pipe_v(Mem m, uint8_t*& pipe, uint32_t ea, unsigned i, uint32_t g, bool w, ps::V q) {
+    if ((g & 7) == 0) [[likely]] {
+        if (!w) pipe_put64(pipe, ps::to_pair(ps::flush_subnormal(q)));
+        else pipe_put32(pipe, psq_bits_s(ps::lo(q)));
+        return;
+    }
+    pipe_end(m.c, pipe);
+    psq_store_v(m, ea, i, g, w, q);
+    pipe = pipe_at();
+}
 QILIN_INLINE void psq_store_v_stack(Mem m, uint32_t ea, unsigned i, uint32_t g, bool w, ps::V q) {
     if ((g & 7) == 0 && !w) [[likely]] return write64_stack(m, ea, ps::to_pair(ps::flush_subnormal(q)));
     psq_store_v(m, ea, i, g, w, q);
@@ -2213,6 +2297,19 @@ QILIN_INLINE void psq_load_v0(Mem m, uint32_t ea, bool w, ps::V& q) {
 QILIN_INLINE void psq_store_v0(Mem m, uint32_t ea, bool w, ps::V q) {
     if (!w) write64(m, ea, ps::to_pair(ps::flush_subnormal(q)));
     else write32(m, ea, psq_bits_s(ps::lo(q)));
+}
+// The same to the pipe's buffer (psq_pipe).
+QILIN_INLINE void psq_pipe0(Mem, uint8_t*& pipe, uint32_t, bool w, double ps0, double ps1) {
+    pipe_put32(pipe, fp::store_single_ftz(ps0));
+    if (!w) pipe_put32(pipe, fp::store_single_ftz(ps1));
+}
+QILIN_INLINE void psq_pipe_s0(Mem, uint8_t*& pipe, uint32_t, bool w, float ps0, float ps1) {
+    pipe_put32(pipe, psq_bits_s(ps0));
+    if (!w) pipe_put32(pipe, psq_bits_s(ps1));
+}
+QILIN_INLINE void psq_pipe_v0(Mem, uint8_t*& pipe, uint32_t, bool w, ps::V q) {
+    if (!w) pipe_put64(pipe, ps::to_pair(ps::flush_subnormal(q)));
+    else pipe_put32(pipe, psq_bits_s(ps::lo(q)));
 }
 // The same through the stack pointer (plain memory, as read32_stack and the rest).
 QILIN_INLINE void psq_load0_stack(Mem m, uint32_t ea, bool w, double& ps0, double& ps1) {

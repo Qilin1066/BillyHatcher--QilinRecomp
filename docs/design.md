@@ -28,7 +28,7 @@ Mario Kart's hooks into its own game code came along with the seed; Billy Hatche
 - **wrap**: lifted, with native code around it: OSLink and OSUnlink (the movie module).
 - **drop**: never reached on a retail console: the debugger stubs, MetroTRK, the exception vectors.
 
-The ranges follow Mario Kart's plan, placed by the matched SDK functions. GX stays lifted: its writes to the write-gather pipe reach `gpu.cpp`, which decodes the command stream as the hardware would and hands it to the recorder (`recorder.cpp`); the renderer (`renderer.cpp`) draws the recorded frames with Vulkan on the main thread, and `texture.cpp` decodes the GameCube's texture formats. The DSP's microcode is read from `main.dol` and lifted to C++ too (`qilin-dsp`), and runs on `host/src/dsp_core.cpp`'s DSP whenever the CPU gives it something to do.
+The ranges follow Mario Kart's plan, placed by the matched SDK functions. GX stays lifted: its writes to the write-gather pipe reach `gpu.cpp`, which decodes the command stream as the hardware would and hands it to the recorder (`recorder.cpp`) (stores the lifter knows to be the pipe's go into its buffer straight, a run of them at once: `recomp/src/lift.cpp`, pipe_runs); the renderer (`renderer.cpp`) draws the recorded frames with Vulkan on the main thread, and `texture.cpp` decodes the GameCube's texture formats. The DSP's microcode is read from `main.dol` and lifted to C++ too (`qilin-dsp`), and runs on `host/src/dsp_core.cpp`'s DSP whenever the CPU gives it something to do.
 
 ## Builds and regions (`recomp/src/builds.*`, `recomp/src/sdk_match.*`, `billyhatcher/src/build.hpp`)
 

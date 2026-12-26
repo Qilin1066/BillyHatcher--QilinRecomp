@@ -23,12 +23,14 @@ bool backed(State& s, uint32_t a, unsigned n) {
     return false;
 }
 uint32_t load(State& s, uint32_t a, unsigned n) {
+    if (s.device_load && is_device(a)) return s.device_load(s, a, n);
     if (!backed(s, a, n)) return 0;
     uint32_t v = 0;
     for (unsigned k = 0; k < n; ++k) v = (v << 8) | s.mem[a + k];
     return v;
 }
 void store(State& s, uint32_t a, uint32_t v, unsigned n) {
+    if (s.device_store && is_device(a)) return s.device_store(s, a, n == 4 ? v : v & ((1u << 8 * n) - 1), n);
     if (!backed(s, a, n)) return;
     for (unsigned k = 0; k < n; ++k) s.mem[a + k] = static_cast<uint8_t>(v >> (8 * (n - 1 - k)));
     if (s.dirty && a - s.extra >= s.extra_size) {

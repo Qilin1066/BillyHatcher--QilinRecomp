@@ -15,7 +15,7 @@
 // stack pointer, r2 and r13, the small data bases, and r29-r31), or r27, which only update
 // forms move; their index from r28. r25 holds a loop count and r26 a valid GQR value for mtspr.
 //
-//   qilin_seqtest_gen <out.cpp> [cases] [seed]
+//   qilin_seqtest_gen <out.cpp> [cases] [floating-point cases] [psq cases] [pipe cases] [seed]
 #include <cstdio>
 #include <cstdlib>
 #include <format>
@@ -197,12 +197,69 @@ std::vector<uint32_t> int_to_float_idiom() {
 }
 
 constexpr uint32_t kBlr = 0x4E800020u;
-uint32_t branch(uint32_t from, uint32_t to, bool link) { return 0x48000000u | ((to - from) & 0x03FFFFFCu) | (link ? 1u : 0u); }
-uint32_t bc(unsigned bo, unsigned bi, int32_t words) { return 0x40000000u | (bo << 21) | (bi << 16) | (static_cast<uint32_t>(words * 4) & 0xFFFCu); }
 unsigned cond_bo() {
     static const unsigned bos[] = {4, 12, 20};
     return bos[below(3)];
 }
+// The pipe programs (the last ones): half their instructions are stores to the write-gather pipe,
+// 0xCC008000, through r24 (0xCC010000) or r23 (0xCC008000, which update forms move a little), known
+// to the lifter where a lis came before on every path and not known where none did (the state has
+// them right either way); among them loads and stores of a hardware register that shows the pipe's
+// state (r22), and calls through a register (r21): to the callee, or to another function.
+bool g_pipe_bias = false;
+std::vector<uint32_t> pipe_insns(int region) {
+    std::vector<uint32_t> w;
+    const auto lis = [&] {
+        switch (below(3)) {
+        case 0: w.push_back(d_form(15, 24, 0, 0xCC01)); break;                                                      // lis r24, 0xCC01
+        case 1: w.push_back(d_form(15, 23, 0, 0xCC00)), w.push_back(d_form(24, 23, 23, 0x8000)); break;             // lis r23, 0xCC00; ori r23, r23, 0x8000
+        default: w.push_back(d_form(15, 24, 0, 0xCC01)), w.push_back(d_form(14, 23, 24, -0x8000)); break;           // ... ; addi r23, r24, -0x8000
+        }
+    };
+    const auto store = [&] {
+        const bool far_base = below(3) != 0;
+        const unsigned ra = far_base ? 24 : 23, at = below(3) ? 0 : below(25);
+        const int32_t d = static_cast<int32_t>(at) - (far_base ? 0x8000 : 0);
+        switch (below(12)) {
+        case 0: case 1: case 2: w.push_back(d_form(38, any_gpr(), ra, d)); break;                  // stb
+        case 3: w.push_back(d_form(44, any_gpr(), ra, d)); break;                                  // sth
+        case 4: case 5: case 6: w.push_back(d_form(36, any_gpr(), ra, d)); break;                  // stw
+        case 7: case 8: w.push_back(d_form(52, any_fpr(), ra, d)); break;                          // stfs
+        case 9: w.push_back(d_form(54, any_fpr(), ra, d)); break;                                  // stfd
+        case 10:                                                                                   // psq_st, any GQR
+            w.push_back(60u << 26 | any_fpr() << 21 | 23u << 16 | below(2) << 15 | (below(2) ? 0u : below(8)) << 12 | (at & 0xFFFu));
+            break;
+        default: {                                                                                 // an update form, and back
+            static const unsigned ops[] = {39, 45, 37, 53, 55};  // stbu, sthu, stwu, stfsu, stfdu
+            const unsigned op = ops[below(5)];
+            w.push_back(d_form(op, op >= 53 ? any_fpr() : any_gpr(), 23, 4));
+            w.push_back(d_form(37, any_gpr(), 23, -4));
+            break;
+        }
+        }
+    };
+    switch (below(8)) {
+    case 0: lis(); break;
+    case 1:
+        if (below(2)) w.push_back(d_form(below(2) ? 32 : 40, any_gpr(), 22, static_cast<int32_t>(4 * below(8))));  // lwz, lhz of the register
+        else w.push_back(d_form(36, any_gpr(), 22, static_cast<int32_t>(4 * below(8))));                           // stw: the pipe's reset
+        break;
+    case 2: {
+        const unsigned bo = below(3) ? 20u : cond_bo() & 12u, bi = below(32);
+        if (region != 1 && below(2)) w.push_back(0x7EA903A6u), w.push_back(0x4C000421u | (bo ? bo : 20u) << 21 | bi << 16);  // mtctr r21; bcctrl
+        else w.push_back(0x7EA803A6u), w.push_back(0x4C000021u | (bo ? bo : 20u) << 21 | bi << 16);                          // mtlr r21; bclrl
+        break;
+    }
+    default:
+        if (below(3) == 0) lis();
+        for (unsigned n = 1 + below(7); n; --n) store();
+        break;
+    }
+    return w;
+}
+
+uint32_t branch(uint32_t from, uint32_t to, bool link) { return 0x48000000u | ((to - from) & 0x03FFFFFCu) | (link ? 1u : 0u); }
+uint32_t bc(unsigned bo, unsigned bi, int32_t words) { return 0x40000000u | (bo << 21) | (bi << 16) | (static_cast<uint32_t>(words * 4) & 0xFFFCu); }
 
 // The callee: random instructions, a conditional return now and then, a forward branch, blr.
 std::vector<uint32_t> make_callee() {
@@ -232,6 +289,10 @@ std::vector<uint32_t> make_caller(uint32_t start, bool has_callee, uint32_t call
     std::vector<Entry> e;
     auto block = [&](unsigned n, int region) {
         for (unsigned k = 0; k < n; ++k) {
+            if (g_pipe_bias && below(2)) {
+                for (uint32_t x : pipe_insns(region)) e.push_back({kPlain, x, region});
+                continue;
+            }
             const unsigned pick = below(16);
             if (pick == 0 && has_callee) e.push_back({kCall, 0, region});
             else if (pick == 1) e.push_back({kPlain, 0x4C000020u | (cond_bo() & 12u) << 21 | below(32) << 16, region});
@@ -300,13 +361,14 @@ LiftInput input_for(uint32_t start, const std::vector<uint32_t>& words, uint32_t
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::println(stderr, "usage: qilin_seqtest_gen <out.cpp> [cases] [floating-point cases] [psq cases] [seed]");
+        std::println(stderr, "usage: qilin_seqtest_gen <out.cpp> [cases] [floating-point cases] [psq cases] [pipe cases] [seed]");
         return 2;
     }
     const unsigned count = argc > 2 ? static_cast<unsigned>(std::atoi(argv[2])) : 1500;
     const unsigned fp_count = argc > 3 ? static_cast<unsigned>(std::atoi(argv[3])) : 600;
     const unsigned psq_count = argc > 4 ? static_cast<unsigned>(std::atoi(argv[4])) : 400;
-    if (argc > 5) g_rng.seed(static_cast<unsigned>(std::strtoul(argv[5], nullptr, 10)));
+    const unsigned pipe_count = argc > 5 ? static_cast<unsigned>(std::atoi(argv[5])) : 900;
+    if (argc > 6) g_rng.seed(static_cast<unsigned>(std::strtoul(argv[6], nullptr, 10)));
     for (const ppc::Spec& s : ppc::specs()) {
         // (Not lmw, nor the string forms: they write registers from rD on, the bases among them.)
         if (s.op == Op::invalid || (s.flags & ppc::kBranch) || s.op == Op::lmw || s.op == Op::lswi || s.op == Op::lswx || s.op == Op::stswi ||
@@ -329,11 +391,13 @@ int main(int argc, char** argv) {
         std::println(stderr, "seqtest_gen: {} psq instructions in the slice, not 8", g_psq_pool.size());
         return 1;
     }
-    unsigned single = 0, vector = 0;
+    unsigned single = 0, vector = 0, runs = 0;
     std::string fns, table;
-    for (unsigned k = 0; k < count + fp_count + psq_count; ++k) {
-        g_fp_bias = k >= count && k < count + fp_count;
-        g_psq_bias = k >= count + fp_count;
+    for (unsigned k = 0; k < count + fp_count + psq_count + pipe_count; ++k) {
+        const unsigned pipe_from = count + fp_count + psq_count;
+        g_pipe_bias = k >= pipe_from;
+        g_fp_bias = (k >= count && k < count + fp_count) || (g_pipe_bias && k % 3 == 1);  // (single and vector mode among the pipe's too)
+        g_psq_bias = (k >= count + fp_count && !g_pipe_bias) || (g_pipe_bias && k % 3 == 2);
         const uint32_t start = kSeqBase + kCaseStride * k, callee = below(3) ? start + kCalleeOffset : 0;
         const std::vector<uint32_t> cw = callee ? make_callee() : std::vector<uint32_t>{};
         const std::vector<uint32_t> w = make_caller(start, callee != 0, callee);
@@ -363,9 +427,15 @@ int main(int argc, char** argv) {
             }
             return false;
         };
+        const auto sets_gqr0 = [](const std::vector<uint32_t>& ws) {
+            for (uint32_t x : ws)
+                if (const Insn in = ppc::decode(x); in.op == Op::mtspr && in.spr() == 912) return true;
+            return false;
+        };
         const bool constants = !sets_xer(w) && !sets_xer(cw) && below(2);
         for (LiftInput* in : {&caller_in, &callee_in}) {
             in->xer_sticky_zero = in->small_data_fixed = constants;
+            in->gqr0_float = constants && !sets_gqr0(w) && !sets_gqr0(cw);
             in->r2_value = seqtest::kSmallData2, in->r13_value = seqtest::kSmallData13;
         }
         std::string words = "{", cwords = "{";
@@ -388,21 +458,22 @@ int main(int argc, char** argv) {
         }
         fns += l.code + "\n";
         single += l.code.contains("float f") || l.code.contains("ps::V q"), vector += l.code.contains("ps::V q");
-        table += std::format("    {{0x{:08X}u, {}u, {}, {}u, {}, ::qilin::gen::{}, {}}},\n", start, w.size(), words, cw.size(), cwords, fn_name(start),
-                             constants);
+        runs += l.code.contains("pipe_at()");
+        table += std::format("    {{0x{:08X}u, {}u, {}, {}u, {}, ::qilin::gen::{}, {}, {}}},\n", start, w.size(), words, cw.size(), cwords, fn_name(start),
+                             callee ? "::qilin::gen::" + fn_name(callee) : "nullptr", constants);
     }
     std::ofstream f(argv[1], std::ios::binary);
     f << "// Generated by qilin_seqtest_gen: the sequence test's cases.\n"
          "#include \"qilin/rt/cpu.hpp\"\n#include \"seq_cases.hpp\"\n\n"
          "namespace qilin::gen {\nusing namespace ::qilin::rt;\n\n"
       << fns << "}  // namespace qilin::gen\n\nnamespace qilin::seqtest {\nextern const Case kCases[] = {\n" << table
-      << std::format("}};\nextern const unsigned kCaseCount = {};\nextern const unsigned kPsqFrom = {};\n}}  // namespace qilin::seqtest\n",
-                     count + fp_count + psq_count, count + fp_count);
+      << std::format("}};\nextern const unsigned kCaseCount = {};\nextern const unsigned kPsqFrom = {};\nextern const unsigned kPipeFrom = {};\n}}  // namespace qilin::seqtest\n",
+                     count + fp_count + psq_count + pipe_count, count + fp_count, count + fp_count + psq_count);
     if (!f) {
         std::println(stderr, "seqtest_gen: cannot write {}", argv[1]);
         return 1;
     }
-    std::println("seqtest_gen: {} programs; {} functions in single mode, {} of them with paired singles as vectors", count + fp_count + psq_count, single,
-                 vector);
+    std::println("seqtest_gen: {} programs; {} functions in single mode, {} of them with paired singles as vectors; {} with runs of stores to the pipe",
+                 count + fp_count + psq_count + pipe_count, single, vector, runs);
     return 0;
 }

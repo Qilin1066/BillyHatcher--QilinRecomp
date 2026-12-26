@@ -14,6 +14,8 @@ constexpr unsigned kMaxWords = 48;
 // set neither XER[SO] nor XER[OV] are lifted as a game is where that holds of the whole program
 // (LiftInput::xer_sticky_zero, small_data_fixed): the run starts those with SO and OV clear.
 constexpr uint32_t kSmallData2 = 0x80105000u, kSmallData13 = 0x80109000u;
+// Where a pipe program's calls through a register go when it isn't to its callee: a function of the test's own.
+constexpr uint32_t kOther = 0x80F00000u;
 
 struct Case {
     uint32_t start;
@@ -22,10 +24,12 @@ struct Case {
     unsigned callee_count;          // the callee's words (0: none)
     uint32_t callee_words[kMaxWords];
     ::qilin::rt::GuestFn fn;        // the caller, lifted
-    bool constants;                 // lifted with SO, OV, r2 and r13 known (above)
+    ::qilin::rt::GuestFn callee_fn; // the callee, lifted (null: none)
+    bool constants;                 // lifted with SO, OV, r2 and r13 known (above), and GQR0 where neither function writes it
 };
 extern const Case kCases[];
 extern const unsigned kCaseCount;
-extern const unsigned kPsqFrom;  // the first of the quantised-heavy programs
+extern const unsigned kPsqFrom;   // the first of the quantised-heavy programs
+extern const unsigned kPipeFrom;  // the first of the programs that write to the pipe and call through registers
 
 }  // namespace qilin::seqtest

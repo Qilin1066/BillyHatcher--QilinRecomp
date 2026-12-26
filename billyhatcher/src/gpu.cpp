@@ -936,13 +936,12 @@ void decode(Cpu& c, const uint8_t* data, size_t size, size_t& used, bool in_disp
 // sees a command only once a burst is full. Timing depends on that: GX writes
 // a draw-done command, installs the callback for it and only then flushes
 // (GXFlush pads the pipe with 32 bytes of NOPs).
-uint8_t g_gather[32];
-unsigned g_gathered = 0;
+// (The bytes gathered so far are rt::g_pipe_bytes, cpu.hpp: lifted code writes there itself.)
 // Whole bursts on their way to the GPU thread (the guest's side: only one guest thread runs at a time).
 uint8_t g_outgoing[256];
 size_t g_outgoing_size = 0;
 
-void send_burst(Cpu& c);
+void send_burst(Cpu& c, const uint8_t* burst);
 void hand_over();
 void consume(Cpu& c, const uint8_t* bytes, size_t n);
 
@@ -1070,16 +1069,21 @@ void ListScan::called(uint64_t call_at, uint32_t address, uint32_t size) {
 // without this call through rt::g_pipe_write, saved nothing; in write32 itself, at each of the
 // lifted code's 45,600 stores, 0.6 ns a word, some 17 us a stage frame, for 3.4 MB more code.)
 void pipe_write(Cpu& c, uint32_t value, unsigned size) {
-    if (size == 4 && g_gathered <= 28) [[likely]] {  // most stores: a word, inside the burst
-        const uint32_t be = std::byteswap(value);
-        std::memcpy(g_gather + g_gathered, &be, 4);
-        if ((g_gathered += 4) == 32) send_burst(c);
-        return;
-    }
-    for (unsigned i = 0; i < size; ++i) {  // a write can straddle two bursts
-        g_gather[g_gathered++] = static_cast<uint8_t>(value >> (8 * (size - 1 - i)));
-        if (g_gathered == 32) send_burst(c);
-    }
+    uint8_t* pipe = rt::pipe_at();
+    if (size == 4) [[likely]] rt::pipe_put32(pipe, value);
+    else if (size == 2) rt::pipe_put16(pipe, value);
+    else rt::pipe_put8(pipe, value);
+    rt::pipe_end(c, pipe);
+}
+// The whole bursts gathered go, one by one; the rest stays (cpu.hpp, g_pipe_bytes: a write, or a
+// run of them, can end past a burst's end). Nothing under send_burst writes to the pipe: it
+// queues the bytes, or decodes them, and neither runs the game's code.
+void send_bursts(Cpu& c) {
+    const unsigned n = rt::g_pipe_fill & ~31u, rest = rt::g_pipe_fill & 31u;
+    rt::g_pipe_fill = 0;  // (what a report made under send_burst finds)
+    for (unsigned at = 0; at < n; at += 32) send_burst(c, rt::g_pipe_bytes + at);
+    std::memcpy(rt::g_pipe_bytes, rt::g_pipe_bytes + n, rest);
+    rt::g_pipe_fill = rest;
 }
 
 // Bit 26 of the PI's write pointer is its wrap flag (GXSetCPUFifo clears it,
@@ -1103,14 +1107,13 @@ static_assert(next_write_pointer(0x00100FE0u, 0x00100000u, 0x00100FE0u) == (0x00
 // its own through the pipe, but GXSetCPUFifo allows it), the bursts go to memory only.
 bool linked() { return (g_cp[kCpControl] & 0x10) != 0; }
 
-void send_burst(Cpu& c) {
-    g_gathered = 0;
+void send_burst(Cpu& c, const uint8_t* burst) {
     // The burst goes to memory at the PI's write pointer, which wraps at the end.
     const uint32_t base = g_pi[kPiFifoBase] & kFifoAddress, end = g_pi[kPiFifoEnd] & kFifoAddress;
     if (end > base) {
         const uint32_t w = g_pi[kPiFifoWrite] & kFifoAddress;
         if (!gx::in_memory(w, 32)) rt::fatal(&c, "the CPU's FIFO writes to %08X, outside MEM1", w);
-        std::memcpy(rt::guest_ptr(0x80000000u | w), g_gather, 32);
+        std::memcpy(rt::guest_ptr(0x80000000u | w), burst, 32);
         g_pi[kPiFifoWrite] = next_write_pointer(g_pi[kPiFifoWrite], base, end);
     }
     if (!linked()) return;  // building a display list: the GPU doesn't see it
@@ -1120,12 +1123,12 @@ void send_burst(Cpu& c) {
     g_cp[kCpWriteHi] = static_cast<uint16_t>(cp_write >> 16);
     g_gp_fifo_base.store(base, std::memory_order_relaxed), g_gp_fifo_end.store(end, std::memory_order_relaxed);
     g_forwarded.store(g_forwarded.load(std::memory_order_relaxed) + 32, std::memory_order_relaxed);
-    if (!g_gpu_threaded) return consume(c, g_gather, 32);
+    if (!g_gpu_threaded) return consume(c, burst, 32);
     // To the GPU thread, a few bursts at a time: a fight's frame is 13,000 of
     // them, and each trip takes the queue's lock and may wake the thread.
     g_guest_cpu.store(&c, std::memory_order_relaxed);
-    if (g_copy_lists) g_scan.feed(g_gather, 32);
-    std::memcpy(g_outgoing + g_outgoing_size, g_gather, 32);
+    if (g_copy_lists) g_scan.feed(burst, 32);
+    std::memcpy(g_outgoing + g_outgoing_size, burst, 32);
     if ((g_outgoing_size += 32) == sizeof g_outgoing) hand_over();
 }
 
@@ -1344,13 +1347,13 @@ void init_gpu() {
     // Writing WPAR resets the pipe: bytes not yet sent as a burst are dropped.
     // GX does it after switching the CPU's FIFO (GXBeginDisplayList), so
     // GXFlush's padding stays out of the new FIFO.
-    on_wpar_write([] { g_gathered = 0; });
+    on_wpar_write([] { rt::g_pipe_fill = 0; });
     map_mmio({0xCC000000u, 0xCC000080u, "the command processor", read_reg, write_reg});
     map_mmio({0xCC001000u, 0xCC001080u, "the pixel engine", read_reg, write_reg});
     map_mmio({0xCC003000u, 0xCC003100u, "the processor interface", read_reg, write_reg});
     map_mmio({0xCC008000u, 0xCC008020u, "the write-gather pipe", read_reg, write_reg});
     map_mmio({0xC8400000u, 0xC8800000u, "the EFB's depth (GXPeekZ)", peek_z_read, peek_z_write});
-    rt::g_pipe_write = pipe_write;  // the stores' direct route (cpu.hpp)
+    rt::g_pipe_write = pipe_write, rt::g_pipe_send = send_bursts;  // the stores' direct route (cpu.hpp)
     add_timer_source(poll_pe, pe_deadline);
     if (g_gpu_threaded) rt::needed_thread("the GPU's work", gpu_thread).detach();  // runs until the process exits
 }
@@ -1375,10 +1378,15 @@ void load_position_matrix(Cpu& c, uint32_t matrix, uint32_t xf_address, uint32_t
 void load_position_matrix(Cpu& c, uint32_t matrix, uint32_t xf_address, uint32_t tag, const float view[12], uint32_t id) {
     // Where the command will start in the decoder's stream: the bursts sent on so far and the
     // bytes gathered since. (Unlinked, nothing reaches the decoder and there is nothing to tag.)
-    if (linked()) push_tag(g_forwarded.load(std::memory_order_relaxed) + g_gathered, tag, view, id, g_matrix_context);
-    pipe_write(c, 0x10, 1);
-    pipe_write(c, (11u << 16) | (xf_address & 0xFFFFu), 4);
-    for (unsigned i = 0; i < 12; ++i) pipe_write(c, rt::peek32(matrix + 4 * i), 4);
+    if (linked()) push_tag(g_forwarded.load(std::memory_order_relaxed) + rt::g_pipe_fill, tag, view, id, g_matrix_context);
+    uint8_t* pipe = rt::pipe_at();
+    rt::pipe_put8(pipe, 0x10);
+    rt::pipe_put32(pipe, (11u << 16) | (xf_address & 0xFFFFu));
+    for (unsigned i = 0; i < 12; ++i) {
+        rt::pipe_before(c, pipe);
+        rt::pipe_put32(pipe, rt::peek32(matrix + 4 * i));
+    }
+    rt::pipe_end(c, pipe);
 }
 
 void tag_matrix_at(uint64_t stream_offset, uint32_t tag, const float view[12], uint32_t id, uint8_t context) {
@@ -1431,7 +1439,7 @@ int bench_handover(const char* dff_path, unsigned times) {
         size_t k = 0;
         for (; k + 4 <= commands.size(); k += 4) pipe_write(c, be32(commands.data() + k), 4);
         for (; k < commands.size(); ++k) pipe_write(c, commands[k], 1);
-        while (g_gathered) pipe_write(c, 0, 1);  // (the last burst out, as GXFlush pads it)
+        while (rt::g_pipe_fill) pipe_write(c, 0, 1);  // (the last burst out, as GXFlush pads it)
         hand_over();
         const uint64_t t1 = gx::now_ns();
         drained();

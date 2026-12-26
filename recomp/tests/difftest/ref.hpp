@@ -17,6 +17,9 @@ namespace qilin::ref {
 
 // Whether an instruction reads the FPSCR back, so that its function keeps it (State::fpscr_live).
 bool reads_fpscr(uint32_t word);
+// Where a pipe program's hardware registers are: 0xCC000000 up, and a little below, where an update
+// form gets to from `lis r23, 0xCC00` alone (a branch went past its ori).
+inline bool is_device(uint32_t a) { return a - 0xCBFF0000u < 0x01010000u; }
 
 struct State {
     uint32_t gpr[32] = {};
@@ -46,6 +49,9 @@ struct State {
     bool fault = false;
     uint32_t fault_at = 0;
     uint8_t* dirty = nullptr;
+    // Hardware registers (the sequence test's pipe programs): loads and stores of theirs go here (is_device).
+    uint32_t (*device_load)(State&, uint32_t a, unsigned n) = nullptr;
+    void (*device_store)(State&, uint32_t a, uint32_t v, unsigned n) = nullptr;
 };
 
 // Executes one non-branch instruction at pc. Returns false if it isn't one the

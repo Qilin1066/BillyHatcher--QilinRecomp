@@ -2,9 +2,11 @@
 #include "idle.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <format>
 #include <map>
+#include <optional>
 #include <string_view>
 
 namespace qilin {
@@ -605,14 +607,15 @@ public:
                 for (uint32_t t : it->second->targets) labels_.insert(t);
         }
         find_forwards();
-        std::string body;
         defs_.assign(f_.insns.size(), Regs{});
+        pieces_.assign(f_.insns.size(), Piece{});
         kind_.assign(f_.insns.size(), kPlain);
         callee_.assign(f_.insns.size(), 0);
         for (size_t k = 0; k < f_.insns.size(); ++k) {
             const auto& [a, in] = f_.insns[k];
             cur_ = k;
-            if (labels_.contains(a)) body += std::format("L_{:08X}:\n", a);
+            if (labels_.contains(a)) pieces_[k].label = std::format("L_{:08X}:\n", a);
+            std::string& after = pieces_[k].after;
             std::string line;
             if (!insn(a, in, line)) {
                 out.why = error_;
@@ -624,15 +627,15 @@ public:
             line = stack_accesses(std::move(line));
             uses_memory_ = uses_memory_ || line.contains("(m, ");
             defs_[k] |= assigned(line);
-            body += line;
-            if (single_ && single_->call[k]) body += after_call();
-            if (resume_ && resume_->resume[k]) body += std::format("R_{}:\n", resume_->resume[k]);
+            pieces_[k].text = std::move(line);
+            if (single_ && single_->call[k]) after += after_call();
+            if (resume_ && resume_->resume[k]) after += std::format("R_{}:\n", resume_->resume[k]);
             const bool last = k + 1 == f_.insns.size();
             const uint32_t next = last ? 0 : f_.insns[k + 1].first;
             if (!Cfg::is_terminator(in) && !(tables_.contains(a)) && (last || next != a + 4)) {
                 // Execution continues past this instruction into code that isn't the next one we have.
                 if (f_.falls_into == a + 4) {
-                    body += std::format("    {} {}(c); return;\n", sync_out(), fn_name(a + 4));
+                    after += std::format("    {} {}(c); return;\n", sync_out(), fn_name(a + 4));
                     callees_.insert(a + 4);
                 } else {
                     out.why = std::format("execution runs on to {:08X}", a + 4);
@@ -641,6 +644,9 @@ public:
                 }
             }
         }
+        if (f_.pipe_runs) pipe_runs();
+        std::string body;
+        for (const Piece& p : pieces_) body += p.label + p.text + p.after;
         std::string enter;
         if (resume_) {
             enter = "    switch (resume) {";
@@ -657,6 +663,204 @@ public:
     }
 
 private:
+    // ---- stores to the write-gather pipe ----
+    // GX writes its commands to one address, 0xCC008000, a byte, a halfword or a word at a time: a
+    // game's drawing is tens of thousands of such stores a picture. The address is in a register
+    // set a few instructions before (lis r4, 0xCC01, then -0x8000(r4)), so the lifter can know it.
+    //
+    // What each register is known to hold before an instruction, whatever path led there.
+    using Knowns = std::array<std::optional<uint32_t>, 32>;
+    void step(Knowns& v, size_t k) const {
+        const Insn& in = f_.insns[k].second;
+        const uint32_t simm = static_cast<uint32_t>(in.simm());
+        std::optional<uint32_t> made;
+        unsigned to = 32;
+        switch (in.op) {
+        case Op::addi: case Op::addis: {
+            const uint32_t n = in.op == Op::addi ? simm : simm << 16;
+            to = in.rd();
+            if (in.ra() == 0) made = n;
+            else if (v[in.ra()]) made = *v[in.ra()] + n;
+            break;
+        }
+        case Op::ori:
+            to = in.ra();
+            if (v[in.rd()]) made = *v[in.rd()] | in.uimm();
+            break;
+        case Op::or_:
+            if (in.rd() == in.rb()) to = in.ra(), made = v[in.rd()];
+            break;
+        case Op::stbu: case Op::sthu: case Op::stwu: case Op::stfsu: case Op::stfdu:
+            to = in.ra();
+            if (v[in.ra()]) made = *v[in.ra()] + simm;
+            break;
+        case Op::psq_stu:
+            to = in.ra();
+            if (v[in.ra()]) made = *v[in.ra()] + static_cast<uint32_t>(in.psq_d());
+            break;
+        default: break;
+        }
+        uint32_t gone = static_cast<uint32_t>(defs_[k].g);
+        if (kind_[k] == kReadAll || (kind_[k] == kPlain && pieces_[k].text.contains("@IN"))) gone = ~0u;  // (a conditional call, a poll loop)
+        if (kind_[k] == kCall) {
+            const RegSet* t = regs_of(callee_[k]);
+            gone |= t && !pieces_[k].text.contains("@IN@") ? t->gpr : ~0u;
+        }
+        for (unsigned n = 0; n < 32; ++n)
+            if (gone >> n & 1) v[n].reset();
+        if (to < 32) v[to] = made;
+    }
+    std::vector<Knowns> find_known() const {
+        const size_t n = f_.insns.size();
+        const auto succ = successors(f_);
+        std::vector<Knowns> in(n);
+        std::vector<bool> reached(n, false);
+        std::vector<size_t> work;
+        const auto enter = [&](size_t k) { if (k < n && !reached[k]) reached[k] = true, work.push_back(k); };
+        enter(0);
+        if (resume_)  // (the double version is entered in the middle too)
+            for (size_t k = 0; k + 1 < n; ++k)
+                if (resume_->resume[k]) enter(k + 1);
+        while (!work.empty()) {
+            const size_t k = work.back();
+            work.pop_back();
+            Knowns v = in[k];
+            step(v, k);
+            for (size_t t : succ[k]) {
+                if (!reached[t]) {
+                    reached[t] = true, in[t] = v, work.push_back(t);
+                    continue;
+                }
+                bool changed = false;
+                for (unsigned r = 0; r < 32; ++r)
+                    if (in[t][r] && in[t][r] != v[r]) in[t][r].reset(), changed = true;
+                if (changed) work.push_back(t);
+            }
+        }
+        for (size_t k = 0; k < n; ++k)
+            if (!reached[k]) in[k] = {};
+        return in;
+    }
+    // The store at `k` as one into the pipe through the local `pipe`, where its address is the
+    // pipe's; its size in bytes, or 0 if it's anything else.
+    unsigned pipe_store(size_t k, const Knowns& known) {
+        const Insn& in = f_.insns[k].second;
+        int32_t disp = in.simm();
+        unsigned size = 0;
+        const char* name = nullptr;
+        switch (in.op) {
+        case Op::stb: case Op::stbu: size = 1, name = "write8(m, "; break;
+        case Op::sth: case Op::sthu: size = 2, name = "write16(m, "; break;
+        case Op::stw: case Op::stwu: case Op::stfs: case Op::stfsu: size = 4, name = "write32(m, "; break;
+        case Op::stfd: case Op::stfdu: size = 8, name = "write64(m, "; break;
+        case Op::psq_st: case Op::psq_stu: size = in.psq_w() ? 4 : 8, name = "psq_store", disp = in.psq_d(); break;
+        default: return 0;
+        }
+        if (in.ra() == 0 || !known[in.ra()]) return 0;
+        const uint32_t at = *known[in.ra()] + static_cast<uint32_t>(disp);
+        if ((at & ~31u) != 0xCC008000u || (at & 31u) + size > 32) return 0;
+        std::string& s = pieces_[k].text;
+        const size_t p = s.find(name);
+        if (p == std::string::npos || s.find("(m, ", s.find("(m, ") + 1) != std::string::npos) return 0;
+        const size_t open = s.find("(m, ", p), comma = s.find(", ", open + 4);
+        if (open == std::string::npos || comma == std::string::npos) return 0;
+        if (std::string_view(name) == "psq_store") {  // psq_store_v(m, ea, ... -> psq_pipe_v(m, pipe, ea, ...
+            s.insert(open + 4, "pipe, ");
+            s.replace(p, 9, "psq_pipe");
+        } else {  // write32(m, r5 - 32768u, r0) -> pipe_put32(pipe, r0)
+            s.replace(p, comma + 2 - p, std::format("pipe_put{}(pipe, ", size * 8));
+        }
+        return size;
+    }
+    // Whether `text` may stand between two stores to the pipe of one run, made ready for it: only
+    // arithmetic, and accesses to memory by one address, before which the pipe goes on if it must
+    // (cpu.hpp, pipe_before). Nothing that leaves the function, waits or can be interrupted: that
+    // is where another piece of code could look at the pipe, and there the run has ended.
+    static bool within_run(std::string& text) {
+        for (const std::string_view w : {"@", "goto ", "return", "hooks", "stwcx", "lwarx", "(c)", "(c,", "_slow"})
+            if (text.contains(w)) return false;
+        static constexpr std::string_view kAccesses[] = {"read8", "read16", "read32", "read64", "write8", "write16", "write32", "write64", "psq_load", "psq_store",
+                                                         "psq_load_s", "psq_store_s", "psq_load_v", "psq_store_v", "zero_block",
+                                                         "psq_load0", "psq_store0", "psq_load_s0", "psq_store_s0", "psq_load_v0", "psq_store_v0"};
+        const auto word = [](char ch) { return std::isalnum(static_cast<unsigned char>(ch)) || ch == '_'; };
+        std::string address;
+        size_t first = std::string::npos;
+        bool stack = false, store = false;
+        for (size_t p = text.find("(m, "); p != std::string::npos; p = text.find("(m, ", p + 1)) {
+            size_t b = p;
+            while (b > 0 && word(text[b - 1])) --b;
+            std::string_view name = std::string_view(text).substr(b, p - b);
+            if (name.ends_with("_stack")) {
+                stack = true;
+                continue;
+            }
+            if (std::ranges::find(kAccesses, name) == std::end(kAccesses)) return false;
+            size_t e = p + 4;
+            while (e < text.size() && text[e] != ',' && text[e] != ')' && text[e] != '(') ++e;
+            if (e == text.size() || text[e] == '(') return false;
+            const std::string a = text.substr(p + 4, e - p - 4);
+            if (!address.empty() && a != address) return false;
+            if (address.empty()) address = a, first = b;
+            store = store || !(name.starts_with("read") || name.starts_with("psq_load"));
+        }
+        if (address.empty()) {
+            if (stack) text.insert(0, "    pipe_before(c, pipe);\n");
+            return true;
+        }
+        size_t at = 0;
+        if (address == "ea") {  // named first: "{ const uint32_t ea = r4 + 8u; ..."
+            static constexpr std::string_view kHead = "{ const uint32_t ea = ";
+            const size_t head = text.find(kHead);
+            if (head == std::string::npos) return false;
+            at = text.find(';', head) + 1;
+            if (at > first) return false;
+            const size_t end = text.rfind(" }");
+            if (end == std::string::npos || end < first) return false;
+            if (store) text.insert(end, " pipe_after(pipe, ea);");
+            text.insert(at, " pipe_before(c, pipe, ea);");
+            return true;
+        }
+        if (text.find(';') < first || text.find("ea") < first) return false;
+        text.insert(0, std::format("    pipe_before(c, pipe, {});\n", address));
+        if (store) text += std::format("    pipe_after(pipe, {});\n", address);
+        return true;
+    }
+    // Stores to the pipe that follow each other in a block become one run: `pipe = pipe_at()` before
+    // the first, pipe_end after the last. One alone is a run too (it saves the test of its address
+    // and two calls).
+    void pipe_runs() {
+        const std::vector<Knowns> known = find_known();
+        size_t from = 0, last = 0;  // a run under way: its first and latest store
+        unsigned bytes = 0;         // (0: none)
+        std::vector<std::pair<size_t, std::string>> between;  // the pieces since the latest store, made ready
+        const auto end_run = [&] {
+            if (bytes) {
+                uses_pipe_ = true;
+                pieces_[from].text.insert(0, "    pipe = pipe_at();\n");
+                pieces_[last].text += "    pipe_end(c, pipe);\n";
+            }
+            bytes = 0;
+            between.clear();
+        };
+        for (size_t k = 0; k < pieces_.size(); ++k) {
+            Piece& p = pieces_[k];
+            if (!p.label.empty()) end_run();
+            if (const unsigned size = kind_[k] == kPlain ? pipe_store(k, known[k]) : 0) {
+                if (bytes + size > kPipeRunMost) end_run();
+                if (!bytes) from = k;
+                for (auto& [j, text] : between) pieces_[j].text = std::move(text);
+                between.clear();
+                last = k, bytes += size;
+            } else if (bytes) {
+                std::string text = p.text;
+                if (kind_[k] == kPlain && within_run(text)) between.emplace_back(k, std::move(text));
+                else end_run();
+            }
+            if (!p.after.empty()) end_run();
+        }
+        end_run();
+    }
+
     // Register uses, recorded as the body is emitted.
     std::string R(unsigned n) {
         if (f_.small_data_fixed && (n == 2 || n == 13)) return hex(n == 2 ? f_.r2_value : f_.r13_value);  // (LiftInput::small_data_fixed)
@@ -734,6 +938,7 @@ private:
             for (unsigned n : ps1s_) p += std::format("    double p{0} = c.ps1[{0}];\n", n);
         }
         if (uses_memory_) p += "    const Mem m{c.mem, c};\n";  // (cpu.hpp, Mem)
+        if (uses_pipe_) p += "    uint8_t* pipe;\n";  // (cpu.hpp, pipe_at)
         for (unsigned n = 0; n < kept_count_; ++n) p += std::format("    uint32_t stk{} = 0;\n", n);
         for (unsigned n : gqrs_) p += std::format("    uint32_t gqr{0} = c.gqr[{0}];\n", n);
         if (specials_.contains("lr")) p += "    uint32_t lr = c.lr;\n";
@@ -2309,6 +2514,12 @@ private:
     std::set<unsigned> gqrs_;
     bool writes_gqr_ = false;  // an mtspr to a GQR
     uint64_t flags_read_ = 0;
+    struct Piece {  // an instruction's text: its label, itself, and what follows it (a resume point, a fall into the next function)
+        std::string label, text, after;
+    };
+    std::vector<Piece> pieces_;
+    static constexpr unsigned kPipeRunMost = 128;  // bytes in one run (cpu.hpp, kPipeRun)
+    bool uses_pipe_ = false;
     bool uses_memory_ = false;  // a load or store: the function takes the guest's base (Mem) on entry
     std::vector<Regs> defs_, din_;   // per instruction: the locals it assigns; those dirty before it
     std::vector<Kind> kind_;
