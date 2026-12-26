@@ -1395,7 +1395,7 @@ struct Renderer::Impl {
         if (a == anisotropy) return;
         vkDeviceWaitIdle(gpu.device);  // the samplers may be in use
         discard_held();  // (its recorded draws bind the sets and samplers about to go)
-        forget_texture_sets();
+        forget_all_texture_sets();
         for (auto& [k, v] : samplers) vkDestroySampler(gpu.device, v, nullptr);
         samplers.clear();
         anisotropy = a;
@@ -1407,7 +1407,7 @@ struct Renderer::Impl {
         if (b == lod_bias) return;
         vkDeviceWaitIdle(gpu.device);  // the samplers may be in use
         discard_held();  // (its recorded draws bind the sets and samplers about to go)
-        forget_texture_sets();
+        forget_all_texture_sets();
         for (auto& [k, v] : samplers) vkDestroySampler(gpu.device, v, nullptr);
         samplers.clear();
         lod_bias = b;
@@ -2992,15 +2992,21 @@ struct Renderer::Impl {
         return t.set;
     }
     // The sets naming `view`, which is about to be destroyed (and so no longer in use by the GPU, nor
-    // are they); with none given, all of them (the GPU idle).
-    void forget_texture_sets(VkImageView view = VK_NULL_HANDLE) {
+    // are they). An image only copied to and from has no view, and no set names it.
+    void forget_texture_sets(VkImageView view) {
+        if (!view) return;
         const uint64_t v = reinterpret_cast<uint64_t>(view);
         std::erase_if(texture_sets, [&](const auto& e) {
-            bool names = !view;
+            bool names = false;
             for (size_t m = 0; m < 8 && !names; ++m) names = e.first.v[2 * m] == v;
             if (names) check(vkFreeDescriptorSets(gpu.device, e.second.pool, 1, &e.second.set), "vkFreeDescriptorSets");
             return names;
         });
+    }
+    // All of them (the GPU idle).
+    void forget_all_texture_sets() {
+        for (const auto& e : texture_sets) check(vkFreeDescriptorSets(gpu.device, e.second.pool, 1, &e.second.set), "vkFreeDescriptorSets");
+        texture_sets.clear();
     }
 
     VkDescriptorSet allocate(Slot& s, VkDescriptorSetLayout layout) {
@@ -3654,7 +3660,7 @@ struct Renderer::Impl {
         recycle(s);
         if (texture_sets.size() > kTextureSetsKept) {  // (seldom: a set lasts as long as its images)
             vkDeviceWaitIdle(gpu.device);  // (the other slots' frames and pictures between may use them)
-            forget_texture_sets();
+            forget_all_texture_sets();
         }
         check(vkResetDescriptorPool(gpu.device, s.descriptors, 0), "vkResetDescriptorPool");
         const uint64_t upload0 = gx::now_ns();
