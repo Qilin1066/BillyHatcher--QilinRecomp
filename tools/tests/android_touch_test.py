@@ -17,6 +17,7 @@ with tempfile.TemporaryDirectory() as tmp:
                     str(root/'tools/player-kit/android/app/src/main/java/io/github/qilin1066/billy/ImportCopy.java'),
                     str(root/'tools/player-kit/android/app/src/main/java/io/github/qilin1066/billy/LostSource.java'),
                     str(root/'tools/player-kit/android/app/src/main/java/io/github/qilin1066/billy/SaveArchive.java'),
+                    str(root/'tools/player-kit/android/app/src/main/java/io/github/qilin1066/billy/WholeZip.java'),
                     str(root/'tools/player-kit/android/app/src/main/java/io/github/qilin1066/billy/ObjectCache.java'),
                     str(root/'tools/player-kit/android/app/src/main/java/io/github/qilin1066/billy/VulkanSupport.java'),
                     str(root/'tools/tests/android/TouchLayoutTest.java'),

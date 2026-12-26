@@ -25,10 +25,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string_view>
 #include <thread>
 #include <utility>
 
 #include "qilin/host/pacing.hpp"
+#include "qilin/host/text_file.hpp"
 #include "qilin/host/vulkan.hpp"
 #include "post.hpp"
 #include "shaders.inc"
@@ -960,6 +962,26 @@ bool use_controller_db(const char* folder) {
         return false;
     }
     if (SDL_getenv("SDL_GAMECONTROLLERCONFIG_FILE")) return true;  // (the environment's, which SDL reads itself)
+    // Saved by Notepad as "Unicode" (UTF-16) SDL finds no layout in it, and a UTF-8 mark at its beginning loses the
+    // first one: such a file's lines for this system are handed over as text.
+    size_t size = 0;
+    if (void* const bytes = SDL_LoadFile(path.c_str(), &size)) {
+        const std::string_view text(static_cast<const char*>(bytes), size);
+        std::string layouts;
+        if (text.starts_with("\xFF\xFE") || text.starts_with("\xFE\xFF") || text.starts_with("\xEF\xBB\xBF")) {
+            const std::string plain = text_as_utf8(text), here = std::string("platform:") + SDL_GetPlatform() + ",";
+            for (size_t at = 0, end; at < plain.size(); at = end + 1) {
+                end = std::min(plain.find('\n', at), plain.size());
+                if (const std::string_view line = std::string_view(plain).substr(at, end - at); line.find(here) != line.npos) (layouts += line) += '\n';
+            }
+        }
+        SDL_free(bytes);
+        if (!layouts.empty()) {
+            SDL_SetHint(SDL_HINT_GAMECONTROLLERCONFIG, layouts.c_str());
+            say("controllers: layouts from %s too", path.c_str());
+            return true;
+        }
+    }
     SDL_SetHint(SDL_HINT_GAMECONTROLLERCONFIG_FILE, path.c_str());
     say("controllers: layouts from %s too", path.c_str());
     return true;

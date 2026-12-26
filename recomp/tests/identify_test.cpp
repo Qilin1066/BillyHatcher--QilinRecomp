@@ -359,6 +359,11 @@ int main() {
     {
         const Identity i = run(scratch / "missing.iso");
         CHECK(i.code == 2 && has(i.message, "missing.iso") && has(i.message, "moved or deleted"));
+#if defined(_WIN32)
+        // Half a UTF-16 pair in its name (Windows allows it): an answer, not an exception.
+        const Identity odd = run(scratch / fs::path(L"odd\xD83D.iso"));
+        CHECK(odd.code == 2 && has(odd.message, "odd\xEF\xBF\xBD.iso"));
+#endif
         // In a folder this account can't look into: not "moved or deleted" (it's there), but why.
         // (POSIX, by its mode; root may look anywhere, so the check is skipped for it. Windows: by
         // a deny entry, checked by hand.)

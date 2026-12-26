@@ -1,5 +1,6 @@
 package io.github.qilin1066.billy;
 
+import java.io.EOFException;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
@@ -10,7 +11,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.stream.Stream;
 import java.util.zip.ZipEntry;
-import java.util.zip.ZipInputStream;
+import java.util.zip.ZipException;
 import java.util.zip.ZipOutputStream;
 
 // The launcher's saves zip (Export saves, Import saves): the app's qilin/ folder (the memory cards,
@@ -78,7 +79,7 @@ final class SaveArchive {
         clear(staging);
         java.util.Set<Path> files = new java.util.LinkedHashSet<>();  // (a name twice: the last one)
         try {
-            try (ZipInputStream zip = new ZipInputStream(in)) {
+            try (WholeZip zip = new WholeZip(in)) {
                 byte[] buffer = new byte[65536];
                 for (ZipEntry entry = zip.getNextEntry(); entry != null; entry = zip.getNextEntry()) {
                     if (entry.isDirectory()) continue;
@@ -93,6 +94,9 @@ final class SaveArchive {
                     }
                     files.add(relative);
                 }
+                zip.check();
+            } catch (EOFException | IllegalArgumentException | ZipException e) {  // (the second: a name in no encoding it knows)
+                throw new IOException("The saves file can't be read: it is damaged, or wasn't copied whole.", e);
             }
             if (files.isEmpty()) throw new IOException("This saves file holds no saves.");
             put(root, staging, files);

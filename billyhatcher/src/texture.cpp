@@ -53,6 +53,7 @@
 
 #include "priority.hpp"
 #include "qilin/host/image.hpp"
+#include "qilin/path.hpp"
 #include "qilin/rt/system.hpp"
 #include "qilin/rt/thread.hpp"
 
@@ -836,8 +837,7 @@ bool make_levels(Replacement& r) {
 }
 
 std::string utf8(const std::filesystem::path& p) {
-    const std::u8string s = p.u8string();
-    return std::string(reinterpret_cast<const char*>(s.data()), s.size());
+    return qilin::utf8_path(p);
 }
 
 // The packs' thread. Never destroyed (a dump still queued at exit is lost; the game's thread may
@@ -1040,7 +1040,8 @@ private:
             PackFile candidate{it->path(), stamp, size};
             const auto [at, added] = files->emplace(id, candidate);
             if (!added) {
-                if (candidate.path.lexically_relative(load).generic_u8string() < at->second.path.lexically_relative(load).generic_u8string())
+                if (candidate.path.lexically_relative(load).generic_string<std::filesystem::path::value_type>() <
+                    at->second.path.lexically_relative(load).generic_string<std::filesystem::path::value_type>())
                     std::swap(candidate, at->second);
                 rt::log("texture packs: using %s; ignoring duplicate %s", utf8(at->second.path).c_str(), utf8(candidate.path).c_str());
             }

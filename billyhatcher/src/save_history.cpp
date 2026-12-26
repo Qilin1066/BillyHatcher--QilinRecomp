@@ -238,7 +238,7 @@ bool prune(const fs::path& folder, const fs::path& dir, std::string& error) {
             continue;
         }
         std::error_code entry_ec;
-        if (!it->path().filename().string().starts_with(".qilin-backup-") || !fs::is_directory(it->symlink_status(entry_ec))) continue;
+        if (!it->path().filename().native().starts_with(fs::path(".qilin-backup-").native()) || !fs::is_directory(it->symlink_status(entry_ec))) continue;
         const auto written = fs::last_write_time(it->path(), entry_ec);
         if (!entry_ec && now - written > std::chrono::hours(1)) stale_stages.push_back(it->path());
     }

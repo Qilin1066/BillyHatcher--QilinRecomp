@@ -1,5 +1,6 @@
 // `qilin identify` (identify.hpp). Developer tool code: std::format is fine here.
 #include "identify.hpp"
+#include "path.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -46,8 +47,7 @@ bool starts(const std::vector<uint8_t>& b, size_t at, std::string_view text) {
 }
 
 std::string shown(const fs::path& p) {
-    const std::u8string text = p.u8string();
-    return {text.begin(), text.end()};
+    return qilin::utf8_path(p);
 }
 
 // The disc's text as the player can read it: its bytes are ASCII on Western

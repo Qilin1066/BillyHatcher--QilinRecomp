@@ -69,6 +69,20 @@ int controller_db_test() {
         SDL_Quit();
     }
     SDL_ResetHint(SDL_HINT_GAMECONTROLLERCONFIG_FILE);
+    // The same saved by Notepad as "Unicode" (UTF-16) or "UTF-8 with BOM": SDL alone finds no layout, or not the first.
+    const std::string line = std::string(guid) + ",Qilin Test Pad,a:b0,b:b1,x:b2,y:b3,platform:" + SDL_GetPlatform() + ",\r\n";
+    std::string wide = "\xFF\xFE";
+    for (const char ch : line) (wide += ch) += '\0';
+    for (const std::string& bytes : {wide, "\xEF\xBB\xBF" + line}) {
+        std::ofstream(dir / "gamecontrollerdb.txt", std::ios::binary) << bytes;
+        const bool taken = qilin::host::use_controller_db(folder.c_str()) && SDL_Init(SDL_INIT_GAMEPAD);
+        char* mapping = taken ? SDL_GetGamepadMappingForGUID(SDL_StringToGUID(guid)) : nullptr;
+        if (!mapping || !std::strstr(mapping, "Qilin Test Pad")) std::puts("vktest: a gamecontrollerdb.txt saved with a mark has no layout"), ++failures;
+        SDL_free(mapping);
+        SDL_Quit();
+        SDL_ResetHint(SDL_HINT_GAMECONTROLLERCONFIG);
+        SDL_ResetHint(SDL_HINT_GAMECONTROLLERCONFIG_FILE);
+    }
     fs::remove_all(dir, ec);
     return failures;
 }

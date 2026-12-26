@@ -5,6 +5,7 @@
 #include <system_error>
 #include <iterator>
 
+#include "path.hpp"
 #include "sha256.hpp"
 
 namespace qilin {
@@ -41,8 +42,7 @@ const KnownBuild* known_build(std::string_view sha256_hex) {
 std::span<const KnownBuild> known_builds() { return kKnownBuilds; }
 
 std::expected<Dol, std::string> Dol::load(const std::filesystem::path& path) {
-    const auto native = path.u8string();
-    const std::string shown(native.begin(), native.end());
+    const std::string shown = qilin::utf8_path(path);
     std::error_code ec;
     if (!std::filesystem::is_regular_file(path, ec) || ec) return fail("not a regular DOL file: " + shown);
     std::ifstream f(path, std::ios::binary | std::ios::ate);
