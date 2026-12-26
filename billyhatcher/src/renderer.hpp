@@ -103,7 +103,7 @@ public:
     void set_msaa(unsigned samples);
     unsigned msaa() const;      // what set_msaa asked for, after the device's limit
     // Whether a cut-out whose depth is tested before texturing has its alpha test made for each sample too
-    // (smoothed edges). Not on Apple's: Metal ignores the shader's sample mask where the early tests are on.
+    // (smoothed edges). Not on Apple's: with the early tests on, an M1 leaves the edges hard with it too.
     // BILLY_EARLY_COVER=0 takes their way elsewhere, to test it.
     static bool early_cover();
     unsigned samples() const;   // those drawn with (less than msaa() for want of graphics memory)
