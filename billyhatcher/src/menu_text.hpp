@@ -141,18 +141,35 @@ inline std::string translate(Language language, std::string_view text, int depth
 
 inline std::atomic<Language> g_language{Language::English};
 
+// What the player's controller has printed on its Back and Start; pad_words.hpp sets it. None: an Xbox 360 pad's names.
+struct ButtonWords {
+    const char* back_start;
+};
+inline std::atomic<const ButtonWords*> g_buttons{nullptr};
+
+// `text`, already in `language`, with the controller's own names for "Back + Start".
+inline std::string with_buttons(std::string text) {
+    const ButtonWords* const words = g_buttons.load(std::memory_order_relaxed);
+    if (!words) return text;
+    constexpr std::string_view kBackStart = "Back + Start";
+    const std::string_view own = words->back_start;
+    for (std::size_t at = text.find(kBackStart); at != std::string::npos; at = text.find(kBackStart, at + own.size()))
+        text.replace(at, kBackStart.size(), own);
+    return text;
+}
+
 // `text`, a finished English message, in the player's language. For any thread (a message box comes from
 // the one that failed), and for the menu, which asks for the same words each frame.
 inline std::string say(std::string_view text) {
     const Language language = g_language.load(std::memory_order_relaxed);
-    if (language == Language::English) return std::string(text);
+    if (language == Language::English) return with_buttons(std::string(text));
     static std::mutex lock;
     static std::map<std::string, std::string, std::less<>> known;
     static Language of = Language::English;
     const std::lock_guard hold(lock);
     if (of != language || known.size() > 1000) known.clear(), of = language;  // (a countdown's texts are new each time)
-    if (const auto it = known.find(text); it != known.end()) return it->second;
-    return known.emplace(std::string(text), translate(language, text)).first->second;
+    if (const auto it = known.find(text); it != known.end()) return with_buttons(it->second);
+    return with_buttons(known.emplace(std::string(text), translate(language, text)).first->second);
 }
 
 }  // namespace qilin::text
