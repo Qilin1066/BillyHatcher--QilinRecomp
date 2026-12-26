@@ -48,13 +48,18 @@ namespace qilin::host {
 fs::path user_folder() { return folder; }
 }
 
-int main() {
+int main(int argc, char** argv) {
     qilin::set_running_build(qilin::pinned_build());  // (the places of GEZE8P, the build these tests are written for: builds.cpp)
     // A data folder named outside the system's code page (Japanese, accents), as a player's own
     // %LOCALAPPDATA% can be, and no UTF-8 manifest in this test: every card file and message goes
     // through it.
     folder = fs::temp_directory_path() / u8"billy-card-メモリーカード-Ærø-";
     folder += std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + "-" + std::to_string(std::random_device{}());
+    // --deep: only the cases of a data folder so deep in others that its files' whole names pass Windows' usual limit.
+    const bool deep = argc > 1 && std::string_view(argv[1]) == "--deep";
+    [[maybe_unused]] const fs::path top = folder;
+    [[maybe_unused]] const auto long_form = [](fs::path p) { return fs::path("\\\\?\\") += p.make_preferred(); };  // (for the test's own look at the files)
+    if (deep) folder = folder / std::string(235 - std::min<size_t>(200, folder.native().size()), 'd');
     fs::create_directories(folder);
     rt::init({kFunctions, {}});
     auto cpu = rt::new_cpu();
@@ -112,6 +117,58 @@ int main() {
     const fs::path save = folder / "card-a" / "GEZE8P-Billy Hatcher.gci";
 
     // ---- cards and slots
+    // ---- a save another program holds, and the "~2" copy earlier versions made of one (held_card_cases.hpp)
+    const auto held_saves = [&](const fs::path& card_folder) {
+        set(name2, "Held.sav");
+        held_cases::Card card;
+        card.folder = card_folder;
+        card.game = "GEZE8P";
+        card.unmount = [&] { call("CARDUnmount", 0); };
+        card.mount = [&] { return static_cast<int>(mount(0)); };
+        card.open = [&] { return static_cast<int>(call("CARDOpen", 0, name2, info2)); };
+        card.create = [&] { return static_cast<int>(create(0, name2, 0x2000, info2)); };
+        card.first_byte = [&] { return wait(call("CARDReadAsync", info2, buffer2, 0x200, 0, done), 0) == 0 ? static_cast<int>(*rt::guest_ptr(buffer2)) : -1; };
+        card.said = billy::take_card_problem;
+        card.import = [&](const fs::path& file, std::string& why) {
+            std::string said;
+            return billy::card_import(0, file, false, said, why);
+        };
+        card.listed = [&](const std::string& file) -> std::string {
+            using Copy = billy::CardSave::Copy;
+            for (const auto& s : billy::card_saves(0))
+                if (s.file.filename() == file) return s.copy == Copy::only ? "only" : s.copy == Copy::used ? "used" : "left out";
+            return "";
+        };
+        held_cases::run(card, [](bool ok, const char* what) { check(ok, what); });
+    };
+#if defined(_WIN32)
+    if (deep) {
+        const fs::path data = long_form(folder), file = data / "card-a" / "GEZE8P-Held.sav.gci";
+        check(folder.native().size() < 248 && file.native().size() > 264, "the folder is within the limit, its files aren't");
+        call("CARDInit");
+        held_saves(data / "card-a");
+        fs::remove(file);
+        call("CARDUnmount", 0);
+        check(mount(0) == 0 && create(0, name2, 0x2000, info2) == 0 && fs::is_regular_file(file), "a save is made there");
+        call("CARDUnmount", 0);
+        check(mount(0) == 0 && call("CARDOpen", 0, name2, info2) == 0, "and found at the next start");
+        call("CARDUnmount", 0);
+        // The save history, asked for with the folder as the game's settings have it.
+        const std::string first = bytes(file);
+        std::string why;
+        check(billy::backup_save(folder, folder / "card-a" / "GEZE8P-Held.sav.gci", why), "a backup of it is made");
+        const auto backups = billy::save_backups(folder);
+        check(!backups.empty() && bytes(backups.front().file) == first, "and listed");
+        std::ofstream(file, std::ios::binary | std::ios::trunc) << std::string(first.size(), 'n');
+        check(!backups.empty() && billy::request_save_restore(folder, backups.front().file, why) && billy::apply_save_restore(folder, why) && bytes(file) == first,
+              "and put back");
+        std::error_code gone;
+        fs::remove_all(long_form(top), gone);
+        std::printf("%s\n", failures ? "FAILED" : "all passed");
+        return failures ? 1 : 0;
+    }
+#endif
+
     call("CARDInit");
     check(fs::is_directory(folder / "card-a") && !fs::exists(folder / "card-b"), "slot A's card is made; slot B stays empty");
     check(call("CARDProbeEx", 0, out, out + 4) == 0 && rt::peek32(out) == 16 && rt::peek32(out + 4) == 8192,
@@ -628,30 +685,7 @@ int main() {
         fs::remove(folder / "restore-save.txt");
     }
 
-    // ---- a save another program holds, and the "~2" copy earlier versions made of one (held_card_cases.hpp)
-    {
-        set(name2, "Held.sav");
-        held_cases::Card card;
-        card.folder = folder / "card-a";
-        card.game = "GEZE8P";
-        card.unmount = [&] { call("CARDUnmount", 0); };
-        card.mount = [&] { return static_cast<int>(mount(0)); };
-        card.open = [&] { return static_cast<int>(call("CARDOpen", 0, name2, info2)); };
-        card.create = [&] { return static_cast<int>(create(0, name2, 0x2000, info2)); };
-        card.first_byte = [&] { return wait(call("CARDReadAsync", info2, buffer2, 0x200, 0, done), 0) == 0 ? static_cast<int>(*rt::guest_ptr(buffer2)) : -1; };
-        card.said = billy::take_card_problem;
-        card.import = [&](const fs::path& file, std::string& why) {
-            std::string said;
-            return billy::card_import(0, file, false, said, why);
-        };
-        card.listed = [&](const std::string& file) -> std::string {
-            using Copy = billy::CardSave::Copy;
-            for (const auto& s : billy::card_saves(0))
-                if (s.file.filename() == file) return s.copy == Copy::only ? "only" : s.copy == Copy::used ? "used" : "left out";
-            return "";
-        };
-        held_cases::run(card, [](bool ok, const char* what) { check(ok, what); });
-    }
+    held_saves(folder / "card-a");
 
     fs::remove_all(folder);
     std::printf("%s\n", failures ? "FAILED" : "all passed");

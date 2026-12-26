@@ -214,7 +214,7 @@ bool read_restore_backup(const fs::path& folder, const fs::path& request, fs::pa
     if (name.empty() || name.size() > kRestoreRequestBytes || name.find('\r') != std::string::npos)
         return fail(error, "invalid restore request");
     try {
-        backup = folder / "save-backups" / qilin::native_path(name);
+        backup = folder / "save-backups" / qilin::native_path(name).make_preferred();  // (written with "/", which parts nothing in a card_data_folder)
     } catch (const std::system_error& e) {
         return fail(error, "invalid UTF-8 in restore request", e.code());
     } catch (const std::runtime_error&) {
@@ -418,12 +418,42 @@ bool make_snapshot(const fs::path& folder, const fs::path& file, Snapshot& snaps
 }
 }  // namespace
 
-bool backup_save(const fs::path& folder, const fs::path& file, std::string& error) {
+fs::path card_data_folder(const fs::path& folder) {
+#if defined(_WIN32)
+    // (120 characters are room for "save-backups", the card, a save's name, ".history" and a backup's own name.)
+    const auto long_form = [](const fs::path& p) { return p.native().starts_with(L"\\\\?\\") || p.native().starts_with(L"\\\\.\\"); };
+    if (long_form(folder)) return folder;
+    std::error_code ec;
+    fs::path whole = fs::absolute(folder, ec);
+    if (ec) return folder;
+    if (long_form(whole)) return whole;  // (libc++'s lexically_normal would take its beginning off)
+    whole = whole.lexically_normal().make_preferred();
+    const std::wstring& name = whole.native();
+    if (name.size() < 140) return folder;
+    return name.starts_with(L"\\\\") ? L"\\\\?\\UNC\\" + name.substr(2) : L"\\\\?\\" + name;
+#else
+    return folder;
+#endif
+}
+
+namespace {
+// `file`, named in the user folder as the caller gave it, in the one used here.
+fs::path within(const fs::path& user, const fs::path& folder, const fs::path& file) {
+    const fs::path relative = file.lexically_relative(user);
+    if (user == folder || relative.empty() || *relative.begin() == "..") return file;  // (in it already, or somewhere else)
+    return folder / relative;
+}
+}  // namespace
+
+bool backup_save(const fs::path& user, const fs::path& its_file, std::string& error) {
+    const fs::path folder = card_data_folder(user);
+    const fs::path file = within(user, folder, its_file);
     Snapshot snapshot;
     return make_snapshot(folder, file, snapshot, error) && prune(folder, snapshot.directory, error);
 }
 
-std::vector<SaveBackup> save_backups(const fs::path& folder) {
+std::vector<SaveBackup> save_backups(const fs::path& user) {
+    const fs::path folder = card_data_folder(user);
     std::vector<SaveBackup> out;
     const fs::path root = folder / "save-backups";
     std::error_code ec;
@@ -491,7 +521,9 @@ std::vector<SaveBackup> save_backups(const fs::path& folder) {
     return out;
 }
 
-bool request_save_restore(const fs::path& folder, const fs::path& backup, std::string& error) {
+bool request_save_restore(const fs::path& user, const fs::path& its_backup, std::string& error) {
+    const fs::path folder = card_data_folder(user);
+    const fs::path backup = within(user, folder, its_backup);
     std::error_code inspection;
     const auto applying = fs::symlink_status(folder / "restore-save.applying.txt", inspection);
     if (applying.type() != fs::file_type::not_found) {
@@ -748,13 +780,15 @@ std::string quarantine_request(const fs::path& request) {
 
 }  // namespace
 
-bool save_restore_pending(const fs::path& folder) {
+bool save_restore_pending(const fs::path& user) {
+    const fs::path folder = card_data_folder(user);
     std::error_code ec;
     return fs::is_regular_file(fs::symlink_status(folder / "restore-save.txt", ec)) ||
            fs::is_regular_file(fs::symlink_status(folder / "restore-save.applying.txt", ec));
 }
 
-bool cancel_save_restore(const fs::path& folder, std::string& error) {
+bool cancel_save_restore(const fs::path& user, std::string& error) {
+    const fs::path folder = card_data_folder(user);
     std::error_code ec;
     for (const char* filename : {"restore-save.txt", "restore-save.applying.txt"}) {
         const auto request = folder / filename;
@@ -779,7 +813,8 @@ bool cancel_save_restore(const fs::path& folder, std::string& error) {
     return true;
 }
 
-bool apply_save_restore(const fs::path& folder, std::string& error) {
+bool apply_save_restore(const fs::path& user, std::string& error) {
+    const fs::path folder = card_data_folder(user);
     RestorePreparation preparation;
     std::string inspection;
     std::error_code request_error;

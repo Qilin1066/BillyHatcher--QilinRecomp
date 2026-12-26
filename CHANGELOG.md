@@ -18,6 +18,7 @@
 - Android: a game that isn't whole on the storage is built again instead of being called ready.
 - Android: in split screen or an upright window the touch buttons are as wide as a thumb, where they had shrunk to half of that; the size you chose for them counts there too.
 - Memory cards: a file in the card's folder that can't be read at all (no right to it, a damaged disk) no longer keeps the game from making or importing saves. A message names the file and says to move it away.
+- Windows: with the data folder deep in other folders (about 200 characters and more), the game's memory cards and their previous saves work. The saves couldn't be written there.
 - Android: after Stop, the next build begins once the stopped program has really ended.
 - Android: Play pressed right after leaving the game waits until the last game has ended, and then starts. The new game could end together with the old one. A second tap on Play while the game's screen opens no longer closes the game.
 - Android: when the game is opened from the recent apps after it was removed, or after an update that needs a new build, the app's own screen comes up and says what to do. An error in Android's own words came up instead.

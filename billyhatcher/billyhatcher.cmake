@@ -376,6 +376,9 @@ if(BUILD_TESTING)
     target_include_directories(billyhatcher_card_test PRIVATE ${billy_src} host/include)
     target_link_libraries(billyhatcher_card_test PRIVATE qilin_dol qilin_rt qilin_warnings)
     add_test(NAME billyhatcher_card_test COMMAND billyhatcher_card_test)
+    if(WIN32)
+        add_test(NAME billyhatcher_card_deep_test COMMAND billyhatcher_card_test --deep)  # a data folder past Windows' usual length limit
+    endif()
 
     add_test(NAME billyhatcher_threads_test_shutdown COMMAND billyhatcher_threads_test)
     set_tests_properties(billyhatcher_threads_test_shutdown PROPERTIES TIMEOUT 300 ENVIRONMENT THREADS_TEST_LEAVE=shutdown

@@ -6,6 +6,9 @@
 #include <vector>
 namespace billy {
 struct SaveBackup { std::filesystem::path file; std::string label; };
+// The user folder as these functions and the memory cards use it: on Windows, one so deep in others that a
+// save's or a backup's whole name could pass the usual limit of 260 characters is given in the form that has none.
+std::filesystem::path card_data_folder(const std::filesystem::path& folder);
 // Keep the five most recent pre-write copies per card file. `folder` is the
 // user folder, `file` a file in its card-a or card-b.
 bool backup_save(const std::filesystem::path& folder, const std::filesystem::path& file, std::string& error);

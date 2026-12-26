@@ -147,7 +147,7 @@ void put32(Entry& f, size_t at, uint32_t v) { put16(f, at, static_cast<uint16_t>
 uint32_t blocks_of(const Entry& f) { return get16(f, kBlocks); }
 
 const fs::path& user() {
-    if (g_user.empty()) g_user = qilin::host::user_folder();
+    if (g_user.empty()) g_user = card_data_folder(qilin::host::user_folder());
     return g_user;
 }
 
