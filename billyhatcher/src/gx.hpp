@@ -642,6 +642,7 @@ struct Frame {
     PodBuffer<LitVertex> lit;           // ... kLayoutLit
     PodBuffer<uint32_t> indices;
     uint32_t kept[kKeptRows] = {};  // how much of each row of the kept geometry its draws may name
+    uint64_t kept_number = 0;  // which frame it is to the kept geometry (KeptGeometry::begin_frame)
     States states;
     std::vector<StateInfo> state_info;  // one for each state
     std::vector<Load> loads;

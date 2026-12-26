@@ -12,6 +12,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <iterator>
@@ -37,6 +38,8 @@ public:
     // ---- the recorder's thread
     // The next frame begins: rooms grow to what the last asked for, places freed long enough ago are free again.
     void begin_frame(Frame& f, uint64_t number) {
+        f.kept_number = number;
+        const uint64_t done = done_.load(std::memory_order_acquire);
         for (unsigned r = 0; r < kRows; ++r) {
             Data& d = data_[r];
             if (d.wanted > d.room) {
@@ -55,7 +58,7 @@ public:
             }
             size_t kept = 0;
             for (const Freed& x : d.freed) {
-                if (x.frame + kFramesWaiting < number) give(d, x.at, x.n);
+                if (x.frame + kFramesWaiting < number && (!done || x.frame + kFramesHeld <= done)) give(d, x.at, x.n);
                 else d.freed[kept++] = x;
             }
             d.freed.resize(kept);
@@ -108,6 +111,12 @@ public:
     const LitVertex* lit() const { return reinterpret_cast<const LitVertex*>(data_[kLit].bytes.data()); }
     const uint32_t* indices() const { return reinterpret_cast<const uint32_t*>(data_[kIndices].bytes.data()); }
 
+    // ---- any thread
+    // Frame `number` (Frame::kept_number) is drawn, or never will be: frames come in order, so none before it waits.
+    void done(uint64_t number) {
+        for (uint64_t now = done_.load(std::memory_order_relaxed); now < number && !done_.compare_exchange_weak(now, number, std::memory_order_release, std::memory_order_relaxed);) {}
+    }
+
     // ---- the renderer's thread
     // What the GPU's buffers hold: a row's `room` is set to 0 when its buffer is made anew.
     struct Held {
@@ -116,6 +125,7 @@ public:
     };
     // Bring a buffer's rows (their first element at to[]) up to what frame `f` draws. Returns the bytes written.
     size_t copy(const Frame& f, Held& held, uint8_t* const (&to)[kRows]) {
+        done(f.kept_number);
         const auto& room = f.kept;
         if (std::all_of(std::begin(room), std::end(room), [](uint32_t n) { return n == 0; })) return 0;
         std::lock_guard l(lock_);
@@ -145,6 +155,10 @@ private:
     static constexpr uint32_t kLeast[kRows] = {1u << 13, 1u << 13, 1u << 15, 1u << 15, 1u << 17};  // the first room (each longer one makes the renderer's buffers anew)
     // Frames a place outlives its last use by: two queued, one being drawn and the one kept for the pictures between.
     static constexpr uint64_t kFramesWaiting = 8;
+    // ... and frames drawn (or dropped) since then: the three the GPU can have under way and the two kept. It
+    // comes later than the other only where more frames wait than the queue takes: an app put away while its
+    // game saves draws up to three seconds of them on the way back (main.cpp). (None at all: nobody draws.)
+    static constexpr uint64_t kFramesHeld = 5;
     static constexpr size_t kLog = 4096;
     struct Freed {
         uint64_t frame;
@@ -173,6 +187,7 @@ private:
     }
     std::mutex lock_;
     Data data_[kRows];
+    std::atomic<uint64_t> done_{0};  // the newest frame drawn or dropped
     std::vector<Write> log_;
     uint64_t serial_ = 0, log_from_ = 0;  // writes made; the first in log_
     bool full_ = false;

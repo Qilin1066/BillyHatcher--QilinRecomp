@@ -1483,7 +1483,10 @@ void set_rendering(bool on, bool alone) {
 
 void submit(std::unique_ptr<Frame> frame) {
     std::unique_lock l(g_queue_lock);
-    if (!g_rendering) return;
+    if (!g_rendering) {
+        kept_geometry().done(frame->kept_number);
+        return;
+    }
     // Two frames ahead at most: the CPU waits, as it does on a full FIFO.
     const uint64_t t0 = now_ns();
     const DetHostWait queued;
@@ -1498,6 +1501,7 @@ static std::vector<std::unique_ptr<Frame>> g_spare_frames;  // drawn, to reuse (
 
 void recycle_frame(std::unique_ptr<Frame> frame) {
     if (!frame) return;
+    kept_geometry().done(frame->kept_number);
     frame->clear();
     std::lock_guard l(g_queue_lock);
     if (g_spare_frames.size() < 3) g_spare_frames.push_back(std::move(frame));

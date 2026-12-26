@@ -1,11 +1,15 @@
 // What an app sent to the background does with its game (background.hpp), against a made-up game that
-// saves, parks and stops.
+// saves, parks and stops; and that the frames held meanwhile keep the vertices they name (kept_geometry.hpp).
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
+#include <memory>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "background.hpp"
+#include "kept_geometry.hpp"
 
 namespace {
 int failures = 0;
@@ -118,6 +122,51 @@ int main() {
         w.save_left = 60'000;
         w.away = true, w.run(100), w.ms += 3'600'000, w.pass();
         check(w.take() == "enter go-on park", "stopped by the system for an hour meanwhile: the time is up");
+    }
+    {
+        // Frames go on being recorded, and none is drawn: a place freed in the first of them isn't another's yet.
+        using Kept = billy::gx::KeptGeometry;
+        auto kept = std::make_unique<Kept>();
+        Kept::Held held;
+        std::vector<uint8_t> gpu[Kept::kRows];
+        uint64_t number = 1;
+        const auto begin = [&] {
+            billy::gx::Frame f;
+            kept->begin_frame(f, ++number);
+            return f;
+        };
+        const auto draw = [&](const billy::gx::Frame& f) {
+            uint8_t* to[Kept::kRows];
+            for (unsigned r = 0; r < Kept::kRows; ++r) gpu[r].resize(kept->room_bytes()), to[r] = gpu[r].data();
+            kept->copy(f, held, to);
+        };
+        draw(begin());
+        check(kept->place(Kept::kIndices, 3) == Kept::kNone, "the kept geometry has no room before the first frame that asks");
+        draw(begin());
+        const uint32_t at = kept->place(Kept::kIndices, 3);
+        const uint32_t was[3] = {7, 8, 9}, other[3] = {1, 2, 3};
+        kept->write(Kept::kIndices, at, was, 3);
+        const billy::gx::Frame names = begin();  // (it draws what lies there)
+        kept->release(Kept::kIndices, at, 3, number);
+        bool given = false;
+        const auto look = [&] {
+            const uint32_t now = kept->place(Kept::kIndices, 3);
+            given |= now == at;
+            if (now != Kept::kNone) kept->write(Kept::kIndices, now, other, 3), kept->release(Kept::kIndices, now, 3, number);
+        };
+        billy::gx::Frame last;
+        for (int i = 0; i < 180; ++i) last = begin(), look();
+        draw(names);
+        check(at != Kept::kNone && !given && std::memcmp(gpu[Kept::kIndices].data() + size_t{at} * 4, was, sizeof was) == 0,
+              "three seconds of frames wait to be drawn: the first still finds its indices");
+        draw(last);
+        for (int i = 0; i < 20; ++i) last = begin(), draw(last), look();
+        check(given, "and once they are drawn, the place is used again");
+        for (int i = 0; i < 20; ++i) draw(begin());  // (every place freed so far is back)
+        const uint32_t room = kept->place(Kept::kIndices, 3);
+        kept->release(Kept::kIndices, room, 3, number);
+        for (int i = 0; i < 20; ++i) kept->done(begin().kept_number);
+        check(room != Kept::kNone && kept->place(Kept::kIndices, 3) == room, "and so it is where the frames are dropped, none drawn");
     }
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;
