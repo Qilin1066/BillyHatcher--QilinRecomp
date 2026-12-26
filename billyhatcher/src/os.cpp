@@ -1575,7 +1575,7 @@ void clock_wait(uint64_t until) {
 }
 
 void clock_main() {
-    set_this_thread_priority(Priority::high);  // late, it makes a deadline late
+    set_this_thread_priority(Priority::clock);  // late, it makes a deadline late
     rt::set_thread_role("the poll clock");
     constexpr uint64_t kRetry = kTimerHz / 1000, kStale = kTimerHz / 250;  // 1 ms, 4 ms
     const auto set = [] {
