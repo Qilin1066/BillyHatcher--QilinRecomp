@@ -2,40 +2,37 @@
 
 ## [Unreleased]
 
-- Windows: the start is a little shorter. The graphics driver is loaded while the window is made, not after it (0.13 s on the computer this was measured on).
-- "Previous saves": after the clock of your computer was ahead and then set right, the copies made since are listed under the date they were made on. They stood under a date still to come.
-- The launcher's download line and building time are wholly in German, French, Spanish and Italian: the time left and the seconds were in English.
-- "The image is damaged" is said only when the image is. A full drive or a folder that can't be written to is named for what it is.
-- Windows: with a very long folder path, the launcher finds the files of a disc's folder, on a network drive too.
-- Windows: when the connection breaks off during an update or another download, the launcher goes on from there. It took what had come for the whole file, refused it and began again from the start.
-- An update that was cut off is finished at a later start, once the new version's own files are seen to be whole, and its folder (over 1 GB, beside the game's) goes. The old launcher stayed with the new version, and the folder stayed for good.
-- An update that is cut off (the power, Task Manager) always leaves a "Play ..." file to start. In one short moment there was none.
-- Mac: the game draws again. A name in the shader is a reserved word to Apple's Metal, which refused the whole shader. Tested with the drawing tests on an Apple M1.
-- Mac: textures seen from far away use the level of detail the game asks for, and the texture LOD bias setting works. Metal ignored both. Tested with the drawing tests on an Apple M1.
-- The launcher's Update button finishes (launcher 43): the new version was put in place, but the launcher then stayed at "Unpacking and installing..." for good. 0.6.0 and 0.6.1 still do that when they update to this version: end the launcher (on Windows with Task Manager; restarting the computer does it too), then start it again, and the new version is there.
-- Files of up to 100 MB that earlier versions could leave in the data folder, when the game ended while it saved its compiled shaders, are removed.
-- Sound: on a device of a low rate (a Bluetooth headset while its microphone is in use, some old or simple devices), music and voices no longer have a harsh ringing over them. Tones such a device can't play came back as false ones; they are now taken out first. Every other device gets exactly the sound it did.
-- The download has the full licence texts of the Vulkan headers beside the page that names them.
-- Android: when the phone runs short of memory and ends the recompiler or the linker, the build starts that step again, up to twice, instead of stopping.
-- Android: when the app was ended in the middle of a copy or a build, it says so the next time it opens.
-- Android: a game that isn't whole on the storage is built again instead of being called ready.
-- Android: in split screen or an upright window the touch buttons are as wide as a thumb, where they had shrunk to half of that; the size you chose for them counts there too.
-- Memory cards: a file in the card's folder that can't be read at all (no right to it, a damaged disk) no longer keeps the game from making or importing saves. A message names the file and says to move it away.
-- Windows: with the data folder deep in other folders (about 200 characters and more), the game's memory cards and their previous saves work. The saves couldn't be written there.
-- Android: after Stop, the next build begins once the stopped program has really ended.
-- Android: Play pressed right after leaving the game waits until the last game has ended, and then starts. The new game could end together with the old one. A second tap on Play while the game's screen opens no longer closes the game.
-- Android: when the game is opened from the recent apps after it was removed, or after an update that needs a new build, the app's own screen comes up and says what to do. An error in Android's own words came up instead.
-- Android: when the device doesn't give the app its shared storage, the app says that your game is on it. It asked for the game again, as if you had never added it.
-- Android: when an SD card or a USB drive is taken out during a copy, the app says in plain words what to do.
+- Sound: on a Bluetooth headset whose microphone is in use, and other devices of a low sample rate, music and voices no longer have a harsh hiss or ringing over them. Every other device sounds exactly as before.
+- "Previous saves" lists each copy under the date it was made on, also after your computer's clock was ahead and then set right.
+- Memory cards: a file in the card's folder that can't be read (no right to it, a damaged disk) no longer keeps the game from making or importing saves. A message names the file and says to move it away.
 - Settings menu, Game page: "Disc speed" makes the loading shorter: the console's own speed (as it comes), 2x, 4x, 8x, or as fast as your device reads. At the fastest, the files before the licence screen load in about half a second instead of 2.9 s. In `billy.ini`: `[console] disc_speed`.
-- Android: a saves file that was cut off while it was copied is refused, also when the cut lies exactly between two files, and nothing is changed. It was taken for a whole one, and only the saves before the cut came back. A file with a damaged name in it gets the same message.
-- Windows: a file whose name holds half a character (Windows allows it, other programs rarely make one) no longer ends the program when it lies beside a disc.
-- A `gamecontrollerdb.txt` saved in Windows' Notepad as "Unicode" is read. No layout was found in it, and one saved as "UTF-8 with BOM" lost its first.
-- Android: building the game uses more of the phone's processor. The app counted 1.5 GB of memory for each compiler, where most of this game's files need a few hundred MB, so many phones compiled only one or two files at a time. Each file now counts by its own size, at most six are compiled at once, and the largest go first.
-- Linux: building the game takes less time and much less room. The bundled compiler wrote debug information nobody uses into every compiled file. The game is built again once after this update.
-- After an update the game is compiled again only when the update changed something its code is made of. The downloads also held headers that code never reads, and a change in one of those had all of it compiled anew. After this update it is built once more.
-- Android: the phone's screen is asked for the rate of the game's pictures where the frame rate is the game's own, 60 or a number of yours. A 90 Hz screen can then show each for the same time, and one at 120 Hz needn't refresh twice for each.
-- Android: the graphics work that can wait (compiling pipelines, saving them) stays off the phone's fastest cores, which are left to the game.
+- After later updates the game is built again only when its code has changed. This update builds it once more.
+- The launcher's download line and building time are wholly in German, French, Spanish and Italian. The time left was in English.
+- The launcher calls a disc image damaged only when it is. A full drive or a folder that can't be written to is named for what it is.
+- Windows: a download or update in the launcher that breaks off goes on where it stopped. It began again from the start.
+- The launcher finishes an update that was cut off (a power cut, say) the next time you start it, and its leftover folder of over 1 GB is removed. A "Play ..." file to start is always there.
+- The launcher's Update button finishes. 0.6.0 and 0.6.1 still stay at "Unpacking and installing..." when updating to this version, though it is in place by then: end the launcher (on Windows with Task Manager, or restart the computer) and start it again.
+- Windows: the game starts a little sooner.
+- Windows: the launcher finds a disc's files in a very deep folder, on a network drive too.
+- Windows: memory cards and their previous saves work with the data folder deep in other folders (about 200 characters and more). The saves couldn't be written there.
+- Windows: a file with half a character in its name (rare) no longer ends the program when it lies beside a disc.
+- Linux: building the game takes less time and much less room.
+- Mac: Apple's Metal accepts the game's shader again. It had refused it, and nothing was drawn.
+- Mac: textures seen from far away have the detail the game asks for, and the texture LOD bias setting works. Metal ignored both.
+- Android: when memory is short and Android ends a part of the build, that part is started again, up to twice, instead of the whole build stopping.
+- Android: a copy or a build that was cut off is told of when you next open the app.
+- Android: after a phone went off during a build, a game that isn't whole is built again instead of being called ready.
+- Android: in split screen or an upright window the touch buttons are as wide as a thumb, at the size you chose. They had shrunk to half of that.
+- Android: after Stop, the next build begins once the stopped one has really ended.
+- Android: Play pressed right after leaving the game, or twice, works. The new game could be closed together with the last one.
+- Android: plain messages, with what to do, when the game has to be built first, when an SD card or USB drive is taken out during a copy, and when the phone doesn't give the app its storage. In that case the app asked for the game again; it now says that your game is still there.
+- Android: a saves file that was cut off while it was copied is always refused, and your saves stay as they are. One cut exactly between two files was taken for whole, and only the saves before the cut came back.
+- Android: up to six of the game's files are compiled at once, as far as the phone's memory allows. Many phones compiled only one or two at a time.
+- Android: the screen is asked for the rate of the game's pictures (with the frame rate at the game's own, 60 or a number of yours). A 90 Hz screen can then show each for the same time.
+- Android: graphics work that can wait stays off the phone's fastest cores, which are left to the game.
+- Leftover files of up to 100 MB in the data folder, from a game that ended while it saved its compiled shaders, are removed.
+- The download has the full licence texts of the Vulkan headers.
+- A `gamecontrollerdb.txt` saved in Windows' Notepad is read in full. One saved as "Unicode" gave no layouts, one saved as "UTF-8 with BOM" lost its first.
 
 ## [0.6.1] - 2026-12-25
 
