@@ -82,6 +82,10 @@ constexpr Place kGeze8pPlaces[] = {
     {"PSMTXConcat", 0x801D9DD0u, true, {}, true},
     {"PSMTXTransApply", 0x801DA290u, true, {}, true},
     {"PSMTXMultVec", 0x801DA704u, true, {}, true},
+    // The game library's loops that turn a model's vertices, native too.
+    {"turn_vertices", 0x8021387Cu, true, {}, true},
+    {"turn_vertices_weighted", 0x80213990u, true, {}, true},
+    {"turn_vertices_added", 0x80213ADCu, true, {}, true},
 
     // dolphin/db, dolphin/os (os.cpp)
     {"DBPrintf", 0x801D1E50u, true},
@@ -280,6 +284,9 @@ constexpr MemoryRoutine kGeze8pMemory[] = {
     {"PSMTXConcat", 0xCC, "49fb3e93cddbda09d1bbe7bdd8049cba8281ff9a6a030c22c45bc38b1b2bbcc1", "try_native_mtx_concat<0x802C4938u>"},
     {"PSMTXTransApply", 0x4C, "282352ff267e0d5e83043d89188bc46363fe127380a6eb5414487ff0da6072f7", "try_native_mtx_trans_apply"},
     {"PSMTXMultVec", 0x54, "0e86b49668bd9172bfd1256aa2842a4326032efab48cb6b8df58523a63992e78", "try_native_mtx_mult_vec"},
+    {"turn_vertices", 0x114, "2a2bb42731720b0adeb6e205dad6f99b7294dd8af18db4a73f5f9a0f1f11af72", "try_native_turn<{}>"},
+    {"turn_vertices_weighted", 0x14C, "b83838376c5ae795befaae18e977b0e650600bf2ea0e9104308f9bb441845568", "try_native_turn_weighted<{}>"},
+    {"turn_vertices_added", 0x1B4, "bc0b5acf6bcbc7393bf601363159a11de262afbeea37da0fc4a26126298768a4", "try_native_turn_added<{}>"},
 };
 
 // The OS's language codes, one bit each (builds.hpp).
