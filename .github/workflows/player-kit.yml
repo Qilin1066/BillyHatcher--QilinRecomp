@@ -67,8 +67,8 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/tools" && cd "$RUNNER_TEMP/tools"
           base=https://github.com/mstorsjo/llvm-mingw/releases/download/$LLVM_MINGW
-          curl -sSfL --retry 3 --retry-all-errors -o cross.tar.xz "$base/llvm-mingw-$LLVM_MINGW-ucrt-ubuntu-22.04-x86_64.tar.xz"
-          curl -sSfL --retry 3 --retry-all-errors -o windows.zip "$base/llvm-mingw-$LLVM_MINGW-ucrt-x86_64.zip"
+          curl -sSfL --retry 6 --retry-all-errors --connect-timeout 30 -o cross.tar.xz "$base/llvm-mingw-$LLVM_MINGW-ucrt-ubuntu-22.04-x86_64.tar.xz"
+          curl -sSfL --retry 6 --retry-all-errors --connect-timeout 30 -o windows.zip "$base/llvm-mingw-$LLVM_MINGW-ucrt-x86_64.zip"
           echo "$LLVM_MINGW_CROSS_SHA256  cross.tar.xz" | sha256sum -c
           echo "$LLVM_MINGW_WINDOWS_SHA256  windows.zip" | sha256sum -c
           mkdir cross windows
@@ -170,7 +170,7 @@ jobs:
             libxtst-dev libxfixes-dev libxkbcommon-dev libwayland-dev libdecor-0-dev libegl-dev libdrm-dev libgbm-dev \
             libasound2-dev libpulse-dev libudev-dev libdbus-1-dev
           # CMake 3.25 or later (22.04's own is 3.22), the same on both processors.
-          python3 -m pip install --user --quiet cmake==3.31.6
+          python3 -m pip install --retries 8 --user --quiet cmake==3.31.6
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Get zig (pinned, checked)
         env:
@@ -178,7 +178,7 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/tools" && cd "$RUNNER_TEMP/tools"
           name="zig-$ZIG_ARCH-linux-$ZIG_VERSION"
-          curl -sSfL --retry 3 --retry-all-errors -o zig.tar.xz "https://ziglang.org/download/$ZIG_VERSION/$name.tar.xz"
+          curl -sSfL --retry 6 --retry-all-errors --connect-timeout 30 -o zig.tar.xz "https://ziglang.org/download/$ZIG_VERSION/$name.tar.xz"
           if [ "$ZIG_ARCH" = x86_64 ]; then sum=$ZIG_X86_64_SHA256; else sum=$ZIG_AARCH64_SHA256; fi
           echo "$sum  zig.tar.xz" | sha256sum -c
           tar xJf zig.tar.xz
@@ -227,10 +227,10 @@ jobs:
           set -eu
           mkdir -p "$RUNNER_TEMP/tools/moltenvk-ios" "$RUNNER_TEMP/tools/moltenvk-all" && cd "$RUNNER_TEMP/tools"
           base="https://github.com/KhronosGroup/MoltenVK/releases/download/$MOLTENVK_VERSION"
-          curl -sSfL --retry 3 --retry-all-errors -o MoltenVK-ios.tar "$base/MoltenVK-ios.tar"
+          curl -sSfL --retry 6 --retry-all-errors --connect-timeout 30 -o MoltenVK-ios.tar "$base/MoltenVK-ios.tar"
           echo "$MOLTENVK_IOS_SHA256  MoltenVK-ios.tar" | shasum -a 256 -c
           tar xf MoltenVK-ios.tar -C moltenvk-ios MoltenVK/MoltenVK/static/MoltenVK.xcframework/ios-arm64/libMoltenVK.a
-          curl -sSfL --retry 3 --retry-all-errors -o MoltenVK-all.tar "$base/MoltenVK-all.tar"
+          curl -sSfL --retry 6 --retry-all-errors --connect-timeout 30 -o MoltenVK-all.tar "$base/MoltenVK-all.tar"
           echo "$MOLTENVK_ALL_SHA256  MoltenVK-all.tar" | shasum -a 256 -c
           tar xf MoltenVK-all.tar -C moltenvk-all MoltenVK/MoltenVK/static/MoltenVK.xcframework/ios-arm64_x86_64-simulator/libMoltenVK.a
           rm MoltenVK-ios.tar MoltenVK-all.tar
@@ -256,12 +256,11 @@ jobs:
         run: |
           set -eu
           mkdir -p "$RUNNER_TEMP/tools/moltenvk" "$RUNNER_TEMP/tools/notices" && cd "$RUNNER_TEMP/tools"
-          curl -sSfL --retry 3 --retry-all-errors -o MoltenVK-macos.tar "https://github.com/KhronosGroup/MoltenVK/releases/download/$MOLTENVK_VERSION/MoltenVK-macos.tar"
+          curl -sSfL --retry 6 --retry-all-errors --connect-timeout 30 -o MoltenVK-macos.tar "https://github.com/KhronosGroup/MoltenVK/releases/download/$MOLTENVK_VERSION/MoltenVK-macos.tar"
           echo "$MOLTENVK_SHA256  MoltenVK-macos.tar" | shasum -a 256 -c
           tar xf MoltenVK-macos.tar -C moltenvk MoltenVK/LICENSE MoltenVK/MoltenVK/dynamic/dylib/macOS/libMoltenVK.dylib
           get() {  # <name> <url> <sha256>
-            curl -sSfL --retry 3 --retry-all-errors -o "notices/$1-LICENSE" "$2"
-            echo "$3  notices/$1-LICENSE" | shasum -a 256 -c
+            bash "$GITHUB_WORKSPACE/tools/player-kit/fetch-pinned.sh" "$2" "notices/$1-LICENSE" "$3"
           }
           raw=https://raw.githubusercontent.com
           get SPIRV-Cross "$raw/KhronosGroup/SPIRV-Cross/$SPIRV_CROSS_REV/LICENSE" "$SPIRV_CROSS_LICENSE_SHA256"

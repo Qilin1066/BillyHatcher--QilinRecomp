@@ -26,9 +26,8 @@ elseif(ANDROID)
 endif()
 FetchContent_Declare(SDL3 GIT_REPOSITORY https://github.com/libsdl-org/SDL GIT_TAG release-3.4.20 GIT_SHALLOW ON)
 # Dear ImGui (MIT) for the settings menu, pinned as in the other Qilin recomps.
-FetchContent_Declare(imgui
-    URL https://github.com/ocornut/imgui/archive/c1aaac65e896a45f81f47a4d68f9959e0f86c859.tar.gz
-    URL_HASH SHA256=b3d8f99838bb3ff05e14185562345f85e00c032da4d8fc277608d7898d847114)
+qilin_declare_archive(imgui https://github.com/ocornut/imgui/archive/c1aaac65e896a45f81f47a4d68f9959e0f86c859.tar.gz
+    b3d8f99838bb3ff05e14185562345f85e00c032da4d8fc277608d7898d847114)
 FetchContent_MakeAvailable(SDL3 imgui)
 # SDL's Wayland protocol headers, made from its own XML, before the system's: SDL adds
 # them as a system folder, and zig's compiler (the Linux download's) searches the system's
@@ -114,11 +113,11 @@ set(billy_src ${CMAKE_CURRENT_SOURCE_DIR}/billyhatcher/src)
 # fetched pinned and built into the game as bytes (os.cpp's __OSReadROM serves them).
 set(ipl_font_commit 0f1ce0e1f42ae6f149405778457116abba87af72)
 set(ipl_font_dir ${CMAKE_BINARY_DIR}/_deps/ipl_font)
-qilin_download(https://raw.githubusercontent.com/dolphin-emu/dolphin/${ipl_font_commit}/Data/Sys/GC/font_western.bin
+qilin_fetch_file(https://raw.githubusercontent.com/dolphin-emu/dolphin/${ipl_font_commit}/Data/Sys/GC/font_western.bin
                ${ipl_font_dir}/font_western.bin 4ad991be2b0aa305f09b90a79fc50f57833b30b008890b5ef1336cc3d9d0bae0)
-qilin_download(https://raw.githubusercontent.com/dolphin-emu/dolphin/${ipl_font_commit}/Data/Sys/GC/font-licenses.txt
+qilin_fetch_file(https://raw.githubusercontent.com/dolphin-emu/dolphin/${ipl_font_commit}/Data/Sys/GC/font-licenses.txt
                ${ipl_font_dir}/font-licenses.txt 5cf813ce581cbd1e8dc7d024f7190754842900d66300488bca6f1531fc1be86e)
-qilin_download(https://raw.githubusercontent.com/dolphin-emu/dolphin/${ipl_font_commit}/Data/Sys/GC/font_japanese.bin
+qilin_fetch_file(https://raw.githubusercontent.com/dolphin-emu/dolphin/${ipl_font_commit}/Data/Sys/GC/font_japanese.bin
                ${ipl_font_dir}/font_japanese.bin 38f9f59d505bc4e2d86b0196706195f33ad72b7fe9d029cf263072cde19d044f)
 file(READ ${ipl_font_dir}/font_japanese.bin ipl_japanese_hex HEX)
 string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1,\n" ipl_japanese_bytes "${ipl_japanese_hex}")

@@ -45,7 +45,7 @@ jobs:
           restore-keys: gradle-android-
       - name: Install Android build tools
         run: |
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" 'platforms;android-35' 'build-tools;35.0.0' 'cmake;3.31.6'
+          sh tools/check/retry.sh "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" 'platforms;android-35' 'build-tools;35.0.0' 'cmake;3.31.6'
       - name: Configure ARM64 runtime
         run: |
           sh tools/check/retry.sh cmake -S . -B build-android -G Ninja -DCMAKE_BUILD_TYPE=Release \
@@ -64,7 +64,8 @@ jobs:
           echo "ASSET=$asset" >> "$GITHUB_ENV"
           echo "VERSION=$version" >> "$GITHUB_ENV"
           sh tools/player-kit/licences.sh "$PWD" build-android android-licenses
-          curl -sSfL --retry 3 --retry-all-errors https://raw.githubusercontent.com/gradle/gradle/v8.12.0/LICENSE -o android-licenses/Gradle-LICENSE.txt
+          bash "$GITHUB_WORKSPACE/tools/player-kit/fetch-pinned.sh" https://raw.githubusercontent.com/gradle/gradle/v8.12.0/LICENSE android-licenses/Gradle-LICENSE.txt \
+            9536d88ea948603d18e232a13f5958d67807cd80828036b082bff171d2cf0703
           python3 tools/player-kit/package-android.py build-android --sdl build-android/_deps/sdl3-src \
             --licenses android-licenses --output "$asset"
           python3 tools/tests/android_kit_test.py "$asset" \
@@ -110,7 +111,11 @@ jobs:
       - name: Build matching Windows disc and recompiler tools
         shell: pwsh
         run: |
-          cmake -S . -B build-desktop -DQILIN_VULKAN=OFF -DBUILD_TESTING=OFF -DQILIN_WERROR=ON -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
+          foreach ($pause in 20, 60, 0) {   # (again where a download was refused)
+            cmake -S . -B build-desktop -DQILIN_VULKAN=OFF -DBUILD_TESTING=OFF -DQILIN_WERROR=ON -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
+            if ($LASTEXITCODE -eq 0 -or $pause -eq 0) { break }
+            Start-Sleep -Seconds $pause
+          }
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cmake --build build-desktop --config Release --parallel 2 --target qilin qilin_disc_tool qilin-dsp
           if ($LASTEXITCODE) { exit $LASTEXITCODE }

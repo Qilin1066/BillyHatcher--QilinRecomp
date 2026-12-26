@@ -69,6 +69,33 @@ class ShaderBuildTest(unittest.TestCase):
         with patch.object(shaders.sys, "argv", [str(pathlib.Path(tempfile.gettempdir()).parent / "x" / "mk.py")]):
             self.assertEqual(shaders.script_name(self.root), "mk.py")
 
+    def test_download_second_address(self):
+        first = "https://raw.githubusercontent.com/owner/name/c0/a/file.h"
+        second = "https://cdn.jsdelivr.net/gh/owner/name@c0/a/file.h"
+        self.assertEqual(shaders.second_address(first), second)
+        for other in ("https://raw.githubusercontent.com/Qilin1066/name/c0/a.h", "https://example.invalid/a/b/c/d"):
+            self.assertIsNone(shaders.second_address(other))
+
+        def tried(second_answers):
+            asked = []
+
+            def urlopen(request, timeout):
+                asked.append(request.full_url)
+                if request.full_url == second and second_answers:
+                    return io.BytesIO(b"whole")
+                raise urllib.error.HTTPError(request.full_url, 503, "refused", None, None)
+
+            with patch.object(shaders.urllib.request, "urlopen", urlopen), patch.object(shaders.time, "sleep"), \
+                 patch.object(shaders.sys, "stderr", io.StringIO()):
+                try:
+                    return shaders.download(first), asked
+                except OSError as error:
+                    return error.code, asked
+
+        # Refused twice: then the second address, and the first again where that has nothing either.
+        self.assertEqual(tried(True), (b"whole", [first, first, second]))
+        self.assertEqual(tried(False), (503, [first, first, second, first, second, first]))
+
     def test_download_tries_again(self):
         class Answer:
             def __init__(self, data):
