@@ -54,7 +54,7 @@ The European SDK differs where Mario Kart's European one does: no `VIGetDTVStatu
 
 ## Threads and time
 
-Each guest thread runs on a host thread of its own and exactly one runs at a time; the scheduler (`threads.cpp`) hands the guest CPU over where the guest OS would switch. Interrupts (the retrace, the DSP, the disc, the pixel engine) arrive at safe points. The retrace is a timed interrupt from the host clock at the console's 59.94 Hz, or locked to the display's refresh where that is close enough. The game's time base runs from a monotonic guest clock that stands still while the game is parked (the settings menu).
+Each guest thread runs on a host thread of its own and exactly one runs at a time; the scheduler (`threads.cpp`) hands the guest CPU over where the guest OS would switch. Interrupts (the retrace, the DSP, the disc, the pixel engine) arrive at safe points. The retrace is a timed interrupt from the host clock at the console's 59.94 Hz, or locked to the display's refresh where that is close enough. The game's time base runs from a monotonic guest clock that stands still while the game is parked (the settings menu). Turning interrupts back on (`OSRestoreInterrupts`, `OSEnableInterrupts`) is a safe point too, and sound code does it thousands of times a second: it takes one reading of the clock, and asks the timer sources only when a published deadline has come, something arrived from another thread, or a quarter of a millisecond has passed since it last asked (`deliver_restored`).
 
 ## Routines done natively
 

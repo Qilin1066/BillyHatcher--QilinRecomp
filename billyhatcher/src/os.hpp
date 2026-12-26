@@ -163,6 +163,12 @@ inline constexpr uint64_t kTimerHz = 40500000;
 // A safe point: run what's queued if interrupts are on, then switch threads
 // if that woke one of higher priority (threads.cpp).
 void deliver_interrupts(qilin::rt::Cpu& c);
+// The same, for the game's own OSRestoreInterrupts and OSEnableInterrupts, which come in their
+// thousands (each small call on a voice of the sound library has one): one look at the clock where
+// nothing can have come due, rather than asking every timer source.
+void deliver_restored(qilin::rt::Cpu& c);
+// What deliver_restored does where it asks no timer source (nothing until it is set).
+void set_between_polls(void (*work)());
 // The same with interrupts taken as on, without switching: for the wait loop
 // that runs while every thread is blocked. True if anything ran.
 bool deliver_interrupts_idle(qilin::rt::Cpu& c);
