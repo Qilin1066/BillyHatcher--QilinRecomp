@@ -36,7 +36,9 @@ int main(int argc, char** argv) {
         check(!b.may_ask(t0 + 19s), "no more of them within 20 seconds");
         check(b.may_ask(t0 + 20s), "and again after those");
         b.answered(true);
-        for (int k = 0; k < DesktopBudget::kThreads - 5; ++k) check(b.may_ask(t0 + 41s), "up to its number of threads"), b.answered(true);
+        int more = 0;
+        while (more < 100 && b.may_ask(t0 + 41s)) b.answered(true), ++more;
+        check(more == DesktopBudget::kThreads - 5, "up to its number of threads");
         check(!b.may_ask(t0 + 100s), "no more threads than its number at a time");
         b.ended();
         check(b.may_ask(t0 + 101s), "one that ended makes room");
