@@ -532,7 +532,16 @@ if(BUILD_TESTING)
         endif()
         # The Android kit's touch controller's layout and fingers (TouchLayout.java), on a desktop
         # JVM where there is a JDK. (Its PC setup's test, android_builder_test.py, is CI's own step.)
+        # GitHub's runners put an older Java first and name a 17 in JAVA_HOME_17_X64 (or _ARM64): FindJava looks at JAVA_HOME first.
+        foreach(home "$ENV{JAVA_HOME_17_X64}" "$ENV{JAVA_HOME_17_ARM64}")
+            if(home AND NOT DEFINED Java_JAVAC_EXECUTABLE)
+                set(ENV{JAVA_HOME} "${home}")
+            endif()
+        endforeach()
         find_package(Java QUIET COMPONENTS Runtime Development)
+        if(Java_VERSION VERSION_LESS 11)  # (the app's Java, List.of for one)
+            set(Java_FOUND FALSE)
+        endif()
         if(Java_FOUND)
             add_test(NAME billyhatcher_android_touch_layout_test COMMAND Python3::Interpreter
                      ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/android_touch_test.py --java ${Java_JAVA_EXECUTABLE} --javac ${Java_JAVAC_EXECUTABLE})
