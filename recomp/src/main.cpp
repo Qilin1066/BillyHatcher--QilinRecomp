@@ -454,7 +454,7 @@ RelImage load_movie_rel(const Build& build, const std::string& path) {
     return std::move(*linked);
 }
 
-const char* native_memory_helper(const Dol& dol, const Build* build, const Function& f) {
+const char* native_helper(const Dol& dol, const Build* build, const Function& f) {
     // Only use a fast path when the lifted routine has the verified SDK instructions, at the
     // place the build's description gives (builds.cpp); none for a main.dol no build describes.
     if (!build) return nullptr;
@@ -714,7 +714,7 @@ int cmd_lift(const Args& a) {
         if (chunk.empty() && !a.files) return;
         write(std::format("lifted_{:03}.cpp", files++),
               std::string(kLiftedBanner) + (strict_fp ? strict_fp_preamble() : std::string()) + "#include \"functions.hpp\"\n" +
-                  (chunk_has_native ? "#include \"qilin/rt/native_memory.hpp\"\n" : "") +
+                  (chunk_has_native ? "#include \"qilin/rt/native_math.hpp\"\n#include \"qilin/rt/native_memory.hpp\"\n" : "") +
                   "\nnamespace qilin::gen {\nusing namespace ::qilin::rt;\n\n" + chunk + "}  // namespace qilin::gen\n");
         chunk.clear();
         chunk_has_native = false;
@@ -774,7 +774,7 @@ int cmd_lift(const Args& a) {
         input.small_data_fixed = small_data_fixed, input.r2_value = r2_value, input.r13_value = r13_value;
         input.rel_ha = rel_ha;
         input.relocatable = in_module(start);
-        const char* native = a.full_sync || input.relocatable ? nullptr : native_memory_helper(dol, build, f);
+        const char* native = a.full_sync || input.relocatable ? nullptr : native_helper(dol, build, f);
         if (native) input.native_entry = std::format("    if ({}(c)) return;\n", native);
         if (small_data_fixed && start == main_at)  // (the lift's small data bases: the runtime's, once, as the game starts)
             input.native_entry += std::format("    if (c.r[2] != 0x{:08X}u || c.r[13] != 0x{:08X}u) [[unlikely]] c.hooks->trap(c, 0x{:08X}u, \"r2 or r13 isn't the small data base the program was lifted with\");\n",

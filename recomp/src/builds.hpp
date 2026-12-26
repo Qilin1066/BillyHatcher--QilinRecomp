@@ -45,7 +45,7 @@ struct Place {
     bool optional = false;
 };
 
-// An SDK routine lifted with a native fast path (native_memory.hpp): found at
+// An SDK routine lifted with a native fast path (native_memory.hpp, native_math.hpp): found at
 // its place in the build, and used only if its bytes are the ones recorded
 // (otherwise it is lifted plainly).
 struct MemoryRoutine {
