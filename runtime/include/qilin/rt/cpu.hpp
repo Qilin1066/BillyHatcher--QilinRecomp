@@ -88,9 +88,11 @@
 // stmw stored zeros for guest registers held there). The usual
 // convention there, under its own mangled name (abi_tag), so that a caller built with AVX
 // never links to a copy from a file built without it, which keeps the other convention.
+// (Without AVX only from Clang 22 on: 19 and 21 at least end such a function with a "pop rcx" that
+// should only move the stack pointer, and the caller's value in rcx is gone. Seen in read16_any.)
 #if defined(__clang__) && !defined(__apple_build_version__) && __clang_major__ >= 17 && defined(__x86_64__) && defined(__AVX__)
 #define QILIN_RARE [[gnu::abi_tag("avx")]] QILIN_COLD_OUTLINE
-#elif defined(__clang__) && !defined(__apple_build_version__) && __clang_major__ >= 17 && (defined(__x86_64__) || defined(__aarch64__))
+#elif defined(__clang__) && !defined(__apple_build_version__) && ((defined(__x86_64__) && __clang_major__ >= 22) || (defined(__aarch64__) && __clang_major__ >= 17))
 #define QILIN_RARE [[clang::preserve_all]] QILIN_COLD_OUTLINE
 #else
 #define QILIN_RARE QILIN_COLD_OUTLINE
