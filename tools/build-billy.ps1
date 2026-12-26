@@ -160,7 +160,11 @@ function Get-LlvmMingw {
         $progress = $ProgressPreference
         $ProgressPreference = "SilentlyContinue"   # (Windows PowerShell's progress bar slows a download many times over)
         try {
-            Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/mstorsjo/llvm-mingw/releases/download/$llvmMingw/$name.zip" -OutFile $zip
+            foreach ($pause in 5, 15, 45, 0) {   # (a refused or dropped download is tried again)
+                try { Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/mstorsjo/llvm-mingw/releases/download/$llvmMingw/$name.zip" -OutFile $zip; break }
+                catch { if ($pause -eq 0) { throw } }
+                Start-Sleep -Seconds $pause
+            }
         } finally { $ProgressPreference = $progress }
         $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLowerInvariant()
         if ($hash -ne $llvmMingwSha256) { throw "the download isn't the release expected (its SHA-256 is $hash)" }
