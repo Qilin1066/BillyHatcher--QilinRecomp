@@ -68,6 +68,7 @@ struct LiftInput {
     // of the registers (no local, no write-back; an access off either is to a known address).
     bool small_data_fixed = false;
     uint32_t r2_value = 0, r13_value = 0;
+    bool pipe_runs = true;                              // stores known to be the write-gather pipe's go into it straight, a run of them at once (cpu.hpp, pipe_at)
     std::function<bool(uint32_t)> is_function;          // a known function start (tail and call targets)
     std::function<bool(uint32_t)> outside_image;        // not in the DOL's image: a `bla` there goes to the dispatcher
     // What a called function, with all it calls, may touch (close_over_calls); null, or a null

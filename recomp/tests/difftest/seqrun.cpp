@@ -30,15 +30,84 @@ constexpr int kTrials = 32;
 
 struct Trapped {};
 
-uint32_t slow_read(rt::Cpu&, uint32_t a, unsigned) {
+// ---- the pipe programs' hardware, the same for both sides: a write-gather pipe whose bursts go to
+// memory as they fill, where the programs' own loads and stores reach, so that a burst sent early or
+// late shows; a register that tells how full the pipe is; one that empties it; and a function called
+// through a register that writes to the pipe itself.
+struct Pipe {
+    uint8_t* mem = nullptr;  // null: not a pipe program
+    unsigned bursts = 0, notes = 0;
+    void burst(const uint8_t* b) {  // (all through the memory around r29 and r1, so that most loads and stores there meet one)
+        for (uint32_t at = 32 * (bursts++ % 2); at < 0x400u; at += 64)
+            std::memcpy(mem + kWin + 0x2E00u + at, b, 32), std::memcpy(mem + kWin + 0x7E00u + at, b, 32);
+    }
+    static uint32_t state(unsigned bursts, unsigned fill, uint32_t a) { return (bursts << 16 | fill << 8) ^ (a * 0x01010101u); }
+    void note(uint32_t a, uint32_t v) {
+        const uint32_t words[2] = {std::byteswap(a), std::byteswap(v)};
+        std::memcpy(mem + kWin + 0xAF00u + 8 * (notes++ % 32), words, 8);
+    }
+};
+bool resets(uint32_t a) { return a - 0xCC003000u < 0x100u; }
+Pipe g_lifted, g_ref;
+uint8_t g_ref_bytes[40];
+unsigned g_ref_fill = 0;
+
+void lifted_send(rt::Cpu&) {
+    const unsigned n = rt::g_pipe_fill & ~31u, rest = rt::g_pipe_fill & 31u;
+    for (unsigned at = 0; at < n; at += 32) g_lifted.burst(rt::g_pipe_bytes + at);
+    std::memmove(rt::g_pipe_bytes, rt::g_pipe_bytes + n, rest), rt::g_pipe_fill = rest;
+}
+void lifted_write(rt::Cpu& c, uint32_t v, unsigned size) {
+    uint8_t* p = rt::pipe_at();
+    if (size == 4) rt::pipe_put32(p, v);
+    else if (size == 2) rt::pipe_put16(p, v);
+    else rt::pipe_put8(p, v);
+    rt::pipe_end(c, p);
+}
+void ref_pipe(uint32_t v, unsigned n) {
+    for (unsigned k = 0; k < n; ++k) {
+        g_ref_bytes[g_ref_fill++] = static_cast<uint8_t>(v >> (8 * (n - 1 - k)));
+        if (g_ref_fill == 32) g_ref.burst(g_ref_bytes), g_ref_fill = 0;
+    }
+}
+uint32_t cut(uint32_t v, unsigned n) { return n == 4 ? v : v & ((1u << 8 * n) - 1); }
+uint32_t ref_device_load(ref::State&, uint32_t a, unsigned n) { return cut(Pipe::state(g_ref.bursts, g_ref_fill, a), n); }
+void ref_device_store(ref::State&, uint32_t a, uint32_t v, unsigned n) {
+    if (rt::is_pipe(a)) return ref_pipe(v, n);
+    g_ref.note(a, v);
+    if (resets(a)) g_ref_fill = 0;
+}
+// The other function, on either side's registers (not CTR: the programs' loops count with it).
+template <typename Write>
+void other(uint32_t* r, uint32_t& cr, uint64_t& f1, uint64_t& p2, uint32_t& gqr3, Write write) {
+    write(0x77u, 1), write(r[4], 4);
+    r[3] ^= 0x5A5Au, r[12] += r[3], r[0] = 7, cr ^= 0x10000001u, gqr3 ^= 0x0100u;
+    f1 = std::bit_cast<uint64_t>(1.0 / 3.0), p2 = std::bit_cast<uint64_t>(-2.5);
+}
+
+uint32_t slow_read(rt::Cpu&, uint32_t a, unsigned n) {
+    if (g_lifted.mem && ref::is_device(a)) return cut(Pipe::state(g_lifted.bursts, rt::g_pipe_fill, a), n);
     std::println(stderr, "seqtest: unexpected access to {:08X}", a);
     std::abort();
 }
-void slow_write(rt::Cpu&, uint32_t a, uint32_t, unsigned) {
+void slow_write(rt::Cpu&, uint32_t a, uint32_t v, unsigned) {
+    if (g_lifted.mem && ref::is_device(a)) {
+        g_lifted.note(a, v);
+        if (resets(a)) rt::g_pipe_fill = 0;
+        return;
+    }
     std::println(stderr, "seqtest: unexpected store to {:08X}", a);
     std::abort();
 }
-void on_call(rt::Cpu&, uint32_t target) {
+const Case* g_case = nullptr;
+void on_call(rt::Cpu& c, uint32_t target) {
+    if (g_case->callee_fn && target == g_case->start + seqtest::kCalleeOffset) return g_case->callee_fn(c);
+    if (g_lifted.mem) {  // (kOther; or wherever LR led, where a branch passed over the mtlr)
+        uint64_t f1 = std::bit_cast<uint64_t>(c.ps0[1]), p2 = std::bit_cast<uint64_t>(c.ps1[2]);
+        other(c.r, c.cr, f1, p2, c.gqr[3], [&c](uint32_t v, unsigned n) { lifted_write(c, v, n); });
+        c.ps0[1] = std::bit_cast<double>(f1), c.ps1[2] = std::bit_cast<double>(p2);
+        return;
+    }
     std::println(stderr, "seqtest: unexpected indirect call to {:08X}", target);
     std::abort();
 }
@@ -71,6 +140,18 @@ bool run_reference(ref::State& s, const Case& t) {
         else if (callee && pc - callee < 4 * t.callee_count) word = t.callee_words[(pc - callee) / 4];
         else return false;
         const ppc::Insn in = ppc::decode(word);
+        if ((in.op == ppc::Op::bclr || in.op == ppc::Op::bcctr) && in.lk()) {  // a call through a register
+            const uint32_t target = (in.op == ppc::Op::bclr ? s.lr : s.ctr) & ~3u;
+            const bool taken = ref::branch_taken(s, in.rd(), in.ra());
+            s.lr = pc + 4;
+            if (taken && callee && target == callee) {
+                returns.push_back(pc + 4), pc = callee;
+                continue;
+            }
+            if (taken) other(s.gpr, s.cr, s.ps0[1], s.ps1[2], s.gqr[3], ref_pipe);
+            pc += 4;
+            continue;
+        }
         switch (in.op) {
         case ppc::Op::b:
             if (in.lk()) {
@@ -181,10 +262,12 @@ int main() {
         return rt::fp::bits(rt::fp::load_single(std::bit_cast<uint32_t>(v)));
     };
 
-    unsigned failures = 0, runs = 0, trapped_runs = 0;
+    rt::g_pipe_write = lifted_write, rt::g_pipe_send = lifted_send;
+    unsigned failures = 0, runs = 0, trapped_runs = 0, bursts = 0;
     for (unsigned k = 0; k < seqtest::kCaseCount; ++k) {
         const Case& t = seqtest::kCases[k];
-        const bool quant = k >= seqtest::kPsqFrom;
+        const bool pipe = k >= seqtest::kPipeFrom, quant = k >= seqtest::kPsqFrom && !pipe;
+        g_case = &t;
         for (int trial = 0; trial < kTrials; ++trial, ++runs) {
             rt::Cpu c;
             for (uint32_t& r : c.r) r = value();
@@ -193,6 +276,10 @@ int main() {
             c.r[26] = quant ? quant_gqr() : valid_gqr();  // what mtspr writes to a GQR
             c.r[27] = kWin + 0x6000u;  // the base update forms move
             c.r[28] = rng() % 0x400;   // the index
+            if (pipe) {
+                c.r[21] = t.callee_fn && rng() % 2 ? t.start + seqtest::kCalleeOffset : seqtest::kOther;
+                c.r[22] = 0xCC003000u, c.r[23] = 0xCC008000u, c.r[24] = 0xCC010000u;
+            }
             c.r[29] = kWin + 0x3000u, c.r[30] = kWin + 0xB000u, c.r[31] = kWin + 0xE000u;
             c.cr = static_cast<uint32_t>(rng());
             c.msr = static_cast<uint32_t>(rng());
@@ -213,6 +300,7 @@ int main() {
             c.lr = value();
             c.ctr = value();
             for (uint32_t& g : c.gqr) g = quant ? quant_gqr() : valid_gqr();  // (an invalid type traps from inside a helper: not compared here)
+            if (t.constants) c.gqr[0] = 0;  // (and GQR0 the SDK's 0: LiftInput::gqr0_float)
             const bool singles = trial % 2 == 1;
             uint64_t f0[32], f1[32];
             for (unsigned n = 0; n < 32; ++n) {
@@ -255,6 +343,10 @@ int main() {
             std::memcpy(win, init.data(), kWinSize);
             c.mem = memory.base();
             c.hooks = &kHooks;
+            g_lifted = g_ref = Pipe{pipe ? memory.base() : nullptr};
+            rt::g_pipe_fill = g_ref_fill = pipe ? rng() % 32 : 0;
+            for (unsigned i = 0; i < 32; ++i) rt::g_pipe_bytes[i] = g_ref_bytes[i] = static_cast<uint8_t>(rng());
+            if (pipe) s.device_load = ref_device_load, s.device_store = ref_device_store;
             rt::g_poll_due.store(trial % 4 >= 2, std::memory_order_relaxed);
             bool trapped = false;
             try {
@@ -300,6 +392,9 @@ int main() {
             } else {
                 ++trapped_runs;
             }
+            bursts += g_ref.bursts;
+            if (g_lifted.bursts != g_ref.bursts || g_lifted.notes != g_ref.notes || rt::g_pipe_fill != g_ref_fill || std::memcmp(rt::g_pipe_bytes, g_ref_bytes, g_ref_fill) != 0)
+                diffs.push_back(std::format("the pipe: {} bursts and {} bytes vs {} and {}", g_lifted.bursts, rt::g_pipe_fill, g_ref.bursts, g_ref_fill));
             if (std::memcmp(after.data(), win, kWinSize) != 0) {
                 size_t i = 0;
                 while (after[i] == win[i]) ++i;
@@ -315,7 +410,7 @@ int main() {
         }
     }
     rt::fp::set_mode(rt::fp::kModeNi);
-    std::println("seqtest: {} programs, {} runs ({} trapped), {} safe points taken, {} failing programs", seqtest::kCaseCount, runs,
-                 trapped_runs, g_polls, failures);
+    std::println("seqtest: {} programs, {} runs ({} trapped), {} safe points taken, {} bursts from the pipe, {} failing programs",
+                 seqtest::kCaseCount, runs, trapped_runs, g_polls, bursts, failures);
     return failures ? 1 : 0;
 }
