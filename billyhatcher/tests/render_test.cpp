@@ -813,7 +813,8 @@ void planned_passes(Target& t, Gx& g) {
     check(is(at(px, 320, 50), 255, 255, 255) && is(at(px, 320, 180), 0, 255, 0) && is(at(px, 320, 400), 255, 0, 0),
           "clears of different parts, nothing drawn between: " + rgb(at(px, 320, 50)) + " | " + rgb(at(px, 320, 180)) + " | " + rgb(at(px, 320, 400)));
     // What it is for: a frame that draws over a cleared EFB reads none of it back, and writes only
-    // the colour, the depth being cleared by the frame's copy. (Not with multisampling.)
+    // the colour, the depth being cleared by the frame's copy. (With multisampling only the resolved
+    // colour: the samples are never read again.)
     g.clear();
     quad(g, 0, 0, 640, 528, -0.5f, 0, 0, 255);
     copy(kXfb, 0, 528, kToXfb | kClears);
@@ -825,9 +826,59 @@ void planned_passes(Target& t, Gx& g) {
     const billy::EfbTraffic after = t.renderer.efb_traffic();
     const uint64_t passes = after.passes - before.passes, read = after.read - before.read, written = after.written - before.written;
     const uint64_t one = uint64_t{640} * 528 * 4 * t.renderer.scale() * t.renderer.scale();
-    check(is(at(px, 320, 264), 0, 0, 255) && (t.renderer.msaa() > 1 || (passes == 1 && read == 0 && written == one)),
+    check(is(at(px, 320, 264), 0, 0, 255) && passes == 1 && read == 0 && written == one,
           "a frame over a cleared EFB: " + std::to_string(passes) + " pass, " + std::to_string(read) + " bytes read, " + std::to_string(written) +
               " written (" + std::to_string(one) + ")");
+    g.clear();
+    // With multisampling, a copy reads what the passes before the last one drew too, though a pass resolves
+    // only what it covers: a red band, a copy of the depth (which resolves no colour), then a small green
+    // quad far from it, and the copy of the colour.
+    const unsigned samples_before = t.renderer.msaa();
+    for (const unsigned n : {2u, 4u}) {
+        t.renderer.set_msaa(n);
+        quad(g, 0, 0, 640, 528, -0.5f, 0, 0, 255);
+        copy(kXfb, 0, 528, kToXfb | kClears);
+        t.shown();
+        const uint32_t pixels = g.bp[0x43];
+        quad(g, 0, 100, 640, 200, -0.5f, 255, 0, 0);
+        g.BP(0x43, 3);
+        copy(g.scratch, 0, 528, kTexture);
+        g.BP(0x43, pixels);
+        scissor(100, 400, 200, 500);
+        quad(g, 100, 400, 200, 500, -0.5f, 0, 255, 0);
+        copy(kXfb, 0, 528, kToXfb);
+        px = t.shown();
+        check(is(at(px, 320, 150), 255, 0, 0) && is(at(px, 150, 450), 0, 255, 0) && is(at(px, 320, 450), 0, 0, 0),
+              "multisampling, a copy reads what two passes drew: " + rgb(at(px, 320, 150)) + " | " + rgb(at(px, 150, 450)) + " | " + rgb(at(px, 320, 450)));
+        // (Nothing is cleared, and the frame drew nothing into the band: its next one goes on from it.)
+        scissor(300, 300, 340, 340);
+        quad(g, 300, 300, 340, 340, -0.5f, 255, 255, 0);
+        copy(kXfb, 0, 528, kToXfb | kClears);
+        px = t.shown();
+        check(is(at(px, 320, 150), 255, 0, 0) && is(at(px, 150, 450), 0, 255, 0) && is(at(px, 320, 320), 255, 255, 0),
+              "multisampling, a frame that draws a part over the last one's picture: " + rgb(at(px, 320, 150)) + " | " + rgb(at(px, 320, 320)));
+        // A copy narrower than the picture, which it clears: its pass resolves that part and lets its samples
+        // go, so the copy mustn't resolve them again. Three passes: blue everywhere, red in the part, and
+        // what the last copy reads (the part cleared, the blue around it).
+        scissor(0, 0, 640, 528);
+        const uint64_t passes_before = t.renderer.efb_traffic().passes;
+        quad(g, 0, 0, 640, 528, -0.5f, 0, 0, 255);
+        g.BP(0x43, 3);
+        copy(g.scratch, 0, 528, kTexture);
+        g.BP(0x43, pixels);
+        scissor(0, 0, 608, 448);
+        quad(g, 0, 0, 608, 448, -0.5f, 255, 0, 0);
+        g.BP(0x49, 0), g.BP(0x4A, 607u | (447u << 10)), g.BP(0x4B, g.scratch >> 5), g.BP(0x4D, 608 / 16), g.BP(0x52, kTexture | kClears);
+        gx::record_copy(g.regs(), kTexture | kClears);
+        copy(kXfb, 0, 528, kToXfb | kClears);
+        px = t.shown();
+        const uint64_t made = t.renderer.efb_traffic().passes - passes_before;
+        check(is(at(px, 300, 200), 0, 0, 0) && is(at(px, 624, 200), 0, 0, 255) && is(at(px, 300, 500), 0, 0, 255) && made == 3,
+              "multisampling, a copy of a part that it clears: " + rgb(at(px, 300, 200)) + " | " + rgb(at(px, 624, 200)) + " | " + rgb(at(px, 300, 500)) + ", " +
+                  std::to_string(made) + " passes");
+        scissor(0, 0, 640, 528);
+    }
+    t.renderer.set_msaa(samples_before);
     g.clear();
 }
 
