@@ -1310,6 +1310,7 @@ void Menu::display_page() {
         int rate = int(s_.frame_rate);
         ImGui::BeginDisabled(!can);
         if (ImGui::Combo("Frame rate", &rate, kRates, 5)) s_.frame_rate = FrameRate(rate);
+        if (g_saves_power.load(std::memory_order_relaxed)) ImGui::TextDisabled("(60 at most while this device saves its battery)");
         if (s_.frame_rate == FrameRate::custom) {
             int hz = int(std::clamp(s_.frame_rate_hz, kFrameRateLeast, kFrameRateMost));
             if (ImGui::SliderInt("Pictures a second", &hz, int(kFrameRateLeast), int(kFrameRateMost), "%d", ImGuiSliderFlags_AlwaysClamp | ImGuiSliderFlags_Logarithmic))

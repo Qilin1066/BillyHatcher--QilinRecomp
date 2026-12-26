@@ -78,6 +78,8 @@
 #include "qilin/host/audio.hpp"
 #include "qilin/host/display.hpp"
 #include "qilin/host/pacing.hpp"
+#include "qilin/host/power_saving.hpp"
+#include "qilin/host/screen_rest.hpp"
 #include "qilin/host/quit_request.hpp"
 #include "qilin/host/start_mark.hpp"
 #include <SDL3/SDL_hints.h>
@@ -1360,6 +1362,7 @@ int main(int argc, char** argv) {
             if (menu->quit_requested() && !quit_by) leave("quit from the settings menu");
             if (menu->take_controls_changed()) look_up_controls();
             if (menu->take_reload_textures()) apply_texture_packs(true);  // (read now; drawn from once the menu closes)
+            qilin::host::rest_screen(menu->is_open() || focus_paused);  // (the game and its sound wait: the screen may go off)
             if (menu->is_open()) {  // the game is parked: the last picture, with the menu over it
                 wait_control_release = true;
                 analog_waiting = false;
@@ -1568,7 +1571,11 @@ int main(int argc, char** argv) {
         // looked at (below), or the stand-in.
         // A frame rate of the player's own (custom) is the rate presents are made at instead.
         const double display_hz = present_hz_override > 0 ? present_hz_override : billy::g_display_hz.load(std::memory_order_relaxed);
-        const bool custom_rate = settings.frame_rate == billy::FrameRate::custom;
+        // While the phone saves its battery, no pictures between the game's beyond 60 a second: each of its own as it comes.
+        const bool saving = billy::g_saves_power.load(std::memory_order_relaxed);
+        const billy::FrameRate rate_now = saving && settings.frame_rate != billy::FrameRate::sixty && (settings.frame_rate != billy::FrameRate::custom || settings.frame_rate_hz > 60)
+                                           ? billy::FrameRate::original : settings.frame_rate;
+        const bool custom_rate = rate_now == billy::FrameRate::custom;
         const double present_hz = custom_rate ? double(settings.frame_rate_hz) : display_hz;
         // The rate pictures are really presented at, which their phases step by: a number of the
         // player's own above the display's, with vsync, is presented once a refresh (below). Told
@@ -1576,7 +1583,7 @@ int main(int argc, char** argv) {
         // (240 on a 144 Hz display: quarter ticks, a step held for one refresh and two by turns).
         const bool vsync_now = display && display->sdl_window() && display->picture().vsync;
         const double paced_hz = custom_rate && vsync_now && display_hz > 0 && present_hz > display_hz + 0.5 ? display_hz : present_hz;
-        if (billy::enhance::frame_rate_supported()) billy::enhance::set_frame_rate(settings.frame_rate, paced_hz);
+        if (billy::enhance::frame_rate_supported()) billy::enhance::set_frame_rate(rate_now, paced_hz);
         billy::interp::set_delay(settings.interpolation_delay / 100.0);
         // (At the display's rate on a display no faster than the game there is nothing to put
         // between: the frames as they come, with no tick of latency added.)
@@ -1600,7 +1607,7 @@ int main(int argc, char** argv) {
             // enough for its mode (settings.hpp's fsr3_in_effect), in MSAA's place; frame generation
             // with a display of twice the game's rate or more.
             const billy::Fsr3 fsr3 = between ? billy::Fsr3::off : billy::fsr3_in_effect(settings, renderer->scale());
-            renderer->set_fsr3(billy::fsr3_ratio(fsr3), settings.fsr3_frame_generation && present_hz > 90.0, float(settings.sharpness) / 100.0f);
+            renderer->set_fsr3(billy::fsr3_ratio(fsr3), settings.fsr3_frame_generation && !saving && present_hz > 90.0, float(settings.sharpness) / 100.0f);
             renderer->set_msaa(fsr3 != billy::Fsr3::off ? 1 : settings.msaa);  // (applied between two frames, when changed)
         }
         if (billy::interp::unlimited() && display->picture().vsync) {  // unlimited presents without waiting for the retrace
@@ -1691,8 +1698,12 @@ int main(int argc, char** argv) {
             if (const auto t = std::chrono::steady_clock::now(); t >= next_match) {
                 next_match = t + std::chrono::seconds(1);
 #if defined(QILIN_ANDROID)
-                wish_refresh(settings.frame_rate != billy::FrameRate::original,
-                             settings.frame_rate == billy::FrameRate::sixty ? 60.0 : settings.frame_rate == billy::FrameRate::custom ? double(settings.frame_rate_hz) : 0.0, 60);
+                static unsigned looks = 0;
+                if (looks++ % 5 == 0) billy::g_saves_power.store(qilin::host::saves_power(), std::memory_order_relaxed);
+                // (Twice the game's with FSR 3's frames between: made on a screen fast enough only.)
+                const bool generated = settings.fsr3_frame_generation && !saving && billy::fsr3_in_effect(settings, renderer->scale()) != billy::Fsr3::off;
+                wish_refresh(rate_now != billy::FrameRate::original,
+                             rate_now == billy::FrameRate::sixty ? 60.0 : rate_now == billy::FrameRate::custom ? double(settings.frame_rate_hz) : 0.0, (generated ? 2 : 1) * 60);
 #endif
                 match_retrace_to_display(*display);
                 // And the render resolution follows the settings and, on auto, the window (looked at

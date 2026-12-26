@@ -1,5 +1,7 @@
 package io.github.qilin1066.billy;
 
+import android.app.GameManager;
+import android.os.PowerManager;
 import org.libsdl.app.SDLActivity;
 import android.os.Bundle;
 import android.os.Handler;
@@ -65,6 +67,18 @@ public final class GameActivity extends SDLActivity {
             onNativeResize();
         }
     };
+    // Asked by the game every few seconds (main.cpp): the phone's battery saver is on, or the player chose Android's battery
+    // mode for this game. The answer is the last look's, so that the game never waits for the system's.
+    private volatile boolean powerSaved;
+    public boolean savesPower() {
+        runOnUiThread(this::lookAtPower);
+        return powerSaved;
+    }
+    private void lookAtPower() {
+        PowerManager power = getSystemService(PowerManager.class);
+        GameManager games = getSystemService(GameManager.class);
+        powerSaved = power != null && power.isPowerSaveMode() || games != null && games.getGameMode() == GameManager.GAME_MODE_BATTERY;
+    }
     private final Runnable refresh = new Runnable() {
         @Override public void run() {
             if (controls == null || isFinishing()) return;
@@ -90,6 +104,7 @@ public final class GameActivity extends SDLActivity {
         android.content.SharedPreferences chosen = getSharedPreferences("controls", MODE_PRIVATE);
         boolean enabled = chosen.getBoolean("touch", true);
         nativeConfigure(enabled);
+        lookAtPower();
         controls = new TouchControls(this, enabled, chosen.getInt("touchSize", 100), chosen.getInt("touchOpacity", 100));
         if (mSurface!=null) mSurface.getHolder().addCallback(new SurfaceHolder.Callback() {
             @Override public void surfaceCreated(SurfaceHolder holder) { askPictureRate(); }  // (a new one after each time away)

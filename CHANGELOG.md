@@ -33,6 +33,8 @@
 - Leftover files of up to 100 MB in the data folder, from a game that ended while it saved its compiled shaders, are removed.
 - The download has the full licence texts of the Vulkan headers.
 - A `gamecontrollerdb.txt` saved in Windows' Notepad is read in full. One saved as "Unicode" gave no layouts, one saved as "UTF-8 with BOM" lost its first.
+- The screen may turn off, as in other programs, once the game has been paused and untouched for a minute: its menu is open or it waits behind another window. The game kept it lit, on a phone until the battery was empty. The game and its sound wait where they were.
+- Android: while the phone's battery saver is on, or Android's battery mode is chosen for this game, no more than 60 pictures a second are shown, whatever the frame rate setting says. The menu says so.
 
 ## [0.6.1] - 2026-12-25
 

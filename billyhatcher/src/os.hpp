@@ -38,6 +38,8 @@ inline void (*g_before_restart)() = nullptr;
 // The refresh of the display the window is on, in Hz (0 when unknown or
 // without vsync), and whether the retraces are locked to it: for the F3 overlay.
 inline std::atomic<double> g_display_hz{0};
+// The phone or tablet saves its battery (host/power_saving.hpp; looked at every five seconds).
+inline std::atomic<bool> g_saves_power{false};
 
 // Queue an interrupt's work; it runs with interrupts off, at the next safe point.
 void post_interrupt(std::function<void(qilin::rt::Cpu&)> work);

@@ -8,7 +8,9 @@
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- A controller's rumble, and the phone's own. -->
     <uses-permission android:name="android.permission.VIBRATE" />
-    <application android:label="Billy Hatcher" android:icon="@drawable/ic_launcher" android:theme="@android:style/Theme.Material.Light.NoActionBar" android:allowBackup="false" android:hasCode="true">
+    <application android:label="Billy Hatcher" android:icon="@drawable/ic_launcher" android:theme="@android:style/Theme.Material.Light.NoActionBar" android:allowBackup="false" android:hasCode="true" android:appCategory="game">
+        <!-- Android's own modes for a game: the game sees to the battery mode itself (GameActivity.savesPower). -->
+        <meta-data android:name="android.game_mode_config" android:resource="@xml/game_mode" />
         <activity android:name=".LauncherActivity" android:exported="true"
             android:configChanges="keyboard|keyboardHidden|orientation|screenLayout|screenSize|smallestScreenSize|uiMode|navigation|density|fontScale|fontWeightAdjustment|locale|layoutDirection|colorMode|touchscreen|mcc|mnc|grammaticalGender">
             <intent-filter>
