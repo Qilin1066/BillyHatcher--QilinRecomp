@@ -1472,13 +1472,13 @@ void bind_textures(const Registers& r, Draw& d) {
 std::mutex& g_queue_lock = *new std::mutex;
 qilin::rt::FineCondition& g_queue_cv = *new qilin::rt::FineCondition;
 std::deque<std::unique_ptr<Frame>> g_queue;
-bool g_rendering = false;
+bool g_rendering = false, g_alone = false;
 
 }  // namespace
 
-void set_rendering(bool on) {
+void set_rendering(bool on, bool alone) {
     std::lock_guard l(g_queue_lock);
-    g_rendering = on;
+    g_rendering = on, g_alone = alone;
 }
 
 void submit(std::unique_ptr<Frame> frame) {
@@ -1487,7 +1487,7 @@ void submit(std::unique_ptr<Frame> frame) {
     // Two frames ahead at most: the CPU waits, as it does on a full FIFO.
     const uint64_t t0 = now_ns();
     const DetHostWait queued;
-    g_queue_cv.wait(l, [] { return g_queue.size() < 2 || !g_rendering; });
+    g_queue_cv.wait(l, [] { return g_queue.size() < 2 || !g_rendering || g_alone; });
     g_stats.wait_ns.fetch_add(now_ns() - t0, std::memory_order_relaxed);
     g_queue.push_back(std::move(frame));
     cpu_copies_queued(*g_queue.back());  // (the game's read of them waits from now on: texture.hpp)
@@ -2267,6 +2267,9 @@ bool record_kept_run(const Registers& r, const uint8_t* p, size_t left, uint32_t
     const Format& fmt = g_kept.fmt;
     const Plan& plan = g_kept.plan;
     if (!plan.usable || (plan.has & kBig) || !zero_bytes(g_last_tangent) || !zero_bytes(g_last_binormal)) return false;
+    // (Nor what is drawn flat through a screen-space matrix, which hud.cpp places the same way.)
+    if (const uint32_t row = r.cp[0x30] & 63; row % 3 == 0 && row / 3 < kMatrixSlots && g_slot_load[row / 3] != kNoLoad)
+        if (hud::in_screen_space(g_frame->loads[g_slot_load[row / 3]].tag)) return false;
     uint8_t layout = layout_for(plan.has, true, false);  // (record_primitive_timed's choice)
     if (layout == kLayoutTiny) layout = plan.fused_ground ? kLayoutGround : plan.fused_lit ? kLayoutLit : kLayoutTiny;
     std::array<uint32_t, 36> key{};

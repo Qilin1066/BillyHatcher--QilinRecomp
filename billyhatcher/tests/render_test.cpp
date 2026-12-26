@@ -920,7 +920,7 @@ void i8_texture(uint32_t phys, uint8_t value) { std::memset(rt::guest_ptr(0x8000
 // last one sent, kept or not.
 void kept_runs(Target& t, Gx& g) {
     const char* const off = std::getenv("BILLY_KEEP_LISTS");
-    const bool keeps = !(off && *off == '0') && !std::getenv("BILLY_FULL_VERTICES");
+    const bool full = std::getenv("BILLY_FULL_VERTICES") != nullptr, keeps = !(off && *off == '0') && !full;
     constexpr uint32_t kPlaces = 0x00680000u, kNormals = 0x00682000u, kColours = 0x00684000u;
     const auto word = [](uint32_t at_, uint32_t w) {
         for (uint32_t b = 0; b < 4; ++b) rt::guest_ptr(0x80000000u | at_)[b] = uint8_t(w >> (24 - 8 * b));
@@ -982,7 +982,7 @@ void kept_runs(Target& t, Gx& g) {
             while (auto f = gx::next_frame(0)) {
                 for (const gx::Draw& d : f->draws) {
                     if (d.index_count != 24) continue;  // (the clear's)
-                    check(d.pipeline.small_vertices == kind.layout && (d.kept != 0) == kept, "the run's draw is of its layout" + of);
+                    check(d.pipeline.small_vertices == (full ? gx::kLayoutFull : kind.layout) && (d.kept != 0) == kept, "the run's draw is of its layout" + of);
                     gx::with_vertices(*f, d, [&](const auto* v) {
                         for (uint32_t i = 0; i < d.index_count; ++i) add(&v[gx::indices_of(*f, d)[d.first_index + i]], sizeof *v);
                     });
@@ -1049,12 +1049,36 @@ void kept_runs(Target& t, Gx& g) {
         // A decal (GXSetCoPlanar): its depth is the triangle's before it, primitive by primitive.
         g.BP(0x00, (1u << 4) | (1u << 19));
         gx::RunDrawn run{};
-        check(!gx::record_kept_run(g.regs(), list.data(), list.size(), 0x00690000u, ++serial, run), "a decal's run isn't kept" + of);
+        const auto again = [&] { return gx::record_kept_run(g.regs(), list.data(), list.size(), 0x00690000u, ++serial, run); };
+        check(!again(), "a decal's run isn't kept" + of);
         g.BP(0x00, 1u << 4);
+        const uint32_t matrix[12] = {f2u(1), 0, 0, 0, 0, f2u(1), 0, 0, 0, 0, f2u(1), 0};
+        gx::matrix_loaded(0, matrix, 0x80055556u, nullptr);
+        check(again() == keeps, "a run under a tagged matrix is kept" + of);
+        billy::hud::set_screen_space([](const gx::Draw& d) { return gx::draw_tag(d) == 0x80055556u; });
+        check(!again(), "a run of the game's 2D through the perspective isn't kept" + of);
+        billy::hud::set_screen_space(nullptr);
         g.XF(0x1026, 1);
-        check(!gx::record_kept_run(g.regs(), list.data(), list.size(), 0x00690000u, ++serial, run), "a flat run isn't kept" + of);
+        check(!again(), "a flat run isn't kept" + of);
+        gx::record_copy(g.regs(), 1u << 14);  // (what those drew: a frame nobody looks at)
+        while (auto f = gx::next_frame(0)) t.renderer.render(*f), gx::recycle_frame(std::move(f));
     }
     g.CP(0x80, 0);
+}
+
+// A log of several frames played again by one thread, which takes them only at its end: it doesn't wait for
+// another to take them (it would have for ever, at the third).
+void frames_alone(Target& t, Gx& g) {
+    gx::set_rendering(true, true);
+    g.setup();
+    for (int i = 0; i < 4; ++i) {
+        g.BP(0x49, 0), g.BP(0x4A, 639u | (527u << 10)), g.BP(0x4B, kXfb >> 5), g.BP(0x4D, 640 / 16), g.BP(0x4E, 256), g.BP(0x52, 1u << 14);
+        gx::record_copy(g.regs(), 1u << 14);
+    }
+    int frames = 0;
+    while (auto f = gx::next_frame(0)) ++frames, t.renderer.render(*f), gx::recycle_frame(std::move(f));
+    check(frames == 4, "four frames recorded and then taken by one thread: " + std::to_string(frames));
+    gx::set_rendering(true);
 }
 
 void z_textures(Target& t, Gx& g) {
@@ -5974,6 +5998,8 @@ int main(int argc, char** argv) {
         planned_passes(t, g);
         strips_and_lists(t, g);
         kept_runs(t, g);  // (before any vertex has a tangent: the ones after it carry it on, and none is kept)
+        g.setup();
+        frames_alone(t, g);
         g.setup();
         z_textures(t, g);
         depth_copy(t, g);

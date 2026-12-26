@@ -35,6 +35,8 @@ void set_follows_world(bool (*source)(const gx::Frame&, const gx::Draw&));
 // takes screen coordinates to the camera's view at a fixed depth (enhance.cpp: the
 // game's 2D). Such draws are measured and squeezed as flat ones, and are no scene.
 void set_screen_space(bool (*source)(const gx::Draw&));
+// Whether a draw whose matrix's load is tagged `tag` is one of those (the recorder keeps no run of them).
+bool in_screen_space(uint32_t tag);
 
 // BILLY_HUD_LOG=<seconds>[:<frames>] (development): the frames recorded from that time of the
 // game (1 without a count, 8 at most) logged to stderr draw by draw, as place() measures them:
