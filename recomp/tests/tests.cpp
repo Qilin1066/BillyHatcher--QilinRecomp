@@ -22,6 +22,7 @@
 #include "idle.hpp"
 #include "qilin/rt/cpu.hpp"
 #include "qilin/rt/memory.hpp"
+#include "qilin/rt/native_math.hpp"
 #include "qilin/rt/native_memory.hpp"
 #include "sha256.hpp"
 
@@ -253,6 +254,81 @@ std::string cpu_difference(const rt::Cpu& a, const rt::Cpu& b) {
         if (std::bit_cast<uint64_t>(a.ps1[n]) != std::bit_cast<uint64_t>(b.ps1[n])) return std::format("f{} ps1", n);
     }
     return {};
+}
+
+// The matrix natives (native_math.hpp): each answer is the one the console's arithmetic gives
+// (fp::madd_s and the like, an operation at a time in the original's order), and numbers that aren't
+// ordinary, slow addresses and overlaps are left to the lifted original with nothing written.
+void test_native_math() {
+    constexpr uint32_t base = 0x80010000u, unit = base + 0x800u, a = base + 0x100u, b = base + 0x140u, out = base + 0x180u;
+    rt::GuestMemory mem;
+    const bool mapped = mem.reserve() && mem.commit(base, 4096);
+    CHECK(mapped);
+    if (!mapped) return;
+    rt::Cpu cpu{};
+    cpu.mem = mem.base();
+    const rt::Mem m{cpu.mem, cpu};
+    const auto put = [&](uint32_t at, float f) { rt::write32_stack(m, at, rt::fp::fbits(f)); };
+    const auto get = [&](uint32_t at) { return rt::fp::ffrom(rt::read32_stack(m, at)); };
+    const auto same = [&](uint32_t at, float f) { return rt::read32_stack(m, at) == rt::fp::fbits(f); };
+    put(unit, 0.0f), put(unit + 4, 1.0f);
+    for (uint32_t i = 0; i < 12; ++i) put(a + 4 * i, float(int(i * 7 % 11) - 5) / 3.0f), put(b + 4 * i, float(int(i * 5 % 13) - 6) / 7.0f);
+    const auto args = [&](uint32_t r3, uint32_t r4, uint32_t r5) { cpu.r[1] = base + 0xF00u, cpu.r[3] = r3, cpu.r[4] = r4, cpu.r[5] = r5; };
+
+    args(a, b, out);
+    const bool native = rt::try_native_mtx_concat<unit>(cpu);  // (not without the fused instruction)
+    if (native) {
+        bool right = true;
+        for (uint32_t row = 0; row < 3; ++row)
+            for (uint32_t col = 0; col < 4; ++col) {
+                const auto x = [&](uint32_t k) { return get(a + 16 * row + 4 * k); };
+                float r = rt::fp::mul_s(get(b + 4 * col), x(0));
+                r = rt::fp::madd_s(get(b + 16 + 4 * col), x(1), r, false);
+                r = rt::fp::madd_s(get(b + 32 + 4 * col), x(2), r, false);
+                if (col >= 2) r = rt::fp::madd_s(col == 3 ? 1.0f : 0.0f, x(3), r, false);
+                right &= same(out + 16 * row + 4 * col, r);
+            }
+        CHECK(right);
+        CHECK(cpu.r[6] == unit && cpu.ps0[12] == double(get(out)) && cpu.ps1[31] == 1.0);
+
+        for (uint32_t i = 0; i < 3; ++i) put(b + 4 * i, float(i) + 0.3f);
+        args(a, b, out);
+        CHECK(rt::try_native_mtx_mult_vec(cpu));
+        for (uint32_t row = 0; row < 3; ++row) {
+            const auto x = [&](uint32_t k) { return get(a + 16 * row + 4 * k); };
+            const float even = rt::fp::madd_s(x(2), get(b + 8), rt::fp::mul_s(x(0), get(b)), false);
+            const float odd = rt::fp::madd_s(x(3), 1.0f, rt::fp::mul_s(x(1), get(b + 4)), false);
+            CHECK(same(out + 4 * row, rt::fp::add_s(even, odd)));
+        }
+
+        args(a, out, 0);
+        CHECK(rt::try_native_mtx_copy(cpu) && std::memcmp(cpu.mem + a, cpu.mem + out, 48) == 0);
+        args(a, out, 0);
+        cpu.ps0[1] = 2.5, cpu.ps0[2] = -0.75, cpu.ps0[3] = 8.0;
+        CHECK(rt::try_native_mtx_trans_apply(cpu));
+        CHECK(same(out + 12, get(a + 12) + 2.5f) && same(out + 28, get(a + 28) - 0.75f) && same(out + 44, get(a + 44) + 8.0f) && same(out, get(a)));
+    }
+    // What they leave alone.
+    const auto refused = [&](uint32_t r3, uint32_t r4, uint32_t r5) {
+        const std::vector<uint8_t> before(cpu.mem + base, cpu.mem + base + 4096);
+        const auto all = [&](auto routine) {
+            args(r3, r4, r5);
+            cpu.ps0[1] = cpu.ps0[2] = cpu.ps0[3] = 1.0;
+            return !routine(cpu) && cpu.r[1] == base + 0xF00u && cpu.r[3] == r3 && std::equal(before.begin(), before.end(), cpu.mem + base);
+        };
+        return all([](rt::Cpu& c) { return rt::try_native_mtx_concat<unit>(c); }) && all([](rt::Cpu& c) { return rt::try_native_mtx_copy(c); }) &&
+               all([](rt::Cpu& c) { return rt::try_native_mtx_trans_apply(c); }) &&
+               all([](rt::Cpu& c) { return rt::try_native_mtx_mult_vec(c); });
+    };
+    CHECK(refused(0xC0010100u, b, out));
+    cpu.gqr[0] = 0x00040004u;
+    CHECK(refused(a, b, out));
+    cpu.gqr[0] = 0;
+    for (const uint32_t odd : {0x7FC00000u, 0x7FA00001u, 0xFF800000u, 0x00000001u, 0x00800000u}) {
+        rt::write32_stack(m, a, odd);
+        put(b, 1.0f);
+        CHECK(refused(a, b, out));
+    }
 }
 
 void test_native_memory_model() {
@@ -2618,6 +2694,7 @@ int main() {
     test_sha256();
     test_native_memory();
     test_native_memory_model();
+    test_native_math();
     test_dol();
     test_rel();
     test_decoder();

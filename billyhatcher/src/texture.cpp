@@ -557,6 +557,7 @@ bool PageWatch::fault(const void* address) {
         for (size_t k = run.first; k <= run.last; ++k)
             if (protected_[k].load(std::memory_order_relaxed)) written_[k].store(tick, std::memory_order_release);
         faults_.fetch_add(1, std::memory_order_relaxed);
+        seen_.fetch_add(1, std::memory_order_release);  // (after the marks, before the write can land)
         for (size_t k = run.first; k <= run.last; ++k) protected_[k].store(0, std::memory_order_relaxed);
         if (!os_protect(base + run.first * page_, (run.last - run.first + 1) * page_, true)) {
             lock_.clear(std::memory_order_release);
@@ -589,6 +590,10 @@ bool watching() {
 }  // namespace
 
 uint64_t texture_watch_faults() { return g_watch.faults(); }
+bool texture_watch_on() { return watching(); }
+uint64_t watch_guest(const uint8_t* p, size_t bytes) { return g_watch.protect(p, bytes); }
+bool guest_written_since(const uint8_t* p, size_t bytes, uint64_t mark) { return g_watch.written_since(p, bytes, mark); }
+uint64_t guest_writes_seen() { return g_watch.writes_seen(); }
 
 namespace {
 

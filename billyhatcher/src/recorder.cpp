@@ -33,10 +33,12 @@
 
 #include "gx.hpp"
 #include "hud.hpp"
+#include "kept_geometry.hpp"
 #include "qilin/path.hpp"
 #include "qilin/rt/file.hpp"
 #include "qilin/rt/fine_condition.hpp"
 #include "qilin/rt/system.hpp"
+#include "same_bytes.hpp"
 #include "texture.hpp"
 
 namespace billy::gx {
@@ -1650,6 +1652,7 @@ void xf_changed(uint32_t address, uint32_t count) {
 // vertices of a primitive joining it must be like.
 static struct {
     bool valid = false;
+    bool kept = false;  // a kept run's (record_kept_run): only another run joins it
     uint32_t draw = 0, has = 0;
     uint8_t small = 0;  // the vertex layout (kLayout...)
 } g_join;
@@ -1738,16 +1741,9 @@ static struct {
     bool valid = false;
     float view[3][3];
 } g_reference;
-// A vertex of the frame's layout `small`: its position and position matrix row.
-static void vertex_at(const Frame& f, const Draw& d, uint8_t small, uint32_t i, float pos[3], uint32_t& row) {
-    const auto take = [&](const auto& v) { std::memcpy(pos, v.pos, 12), row = vertex_matrices(d, v)[0] & 0x3Fu; };
-    switch (small) {
-        case kLayoutSmall: take(f.small[i]); break;
-        case kLayoutTiny: take(f.tiny[i]); break;
-        case kLayoutGround: take(f.ground[i]); break;
-        case kLayoutLit: take(f.lit[i]); break;
-        default: take(f.vertices[i]); break;
-    }
+// Vertex `i` of a draw's: its position and position matrix row.
+static void vertex_at(const Frame& f, const Draw& d, uint32_t i, float pos[3], uint32_t& row) {
+    with_vertices(f, d, [&](const auto* v) { std::memcpy(pos, v[i].pos, 12), row = vertex_matrices(d, v[i])[0] & 0x3Fu; });
 }
 // Position matrix row `row` applied to `p` (XF's rows of four).
 static void transform(const Registers& r, uint32_t row, const float p[3], float out[3]) {
@@ -1761,11 +1757,11 @@ static void note_reference(const Registers& r, const Frame& f, const Draw& d) {
     if (d.index_count < 3) return;
     uint32_t ix[3];
     const uint32_t end = d.first_index + d.index_count;
-    for (uint32_t k = 0; k < 3; ++k) ix[k] = d.direct ? end - 3 + k : f.indices[end - 3 + k];
+    for (uint32_t k = 0; k < 3; ++k) ix[k] = d.direct ? end - 3 + k : indices_of(f, d)[end - 3 + k];
     for (uint32_t k = 0; k < 3; ++k) {
         float p[3];
         uint32_t row;
-        vertex_at(f, d, d.pipeline.small_vertices, ix[k], p, row);
+        vertex_at(f, d, ix[k], p, row);
         transform(r, row, p, g_reference.view[k]);
     }
     g_reference.valid = true;
@@ -1889,13 +1885,11 @@ static void add_triangles(PodBuffer<uint32_t>& ix, unsigned kind, uint32_t base,
 QILIN_RECORDER_INLINE static void new_draw(const Registers& r, Frame& f, unsigned type, uint32_t first, uint32_t count, uint32_t has,
                                                 uint8_t small, uint8_t expand, uint32_t quads, bool frozen, const float (*zf)[4],
                                                 bool zf_changed, const float* constant_normal, const Plan& plan);
+constexpr unsigned kRunDraw = 8;  // new_draw's `type` for a kept run: `first` and `count` are its indices in the kept geometry
 
-// (Kept out of line: forced into record_primitive, recording the captured stage measured slower.)
-QILIN_RECORDER_OUT_OF_LINE static void record_primitive_timed(const Registers& r, uint8_t opcode, const uint8_t* data, uint32_t count) {
-    if (count == 0) return;
-    Frame& f = *g_frame;
-    const unsigned type = (opcode >> 3) & 7;
-    if (const unsigned vat = opcode & 7; !g_kept.valid || g_kept.vat != vat) {
+// g_kept is vertex format `vat`'s, its arrays resolved.
+QILIN_RECORDER_INLINE static void use_format(const Registers& r, unsigned vat) {
+    if (!g_kept.valid || g_kept.vat != vat) {
         const uint32_t key[7] = {r.cp[0x50], r.cp[0x60], r.cp[0x70 + vat], r.cp[0x80 + vat], r.cp[0x90 + vat], r.cp[0x30], r.cp[0x40]};
         const auto it = std::find_if(g_layouts.begin(), g_layouts.end(), [&](const Layout& l) { return same_words(l.key, key); });
         if (it != g_layouts.end()) {
@@ -1910,17 +1904,26 @@ QILIN_RECORDER_OUT_OF_LINE static void record_primitive_timed(const Registers& r
         g_kept.vat = vat, g_kept.valid = true, g_kept.arrays = false;
     }
     if (!g_kept.arrays) resolve_arrays(r, g_kept.fmt), pick_fused(g_kept.plan, g_kept.fmt), g_kept.arrays = true;
+}
+// (All 12 bytes zero: -0 isn't zero here.)
+QILIN_RECORDER_INLINE static bool zero_bytes(const float* v) {
+    uint32_t w[3];
+    std::memcpy(w, v, 12);
+    return (w[0] | w[1] | w[2]) == 0;
+}
+
+// (Kept out of line: forced into record_primitive, recording the captured stage measured slower.)
+QILIN_RECORDER_OUT_OF_LINE static void record_primitive_timed(const Registers& r, uint8_t opcode, const uint8_t* data, uint32_t count) {
+    if (count == 0) return;
+    Frame& f = *g_frame;
+    const unsigned type = (opcode >> 3) & 7;
+    use_format(r, opcode & 7);
     const Format& fmt = g_kept.fmt;
     uint32_t has = 0;
     const Plan& plan = g_kept.plan;
     if (g_dff_use) [[unlikely]]
         std::fill(std::begin(g_use_lo), std::end(g_use_lo), ~0u), std::fill(std::begin(g_use_hi), std::end(g_use_hi), 0u);
     const bool force_full = g_force_full || type >= 5;  // (lines and points: the full layout has room for their quads' corners)
-    const auto zero_bytes = [](const float* v) {  // (all 12 bytes: -0 isn't zero here)
-        uint32_t w[3];
-        std::memcpy(w, v, 12);
-        return (w[0] | w[1] | w[2]) == 0;
-    };
     const bool no_last_nbt = zero_bytes(g_last_tangent) && zero_bytes(g_last_binormal);
     uint8_t small;
     uint32_t first;
@@ -1968,8 +1971,9 @@ QILIN_RECORDER_OUT_OF_LINE static void record_primitive_timed(const Registers& r
         float p[3];
         uint32_t row;
         Draw probe{};  // (the matrix rows a GroundVertex or LitVertex draw gives its vertices)
+        probe.pipeline.small_vertices = small;
         std::memcpy(probe.constants.matrices, plan.mtx_words, sizeof probe.constants.matrices);
-        vertex_at(f, probe, small, first, p, row);  // (the decal's first vertex: its position matrix)
+        vertex_at(f, probe, first, p, row);  // (the decal's first vertex: its position matrix)
         frozen_corners(r, row, zf);
     }
     const bool zf_changed = std::memcmp(zf, g_built.zfreeze, sizeof zf) != 0;
@@ -1983,7 +1987,7 @@ QILIN_RECORDER_OUT_OF_LINE static void record_primitive_timed(const Registers& r
     // The joined draw is an indexed triangle list, in the primitives' order.
     // (Not while BILLY_DFF captures, which numbers draws by primitive;
     // BILLY_JOIN=0 gives every primitive its own draw.)
-    if (g_join_on && type <= 4 && !g_dirty && g_join.valid && g_join.has == has && g_join.small == small && !g_dff_use &&
+    if (g_join_on && type <= 4 && !g_dirty && g_join.valid && !g_join.kept && g_join.has == has && g_join.small == small && !g_dff_use &&
         !f.packets.empty() && f.packets.back().kind == Packet::kDraw && f.packets.back().index == g_join.draw &&
         ((small != kLayoutGround && small != kLayoutLit) || same_constants(f.draws[g_join.draw].constants))) {
         // (The indices written inline, the room made once.)
@@ -2016,6 +2020,314 @@ void record_primitive(const Registers& r, uint8_t opcode, const uint8_t* data, u
 void record_primitive(const Registers& r, uint8_t opcode, const uint8_t* data, uint32_t count, uint32_t serial) {
     g_primitive_serial = serial;
     record_primitive_timed(r, opcode, data, count);
+}
+
+// ---- runs of primitives kept decoded
+//
+// Nearly every vertex the game draws is in a display list made when a model was loaded (a stage's frame:
+// 64,400 of 65,400), the same ones each frame. A run (the primitives of one vertex format that follow
+// each other in a list) is decoded once, with the triangles its primitives make, and kept with the bytes
+// it was made from: the commands, and what they name of the vertex arrays. Drawn again, those bytes are
+// checked against memory (a few percent of the decoding they save), and the draw names the vertices where
+// they lie, in the geometry kept for all frames (kept_geometry.hpp): nothing is decoded, copied into the
+// frame or uploaded again. A run is kept from its second time on; one whose bytes changed is decoded as
+// before and waits longer each time to be kept again. The draws' pictures are the same either way.
+// BILLY_KEEP_LISTS=0 keeps none. (Mario Kart: Double Dash QilinRecomp's, by way of Wii Party's.)
+//
+// What a run's vertices hold must hang on nothing but its key and those bytes, whatever came before it:
+// - A vertex without a normal takes the last one sent. A GroundVertex doesn't hold it (the draw does:
+//   Draw::constants, read as it is drawn), so the stage's ground, two thirds of its vertices, is kept as
+//   it is; in the two larger layouts it is part of the key. The matrix indices likewise.
+// - One without tangents takes the last ones sent, in the full layout only: none of that is kept (nor
+//   anything while such are left over, when every draw is of that layout).
+namespace {
+const bool g_keep_runs = [] { const char* e = std::getenv("BILLY_KEEP_LISTS"); return !(e && *e == '0') && !g_force_full; }();
+constexpr uint32_t kFewestKept = 12;             // vertices; fewer are decoded sooner than looked up
+constexpr size_t kMostRunBytes = 32u << 20;      // the bytes runs were made from, in all; past it no more are kept until some go
+constexpr size_t kMostRuns = 16384;
+constexpr uint64_t kRunFrames = 600;             // kept this long unused
+constexpr uint64_t kFullFrames = 120;            // with no room left, asked for again after as many
+struct KeptRun {
+    // What it was decoded under: its place in memory, the format, base and stride of each array it
+    // reads, and the matrix indices and the normal its vertices take where they have none.
+    std::array<uint32_t, 36> key{};
+    uint32_t keys = 0;
+    uint8_t layout = 0;        // kLayout...: its vertices'
+    bool kept = false, never = false;
+    uint8_t failed = 0;        // times its bytes had changed
+    uint64_t retry = 0;        // the frame from which it may be kept (again)
+    uint64_t used = 0;         // the last frame it was asked for in
+    std::vector<uint8_t> commands, elements;  // the bytes it was made from
+    struct Span {
+        const uint8_t* at;
+        uint32_t bytes;
+        uint64_t mark;         // the write watch's (texture.hpp), while `watched`
+    } spans[12] = {};          // the arrays' elements, in memory, in `elements`' order
+    bool watched = false;
+    uint8_t false_alarms = 0;  // times a page of them was written and they weren't: watched again later each time
+    uint64_t watch_from = 0;   // (the frame)
+    uint64_t writes_seen = 0;  // guest_writes_seen when they were last known unwritten
+    unsigned span_count = 0;
+    uint32_t first_vertex = 0, vertices = 0;  // where they lie in the kept geometry
+    uint32_t first_index = 0, indices = 0;
+    float last_normal[3] = {};  // (of a format with normals)
+    uint32_t primitives = 0, last_count = 0;
+    uint8_t last_op = 0;
+};
+std::unordered_map<uint64_t, KeptRun>& g_runs = *new std::unordered_map<uint64_t, KeptRun>;  // by the key's hash
+uint64_t g_run_frame = 1;
+size_t g_run_bytes = 0;
+
+void drop_run(KeptRun& k) {
+    g_run_bytes -= k.commands.size() + k.elements.size();
+    kept_geometry().release(KeptGeometry::row_of(k.layout), k.first_vertex, k.vertices, g_run_frame);
+    kept_geometry().release(KeptGeometry::kIndices, k.first_index, k.indices, g_run_frame);
+    k.kept = k.watched = false, k.span_count = 0;
+    k.commands = {}, k.elements = {};
+}
+// The frame before was handed over, and the next one begins.
+void runs_next_frame() {
+    ++g_run_frame;
+    kept_geometry().begin_frame(*g_frame, g_run_frame);
+    if (g_run_frame % 128) return;
+    for (auto it = g_runs.begin(); it != g_runs.end();) {
+        if (it->second.used + kRunFrames >= g_run_frame) {
+            ++it;
+            continue;
+        }
+        if (it->second.kept) drop_run(it->second);
+        it = g_runs.erase(it);
+    }
+}
+// Whether the run's bytes are still those it was made from. The commands are compared (they are read
+// from the copy made as the list was called). The arrays' elements needn't be read while the watch over
+// guest memory has seen no write to their pages.
+bool run_unchanged(KeptRun& k, const uint8_t* p, size_t left) {
+    if (k.commands.size() > left || !same_bytes(p, k.commands.data(), k.commands.size())) return false;
+    const uint64_t seen = guest_writes_seen();  // (before the pages are asked for)
+    if (k.watched) {
+        if (seen == k.writes_seen) return true;
+        bool written = false;
+        for (unsigned i = 0; i < k.span_count && !written; ++i) written = guest_written_since(k.spans[i].at, k.spans[i].bytes, k.spans[i].mark);
+        if (!written) {
+            k.writes_seen = seen;
+            return true;
+        }
+        k.watched = false;
+        k.false_alarms = uint8_t(std::min(k.false_alarms + 1, 10));
+        k.watch_from = g_run_frame + (uint64_t{1} << k.false_alarms);
+    }
+    const bool watch = g_run_frame >= k.watch_from && texture_watch_on();
+    if (watch)  // (before they are compared: a write from now on is seen)
+        for (unsigned i = 0; i < k.span_count; ++i) k.spans[i].mark = watch_guest(k.spans[i].at, k.spans[i].bytes);
+    const uint8_t* e = k.elements.data();
+    for (unsigned i = 0; i < k.span_count; e += k.spans[i++].bytes)
+        if (!same_bytes(k.spans[i].at, e, k.spans[i].bytes)) return false;
+    k.watched = watch, k.writes_seen = seen;
+    return true;
+}
+// body with a null pointer of the compact layout's vertex.
+template <class Body>
+auto of_layout(uint8_t layout, Body&& body) {
+    switch (layout) {
+        case kLayoutGround: return body(static_cast<GroundVertex*>(nullptr));
+        case kLayoutLit: return body(static_cast<LitVertex*>(nullptr));
+        case kLayoutTiny: return body(static_cast<TinyVertex*>(nullptr));
+        default: return body(static_cast<SmallVertex*>(nullptr));
+    }
+}
+// Decode the run at p (its format is g_kept's) and keep it, in vertices of k.layout. False: it stays as
+// it was (never: it isn't worth it).
+bool keep_run(const Registers& r, KeptRun& k, const uint8_t* p, size_t left) {
+    const Format& fmt = g_kept.fmt;
+    const Plan& plan = g_kept.plan;
+    // Its primitives.
+    struct Primitive {
+        uint32_t at, first, count;
+        uint8_t type;
+    };
+    std::vector<Primitive> primitives;
+    unsigned stride = 0;
+    for (unsigned s = 0; s < plan.count; ++s) {
+        const Step& st = plan.steps[s];
+        const bool matrix = st.kind == Step::kPosMtx || st.kind == Step::kTexMtx;
+        const unsigned direct = st.kind == Step::kNormal ? 3u * st.n * st.cs : st.kind == Step::kColor ? st.cs : unsigned{st.n} * st.cs;
+        stride += matrix ? 1u : st.how == 1 ? direct : st.how - 1u;
+    }
+    size_t used = 0, triangles = 0;
+    uint32_t vertices = 0;
+    const unsigned vat = p[0] & 7;
+    while (left - used >= 3) {
+        const uint8_t op = p[used];
+        if (op < 0x80 || op > 0xA7 || (op & 7u) != vat) break;
+        const uint32_t count = be16(p + used + 1);
+        if (left - used < 3 + size_t{count} * stride || vertices + count > (1u << 20)) break;
+        const uint8_t type = (op >> 3) & 7;
+        if (count) primitives.push_back({uint32_t(used + 3), vertices, count, type});
+        vertices += count, triangles += triangle_indices(type, count);
+        used += 3 + size_t{count} * stride;
+        k.last_op = op, k.last_count = count;
+    }
+    if (vertices < kFewestKept || triangles == 0) {
+        k.never = true;
+        return false;
+    }
+    // No room: not asked for again (the run counted through, for nothing) before there may be some. Where the
+    // geometry only grows between two frames, that is the next one.
+    if (g_run_bytes > kMostRunBytes) {
+        k.retry = g_run_frame + kFullFrames;
+        return false;
+    }
+    KeptGeometry& kept = kept_geometry();
+    const KeptGeometry::Row row = KeptGeometry::row_of(k.layout);
+    const auto no_room = [&] { k.retry = g_run_frame + (kept.take_full() ? kFullFrames : 1); };
+    const uint32_t first_vertex = kept.place(row, vertices);
+    if (first_vertex == KeptGeometry::kNone) {
+        no_room();
+        return false;
+    }
+    const uint32_t first_index = kept.place(KeptGeometry::kIndices, uint32_t(triangles));
+    if (first_index == KeptGeometry::kNone) {
+        kept.release(row, first_vertex, vertices, 0);
+        no_room();
+        return false;
+    }
+    // Once by the general decoder to see which elements it reads (as a capture does), then those copied,
+    // then by the layout's own: what is kept is made from what the copy holds if memory still holds it at
+    // the end.
+    std::fill(std::begin(g_use_lo), std::end(g_use_lo), ~0u), std::fill(std::begin(g_use_hi), std::end(g_use_hi), 0u);
+    float before[3];
+    std::memcpy(before, g_last_normal, 12);
+    static PodBuffer<SmallVertex>& read = *new PodBuffer<SmallVertex>;
+    g_dff_use = true;
+    for (const Primitive& x : primitives) read.resize(x.count), decode_columns(r, fmt, plan, p + x.at, x.count, read.data());
+    g_dff_use = false;
+    std::memcpy(g_last_normal, before, 12);
+    k.commands.assign(p, p + used);
+    k.elements.clear(), k.span_count = 0;
+    for (unsigned a = 0; a < 12; ++a) {
+        if (g_use_lo[a] >= g_use_hi[a]) continue;
+        const uint8_t* at = fmt.arrays[a].host + g_use_lo[a];
+        const uint32_t bytes = g_use_hi[a] - g_use_lo[a];
+        k.spans[k.span_count++] = {at, bytes, 0};
+        k.elements.insert(k.elements.end(), at, at + bytes);
+    }
+    of_layout(k.layout, [&]<class V>(V*) {
+        static PodBuffer<V>& decoded = *new PodBuffer<V>;
+        decoded.resize(vertices);
+        for (const Primitive& x : primitives) decode_best(r, fmt, plan, p + x.at, x.count, decoded.data() + x.first);
+        kept.write(row, first_vertex, decoded.data(), vertices);
+    });
+    std::memcpy(k.last_normal, g_last_normal, 12);
+    std::memcpy(g_last_normal, before, 12);
+    static PodBuffer<uint32_t>& indices = *new PodBuffer<uint32_t>;
+    indices.resize(triangles);
+    uint32_t* o = indices.data();
+    for (const Primitive& x : primitives) write_triangles(o, x.type, first_vertex + x.first, x.count), o += triangle_indices(x.type, x.count);
+    kept.write(KeptGeometry::kIndices, first_index, indices.data(), uint32_t(triangles));
+    k.primitives = 0;
+    for (size_t at = 0; at < used; at += 3 + size_t{be16(p + at + 1)} * stride) ++k.primitives;
+    k.first_vertex = first_vertex, k.vertices = vertices, k.first_index = first_index, k.indices = uint32_t(triangles);
+    g_run_bytes += k.commands.size() + k.elements.size();
+    k.kept = true;
+    const bool same = run_unchanged(k, p, left);
+    if (!same) drop_run(k);  // (written meanwhile)
+    return same;
+}
+// BILLY_CHECK_DECODE: a kept run's vertices are what decoding it now gives.
+QILIN_RECORDER_OUT_OF_LINE void check_run(const Registers& r, const KeptRun& k, const uint8_t* p) {
+    float before[3];
+    std::memcpy(before, g_last_normal, 12);
+    of_layout(k.layout, [&]<class V>(V*) {
+        const V* const have = reinterpret_cast<const V*>(kept_geometry().at(KeptGeometry::row_of(k.layout), k.first_vertex));
+        std::vector<V> now;
+        size_t used = 0, first = 0;
+        while (used < k.commands.size()) {
+            const uint32_t count = be16(p + used + 1);
+            now.resize(count);
+            used += 3;
+            if (count) used += decode_checked(r, g_kept.fmt, g_kept.plan, p + used, count, now.data());
+            if (first + count > k.vertices || (count && std::memcmp(now.data(), have + first, count * sizeof(V)) != 0))
+                rt::fatal(nullptr, "BILLY_CHECK_DECODE: a kept run of %u primitives differs from its display list", k.primitives);
+            first += count;
+        }
+    });
+    if ((g_kept.plan.has & kHasNormal) && std::memcmp(k.last_normal, g_last_normal, 12) != 0)
+        rt::fatal(nullptr, "BILLY_CHECK_DECODE: a kept run's last normal differs");
+    std::memcpy(g_last_normal, before, 12);
+}
+}  // namespace
+
+bool record_kept_run(const Registers& r, const uint8_t* p, size_t left, uint32_t address, uint32_t serial, RunDrawn& drawn) {
+    // (Nor a decal of GXSetCoPlanar's: each primitive's depth is worked out from the triangle before it. Nor
+    // what an orthographic projection draws: hud.cpp places a flat draw by its primitives, joined as they were.)
+    if (!g_keep_runs || g_dff_use || ((p[0] >> 3) & 7) > 4 || ((r.bp[0x00] >> 19) & 1) || r.xf[0x1026] != 0) return false;
+    const unsigned vat = p[0] & 7;
+    use_format(r, vat);
+    const Format& fmt = g_kept.fmt;
+    const Plan& plan = g_kept.plan;
+    if (!plan.usable || (plan.has & kBig) || !zero_bytes(g_last_tangent) || !zero_bytes(g_last_binormal)) return false;
+    uint8_t layout = layout_for(plan.has, true, false);  // (record_primitive_timed's choice)
+    if (layout == kLayoutTiny) layout = plan.fused_ground ? kLayoutGround : plan.fused_lit ? kLayoutLit : kLayoutTiny;
+    std::array<uint32_t, 36> key{};
+    uint32_t keys = 0;
+    for (const uint32_t w : {address, uint32_t(vat), fmt.vcd_lo, fmt.vcd_hi, fmt.a, fmt.b, fmt.c}) key[keys++] = w;
+    for (unsigned a = 0; a < 12; ++a)
+        if (fmt.arrays[a].any) key[keys++] = r.cp[0xA0 + a], key[keys++] = r.cp[0xB0 + a];
+    if (layout == kLayoutTiny || layout == kLayoutSmall) {  // (these hold what the other two leave to the draw)
+        for (const uint32_t w : plan.mtx_words) key[keys++] = w;
+        if (!(plan.has & kHasNormal))
+            for (const float n : g_last_normal) key[keys++] = std::bit_cast<uint32_t>(n);
+    }
+    uint64_t hash = keys;
+    for (uint32_t i = 0; i < keys; ++i) hash = (hash ^ key[i]) * 0x9E3779B97F4A7C15ull, hash ^= hash >> 29;
+    const auto found = g_runs.find(hash);
+    if (found == g_runs.end()) {  // its first time: only remembered
+        if (g_runs.size() >= kMostRuns) return false;
+        KeptRun& k = g_runs[hash];
+        k.key = key, k.keys = keys, k.layout = layout, k.used = g_run_frame;
+        return false;
+    }
+    KeptRun& k = found->second;
+    if (k.keys != keys || std::memcmp(k.key.data(), key.data(), keys * sizeof key[0]) != 0) return false;  // (another's hash)
+    k.used = g_run_frame;
+    if (k.never) return false;
+    if (!k.kept) {
+        if (g_run_frame < k.retry || !keep_run(r, k, p, left)) return false;
+    } else if (!run_unchanged(k, p, left)) {
+        drop_run(k);
+        k.failed = uint8_t(std::min(k.failed + 1, 9));
+        k.retry = g_run_frame + (uint64_t{1} << k.failed);
+        return false;
+    }
+    if (g_check_decode) [[unlikely]] check_run(r, k, p);
+
+    g_primitive_serial = serial;
+    static constexpr float kNotFrozen[3][4] = {};
+    const bool zf_changed = std::memcmp(kNotFrozen, g_built.zfreeze, sizeof kNotFrozen) != 0;  // (a decal before it)
+    if (zf_changed) g_dirty = true;
+    Frame& f = *g_frame;
+    const float* const normal = layout == kLayoutGround ? g_last_normal : kZero3;
+    // Runs drawn one after another under one state join as single primitives do (record_primitive_timed),
+    // where their indices lie one after another: as they do when they were kept in the order they are drawn in.
+    Draw* const last = g_join_on && !g_dirty && g_join.valid && g_join.kept && g_join.has == plan.has && g_join.small == layout && !f.packets.empty() &&
+                               f.packets.back().kind == Packet::kDraw && f.packets.back().index == g_join.draw
+                           ? &f.draws[g_join.draw]
+                           : nullptr;
+    const auto same_constants = [&](const Draw::Constants& c) {
+        for (int i = 0; i < 3; ++i)
+            if (!(c.normal[i] == normal[i]) || c.matrices[i] != plan.mtx_words[i]) return false;
+        return true;
+    };
+    if (last && last->first_index + last->index_count == k.first_index && ((layout != kLayoutGround && layout != kLayoutLit) || same_constants(last->constants))) {
+        last->index_count += k.indices;
+        note_reference(r, f, *last);
+    } else {
+        new_draw(r, f, kRunDraw, k.first_index, k.indices, plan.has, layout, 0, 0, false, kNotFrozen, zf_changed, normal, plan);
+    }
+    if (plan.has & kHasNormal) std::memcpy(g_last_normal, k.last_normal, 12);
+    drawn = {k.commands.size(), k.primitives, k.vertices, k.last_count, k.last_op};
+    return true;
 }
 
 // A primitive that begins a draw of its own (the state built again first where it changed). (Inlined:
@@ -2083,8 +2395,9 @@ QILIN_RECORDER_INLINE static void new_draw(const Registers& r, Frame& f, unsigne
                 d.direct = 1, d.first_index = first, d.index_count = count;  // points
             }
             break;
+        case kRunDraw: d.kept = 1, d.first_index = first, d.index_count = count; break;
     }
-    if (!d.direct) d.index_count = uint32_t(ix.size()) - d.first_index;
+    if (!d.direct && !d.kept) d.index_count = uint32_t(ix.size()) - d.first_index;
     if (d.index_count == 0) {  // nothing to draw; but the state may be new (g_dirty, above), so nothing joins the draw before it
         g_join.valid = false;
         return;
@@ -2096,12 +2409,12 @@ QILIN_RECORDER_INLINE static void new_draw(const Registers& r, Frame& f, unsigne
     d.pipeline.small_vertices = small;
     if (small == kLayoutGround || small == kLayoutLit)
         std::memcpy(d.constants.normal, constant_normal, 12), std::memcpy(d.constants.matrices, plan.mtx_words, 12);
-    d.pipeline.topology = type <= 4 || expand ? 0 : type <= 6 ? 1 : 2;
+    d.pipeline.topology = type <= 4 || expand || d.kept ? 0 : type <= 6 ? 1 : 2;
     d.expand = expand;
     d.shape = g_look.shape;
     f.alpha_target = g_look.alpha_target;
     d.line_width = g_look.line_width, d.point_size = g_look.point_size;
-    d.cull = type <= 4 ? g_look.cull : 0;  // (GX culls triangles only: not lines or points, nor their quads)
+    d.cull = type <= 4 || d.kept ? g_look.cull : 0;  // (GX culls triangles only: not lines or points, nor their quads)
     d.depth_test = g_look.depth_test, d.depth_func = g_look.depth_func, d.depth_write = g_look.depth_write;
     std::memcpy(d.viewport, g_look.viewport, sizeof d.viewport), std::memcpy(d.scissor, g_look.scissor, sizeof d.scissor);
     std::memcpy(d.textures, g_look.textures, sizeof d.textures), std::memcpy(d.samplers, g_look.samplers, sizeof d.samplers);
@@ -2109,9 +2422,9 @@ QILIN_RECORDER_INLINE static void new_draw(const Registers& r, Frame& f, unsigne
     if (const uint32_t row = r.cp[0x30] & 63; row % 3 == 0 && row / 3 < kMatrixSlots && g_slot_load[row / 3] != kNoLoad)
         d.tag = f.loads[g_slot_load[row / 3]].tag, d.context = f.loads[g_slot_load[row / 3]].context;
     f.packets.push_back({Packet::kDraw, uint32_t(f.draws.size())});
-    g_join = {type <= 4, uint32_t(f.draws.size()), has, small};
+    g_join = {type <= 4 || d.kept, d.kept != 0, uint32_t(f.draws.size()), has, small};
     f.draws.push_back(d);
-    if (type <= 4 && !frozen) note_reference(r, f, f.draws.back());
+    if ((type <= 4 || d.kept) && !frozen) note_reference(r, f, f.draws.back());
 }
 
 static void draw_done();
@@ -2251,11 +2564,7 @@ void survey(const Frame& f, uint64_t frame_number) {
         const auto vertex = [&](uint32_t i) {
             const float* p;
             uint32_t row;
-            if (d.pipeline.small_vertices == kLayoutGround) p = f.ground[i].pos, row = d.constants.matrices[0] & 0xFFu;
-            else if (d.pipeline.small_vertices == kLayoutLit) p = f.lit[i].pos, row = d.constants.matrices[0] & 0xFFu;
-            else if (d.pipeline.small_vertices == kLayoutTiny) p = f.tiny[i].pos, row = f.tiny[i].matrices[0] & 0xFFu;
-            else if (d.pipeline.small_vertices) p = f.small[i].pos, row = f.small[i].matrices[0] & 0xFFu;
-            else p = f.vertices[i].pos, row = f.vertices[i].matrices[0] & 0xFFu;
+            with_vertices(f, d, [&](const auto* v) { p = v[i].pos, row = vertex_matrices(d, v[i])[0] & 0xFFu; });
             if (row > 61) return;
             float v[3];
             for (int k = 0; k < 3; ++k) v[k] = st.posmtx[row + k][0] * p[0] + st.posmtx[row + k][1] * p[1] + st.posmtx[row + k][2] * p[2] + st.posmtx[row + k][3];
@@ -2269,7 +2578,7 @@ void survey(const Frame& f, uint64_t frame_number) {
         if (d.direct) {
             for (uint32_t i = 0; i < d.index_count; i += 4) vertex(d.first_index + i);
         } else {
-            for (uint32_t i = 0; i < d.index_count; i += 4) vertex(f.indices[d.first_index + i]);
+            for (uint32_t i = 0; i < d.index_count; i += 4) vertex(indices_of(f, d)[d.first_index + i]);
         }
         if (hi < 0) continue;
         ++s.draws;
@@ -2321,6 +2630,7 @@ static void end_frame(Frame& f) {
     submit(std::move(g_frame));
     if (counted) latency::frame_handed(++passes);
     g_frame = spare_frame();
+    runs_next_frame();
     g_held_format = 0xFFu;
     g_dirty = true;
     g_join.valid = false;

@@ -76,6 +76,12 @@ constexpr Place kGeze8pPlaces[] = {
     {"memcpy", 0x800054F4u, true},
     {"strncmp", 0x802076A0u, true},
     {"strlen", 0x8020797Cu, true},
+    // dolphin/mtx's with native fast paths. (A release found by shape without one lifts it plainly, as it
+    // does one whose bytes differ.)
+    {"PSMTXCopy", 0x801D9D9Cu, true, {}, true},
+    {"PSMTXConcat", 0x801D9DD0u, true, {}, true},
+    {"PSMTXTransApply", 0x801DA290u, true, {}, true},
+    {"PSMTXMultVec", 0x801DA704u, true, {}, true},
 
     // dolphin/db, dolphin/os (os.cpp)
     {"DBPrintf", 0x801D1E50u, true},
@@ -263,12 +269,17 @@ constexpr Place kGeze8pPlaces[] = {
     {"game_PlayerPosition", 0x80279800u, false, "game_PlayerPositionReader"},  // x, y, z
 };
 
-// The EABI runtime's memcpy and __fill_mem in .init, MSL's strlen and strncmp (native_memory.hpp's helpers).
+// The EABI runtime's memcpy and __fill_mem in .init, MSL's strlen and strncmp (native_memory.hpp's helpers);
+// the SDK's matrix routines (native_math.hpp's; PSMTXConcat's with where it has its (0, 1)).
 constexpr MemoryRoutine kGeze8pMemory[] = {
     {"memcpy", 0x50, "2ae30d938e412adf2364d7d2c9768f1b36c4b0bcefaf934345ec62b428b2a046", "try_native_memcpy_2007"},
     {"__fill_mem", 0xB8, "d1f1a1fe917b2c7bb44a8a2f9e7aaccd8c0cd1849e5fb616f027fb22bb86ae12", "try_native_fill_mem"},
     {"strlen", 0x1C, "f8cf423851b3f901e72543ecac5969160cea3203626e88837cd2e95a99ea1214", "try_native_strlen"},
     {"strncmp", 0x40, "10a88a049802c818d02f78e064c71a7de5f4dfe35471d89219458037c3d56382", "try_native_strncmp"},
+    {"PSMTXCopy", 0x34, "16a1071dcfbc5fc2775a7b929ee6903ac5ab4d946af9119d57f5c8b823f41df1", "try_native_mtx_copy"},
+    {"PSMTXConcat", 0xCC, "49fb3e93cddbda09d1bbe7bdd8049cba8281ff9a6a030c22c45bc38b1b2bbcc1", "try_native_mtx_concat<0x802C4938u>"},
+    {"PSMTXTransApply", 0x4C, "282352ff267e0d5e83043d89188bc46363fe127380a6eb5414487ff0da6072f7", "try_native_mtx_trans_apply"},
+    {"PSMTXMultVec", 0x54, "0e86b49668bd9172bfd1256aa2842a4326032efab48cb6b8df58523a63992e78", "try_native_mtx_mult_vec"},
 };
 
 // The OS's language codes, one bit each (builds.hpp).

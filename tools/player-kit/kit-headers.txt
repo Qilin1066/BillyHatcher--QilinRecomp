@@ -1,5 +1,6 @@
 # The headers the lifted code reads, and no others: what a kit's include folder is made from (check-kit-includes.py).
 host/src/dsp_core.hpp
 runtime/include/qilin/rt/cpu.hpp
+runtime/include/qilin/rt/native_math.hpp
 runtime/include/qilin/rt/native_memory.hpp
 runtime/include/qilin/rt/system.hpp

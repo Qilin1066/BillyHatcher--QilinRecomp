@@ -731,6 +731,7 @@ void decode(Cpu& c, const uint8_t* data, size_t size, size_t& used, bool in_disp
     const auto stop = [&] { used = at; };
     // BILLY_DFF: each top-level command is seen by dff_after until the capture is written.
     const bool dff = g_dff && !in_display_list;
+    unsigned run_of = 8;  // a display list's: the format of the primitives being passed one by one, 8 after any other command
     while (at < size) {
         const uint8_t* p = data + at;
         const size_t left = size - at;
@@ -867,6 +868,21 @@ void decode(Cpu& c, const uint8_t* data, size_t size, size_t& used, bool in_disp
                         vertex, g_cpmem[0x50], g_cpmem[0x60], g_cpmem[0x70 + (op & 7)], g_cpmem[0x80 + (op & 7)],
                         g_cpmem[0x90 + (op & 7)]);
             if (left < 3 + bytes) return stop();
+            if (in_display_list && run_of != (op & 7u)) {  // where a run of primitives begins: whole, if the recorder kept it
+                gx::RunDrawn run;
+                if (!g_dff_recording && gx::record_kept_run(regs(), p, left, uint32_t(g_dl_address + at), g_primitive_serial + 1, run)) {
+                    LastPrimitive& l = g_last_primitive;
+                    l.op = run.last_op, l.count = run.last_count, l.size = vertex, l.vcd_lo = g_cpmem[0x50], l.vcd_hi = g_cpmem[0x60];
+                    l.vat[0] = g_cpmem[0x70 + (op & 7)], l.vat[1] = g_cpmem[0x80 + (op & 7)], l.vat[2] = g_cpmem[0x90 + (op & 7)];
+                    g_primitive_serial += run.primitives;
+                    g_stats.draws += run.primitives;
+                    g_stats.vertices += run.vertices;
+                    at += run.bytes;
+                    run_of = 8;
+                    continue;
+                }
+                run_of = op & 7u;
+            }
             {  // (member by member, as CpWrite: a whole one made on the stack and copied in stalled on its byte store)
                 LastPrimitive& l = g_last_primitive;
                 l.op = op, l.count = count, l.size = vertex, l.vcd_lo = g_cpmem[0x50], l.vcd_hi = g_cpmem[0x60];
@@ -892,6 +908,7 @@ void decode(Cpu& c, const uint8_t* data, size_t size, size_t& used, bool in_disp
         default: bad_command(c, data, at, left, in_display_list);
         }
         at += n;
+        if (op < 0x80) run_of = 8;
         if (dff && g_dff->state < 2) dff_after(p, n);
     }
     used = at;
