@@ -137,8 +137,7 @@ void main() {
     uvec4 c = filtered_pixel();
     // Gamma 1.7 or 2.2 (US 7,184,059), to the nearest byte (observed). At 1.0 the bytes as they were,
     // whatever a GPU's pow makes of them.
-    uvec3 curved = uvec3(pow(vec3(c.rgb) / 255.0, vec3(1.0 / pc.gamma)) * 255.0 + 0.5);
-    c.rgb = mix(c.rgb, curved, bvec3(pc.gamma != 1.0));
+    if (pc.gamma != 1.0) c.rgb = uvec3(pow(vec3(c.rgb) / 255.0, vec3(1.0 / pc.gamma)) * 255.0 + 0.5);
     if (FORMAT == TO_FRAME_BUFFER) {
         result = vec4(vec3(c.rgb) / 255.0, 1.0);
         return;

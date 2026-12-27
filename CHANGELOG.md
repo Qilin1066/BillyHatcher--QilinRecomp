@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Skip the gamma calculation when copying a picture at gamma 1.0.
+
 - PNG textures and captures work in long Windows paths.
 - An interrupted save restoration can finish after its staged file has been moved.
 - Android: choose where each touch control sits before playing.
