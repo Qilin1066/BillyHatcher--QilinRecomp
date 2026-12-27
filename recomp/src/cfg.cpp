@@ -400,7 +400,7 @@ std::optional<unsigned> Cfg::scaled_index(uint32_t start, uint32_t fend, uint32_
         if (writes_gpr(in, rb)) ib = p;
         if (writes_gpr(in, ri)) ii = p;
     }
-    if (!ib || !ii) return std::nullopt;
+    if (!ib) return std::nullopt;
     auto is_li0 = [&](uint32_t p, unsigned r) {
         const Insn x = insn(p);
         return x.op == Op::addi && x.rd() == r && x.ra() == 0 && x.simm() == 0;
@@ -422,9 +422,11 @@ std::optional<unsigned> Cfg::scaled_index(uint32_t start, uint32_t fend, uint32_
     };
     // Either order: the step written last before the switch, at the loop's
     // foot, would also be a last writer if the loop runs downwards. Only
-    // zeroing qualifies here.
-    if (!is_li0(*ib, rb) || !is_li0(*ii, ri) || !together(*ib, *ii)) return std::nullopt;
-    const uint32_t init_lo = std::min(*ib, *ii), head = std::max(*ib, *ii) + 4;
+    // zeroing qualifies here, or `slwi rB, rI, 2` before the loop.
+    const Insn from = insn(*ib);
+    const bool shifted = from.op == Op::rlwinm && from.ra() == rb && from.rd() == ri && from.rb() == 2 && from.mb() == 0 && from.me() == 29 && !from.rc();
+    if (!shifted && (!ii || !is_li0(*ib, rb) || !is_li0(*ii, ri) || !together(*ib, *ii))) return std::nullopt;
+    const uint32_t init_lo = shifted ? *ib : std::min(*ib, *ii), head = (shifted ? *ib : std::max(*ib, *ii)) + 4;
     if (head > at) return std::nullopt;
     uint32_t end = at;
     for (bool grew = true; grew;) {
@@ -455,7 +457,8 @@ std::optional<unsigned> Cfg::scaled_index(uint32_t start, uint32_t fend, uint32_
         if (writes_gpr(in, ri)) si.push_back(p);
     }
     if (calls && (rb < 14 || ri < 14)) return std::nullopt;
-    if (sb.size() != 1 || si.size() != 1 || !is_step(sb[0], rb, 4) || !is_step(si[0], ri, 1) || !together(sb[0], si[0]))
+    const auto both_step = [&](int32_t by) { return is_step(sb[0], rb, 4 * by) && is_step(si[0], ri, by); };
+    if (sb.size() != 1 || si.size() != 1 || !(both_step(1) || both_step(-1)) || !together(sb[0], si[0]))
         return std::nullopt;
     regions.emplace_back(head, end);
     return ri;

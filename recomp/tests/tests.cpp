@@ -2249,6 +2249,23 @@ void test_cfg_switches() {
         const auto f = run_switch(c);
         CHECK(f && f->jtabs.empty());
     }
+    {
+        // The scaled index made from the other before the loop (slwi r19,r24,2), both counting down.
+        SwitchCase down{loop_scaled, {0x80003284, 0x8000328C}};
+        down.code.push_back({0x80003260, P::li(24, 5)});
+        down.code.push_back({0x80003264, 0x5713103A});  // slwi r19,r24,2
+        down.code.push_back({0x80003290, 0x3B18FFFF});  // addi r24,r24,-1
+        down.code.push_back({0x80003294, 0x3A73FFFC});  // addi r19,r19,-4
+        CHECK(proven_two(run_switch(down), 0x80003284, 0x8000328C));
+        SwitchCase apart = down;
+        apart.code.push_back({0x80003290, 0x3B180001});  // one up, the other down
+        const auto f = run_switch(apart);
+        CHECK(f && f->jtabs.empty());
+        SwitchCase other = down;
+        other.code.push_back({0x80003264, 0x56F3103A});  // slwi r19,r23,2: four times another register
+        const auto g = run_switch(other);
+        CHECK(g && g->jtabs.empty());
+    }
     // The GameCube SDK's shape (GXSetVtxDescv): the table's whole address in a
     // register set before a loop that is entered by a jump to its condition
     // at the foot, so nothing on the straight line above the switch defines it.
