@@ -807,15 +807,6 @@ int main(int argc, char** argv) {
             if (const char* backend = SDL_GetCurrentVideoDriver()) rt::log("SDL video driver: %s", backend);
             if (const SDL_DisplayMode* m = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(w)))
                 rt::log("display: %dx%d at %.2f Hz%s", m->w, m->h, double(m->refresh_rate), settings.variable_refresh ? " (variable refresh)" : "");
-            menu = std::make_unique<billy::Menu>(*display, settings, data);
-            if (menu->ok()) {
-                menu->set_starting(!again);
-                menu->tick();
-                display->present_again();  // Give the window a picture before the renderer and audio initialise.
-            }
-        } else if (offscreen && std::getenv("BILLY_MENU")) {  // a scripted menu, drawn into the offscreen picture (menu.hpp)
-            menu = std::make_unique<billy::Menu>(*display, settings, data);
-            if (!menu->ok()) menu.reset();
         }
         // The render resolution: auto is the smallest whole multiple whose 480 picture lines fill the
         // window as it is now (full screen: the screen). The renderer keeps it for the run.
@@ -842,6 +833,17 @@ int main(int argc, char** argv) {
         renderer = std::make_unique<billy::Renderer>(display->gpu(), scale, settings.anisotropy, settings.msaa);
         pipelines_of = renderer.get();
         display->set_pipeline_cache(renderer->pipeline_cache());  // (the window's own pipelines kept with the game's)
+        if (display->sdl_window()) {
+            menu = std::make_unique<billy::Menu>(*display, settings, data, renderer->pipeline_cache());
+            if (menu->ok()) {
+                menu->set_starting(!again);
+                menu->tick();
+                display->present_again();  // Show the starting screen before audio initialises.
+            }
+        } else if (offscreen && std::getenv("BILLY_MENU")) {  // a scripted menu, drawn into the offscreen picture (menu.hpp)
+            menu = std::make_unique<billy::Menu>(*display, settings, data, renderer->pipeline_cache());
+            if (!menu->ok()) menu.reset();
+        }
         billy::g_before_exit = [] {
             if (billy::Renderer* r = pipelines_of) r->save_now();
         };

@@ -204,7 +204,7 @@ std::string input_label(const Binding& b) {
 
 }  // namespace
 
-Menu::Menu(host::Display& display, Settings& settings, std::filesystem::path folder)
+Menu::Menu(host::Display& display, Settings& settings, std::filesystem::path folder, VkPipelineCache pipeline_cache)
     : display_(display), s_(settings), folder_(std::move(folder)) {
     restore_pending_ = save_restore_pending(folder_);  // (one still waiting for the next start)
     auto* window = static_cast<SDL_Window*>(display.sdl_window());
@@ -254,6 +254,7 @@ Menu::Menu(host::Display& display, Settings& settings, std::filesystem::path fol
     ii.Instance = gpu.instance;
     ii.PhysicalDevice = gpu.physical;
     ii.Device = gpu.device;
+    ii.PipelineCache = pipeline_cache;
     ii.QueueFamily = gpu.family;
     ii.Queue = gpu.queue;
     ii.DescriptorPoolSize = IMGUI_IMPL_VULKAN_MINIMUM_SAMPLED_IMAGE_POOL_SIZE;  // (the larger of the backend's two least)

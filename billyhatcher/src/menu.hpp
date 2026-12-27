@@ -50,7 +50,8 @@ bool remember_window(const qilin::host::Display& display, Settings& s);
 class Menu {
 public:
     // Without a window there is no menu (ok() is false); the game runs as before.
-    Menu(qilin::host::Display& display, Settings& settings, std::filesystem::path folder);
+    Menu(qilin::host::Display& display, Settings& settings, std::filesystem::path folder,
+         VkPipelineCache pipeline_cache = VK_NULL_HANDLE);
     ~Menu();
     Menu(const Menu&) = delete;
     Menu& operator=(const Menu&) = delete;
