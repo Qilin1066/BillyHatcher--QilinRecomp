@@ -1044,6 +1044,69 @@ void test_rgba8_tiles() {
     check(image.front() == 0xD1 && image.back() == 0xE2, "GX RGBA8 decode stays inside the output rectangle");
 }
 
+// The intensity formats and the palettes' three, against a plain reading of each texel: whole tiles
+// (taken many texels at a time) and clipped ones.
+void test_tiles_against_texels() {
+    constexpr unsigned width = 27, height = 21;
+    const auto nibble = [](unsigned v) { return uint8_t((v & 15) * 17); };
+    const auto five = [](unsigned v) { return uint8_t((v & 31) << 3 | (v & 31) >> 2); };
+    const auto six = [](unsigned v) { return uint8_t((v & 63) << 2 | (v & 63) >> 4); };
+    const auto three = [](unsigned v) { return uint8_t((v & 7) << 5 | (v & 7) << 2 | (v & 7) >> 1); };
+    std::array<uint8_t, 512> palette{};
+    uint32_t seed = 12345;
+    const auto next = [&seed] { return uint8_t((seed = seed * 1664525u + 1013904223u) >> 24); };
+    for (uint8_t& b : palette) b = next();
+    for (const unsigned format : {0u, 1u, 2u, 3u, 8u, 9u})
+        for (unsigned tf = 0; tf < (format >= 8 ? 3u : 1u); ++tf) {
+            const unsigned tile_w = format == 3 ? 4 : 8, tile_h = format == 0 || format == 8 ? 8 : 4, across = (width + tile_w - 1) / tile_w;
+            std::vector<uint8_t> src(gx::texture_bytes(format, width, height));
+            for (uint8_t& b : src) b = next();
+            std::vector<uint8_t> image(width * height * 4 + 2, 0x77);
+            gx::decode_texture(format, src.data(), width, height, palette.data(), tf, image.data() + 1);
+            unsigned wrong = 0;
+            for (unsigned y = 0; y < height; ++y)
+                for (unsigned x = 0; x < width; ++x) {
+                    const uint8_t* tile = src.data() + 32 * (y / tile_h * across + x / tile_w);
+                    const unsigned i = y % tile_h * tile_w + x % tile_w;
+                    const unsigned four = tile[i / 2] >> (i & 1 ? 0 : 4) & 15;
+                    uint8_t want[4];
+                    const auto intensity = [&](uint8_t v, uint8_t a) { want[0] = want[1] = want[2] = v, want[3] = a; };
+                    if (format == 0) intensity(nibble(four), nibble(four));
+                    else if (format == 1) intensity(tile[i], tile[i]);
+                    else if (format == 2) intensity(nibble(tile[i]), nibble(tile[i] >> 4u));
+                    else if (format == 3) intensity(tile[2 * i + 1], tile[2 * i]);
+                    else {
+                        const unsigned index = format == 8 ? four : tile[i], v = unsigned(palette[2 * index]) << 8 | palette[2 * index + 1];
+                        if (tf == 0) intensity(uint8_t(v), uint8_t(v >> 8));
+                        else if (tf == 1) want[0] = five(v >> 11), want[1] = six(v >> 5), want[2] = five(v), want[3] = 255;
+                        else if (v & 0x8000) want[0] = five(v >> 10), want[1] = five(v >> 5), want[2] = five(v), want[3] = 255;
+                        else want[0] = nibble(v >> 8), want[1] = nibble(v >> 4), want[2] = nibble(v), want[3] = three(v >> 12);
+                    }
+                    wrong += std::memcmp(want, image.data() + 1 + 4 * (y * width + x), 4) != 0;
+                }
+            check(wrong == 0 && image.front() == 0x77 && image.back() == 0x77, "GX tiles decoded many texels at a time are the texels one by one");
+        }
+    // CMPR: four 4x4 blocks a tile, each two colours, two more made of them, and two bits a texel.
+    const unsigned across = (width + 7) / 8;
+    std::vector<uint8_t> src(gx::texture_bytes(14, width, height)), image(width * height * 4);
+    for (uint8_t& b : src) b = next();
+    gx::decode_texture(14, src.data(), width, height, nullptr, 0, image.data());
+    unsigned wrong = 0;
+    for (unsigned y = 0; y < height; ++y)
+        for (unsigned x = 0; x < width; ++x) {
+            const uint8_t* block = src.data() + 32 * (y / 8 * across + x / 8) + 8 * (y % 8 / 4 * 2 + x % 8 / 4);
+            const unsigned v0 = unsigned(block[0]) << 8 | block[1], v1 = unsigned(block[2]) << 8 | block[3];
+            const unsigned index = unsigned(block[4 + y % 4]) >> (6 - 2 * (x % 4)) & 3;
+            const uint8_t a[3] = {five(v0 >> 11), six(v0 >> 5), five(v0)}, b[3] = {five(v1 >> 11), six(v1 >> 5), five(v1)};
+            uint8_t want[4] = {0, 0, 0, uint8_t(index == 3 && v0 <= v1 ? 0 : 255)};
+            for (unsigned k = 0; k < 3; ++k)
+                want[k] = index == 0 ? a[k] : index == 1 ? b[k] : v0 <= v1 ? uint8_t((a[k] + b[k]) / 2)
+                        : index == 2 ? uint8_t((a[k] * 5 + b[k] * 3) / 8) : uint8_t((a[k] * 3 + b[k] * 5) / 8);
+            wrong += std::memcmp(want, image.data() + 4 * (y * width + x), 4) != 0;
+        }
+    check(wrong == 0, "CMPR rows decoded together are the texels one by one");
+}
+
 }  // namespace
 
 // The lines a scaled copy makes in the frame buffer, as the games' own library counts them (GXGetNumXfbLines):
@@ -1073,6 +1136,7 @@ void test_frame_buffer_lines() {
 int main() {
     qilin::set_running_build(qilin::pinned_build());  // (the places of GEZE8P, the build these tests are written for: builds.cpp)
     test_rgba8_tiles();
+    test_tiles_against_texels();
     test_rgb16_tiles();
     test_cmpr_palette_modes();
     test_indexed_tiles();
