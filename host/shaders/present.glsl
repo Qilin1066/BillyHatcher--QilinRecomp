@@ -5,4 +5,8 @@ layout(push_constant) uniform Push {
     vec2 lines;       // the console's picture in its own pixels (640 x 480 at 60 Hz): the CRT's raster
     float scanlines;  // CRT: how dark the gaps between raster lines are, 0..1
     float mask;       // CRT: the phosphor stripes' strength, 0..1
+    vec4 red, green, blue;  // the player's colours (grade.glsl)
+    float power;
 } push;
+#include "grade.glsl"
+vec4 shown(vec3 c) { return vec4(graded(c, push.red, push.green, push.blue, push.power), 1.0); }

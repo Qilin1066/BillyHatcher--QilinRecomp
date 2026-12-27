@@ -40,7 +40,9 @@ bool same(const billy::Settings& a, const billy::Settings& b) {
         a.scale != b.scale || a.anisotropy != b.anisotropy || a.msaa != b.msaa || a.lod_bias != b.lod_bias || a.true_color != b.true_color || a.vsync != b.vsync ||
         a.frame_rate != b.frame_rate || a.frame_rate_hz != b.frame_rate_hz || a.interpolation_delay != b.interpolation_delay || a.low_latency != b.low_latency || a.gpu != b.gpu ||
         a.performance_overlay != b.performance_overlay || a.menu_scale != b.menu_scale || a.menu_language != b.menu_language || a.match_refresh != b.match_refresh ||
-        a.variable_refresh != b.variable_refresh || a.volume != b.volume || a.mute_unfocused != b.mute_unfocused ||
+        a.variable_refresh != b.variable_refresh || a.volume != b.volume || a.muted != b.muted || a.mono != b.mono || a.balance != b.balance || a.night != b.night || a.mute != b.mute ||
+        a.brightness != b.brightness || a.contrast != b.contrast || a.gamma != b.gamma || a.saturation != b.saturation || a.colour_aid != b.colour_aid ||
+        a.colour_aid_strength != b.colour_aid_strength || a.mute_unfocused != b.mute_unfocused ||
         a.sound_output != b.sound_output || a.sound_device != b.sound_device || a.sound_latency_ms != b.sound_latency_ms || a.sound_exclusive != b.sound_exclusive || a.stick_deadzone != b.stick_deadzone ||
         a.stick_threshold != b.stick_threshold || a.trigger_threshold != b.trigger_threshold ||
         a.rumble_strength != b.rumble_strength || a.language != b.language || a.sound != b.sound ||
@@ -443,6 +445,20 @@ int main(int argc, char** argv) {
     check(error_has("[sound]\nvolume = 101\n", "from 0 to 100") && error_has("[sound]\nvolume = loud\n", "from 0 to 100"), "volume range");
     check(error_has("[sound]\noutput = 7.1\n", "output is stereo, surround or device"), "an unknown output");
     check(error_has("[sound]\nmute_unfocused = sometimes\n", "true or false"), "muting is a switch");
+    check(error_has("[sound]\nbalance = -101\n", "-100") && error_has("[sound]\nbalance = left\n", "-100"), "a balance out of its range");
+    check(error_has("[display]\nbrightness = 40\n", "from 50 to 150") && error_has("[display]\ncolour_aid = red\n", "protan"), "the picture's colours out of their ranges");
+    {
+        billy::Settings s = d;
+        billy::balanced_picture(s);
+        check(s.scale == 2 && s.msaa == 2 && s.anisotropy == 4 && s.frame_rate == billy::FrameRate::display, "the balanced preset");
+        s.brightness = 120, s.colour_aid = 1;
+        billy::set_original_display(s, true);
+        const bool original = s.brightness == 100 && s.colour_aid == 1;
+        billy::set_original_display(s, false);
+        check(original && s.brightness == 120, "Original shows the game's own colours, the aid kept");
+        billy::least_delay(s);
+        check(!s.vsync && s.interpolation_delay == 0 && s.scale == 2, "least delay leaves how the picture is drawn");
+    }
     check(error_has("[sound]\nbass = 3\n", "[sound] has no 'bass'"), "an unknown sound setting");
     {
         billy::Settings s;
@@ -599,6 +615,8 @@ int main(int argc, char** argv) {
         s.frame_rate = billy::FrameRate::unlimited, s.low_latency = false, s.gpu = "AMD Radeon RX 6600", s.performance_overlay = true, s.menu_scale = 150, s.menu_language = 4;
         s.match_refresh = false, s.variable_refresh = true;
         s.texture_dump = true, s.texture_load = false;
+        s.muted = s.mono = s.night = true, s.balance = -35, s.mute = {{Binding::kKey, 0, "M"}, {Binding::kPad, host::kPadL3, {}}};
+        s.brightness = 50, s.contrast = 150, s.gamma = 200, s.saturation = 0, s.colour_aid = 3, s.colour_aid_strength = 40;
         s.volume = 65, s.mute_unfocused = true, s.sound_output = host::SoundOutput::device, s.sound_device = "Speakers (Realtek Audio) #2"; s.sound_latency_ms = 15, s.sound_exclusive = true;
         s.stick_deadzone = 5, s.stick_threshold = 20, s.trigger_threshold = 30, s.rumble_strength = 45;
         s.lod_bias = -3; s.interpolation_delay = 25;

@@ -870,17 +870,23 @@ int main(int argc, char** argv) {
     // Each port's controls, with each key's name looked up once (again when the menu changes them).
     billy::BoundControls bound[billy::kPlayers];
     std::vector<billy::BoundInput> bound_reset;  // the console's reset button
+    std::vector<billy::BoundInput> bound_mute;   // the sound off and on
+    bool mute_was_held = false;
     const auto look_up_controls = [&] {
-        bound_reset.clear();
-        for (const billy::Binding& b : settings.reset) {
-            int key = -1;
-            if (b.kind == billy::Binding::kKey && display && display->sdl_window() && (key = display->key_code(b.key.c_str())) < 0) {
-                // (A key this keyboard layout or SDL version doesn't name: left out, not a reason to stop.)
-                rt::log("billy.ini: [controls] reset = key:%s, but there's no key called '%s' here: left out", b.key.c_str(), b.key.c_str());
-                continue;
+        const auto look_up_shared = [&](const std::vector<billy::Binding>& from, const char* name, std::vector<billy::BoundInput>& to) {
+            to.clear();
+            for (const billy::Binding& b : from) {
+                int key = -1;
+                if (b.kind == billy::Binding::kKey && display && display->sdl_window() && (key = display->key_code(b.key.c_str())) < 0) {
+                    // (A key this keyboard layout or SDL version doesn't name: left out, not a reason to stop.)
+                    rt::log("billy.ini: [controls] %s = key:%s, but there's no key called '%s' here: left out", name, b.key.c_str(), b.key.c_str());
+                    continue;
+                }
+                to.push_back({b.kind, b.pad, key});
             }
-            bound_reset.push_back({b.kind, b.pad, key});
-        }
+        };
+        look_up_shared(settings.reset, "reset", bound_reset);
+        look_up_shared(settings.mute, "mute", bound_mute);
         for (unsigned p = 0; p < billy::kPlayers; ++p) {
             bound[p] = {};
             for (unsigned c = 0; c < billy::kControlCount; ++c)
@@ -1289,7 +1295,10 @@ int main(int argc, char** argv) {
             display->set_rumble_strength(settings.rumble_strength);
         }
         billy::g_disc_speed.store(settings.disc_speed, std::memory_order_relaxed);  // (the menu's choice, live)
-        if (audio) audio->set_volume(settings.volume, settings.mute_unfocused && display && display->sdl_window() && !display->focused());
+        if (audio) {
+            audio->set_shape({settings.mono, settings.night, settings.balance});
+            audio->set_volume(settings.volume, settings.muted || (settings.mute_unfocused && display && display->sdl_window() && !display->focused()));
+        }
         if (audio)  // a sound device unplugged: on to the default one
             if (const std::string note = audio->keep_playing(); !note.empty()) rt::log("%s", note.c_str());
         if (display && (window_closed || !display->poll())) {
@@ -1540,7 +1549,14 @@ int main(int argc, char** argv) {
                     rt::log("input script %u: a mark came or a poke was written at %.2f s", p + 1, now);
                 reset = reset || billy::script_reset(scripts[p], now);
             }
-            any = any || reset;
+            const bool mute_held = billy::reset_held(bound_mute, states, billy::kPlayers, keys);
+            if (mute_held && !mute_was_held && !let_go.waiting()) {
+                settings.muted = !settings.muted;
+                if (menu) menu->notify(settings.muted ? "Sound off" : "Sound on", 2000);
+                billy::save_settings_later(data, settings);
+            }
+            mute_was_held = mute_held;
+            any = any || reset || mute_held;
             // After the menu: nothing reaches the game until everything is let go (the press that closed it).
             // Only for so long (LetGo): a stick that rests off centre, or a key that hangs, would otherwise keep
             // every control from the game until the menu reopened. The reset button alone is never taken so.

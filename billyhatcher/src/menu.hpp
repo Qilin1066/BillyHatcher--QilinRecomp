@@ -165,7 +165,7 @@ private:
     unsigned player_ = 0;        // whose controls the page shows
     qilin::MenuPreviewInput preview_input_;  // the press that ends "Look at the picture", until it is let go
     int capture_ = -1;           // the Control being set (kCaptureReset: the reset button), or -1
-    static constexpr int kCaptureReset = int(kControlCount);
+    static constexpr int kCaptureReset = int(kControlCount), kCaptureMute = kCaptureReset + 1;
     uint64_t capture_until_ = 0;
     uint32_t capture_held_ = 0;  // the pad's buttons held when it began (they don't count)
     bool wait_release_ = false;  // after a pad button was taken: gamepad navigation back once it's let go

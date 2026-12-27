@@ -499,7 +499,7 @@ bool Menu::handle(const void* event) {
             // F12: a screenshot, unless the player has made it a control (it isn't kept for the program).
             if (!e.key.repeat && e.key.scancode == SDL_SCANCODE_F12) {
                 const auto f12 = [](const Binding& b) { return b.kind == Binding::kKey && SDL_GetScancodeFromName(b.key.c_str()) == SDL_SCANCODE_F12; };
-                bool bound = std::any_of(s_.reset.begin(), s_.reset.end(), f12);
+                bool bound = std::any_of(s_.reset.begin(), s_.reset.end(), f12) || std::any_of(s_.mute.begin(), s_.mute.end(), f12);
                 for (const Player& pl : s_.players)
                     for (const auto& list : pl.controls) bound = bound || std::any_of(list.begin(), list.end(), f12);
                 if (!bound) {
@@ -615,7 +615,7 @@ void Menu::close() {
 // inputs are any controller's, so they leave every player's controls.
 void Menu::bind(const Binding& b) {
     note_.clear();
-    const bool reset = capture_ == kCaptureReset;
+    const bool reset = capture_ == kCaptureReset || capture_ == kCaptureMute;  // everybody's
     for (unsigned p = 0; p < kPlayers; ++p) {
         if (b.kind == Binding::kPad && p != player_ && !reset) continue;
         for (unsigned c = 0; c < kControlCount; ++c) {
@@ -631,10 +631,11 @@ void Menu::bind(const Binding& b) {
         }
     }
     if (const auto it = std::find(s_.reset.begin(), s_.reset.end(), b); it != s_.reset.end()) {
-        if (!reset) note_ = input_label(b) + " moved here from Reset (console button).";
+        if (capture_ != kCaptureReset) note_ = input_label(b) + " moved here from Reset (console button).";
         s_.reset.erase(it);
     }
-    (reset ? s_.reset : s_.players[player_].controls[capture_]).push_back(b);
+    if (std::erase(s_.mute, b) && capture_ != kCaptureMute) note_ = input_label(b) + " moved here from Sound off and on.";
+    (capture_ == kCaptureMute ? s_.mute : reset ? s_.reset : s_.players[player_].controls[capture_]).push_back(b);
     controls_changed_ = true;
     capture_ = -1;
     wait_release_ = true;
@@ -1140,39 +1141,45 @@ void Menu::controls_page() {
         ImGui::TableSetupColumn("Console", ImGuiTableColumnFlags_WidthStretch, 0.28f);
         ImGui::TableSetupColumn("Pressed by", ImGuiTableColumnFlags_WidthStretch, 0.57f);
         ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, ImGui::CalcTextSize("Add").x + 2 * (ImGui::GetStyle().FramePadding.x + ImGui::GetStyle().CellPadding.x));
-        ImGui::TableNextRow();
-        ImGui::TableNextColumn();
-        ImGui::AlignTextToFramePadding();
-        ImGui::TextUnformatted("Reset (console button)");
-        ImGui::TableNextColumn();
-        if (capture_ == kCaptureReset) {
-            const uint64_t left = capture_until_ > SDL_GetTicks() ? (capture_until_ - SDL_GetTicks() + 999) / 1000 : 0;
-            ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.3f, 1.0f), "Press a key, any pad's button, or click... (Esc: cancel, %u s)", unsigned(left));
-        } else {
-            if (s_.reset.empty()) ImGui::TextDisabled("unused");
-            for (size_t i = 0; i < s_.reset.size(); ++i) {
-                ImGui::PushID(int(i) + 1000);
-                if (i) ImGui::SameLine();
-                if (ImGui::SmallButton(input_label(s_.reset[i]).c_str())) {
-                    s_.reset.erase(s_.reset.begin() + std::ptrdiff_t(i));
-                    controls_changed_ = true;
-                    note_.clear();
+        for (const int which : {kCaptureReset, kCaptureMute}) {
+            const bool reset = which == kCaptureReset;
+            std::vector<Binding>& list = reset ? s_.reset : s_.mute;
+            ImGui::PushID(which);
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextUnformatted(reset ? "Reset (console button)" : "Sound off and on");
+            ImGui::TableNextColumn();
+            if (capture_ == which) {
+                const uint64_t left = capture_until_ > SDL_GetTicks() ? (capture_until_ - SDL_GetTicks() + 999) / 1000 : 0;
+                ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.3f, 1.0f), "Press a key, any pad's button, or click... (Esc: cancel, %u s)", unsigned(left));
+            } else {
+                if (list.empty()) ImGui::TextDisabled("unused");
+                for (size_t i = 0; i < list.size(); ++i) {
+                    ImGui::PushID(int(i) + 1000);
+                    if (i) ImGui::SameLine();
+                    if (ImGui::SmallButton(input_label(list[i]).c_str())) {
+                        list.erase(list.begin() + std::ptrdiff_t(i));
+                        controls_changed_ = true;
+                        note_.clear();
+                        ImGui::PopID();
+                        break;
+                    }
                     ImGui::PopID();
-                    break;
                 }
-                ImGui::PopID();
             }
+            ImGui::TableNextColumn();
+            ImGui::BeginDisabled(capture_ >= 0);
+            if (ImGui::SmallButton("Add")) {
+                capture_ = which;
+                capture_until_ = SDL_GetTicks() + kCaptureMs;
+                capture_held_ = display_.buttons_for_menu();
+                note_.clear();
+                io.ConfigFlags = (io.ConfigFlags & ~ImGuiConfigFlags_NavEnableGamepad) | ImGuiConfigFlags_NoMouse;
+            }
+            ImGui::EndDisabled();
+            ImGui::PopID();
         }
-        ImGui::TableNextColumn();
-        ImGui::BeginDisabled(capture_ >= 0);
-        if (ImGui::SmallButton("Add##reset")) {
-            capture_ = kCaptureReset;
-            capture_until_ = SDL_GetTicks() + kCaptureMs;
-            capture_held_ = display_.buttons_for_menu();
-            note_.clear();
-            io.ConfigFlags = (io.ConfigFlags & ~ImGuiConfigFlags_NavEnableGamepad) | ImGuiConfigFlags_NoMouse;
-        }
-        ImGui::EndDisabled();
         ImGui::EndTable();
     }
     if (!note_.empty()) ImGui::TextUnformatted(note_.c_str());
@@ -1181,11 +1188,12 @@ void Menu::controls_page() {
         // (Keys the first player's defaults name leave whoever had them: a key presses one control.)
         default_controls(s_, player_);
         // The reset button too: a default (Return is Start) left on it as well would reset the game at a press.
-        std::erase_if(s_.reset, [&](const Binding& b) {
-            for (unsigned k = 0; k < kControlCount; ++k)
-                if (std::find(controls[k].begin(), controls[k].end(), b) != controls[k].end()) return true;
-            return false;
-        });
+        for (auto* shared : {&s_.reset, &s_.mute})
+            std::erase_if(*shared, [&](const Binding& b) {
+                for (unsigned k = 0; k < kControlCount; ++k)
+                    if (std::find(controls[k].begin(), controls[k].end(), b) != controls[k].end()) return true;
+                return false;
+            });
         for (unsigned p = 0; p < kPlayers; ++p)
             for (unsigned c = 0; p != player_ && c < kControlCount; ++c)
                 std::erase_if(s_.players[p].controls[c], [&](const Binding& b) {
@@ -1219,12 +1227,17 @@ void Menu::display_page() {
     ImGui::SameLine();
     if (ImGui::Button("Low-end")) picture_preset(s_, false);
     ImGui::SameLine();
+    if (ImGui::Button("Balanced")) balanced_picture(s_);
+    ImGui::SameLine();
     if (ImGui::Button("Desktop")) picture_preset(s_, true);
+    if (ImGui::Button("Least delay")) least_delay(s_);
     ImGui::SameLine();
     if (ask_defaults(static_cast<SDL_Window*>(display_.sdl_window()), "Picture back to the defaults", "Picture back to the defaults?", kPictureDefaults))
         picture_defaults(s_);
     ImGui::TextDisabled("Low-end: 1x, 4:3 and the original frame rate. Desktop: the window's resolution, the screen's shape, 16x filtering, 4x MSAA "
                         "and the display's refresh rate.");
+    ImGui::TextDisabled("Balanced: 2x the console's resolution, 2x MSAA, 4x texture filtering.");
+    ImGui::TextDisabled("Least delay: no vsync (the picture may tear), and pictures between frames don't wait for the next frame.");
 #if !defined(QILIN_MENU_HANDHELD)  // iPadOS and Android: the whole screen, always
     ImGui::SeparatorText("Window");
     bool full = display_.fullscreen();
@@ -1351,6 +1364,26 @@ void Menu::display_page() {
         ImGui::TextDisabled("The raster is the console's own lines: it shows best at Whole multiples, or a large window.");
     } else {
         ImGui::Checkbox("Smooth (bilinear; off: sharp pixels)", &s_.smooth);
+    }
+    if (ImGui::TreeNode("Colours")) {
+        const auto percent = [](const char* name, unsigned& value, int least, int most) {
+            int v = int(value);
+            if (ImGui::SliderInt(name, &v, least, most, "%d%%", ImGuiSliderFlags_AlwaysClamp)) value = unsigned(v);
+        };
+        percent("Brightness", s_.brightness, 50, 150);
+        percent("Contrast", s_.contrast, 50, 150);
+        percent("Gamma (higher: lighter shadows)", s_.gamma, 50, 200);
+        percent("Saturation", s_.saturation, 0, 200);
+        static constexpr const char* kAids[] = {"Off", "Weak red (protan)", "Weak green (deutan)", "Weak blue (tritan)"};
+        int aid = int(std::min(s_.colour_aid, 3u));
+        if (ImGui::Combo("Colour blindness aid", &aid, kAids, 4)) s_.colour_aid = unsigned(aid);
+        if (s_.colour_aid) percent("The aid's strength", s_.colour_aid_strength, 0, 100);
+        if (ImGui::Button("The game's own colours")) {
+            s_.brightness = s_.contrast = s_.gamma = s_.saturation = s_.colour_aid_strength = 100;
+            s_.colour_aid = 0;
+        }
+        ImGui::TextDisabled("The aid moves what an eye misses of a colour into the colours it tells apart.");
+        ImGui::TreePop();
     }
     ImGui::Checkbox("Vsync (off: the lowest latency, may tear)", &s_.vsync);
     // (Unlimited presents without waiting for the display whatever the box says: said, as ticking it
@@ -1742,7 +1775,12 @@ void Menu::cards_section() {
 void Menu::game_page() {
     ImGui::SeparatorText("Sound and language");
     int volume = int(s_.volume);
-    if (ImGui::SliderInt("Volume", &volume, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp)) s_.volume = unsigned(volume);
+    if (ImGui::SliderInt("Volume", &volume, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp)) s_.volume = unsigned(volume), s_.muted = false;
+    ImGui::Checkbox("Sound off", &s_.muted);
+    ImGui::Checkbox("The same sound on both sides (mono)", &s_.mono);
+    ImGui::SliderInt("Balance (left, right)", &s_.balance, -100, 100, "%d", ImGuiSliderFlags_AlwaysClamp);
+    ImGui::Checkbox("Night mode", &s_.night);
+    ImGui::TextDisabled("Night mode: loud moments quieter, quiet ones louder. A key or button for the sound: Controls page.");
 #if !defined(QILIN_MENU_HANDHELD)
     ImGui::Checkbox("Mute when another window has the keyboard", &s_.mute_unfocused);
 #endif

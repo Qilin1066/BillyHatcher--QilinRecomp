@@ -1,6 +1,8 @@
 // The host Vulkan layer, headless: a frame presented into a 64x36 target at a
 // 2:1 aspect must land letterboxed, with black bars above and below.
 // Exit 77 (skipped) where there's no Vulkan 1.3 device.
+#include <memory>
+#include <cmath>
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -618,6 +620,57 @@ int main() {
         if (s.size() != 36 * 4 || s[17 * 4] != 255) {
             std::puts("vktest: a picture under a pixel high isn't shown in a window a pixel wide");
             ++failures;
+        }
+    }
+    // The player's colours: as worked out from colours_of, whichever pass draws the picture; and a plain grey stays grey
+    // whatever the aid.
+    {
+        using qilin::host::ColourAid;
+        qilin::host::Display t(o);
+        std::vector<uint8_t> flat(64 * 36 * 4);
+        for (size_t i = 0; i < flat.size(); i += 4) flat[i] = 180, flat[i + 1] = 90, flat[i + 2] = 40, flat[i + 3] = 255;
+        const struct {
+            uint8_t bright, contrast, gamma, saturation;
+            ColourAid aid;
+        } wishes[] = {{100, 100, 100, 100, ColourAid::none}, {120, 80, 140, 100, ColourAid::none}, {100, 100, 100, 0, ColourAid::none},
+                      {90, 120, 80, 150, ColourAid::protan}, {100, 100, 100, 100, ColourAid::deutan}, {100, 100, 100, 100, ColourAid::tritan}};
+        for (const auto& wish : wishes)
+            for (int way = 0; way < 6; ++way) {  // the picture's own size, larger, smaller (the area filter), a CRT, SMAA, FSR
+                pic = qilin::host::Picture{};
+                pic.scaling = qilin::host::Scaling::stretch;
+                pic.look = way == 3 ? qilin::host::Look::crt : qilin::host::Look::plain;
+                pic.scanlines = pic.mask = 0;
+                pic.smaa = way == 4, pic.fsr = way == 5;
+                const uint32_t w = way == 1 || way == 5 ? 32 : 64, h = way == 1 || way == 5 ? 18 : 36;
+                qilin::host::Display::Options half = o;
+                half.width = 32, half.height = 18;
+                std::unique_ptr<qilin::host::Display> smaller;
+                if (way == 2) smaller = std::make_unique<qilin::host::Display>(half);
+                qilin::host::Display& on = smaller ? *smaller : t;
+                on.set_picture(pic);
+                on.present(w, h, flat.data(), 16.0f / 9.0f, h);
+                const std::vector<uint8_t> plain = on.read_back();
+                pic.brightness = wish.bright, pic.contrast = wish.contrast, pic.gamma = wish.gamma, pic.saturation = wish.saturation;
+                pic.colour_aid = wish.aid;
+                on.set_picture(pic);
+                on.present(w, h, flat.data(), 16.0f / 9.0f, h);
+                const std::vector<uint8_t> s = on.read_back();
+                const qilin::host::Colours want = qilin::host::colours_of(pic);
+                const size_t at_middle = (size_t{smaller ? 9u : 18u} * (smaller ? 32u : 64u) + 16u) * 4;
+                for (size_t i = 0; i < 3; ++i) {
+                    float v = want.rows[i][3];
+                    for (size_t j = 0; j < 3; ++j) v += want.rows[i][j] * float(plain[at_middle + j]) / 255.0f;
+                    const float out = want.any ? std::pow(std::clamp(v, 0.0f, 1.0f), want.power) * 255.0f : float(plain[at_middle + i]);
+                    if (std::abs(float(s[at_middle + i]) - out) > 1.6f)
+                        std::printf("vktest: colours: way %d, gamma %d, aid %d: %zu is %d, not %.1f\n", way, wish.gamma, int(wish.aid), i,
+                                    s[at_middle + i], double(out)), ++failures;
+                }
+            }
+        for (const ColourAid aid : {ColourAid::protan, ColourAid::deutan, ColourAid::tritan}) {
+            pic = qilin::host::Picture{};
+            pic.colour_aid = aid;
+            for (const auto& row : qilin::host::colours_of(pic).rows)
+                if (std::abs(row[0] + row[1] + row[2] - 1.0f) > 1e-4f) std::puts("vktest: colours: an aid tints greys"), ++failures;
         }
     }
     std::printf("vktest: %s on %s\n", failures ? "FAILED" : "passed", d.device_name().c_str());
