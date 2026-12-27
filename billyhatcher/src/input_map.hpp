@@ -37,6 +37,14 @@ struct BoundControls {
     std::vector<BoundInput> controls[kControlCount];
     bool has_keys = false;  // a key or the mouse plays this port: it is always connected
 };
+// What a controller lacks, for fit_controls.
+struct PadShape {
+    bool stick = true, triggers = true;  // a left stick; an analogue or digital trigger
+};
+// The defaults made playable on a controller that hasn't what they ask for. Without a stick (an arcade stick, a
+// SNES-style pad) the D-pad is the stick; without triggers (a single Joy-Con, held sideways) the right shoulder
+// button is R, the left one stays Z. A control the player has bound otherwise stays as bound.
+void fit_controls(BoundControls& bound, const PadShape& shape);
 
 // What a port's pad isn't: the keyboard and the mouse, as of the last poll.
 struct KeySource {

@@ -799,6 +799,7 @@ struct Renderer::Impl {
         color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         VkRenderingAttachmentInfo depth = color;
         depth.imageView = stencil ? efb_depth_rt : efb_depth.view;
+        depth.storeOp = VK_ATTACHMENT_STORE_OP_NONE;  // (only tested)
         VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
         ri.renderArea = {{0, 0}, {scene.width, scene.height}};
         ri.layerCount = 1;

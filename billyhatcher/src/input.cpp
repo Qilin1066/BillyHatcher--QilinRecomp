@@ -155,6 +155,21 @@ bool gc_rumble_wanted(int port) {
     return until[port] != clock::time_point{} && clock::now() < until[port];
 }
 
+void fit_controls(BoundControls& bound, const PadShape& shape) {
+    // An input at its default place goes to another control.
+    const auto move = [&](Control from, uint32_t bit, Control to) {
+        const auto same = [bit](const BoundInput& in) { return in.kind == Binding::kPad && in.pad == bit; };
+        if (std::erase_if(bound.controls[from], same)) bound.controls[to].push_back({Binding::kPad, bit, -1});
+    };
+    if (!shape.stick) {
+        move(kCtlUp, host::kPadUp, kCtlStickUp);
+        move(kCtlDown, host::kPadDown, kCtlStickDown);
+        move(kCtlLeft, host::kPadLeft, kCtlStickLeft);
+        move(kCtlRight, host::kPadRight, kCtlStickRight);
+    }
+    if (!shape.triggers) move(kCtlZ, host::kPadRB, kCtlR);
+}
+
 GcPad map_gc_pad(const BoundControls& bound, const host::PadState& pad, const KeySource& keys, unsigned stick_deadzone,
                  unsigned trigger_threshold, uint8_t& clicks) {
     float lx = pad.lx, ly = pad.ly, rx = pad.rx, ry = pad.ry;

@@ -877,6 +877,7 @@ int main(int argc, char** argv) {
 
     // Each port's controls, with each key's name looked up once (again when the menu changes them).
     billy::BoundControls bound[billy::kPlayers];
+    uint32_t bound_for[billy::kPlayers] = {};  // the controller each is fitted to (fit_controls), by its id
     std::vector<billy::BoundInput> bound_reset;  // the console's reset button
     std::vector<billy::BoundInput> bound_mute;   // the sound off and on
     bool mute_was_held = false;
@@ -908,6 +909,11 @@ int main(int argc, char** argv) {
                     if (b.kind != billy::Binding::kPad) bound[p].has_keys = true;
                     bound[p].controls[c].push_back({b.kind, b.pad, key});
                 }
+            if (SDL_Gamepad* const g = bound_for[p] ? SDL_GetGamepadFromID(bound_for[p]) : nullptr) {
+                // (An arcade stick for a console reports a stick at rest that isn't there.)
+                billy::fit_controls(bound[p], {SDL_GetJoystickTypeForID(bound_for[p]) != SDL_JOYSTICK_TYPE_ARCADE_STICK && SDL_GamepadHasAxis(g, SDL_GAMEPAD_AXIS_LEFTX),
+                                              SDL_GamepadHasAxis(g, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) || SDL_GamepadHasAxis(g, SDL_GAMEPAD_AXIS_LEFT_TRIGGER)});
+            }
         }
     };
     look_up_controls();
@@ -1541,6 +1547,7 @@ int main(int argc, char** argv) {
             };
             for (unsigned p = 0; p < billy::kPlayers; ++p) {
                 const qilin::host::PadState pad = states[p] = display ? display->pad_state(int(p)) : qilin::host::PadState{};
+                if (pad.id != bound_for[p]) bound_for[p] = pad.id, look_up_controls();
                 pads[p] = billy::map_gc_pad(bound[p], pad, keys, settings.stick_deadzone, settings.trigger_threshold, trigger_clicks[p]);
                 pads[p].connected = p == 0 || pad.connected || bound[p].has_keys || scripted[p];
                 any = any || pads[p].buttons;
