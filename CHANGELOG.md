@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- Load PNG images with short repeating patterns faster.
 - Skip the gamma calculation when copying a picture at gamma 1.0.
 
 - PNG textures and captures work in long Windows paths.
