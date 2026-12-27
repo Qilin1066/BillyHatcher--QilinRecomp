@@ -682,6 +682,7 @@ int main(int argc, char** argv) {
     rt::provide(billy::vi_replacements());
     rt::provide(billy::thread_replacements());
     rt::provide(billy::pad_replacements());
+    billy::g_card_off_thread = true;
     rt::provide(billy::card_replacements());
     rt::provide(billy::exi_replacements());
     rt::provide(billy::ar_replacements());

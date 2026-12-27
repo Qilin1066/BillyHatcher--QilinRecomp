@@ -16,7 +16,7 @@ bool card[2] = {};
 }
 namespace billy {
 uint8_t* aram_base();  // ar.cpp's own block in this build
-bool card_present(uint32_t slot) { return slot < 2 && card[slot]; }
+bool card_in(uint32_t slot) { return slot < 2 && card[slot]; }
 }
 
 int main(int argc, char** argv) {

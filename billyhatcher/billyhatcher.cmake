@@ -404,6 +404,8 @@ if(BUILD_TESTING)
     target_include_directories(billyhatcher_card_test PRIVATE ${billy_src} host/include)
     target_link_libraries(billyhatcher_card_test PRIVATE qilin_dol qilin_rt qilin_warnings)
     add_test(NAME billyhatcher_card_test COMMAND billyhatcher_card_test)
+    add_test(NAME billyhatcher_card_off_thread_test COMMAND billyhatcher_card_test --off-thread)  # its files on a thread of their own, as in play
+    set_tests_properties(billyhatcher_card_off_thread_test PROPERTIES TIMEOUT 120)
     if(WIN32)
         add_test(NAME billyhatcher_card_deep_test COMMAND billyhatcher_card_test --deep)  # a data folder past Windows' usual length limit
     endif()

@@ -41,7 +41,7 @@ void EXIGetID(Cpu& c) {
         rt::fatal(&c, "EXIGetID(%u, %u): there is no such port", channel, device);
     if (channel == 0 && device == 1) rt::fatal(&c, "EXIGetID asks for the clock chip, which is answered above EXI (OSRtc)");
     if (channel < 2 && device == 0) {
-        if (!card_present(channel)) {
+        if (!card_in(channel)) {
             c.r[3] = 0;
             return;
         }

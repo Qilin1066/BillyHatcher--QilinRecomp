@@ -29,6 +29,7 @@
 // pulled out meanwhile ends the call with NOCARD, as the SDK's does, and the
 // files stay as they were (a real card would hold the sectors written so far).
 #include <algorithm>
+#include <exception>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -55,6 +56,7 @@
 #include "save_history.hpp"
 #include "threads.hpp"
 #include "qilin/host/paths.hpp"
+#include "qilin/host/file_worker.hpp"
 #include "qilin/path.hpp"
 #include "qilin/rt/writes_under_way.hpp"
 #include "qilin/rt/file.hpp"
@@ -107,6 +109,7 @@ struct Entry {
 };
 struct Card {
     bool mounted = false, busy = false;
+    bool writing = false;  // the card's own thread is at its files (post_to_card): its directory is that thread's
     int32_t result = kReady;  // what CARDGetResultCode answers: BUSY while a call is under way
     uint64_t probe_busy_until = 0;  // a probe says BUSY until the mount has read the card's ID; then it answers
     bool mount_done = false;  // the last mount has ended READY: only then is a card pulled out told to the detach callback
@@ -125,11 +128,8 @@ std::atomic<int64_t> g_last_change_ns{-(int64_t{1} << 62)};  // (long ago)
 int64_t steady_now_ns() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
-void change_begins(const std::function<int32_t()>& commit) {
-    if (commit) g_changes_under_way.fetch_add(1);
-}
-void change_ends(const std::function<int32_t()>& commit) {
-    if (!commit) return;
+void change_begins() { g_changes_under_way.fetch_add(1); }
+void change_ends() {
     g_last_change_ns.store(steady_now_ns());
     g_changes_under_way.fetch_sub(1);
 }
@@ -165,8 +165,10 @@ void tell_player(const std::string& text) {
 }
 // Said once a run for each file and reason: a save dropped into the folder that the card can't take
 // is looked at again at every mount, and the game mounts its card at every save.
-std::vector<std::string> g_told;  // the game's thread's (and the menu's, with the game parked)
+std::mutex g_told_lock;
+std::vector<std::string> g_told;  // under g_told_lock
 bool first_time(const std::string& what) {
+    const std::lock_guard hold(g_told_lock);
     if (std::find(g_told.begin(), g_told.end(), what) != g_told.end()) return false;
     g_told.push_back(what);
     return true;
@@ -541,6 +543,63 @@ std::optional<uint64_t> host_disk_space(const fs::path& folder) {
 }
 DiskSpaceQuery g_disk_space = host_disk_space;
 
+// Whether a card is in its slot, and the room on its disk, as the game's thread sees them. The game asks
+// for both slots every frame, and the answer is on the disk: asked for on the game's thread, it held the
+// game, its picture and its sound for as long as a busy disk, a drive asleep or a network folder took. A
+// thread of its own looks instead, a quarter of a second after the last look, and the game has the last
+// answer meanwhile: a card pulled out or put in is seen that much later (one the menu puts in or takes
+// out, at once). (As Mario Kart: Double Dash!! QilinRecomp's.)
+struct Look {
+    std::mutex lock;
+    uint32_t changes = 0;  // under lock: by the menu, whose answer is newer than a look under way
+    std::atomic<bool> present{false}, looking{false}, known{false};
+    std::atomic<uint64_t> room{UINT64_MAX};  // UINT64_MAX: can't be told
+    uint64_t again_at = 0;                   // the game's threads'
+};
+Look g_looks[kSlots];
+void look_at_card(uint32_t slot) {
+    Look& l = g_looks[slot];
+    uint32_t changes;
+    {
+        const std::lock_guard hold(l.lock);
+        changes = l.changes;
+    }
+    const bool present = card_present(slot);
+    const std::optional<uint64_t> room = present ? g_disk_space(card_folder(slot)) : std::nullopt;
+    const std::lock_guard hold(l.lock);
+    if (changes != l.changes) return;
+    l.present.store(present, std::memory_order_relaxed);
+    l.room.store(room.value_or(UINT64_MAX), std::memory_order_relaxed);
+    l.known.store(true, std::memory_order_release);
+}
+// Never destroyed, as the writer below: the program ends without destructors.
+qilin::host::FileWorker& card_looker() {
+    static qilin::host::FileWorker& w = *new qilin::host::FileWorker;
+    return w;
+}
+}  // namespace
+bool card_in(uint32_t slot) {
+    if (slot >= kSlots) return false;
+    if (!g_card_off_thread) return card_present(slot);
+    Look& l = g_looks[slot];
+    if (!l.known.load(std::memory_order_acquire)) look_at_card(slot);
+    else if (const uint64_t now = time_base(); now >= l.again_at && !l.looking.exchange(true)) {
+        l.again_at = now + kTimerHz / 4;
+        card_looker().post([slot, &l] {
+            look_at_card(slot);
+            l.looking.store(false);
+            return std::string();
+        });
+    }
+    return l.present.load(std::memory_order_relaxed);
+}
+namespace {
+std::optional<uint64_t> card_room(uint32_t slot) {
+    if (!g_card_off_thread) return g_disk_space(card_folder(slot));
+    const uint64_t room = g_looks[slot].room.load(std::memory_order_relaxed);
+    return room == UINT64_MAX ? std::nullopt : std::optional(room);
+}
+
 // The card's free blocks, and no more than the host disk can take: a full disk is a full card
 // (CARDFreeBlocks's count, CARDCreate's INSSPACE), so the game says so before a save, rather
 // than an I/O error partway through it. (The disk wasn't looked at.) Each block needs room twice
@@ -555,7 +614,7 @@ uint32_t free_blocks(const Card& k) {
         if (f) used += blocks_of(*f);
     const uint32_t card = used < kCardBlocks ? kCardBlocks - used : 0;  // (a file grown while the card was out can overfill it)
     const fs::path folder = card_folder(static_cast<uint32_t>(&k - g_cards.data()));
-    const std::optional<uint64_t> disk = g_disk_space(folder);
+    const std::optional<uint64_t> disk = card_room(static_cast<uint32_t>(&k - g_cards.data()));
     if (!disk) return card;
     const uint64_t host = *disk > kCardSectorSize ? (*disk - kCardSectorSize) / (2 * uint64_t{kCardSectorSize}) : 0;
     if (host < card && first_time("disk full " + qilin::utf8_path(folder))) {
@@ -672,7 +731,8 @@ bool read_save_file(const fs::path& p, std::vector<uint8_t>& bytes, std::string&
 
 // The saves in a card's folder as the card reads them (its directory is these, once mounted).
 // `held` gets the files another program holds just now.
-std::vector<Entry> folder_entries(uint32_t slot, std::vector<std::string>* problems, std::vector<fs::path>* held = nullptr) {
+std::vector<Entry> folder_entries(uint32_t slot, std::vector<std::string>* problems, std::vector<fs::path>* held = nullptr,
+                                  bool directory = true) {  // (`directory`: the card's own may be read here)
     std::vector<Entry> out;
     copies::Patience patience{kMenuWaits};
     std::error_code ec;
@@ -691,6 +751,7 @@ std::vector<Entry> folder_entries(uint32_t slot, std::vector<std::string>* probl
     if (ec && problems) problems->push_back("the folder can't be listed: " + ec.message());
     // The copy the card uses first: the one the game has mounted, else the one it would take.
     order_copies(out);
+    if (!directory) return out;
     std::stable_partition(out.begin(), out.end(), [&](const Entry& f) {
         return std::any_of(g_cards[slot].dir.begin(), g_cards[slot].dir.end(), [&](const auto& used) { return used && used->host == f.host; });
     });
@@ -830,6 +891,11 @@ struct Outcome {
     std::function<int32_t()> commit;
     bool held = true;  // false: refused before the SDK takes the card's control block
     bool mount = false;  // a mount: its end, READY, makes the card's pulling out the detach callback's to hear
+    bool reads = false;  // (commit only fills the game's buffer: no change to the card)
+    // The host files looked at for the call, begun with it and over before it ends: on the card's own
+    // thread (begin_call). It touches nothing of the game's; a failure is the call's result.
+    std::function<int32_t()> ahead = {};
+    bool changes() const { return commit && !reads; }
 };
 Outcome refuse(int32_t result) { return {result, 0, false, {}}; }
 // A refusal before __CARDGetControlBlock (801EA28C) has taken the card, or by it (NOCARD, BUSY):
@@ -889,6 +955,7 @@ void pull_card(uint32_t slot) {
 // once the mount was done; a mount under way hears NOCARD from its own callback alone.
 void detach(uint32_t slot) {
     Card& k = g_cards[slot];
+    if (k.writing) return;  // (seen again once the change under way has ended, failed)
     k.mounted = false;
     for (auto& f : k.dir) f.reset();
     if (!k.busy) k.result = kNoCard;
@@ -900,7 +967,7 @@ void detach(uint32_t slot) {
 int32_t card_for(uint32_t slot, Card*& out) {
     if (slot >= kSlots) return kFatal;
     Card& k = g_cards[slot];
-    if (k.mounted && !card_present(slot)) detach(slot);  // pulled out: its folder is gone
+    if (k.mounted && !card_in(slot)) detach(slot);  // pulled out: its folder is gone
     if (!k.mounted) return kNoCard;
     if (k.busy) return kBusy;
     out = &k;
@@ -938,7 +1005,7 @@ void fill_info(uint32_t info, uint32_t slot, uint32_t no, const Entry& f) {
 // ---- the operations
 Outcome do_probe(uint32_t slot, uint32_t mem_size, uint32_t sector_size) {
     if (slot >= kSlots) return refuse(kFatal);
-    if (!card_present(slot)) {
+    if (!card_in(slot)) {
         if (g_cards[slot].mounted) detach(slot);
         return refuse(kNoCard);
     }
@@ -951,11 +1018,10 @@ Outcome do_mount(uint32_t slot, uint32_t detach_cb) {
     if (slot >= kSlots) return refuse(kFatal);
     Card& k = g_cards[slot];
     if (k.busy) return refuse_early(kBusy);
-    if (!card_present(slot)) {
+    if (!card_in(slot)) {
         if (k.mounted) detach(slot);
         return refuse(kNoCard);
     }
-    scan(slot);
     k.mounted = true;
     k.detach = detach_cb;
     // The SDK's probe is BUSY only until the mount's first step has read the card's ID (a
@@ -965,6 +1031,10 @@ Outcome do_mount(uint32_t slot, uint32_t detach_cb) {
     k.mount_done = false;
     Outcome o = after(mount_ticks());
     o.mount = true;
+    o.ahead = [slot] {
+        scan(slot);
+        return kReady;
+    };
     return o;
 }
 Outcome do_unmount(uint32_t slot) {
@@ -990,7 +1060,7 @@ Outcome do_free_blocks(uint32_t slot, uint32_t bytes, uint32_t files) {
 Outcome do_format(uint32_t slot) {
     if (slot >= kSlots) return refuse(kFatal);
     Card& k = g_cards[slot];
-    if (k.mounted && !card_present(slot)) detach(slot);
+    if (k.mounted && !card_in(slot)) detach(slot);
     if (!k.mounted) return refuse_early(kNoCard);
     if (k.busy) return refuse_early(kBusy);
     return after(write_ticks(5), [slot] {
@@ -1101,21 +1171,25 @@ Outcome do_read(uint32_t info, uint32_t buffer, uint32_t length, uint32_t offset
     const uint32_t size = blocks_of(*f) * kCardSectorSize;
     if (size <= offset || size < uint64_t{offset} + length) return refuse(kLimit);
     if (const int32_t r = readable(*f); r < 0) return refuse(r);
-    FILE* in = rt::open_file_waiting(f->host, "rb");
     // Into a host buffer, then guest memory: the C library may have the kernel write a large read
     // straight to its destination, and the kernel can't write a page the texture cache has
     // write-protected (texture.cpp's watch), where a store from this thread just faults and goes on.
-    std::vector<uint8_t> bytes(length);
-    const bool ok = in && rt::seek_file(in, static_cast<int64_t>(kEntrySize + offset), SEEK_SET) &&
-                    std::fread(bytes.data(), 1, length, in) == length;
-    if (ok) std::memcpy(rt::guest_ptr(buffer), bytes.data(), length);
-    if (in) std::fclose(in);
-    if (!ok) {
-        rt::log("saves: %s can't be read", qilin::utf8_path(f->host).c_str());
-        return after(read_ticks(length), kIoError);
-    }
+    const auto bytes = std::make_shared<std::vector<uint8_t>>(length);
     rt::poke32(info + kInfoOffset, offset + length);
-    return after(read_ticks(length));
+    Outcome read = after(read_ticks(length), [target = rt::guest_ptr(buffer), bytes] {
+        std::memcpy(target, bytes->data(), bytes->size());
+        return kReady;
+    });
+    read.reads = true;
+    read.ahead = [host = f->host, offset, bytes] {
+        FILE* in = rt::open_file_waiting(host, "rb");
+        bool ok = in && rt::seek_file(in, static_cast<int64_t>(kEntrySize + offset), SEEK_SET) &&
+                  std::fread(bytes->data(), 1, bytes->size(), in) == bytes->size();
+        if (in) ok = std::fclose(in) == 0 && ok;
+        if (!ok) rt::log("saves: %s can't be read", qilin::utf8_path(host).c_str());
+        return ok ? kReady : kIoError;
+    };
+    return read;
 }
 // The SDK's CARDWriteAsync looks for the file and its bounds first (__CARDSeek, LIMIT), and only then
 // at whole sectors, with the card taken: that FATAL_ERROR is CARDGetResultCode's too.
@@ -1258,64 +1332,133 @@ Outcome do_set_status(Cpu& c, uint32_t slot, uint32_t no, uint32_t stat) {
 }
 
 // ---- ending a call
+void begin_transfer(Card& k, const Outcome&) { k.busy = true; }
+void end_transfer(Card& k) { k.busy = false; }
 // A transfer's result once the card's time is over: NOCARD if it was pulled out
-// meanwhile (and the detach callback told), else the change made.
-int32_t settle(uint32_t slot, const Outcome& o) {
+// meanwhile (and the detach callback told), else the change made. `looked`: what the
+// look at its files came to (Outcome::ahead).
+int32_t settle(uint32_t slot, const Outcome& o, int32_t looked = kReady) {
     if (slot >= kSlots) return kFatal;  // (callers pass a valid slot; this tells GCC's bounds check so)
     Card& k = g_cards[slot];
-    const bool present = card_present(slot);
+    const bool present = card_in(slot);
     if (k.mounted && !present) detach(slot);
     if (!present || (o.commit && !k.mounted)) return kNoCard;
+    if (looked != kReady) return looked;
     const int32_t result = o.commit ? o.commit() : o.result;
     if (o.mount && result == kReady && k.mounted) k.mount_done = true;
     return result;
 }
-void finish(Cpu& c, uint32_t slot, const Outcome& o, const char* who) {
-    int32_t result = o.result;
-    if (o.transfer && o.ticks) {
-        if (in_interrupt()) rt::fatal(&c, "%s from an interrupt: it would wait for the card there for ever", who);
-        Card& k = g_cards[slot];
-        k.busy = true;
-        change_begins(o.commit);
-        run_after(o.ticks, [slot](Cpu& cc) {
-            g_cards[slot].busy = false;
-            wake_all(cc, kWaitKey + slot);
-        });
-        while (k.busy) wait_on(c, kWaitKey + slot);
+// A call under way, until its time is up; a change in it may be made sooner (card_finish_now), its
+// result then kept for the callback, or for the thread asleep in a synchronous one.
+struct UnderWay {
+    uint32_t slot = 0;
+    Outcome o{kReady, 0, false, {}};
+    bool settled = false;
+    int32_t result = kReady;
+    bool posted = false;            // its change, or its look at the files, is made on the card's own thread...
+    std::atomic<bool> made{false};  // ...and is made, its result in `result`
+};
+qilin::host::FileWorker& card_writer() {
+    static qilin::host::FileWorker& w = *new qilin::host::FileWorker;
+    return w;
+}
+std::vector<std::shared_ptr<UnderWay>> g_under_way;
+void post_to_card(const std::shared_ptr<UnderWay>& u, std::function<int32_t()> Outcome::* work) {
+    u->posted = true;
+    g_cards[u->slot].writing = true;
+    card_writer().post([u, work] {
+        try {
+            u->result = (u->o.*work)();
+        } catch (const std::exception& e) {
+            rt::log("saves: the memory card's files failed: %s", e.what());
+            u->result = kIoError;
+        }
+        look_at_card(u->slot);  // (pulled out meanwhile? and the room it left)
+        u->made.store(true, std::memory_order_release);
+        return std::string();
+    });
+}
+// A mount reads the head of every file in the card's folder, and a read its file: begun on the card's
+// own thread with the call, inside the time the card takes anyway. (On the game's thread, a disk that
+// had gone to sleep, a network folder or a virus scanner held the picture and the sound for it.)
+std::shared_ptr<UnderWay> begin_call(uint32_t slot, Outcome o) {
+    begin_transfer(g_cards[slot], o);
+    g_cards[slot].result = kBusy;
+    if (o.changes()) change_begins();
+    auto u = std::make_shared<UnderWay>();
+    u->slot = slot, u->o = std::move(o);
+    g_under_way.push_back(u);
+    if (u->o.ahead) {
+        if (g_card_off_thread) post_to_card(u, &Outcome::ahead);
+        else u->result = u->o.ahead();
     }
-    if (o.transfer) result = settle(slot, o);
-    if (o.transfer && o.ticks) change_ends(o.commit);
+    return u;
+}
+int32_t settle_once(UnderWay& u) {
+    if (!u.settled) {
+        if (u.posted) {
+            if (!u.made.load(std::memory_order_acquire)) (void)card_writer().wait();
+            g_cards[u.slot].writing = false;
+        }
+        if (!u.posted || u.o.ahead) u.result = settle(u.slot, u.o, u.o.ahead ? u.result : kReady);
+        u.settled = true;
+        if (u.o.changes()) change_ends();
+    }
+    return u.result;
+}
+// The card's time is up: the call ends, and `then` is given its result. A change to the card's files is
+// written whole and flushed to the disk twice (the save history's copy, then the save), 10 to 150 ms
+// on a hard disk and more on a busy one: made on the game's thread, the picture and the sound stood
+// still for it at every save. It is made on a thread of its own, with the card busy meanwhile as it
+// has been, and looked at again each half millisecond until it is done.
+// (The change is made as the card's time ends, not once a sleeping thread runs again: a reset waits for
+// the card with the other threads stopped, and a thread ended in its sleep left its change under way.)
+void complete(Cpu& c, const std::shared_ptr<UnderWay>& u, std::function<void(Cpu&, int32_t)> then) {
+    if (g_card_off_thread && !u->settled && !u->posted && u->o.changes() && g_cards[u->slot].mounted && card_in(u->slot))
+        post_to_card(u, &Outcome::commit);
+    if (u->posted && !u->settled && !u->made.load(std::memory_order_acquire)) {
+        run_after(kTimerHz / 2000, [u, then = std::move(then)](Cpu& cc) { complete(cc, u, then); });
+        return;
+    }
+    end_transfer(g_cards[u->slot]);
+    const int32_t result = settle_once(*u);
+    std::erase(g_under_way, u);
+    g_cards[u->slot].result = result;
+    then(c, result);
+}
+void finish(Cpu& c, uint32_t slot, Outcome o, const char* who) {
+    int32_t result = o.result;
+    const bool waited = o.transfer && o.ticks, held = o.held;
+    if (waited) {
+        if (in_interrupt()) rt::fatal(&c, "%s from an interrupt: it would wait for the card there for ever", who);
+        const uint64_t ticks = o.ticks;
+        // (Its own call's end: another thread may have the card again by the time this one runs.)
+        const auto ended = std::make_shared<std::optional<int32_t>>();
+        run_after(ticks, [slot, u = begin_call(slot, std::move(o)), ended](Cpu& cc) {
+            complete(cc, u, [slot, ended](Cpu& at, int32_t made) {
+                *ended = made;
+                wake_all(at, kWaitKey + slot);
+            });
+        });
+        while (!*ended) wait_on(c, kWaitKey + slot);
+        result = **ended;
+    } else if (o.transfer) {
+        result = settle(slot, o, o.ahead ? o.ahead() : kReady);
+    }
     // CARDGetResultCode's answer: what the SDK keeps in the control block, which CARDProbeEx leaves alone.
-    if (slot < kSlots && o.held && std::strcmp(who, "CARDProbeEx") != 0) g_cards[slot].result = result;
+    if (slot < kSlots && held && std::strcmp(who, "CARDProbeEx") != 0) g_cards[slot].result = result;
     if (devices_log()) {
         // (The game probes both slots every frame: only a change of answer is worth a line.)
         static int32_t probed[kSlots] = {1, 1};
         const bool probe = std::strcmp(who, "CARDProbeEx") == 0 && slot < kSlots;
         if (!probe || probed[slot] != result)
-            rt::log("card: %s (slot %u) = %d%s", who, slot, result, o.transfer && o.ticks ? ", after the card's time" : "");
+            rt::log("card: %s (slot %u) = %d%s", who, slot, result, waited ? ", after the card's time" : "");
         if (probe) probed[slot] = result;
     }
     c.r[3] = static_cast<uint32_t>(result);
 }
 // The asynchronous forms: a refusal is returned; otherwise READY, and the
 // result goes to callback(slot, result) when the card is done.
-// An asynchronous call under way, until its time is up; a change in it may be made sooner
-// (card_finish_now), its result then kept for the callback.
-struct UnderWay {
-    uint32_t slot;
-    Outcome o;
-    bool settled = false;
-    int32_t result = kReady;
-};
-std::vector<std::shared_ptr<UnderWay>> g_under_way;
-int32_t settle_once(UnderWay& u) {
-    if (!u.settled) {
-        u.result = settle(u.slot, u.o);
-        u.settled = true;
-        change_ends(u.o.commit);
-    }
-    return u.result;
-}
 void finish_async(Cpu& c, uint32_t slot, Outcome o, uint32_t callback) {
     if (!o.transfer) {
         if (devices_log()) rt::log("card: an asynchronous call (slot %u) = %d", slot, o.result);
@@ -1323,20 +1466,13 @@ void finish_async(Cpu& c, uint32_t slot, Outcome o, uint32_t callback) {
         c.r[3] = static_cast<uint32_t>(o.result);
         return;
     }
-    g_cards[slot].busy = true;
-    g_cards[slot].result = kBusy;
-    change_begins(o.commit);
     const uint64_t ticks = o.ticks;
-    auto u = std::make_shared<UnderWay>(UnderWay{slot, std::move(o)});
-    g_under_way.push_back(u);
-    run_after(ticks, [slot, u, callback](Cpu& cc) {
-        g_cards[slot].busy = false;
-        const int32_t result = settle_once(*u);
-        std::erase(g_under_way, u);
-        g_cards[slot].result = result;
-        if (devices_log()) rt::log("card: an asynchronous call (slot %u) = %d, by callback", slot, result);
-        wake_all(cc, kWaitKey + slot);
-        if (callback) guest_callback(cc, callback, slot, static_cast<uint32_t>(result));
+    run_after(ticks, [slot, u = begin_call(slot, std::move(o)), callback](Cpu& cc) {
+        complete(cc, u, [slot, callback](Cpu& at, int32_t result) {
+            if (devices_log()) rt::log("card: an asynchronous call (slot %u) = %d, by callback", slot, result);
+            wake_all(at, kWaitKey + slot);
+            if (callback) guest_callback(at, callback, slot, static_cast<uint32_t>(result));
+        });
     });
     c.r[3] = static_cast<uint32_t>(kReady);
 }
@@ -1353,6 +1489,7 @@ void CARDInit(Cpu&) {
                   qilin::utf8_path(card_folder(0)).c_str(), ec.message().c_str());
     rt::log("saves: memory card A is %s%s", qilin::utf8_path(card_folder(0)).c_str(),
             card_present(1) ? ", and there is a card B beside it" : "");
+    for (uint32_t slot = 0; slot < kSlots; ++slot) look_at_card(slot);
 }
 void CARDProbeEx(Cpu& c) { finish(c, c.r[3], do_probe(c.r[3], c.r[4], c.r[5]), "CARDProbeEx"); }  // (slot, memSize*, sectorSize*)
 void CARDMountAsync(Cpu& c) { finish_async(c, c.r[3], do_mount(c.r[3], c.r[5]), c.r[6]); }       // (..., attach)
@@ -1433,7 +1570,7 @@ bool card_busy() {
 unsigned card_finish_now() {
     unsigned made = 0;
     for (const auto& u : std::vector(g_under_way))
-        if (u->o.commit && !u->settled) {
+        if (u->o.changes() && !u->settled) {
             settle_once(*u);
             ++made;
         }
@@ -1480,7 +1617,7 @@ std::string shown_text(const uint8_t* bytes, size_t most) {
 std::vector<CardSave> card_saves(uint32_t slot, std::vector<std::string>* problems) {
     std::vector<CardSave> out;
     if (slot >= kSlots || !card_present(slot)) return out;
-    const std::vector<Entry> files = folder_entries(slot, problems);
+    const std::vector<Entry> files = folder_entries(slot, problems, nullptr, !g_cards[slot].writing);  // (a mount or a change may be under way on the card's thread)
     for (size_t i = 0; i < files.size(); ++i) {
         const Entry& f = files[i];
         CardSave s;
@@ -1513,7 +1650,7 @@ std::vector<CardSave> card_saves(uint32_t slot, std::vector<std::string>* proble
 uint32_t card_blocks_used(uint32_t slot) {
     uint32_t used = 0;
     if (slot < kSlots && card_present(slot))
-        for (const Entry& f : folder_entries(slot, nullptr)) used += blocks_of(f);
+        for (const Entry& f : folder_entries(slot, nullptr, nullptr, !g_cards[slot].writing)) used += blocks_of(f);
     return used;
 }
 
@@ -1616,6 +1753,17 @@ bool set_card_inserted(uint32_t slot, bool in, std::string& error) {
         return false;
     }
     if (in == card_present(slot)) return true;
+    // (What the game is told of the slot is new at once, and a look under way is out of date.)
+    struct Changed {
+        ~Changed() {
+            {
+                const std::lock_guard hold(g_looks[1].lock);
+                ++g_looks[1].changes;
+            }
+            look_at_card(1);
+        }
+    };
+    const Changed changed;
     fs::path removed = card_folder(slot);
     removed += ".removed";
     std::error_code ec;

@@ -13,8 +13,14 @@ namespace billy {
 // them the card's own).
 inline constexpr uint32_t kCardMegabits = 16, kCardSectorSize = 8192, kCardBlocks = 251;
 
-// Whether slot 0 (A) or 1 (B) holds a card.
+// The card's files are written, and looked at, on a thread of the card's own, as in play (main.cpp); off,
+// on the caller's (the tests).
+inline bool g_card_off_thread = false;
+// Whether slot 0 (A) or 1 (B) holds a card: a look at the disk, now.
 bool card_present(uint32_t slot);
+// The same for the game's threads, which ask every frame: the last look's answer, made on the card's own
+// thread, up to a quarter of a second old (with g_card_off_thread off, a look now).
+bool card_in(uint32_t slot);
 // Whether a card is in the middle of a call (a write committed when its time is up): the game's
 // thread's, as the cards are.
 bool card_busy();

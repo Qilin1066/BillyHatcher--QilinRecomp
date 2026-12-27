@@ -14,6 +14,7 @@
 #include <optional>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 #if !defined(_WIN32)
 #include <unistd.h>
@@ -115,6 +116,94 @@ int main(int argc, char** argv) {
     const auto free_bytes = [&] { return call("CARDFreeBlocks", 0, out, out + 4) == 0 ? static_cast<int32_t>(rt::peek32(out)) : -1; };
     const auto free_files = [&] { return rt::peek32(out + 4); };
     const fs::path save = folder / "card-a" / "GEZE8P-Billy Hatcher.gci";
+
+    // --off-thread: the card's files written and looked at on a thread of its own, as in play (card.hpp's g_card_off_thread).
+    if (argc > 1 && std::string_view(argv[1]) == "--off-thread") {
+        call("CARDInit");
+        billy::g_card_off_thread = true;
+        const fs::path card = folder / "card-a", file = card / "GEZE8P-OffThread.gci";
+        // Each millisecond of the game's is one of this computer's: what the other thread does takes real time.
+        const auto until = [&](const auto& so) {
+            for (int tries = 0; !so() && tries < 4000; ++tries) {
+                advance(cpu, ms(1));
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            return so();
+        };
+        int32_t ended = 0;
+        const auto finished = [&](int32_t returned) {
+            if (returned != 0) return returned;
+            const bool came = until([&] {
+                for (size_t k = 0; k < callbacks.size(); ++k)
+                    if (callbacks[k].fn == done) {
+                        ended = static_cast<int32_t>(callbacks[k].a1);
+                        callbacks.erase(callbacks.begin() + static_cast<std::ptrdiff_t>(k));
+                        return true;
+                    }
+                return false;
+            });
+            return came ? ended : -999;
+        };
+        const auto mounted = [&] { return finished(call("CARDMountAsync", 0, buffer, 0, done)); };
+        set(name2, "OffThread");
+        const uint64_t began = now;
+        check(mounted() == 0 && finished(call("CARDCreateAsync", 0, name2, 8192, info2, done)) == 0 && now - began >= ms(600) && fs::exists(file),
+              "a call ends once its file is there, and not before the card's own time");
+        std::memset(rt::guest_ptr(buffer), 0x5A, 8192);
+        const int32_t started = call("CARDWriteAsync", info2, buffer, 8192, 0, done);
+        check(started == 0 && billy::card_saving(0) && call("CARDOpen", 0, name2, info) == -1, "a write under way keeps the card busy");
+        check(finished(started) == 0 && bytes(file).size() == 64 + 8192 && bytes(file).find_first_not_of('\x5A', 64) == std::string::npos,
+              "and its callback comes once the file is written");
+        std::memset(rt::guest_ptr(buffer2), 0, 0x400);
+        check(finished(call("CARDReadAsync", info2, buffer2, 0x200, 0x200, done)) == 0 && *rt::guest_ptr(buffer2) == 0x5A &&
+                  *rt::guest_ptr(buffer2 + 0x1FF) == 0x5A && *rt::guest_ptr(buffer2 + 0x200) == 0,
+              "a read fills the buffer, and only it");
+        const fs::path aside = folder / "aside.gci";
+        fs::rename(file, aside);
+        check(finished(call("CARDReadAsync", info2, buffer2, 0x200, 0, done)) == -5, "a file that has gone: an I/O error");
+        fs::rename(aside, file);
+        call("CARDUnmount", 0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));  // (a look at the slot under way: the folder is taken away next)
+        fs::rename(card, folder / "card-gone");
+        const auto probed = [&](int32_t wanted) { return until([&] { return call("CARDProbeEx", 0, out, out + 4) == wanted; }); };
+        check(probed(-3) && call("CARDMountAsync", 0, buffer, 0, done) == -3, "a card pulled out: the probe says so a moment later, and it can't be mounted");
+        fs::rename(folder / "card-gone", card);
+        check(probed(0) && mounted() == 0 && call("CARDOpen", 0, name2, info2) == 0, "put back, it mounts with its save");
+        call("CARDWriteAsync", info2, buffer, 8192, 0, done);
+        check(billy::card_finish_now() == 1, "a change asked to be made now is made");
+        check(finished(0) == 0 && finished(call("CARDDeleteAsync", 0, name2, done)) == 0 && !fs::exists(file), "and its call ends in its own time");
+        // The cases of a save another program holds.
+        set(name2, "Held.sav");
+        held_cases::Card held;
+        held.folder = card;
+        held.game = "GEZE8P";
+        held.unmount = [&] {
+            call("CARDUnmount", 0);
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        };
+        held.mount = [&] {
+            (void)probed(0);
+            return static_cast<int>(mounted());
+        };
+        held.open = [&] { return static_cast<int>(call("CARDOpen", 0, name2, info2)); };
+        held.create = [&] { return static_cast<int>(finished(call("CARDCreateAsync", 0, name2, 0x2000, info2, done))); };
+        held.first_byte = [&] { return finished(call("CARDReadAsync", info2, buffer2, 0x200, 0, done)) == 0 ? static_cast<int>(*rt::guest_ptr(buffer2)) : -1; };
+        held.said = billy::take_card_problem;
+        held.import = [&](const fs::path& from, std::string& why) {
+            std::string said;
+            return billy::card_import(0, from, false, said, why);
+        };
+        held.listed = [&](const std::string& wanted) -> std::string {
+            using Copy = billy::CardSave::Copy;
+            for (const auto& s : billy::card_saves(0))
+                if (s.file.filename() == wanted) return s.copy == Copy::only ? "only" : s.copy == Copy::used ? "used" : "left out";
+            return "";
+        };
+        held_cases::run(held, [](bool ok, const char* what) { check(ok, what); });
+        fs::remove_all(folder);
+        std::printf("%s\n", failures ? "FAILED" : "all passed");
+        return failures ? 1 : 0;
+    }
 
     // ---- cards and slots
     // ---- a save another program holds, and the "~2" copy earlier versions made of one (held_card_cases.hpp)
