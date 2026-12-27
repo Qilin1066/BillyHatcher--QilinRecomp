@@ -53,6 +53,8 @@ public:
     void discard_held();
     const interp::Blender::Counts& pairing() const;
     double between_gpu_ms() const;
+    uint64_t between_gpu_ns() const;
+    uint64_t between_timed() const;
     // The EFB's scale from the next frame drawn (1 to 8): it is made again at
     // the new size between two frames, with the picture it held (its depth
     // starts at the far plane, as the game's own clear leaves it). Copies made

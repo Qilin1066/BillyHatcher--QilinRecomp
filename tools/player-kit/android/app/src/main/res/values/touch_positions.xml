@@ -1,0 +1,7 @@
+<resources>
+    <string name="arrange_touch_controls">Arrange touch controls</string>
+    <string name="touch_place_prompt">Choose a control, then tap or drag to place it.</string>
+    <string name="reset_touch_places">Reset positions</string>
+    <string name="finish_touch_places">Done</string>
+    <string name="touch_stick_name">Stick</string>
+</resources>

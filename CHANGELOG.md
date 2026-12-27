@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+- PNG textures and captures work in long Windows paths.
+- An interrupted save restoration can finish after its staged file has been moved.
+- Android: choose where each touch control sits before playing.
+- On iPad, Low Power Mode can reduce optional frames.
+- When the GPU falls behind with interpolation enabled, the game draws fewer extra frames.
+
 - Settings menu, Controls page: "Test the controllers" shows each controller's sticks, triggers and buttons as you move them, and its battery.
 - Sound can be switched off and on with a key or button of your choice (Controls page) or in the menu. The volume stays as it was.
 - Sound: the same on both sides (mono), a balance between left and right, and a night mode that makes loud moments quieter and quiet ones louder. All are off until you choose them.

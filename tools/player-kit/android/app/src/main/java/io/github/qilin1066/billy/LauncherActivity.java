@@ -180,6 +180,11 @@ public final class LauncherActivity extends Activity {
         touch.setOnCheckedChangeListener((button, checked) -> preferences.edit().putBoolean("touch", checked).apply());
         percent(view, preferences, "touchSize", "Size of the touch controls", 50, 150);
         percent(view, preferences, "touchOpacity", "Strength of the touch controls", 20, 100);
+        Button arrange = new Button(this);
+        arrange.setText(R.string.arrange_touch_controls);
+        arrange.setAllCaps(false);
+        arrange.setOnClickListener(v -> startActivity(new Intent(this, ArrangeActivity.class)));
+        view.addView(arrange);
         CheckBox buzz = new CheckBox(this); buzz.setText(Say.it(this, "Feel each press"));
         buzz.setChecked(preferences.getBoolean("touchBuzz", false)); view.addView(buzz);
         buzz.setOnCheckedChangeListener((button, checked) -> preferences.edit().putBoolean("touchBuzz", checked).apply());

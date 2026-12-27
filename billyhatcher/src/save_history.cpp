@@ -654,7 +654,7 @@ bool apply_request(const fs::path& folder, const fs::path& request, bool& restor
         std::error_code status_error;
         return fs::is_regular_file(fs::symlink_status(file, status_error));
     };
-    if (staged.type() == fs::file_type::not_found && resuming) {
+    if (resuming && (staged.type() == fs::file_type::not_found || ec == std::errc::no_such_file_or_directory)) {
         const auto& proof = preparation.has_expected ? expected : backup;
         if (plain_file(proof) && plain_file(target) && same_save(proof, target)) return finish_request();
         return fail(error, "the staged save is missing and the live save doesn't match the restore");

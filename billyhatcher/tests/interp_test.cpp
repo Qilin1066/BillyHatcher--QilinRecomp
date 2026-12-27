@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "interp.hpp"
+#include "between_load.hpp"
 #include "builds.hpp"
 
 // Only the Blender is exercised: no game matrix loader is installed.
@@ -398,7 +399,33 @@ void turning_texture() {
 }
 
 
+// The pictures between a small GPU can't draw: only as many given up as don't fit, and back with room.
+void giving_up() {
+    interp::BetweenLoad l;
+    interp::BetweenLoad::Second s;
+    s.between = true, s.frames = 60, s.tick_hz = 60, s.picture_hz = 240, s.pictures = 240, s.picture_ms = 3, s.gpu_ms = 5 + 3 * 3;
+    for (int i = 0; i < 100; ++i) (void)l.second(s);
+    check(l.share() == 1 && !l.off(), "a GPU that keeps up keeps all its pictures");
+    s.picture_ms = 6, s.pictures = 150, s.gpu_ms = 6 + 1.5 * 6;
+    unsigned changes = 0;
+    for (int i = 0; i < 4; ++i) changes += l.second(s);
+    check(changes == 1 && l.share() == 2 && !l.off(), "one that misses pictures shows every second, evenly");
+    s.pictures = 120, s.gpu_ms = 12;
+    for (int i = 0; i < 100; ++i) changes += l.second(s);
+    check(changes == 1 && l.share() == 2, "and stays there while there is no room for more");
+    s.gpu_ms = 4, s.picture_ms = 1;
+    for (int i = 0; i < 30; ++i) changes += l.second(s);
+    check(changes == 2 && l.share() == 1, "with room they all come back");
+    l.reset();
+    s.frames = 40, s.pictures = 60, s.picture_ms = 12, s.gpu_ms = 24;
+    for (int i = 0; i < 10; ++i) (void)l.second(s);
+    check(l.off(), "a GPU that can't do the game's own frames draws none between");
+    s.frames = 30, s.pictures = 0, s.gpu_ms = 8, l.reset();
+    for (int i = 0; i < 100; ++i) (void)l.second(s);
+    check(!l.off() && l.share() == 1, "a scene at half the rate with the GPU at rest isn't its fault");
+}
 int main() {
+    giving_up();
     qilin::set_running_build(qilin::pinned_build());
     late_phase();  // (the places of GEZE8P, the build these tests are written for: builds.cpp)
     projection_cuts();

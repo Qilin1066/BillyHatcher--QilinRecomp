@@ -1,0 +1,7 @@
+<resources>
+    <string name="arrange_touch_controls">Touch-Steuerung anordnen</string>
+    <string name="touch_place_prompt">Wähle ein Element und platziere es durch Tippen oder Ziehen.</string>
+    <string name="reset_touch_places">Positionen zurücksetzen</string>
+    <string name="finish_touch_places">Fertig</string>
+    <string name="touch_stick_name">Stick</string>
+</resources>

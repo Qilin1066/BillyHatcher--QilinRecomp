@@ -17,6 +17,23 @@ namespace qilin::host {
 // Android's thermal status, 0 none to 6 shutdown. Hot from "severe" on, until it is "light" again: not to and fro at the edge.
 constexpr bool hot_after(bool hot, int status) { return hot ? status >= 2 : status >= 3; }
 
+#if defined(QILIN_IOS)
+namespace detail {
+inline id phone_process_info() {
+    static const id info = [] {
+        const auto type = objc_getClass("NSProcessInfo");
+        return type ? reinterpret_cast<id (*)(Class, SEL)>(objc_msgSend)(type, sel_registerName("processInfo")) : id{};
+    }();
+    return info;
+}
+
+inline bool phone_low_power_mode() {
+    const id info = phone_process_info();
+    return info && reinterpret_cast<BOOL (*)(id, SEL)>(objc_msgSend)(info, sel_registerName("isLowPowerModeEnabled"));
+}
+}  // namespace detail
+#endif
+
 inline int thermal_status() {
 #if defined(__ANDROID__)
     static AThermalManager* const manager = AThermal_acquireManager();  // (for as long as the program runs)
@@ -24,8 +41,7 @@ inline int thermal_status() {
     return status > 0 ? status : 0;
 #elif defined(QILIN_IOS)
     // [NSProcessInfo.processInfo thermalState]: 0 nominal, 1 fair, 2 serious (Android's severe), 3 critical.
-    const auto type = objc_getClass("NSProcessInfo");
-    const id info = type ? reinterpret_cast<id (*)(id, SEL)>(objc_msgSend)(reinterpret_cast<id>(type), sel_registerName("processInfo")) : id{};
+    const id info = detail::phone_process_info();
     if (!info) return 0;
     const long state = reinterpret_cast<long (*)(id, SEL)>(objc_msgSend)(info, sel_registerName("thermalState"));
     return state <= 0 ? 0 : state == 1 ? 1 : static_cast<int>(state) + 1;
@@ -48,6 +64,8 @@ inline bool saves_power() {
     env->DeleteLocalRef(type);
     env->DeleteLocalRef(activity);
     return saves;
+#elif defined(QILIN_IOS)
+    return detail::phone_low_power_mode();
 #else
     return false;
 #endif

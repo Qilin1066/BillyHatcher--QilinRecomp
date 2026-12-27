@@ -1,0 +1,7 @@
+<resources>
+    <string name="arrange_touch_controls">Colocar los controles táctiles</string>
+    <string name="touch_place_prompt">Elige un control y toca o arrastra para colocarlo.</string>
+    <string name="reset_touch_places">Restablecer posiciones</string>
+    <string name="finish_touch_places">Listo</string>
+    <string name="touch_stick_name">Palanca</string>
+</resources>

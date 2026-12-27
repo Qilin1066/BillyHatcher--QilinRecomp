@@ -1,0 +1,7 @@
+<resources>
+    <string name="arrange_touch_controls">Disposer les commandes tactiles</string>
+    <string name="touch_place_prompt">Choisissez une commande, puis touchez ou faites glisser pour la placer.</string>
+    <string name="reset_touch_places">Réinitialiser les positions</string>
+    <string name="finish_touch_places">Terminé</string>
+    <string name="touch_stick_name">Stick</string>
+</resources>

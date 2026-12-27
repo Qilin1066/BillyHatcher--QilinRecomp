@@ -128,6 +128,26 @@ int main() {
     check(save_png(unpaired, 2, 1, original.data(), error) && matches(unpaired, original),
           "native UTF-16 filenames are used directly for both writing and reading");
 #endif
+#if defined(_WIN32)
+    {
+        const auto deep = root / std::wstring(180, L'a') / std::wstring(180, L'b');
+        auto native_dir = deep;
+        native_dir.make_preferred();
+        const fs::path extended(L"\\\\?\\" + native_dir.native());
+        const auto image = deep / fs::path(u8"long-\u4fdd\u5b58.png");
+        std::error_code setup;
+        fs::create_directories(extended, setup);
+        const std::vector<uint8_t> sample{17, 34, 51, 127};
+        std::vector<uint8_t> came;
+        std::string why;
+        uint32_t loaded_width = 0, loaded_height = 0;
+        const bool roundtrip = !setup && save_png(image, 1, 1, sample.data(), why) &&
+            load_png(image, loaded_width, loaded_height, came, why) && loaded_width == 1 && loaded_height == 1 && came == sample;
+        if (!roundtrip) std::fprintf(stderr, "long PNG: %s\n", why.c_str());
+        check(roundtrip, "PNG round trip past the Windows path limit");
+        fs::remove_all(extended.parent_path(), setup);
+    }
+#endif
     fs::remove_all(root);
     return failures != 0;
 }

@@ -1,0 +1,7 @@
+<resources>
+    <string name="arrange_touch_controls">Disponi i comandi touch</string>
+    <string name="touch_place_prompt">Scegli un comando, poi tocca o trascina per posizionarlo.</string>
+    <string name="reset_touch_places">Ripristina posizioni</string>
+    <string name="finish_touch_places">Fatto</string>
+    <string name="touch_stick_name">Levetta</string>
+</resources>

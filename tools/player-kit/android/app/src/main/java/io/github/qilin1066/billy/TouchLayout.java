@@ -18,7 +18,8 @@ final class TouchLayout {
     static final class Button {
         final String label;
         final int code;
-        final float x, y, radius;
+        float x, y;
+        final float radius;
         Button(String label, int code, float x, float y, float radius) {
             this.label = label; this.code = code; this.x = x; this.y = y; this.radius = radius;
         }
@@ -34,6 +35,7 @@ final class TouchLayout {
     // them half a thumb wide. Android advises 48 dp for one, so there they keep that and stand closer together.
     private static final float NARROW = .7f;
     final float scale;
+    private final float areaLeft, areaTop, areaWidth, areaHeight;
     final Button stick, camera;
     final Button[] buttons;
     private final float cameraLeft;  // camera drags start right of this
@@ -45,6 +47,10 @@ final class TouchLayout {
     }
     // `size`: the player's own, as a part of the usual. Larger only as far as Z stays clear of R.
     TouchLayout(float width, float height, float density, float left, float top, float right, float bottom, float size) {
+        areaLeft = left;
+        areaTop = top;
+        areaWidth = width - left - right;
+        areaHeight = height - top - bottom;
         float w = width-left-right, h = height-top-bottom, edge = height-bottom, end = width-right;
         float fit = Math.min(w/800, h/420);
         boolean narrow = fit > 0 && fit < NARROW*density;
@@ -87,6 +93,56 @@ final class TouchLayout {
         camera = new Button("Camera", CAMERA, 0, 0, 60*scale);
         cameraLeft = left+w/2;
     }
+    // Store each centre relative to the usable screen, independent of density and orientation.
+    Button[] movableButtons() {
+        Button[] fixed = {stick};
+        Button[] all = java.util.Arrays.copyOf(buttons, buttons.length + fixed.length);
+        System.arraycopy(fixed, 0, all, buttons.length, fixed.length);
+        return all;
+    }
+
+    private static String placeKey(Button button) { return Integer.toString(button.code); }
+
+    void applyPlaces(String places) {
+        if (places == null || places.isEmpty() || areaWidth <= 0 || areaHeight <= 0) return;
+        Button[] controls = movableButtons();
+        for (String item : places.split(";")) {
+            int equals = item.indexOf('='), comma = item.indexOf(',', equals + 1);
+            if (equals < 0 || comma < 0) continue;
+            try {
+                float x = Float.parseFloat(item.substring(equals + 1, comma));
+                float y = Float.parseFloat(item.substring(comma + 1));
+                if (!Float.isFinite(x) || !Float.isFinite(y) || x < 0 || y < 0 || x > 1 || y > 1) continue;
+                String key = item.substring(0, equals);
+                for (Button control : controls)
+                    if (placeKey(control).equals(key)) moveButton(control, areaLeft + x * areaWidth, areaTop + y * areaHeight);
+            } catch (NumberFormatException ignored) {
+                // An unreadable position leaves the normal placement in use.
+            }
+        }
+    }
+
+    private static float inside(float coordinate, float start, float length, float radius) {
+        if (length < radius * 2) return start + length / 2;
+        return Math.max(start + radius, Math.min(start + length - radius, coordinate));
+    }
+
+    void moveButton(Button control, float x, float y) {
+        control.x = inside(x, areaLeft, areaWidth, control.radius);
+        control.y = inside(y, areaTop, areaHeight, control.radius);
+    }
+
+    String placesWith(String places, Button control) {
+        if (areaWidth <= 0 || areaHeight <= 0) return places;
+        String key = placeKey(control) + "=";
+        StringBuilder updated = new StringBuilder();
+        if (places != null)
+            for (String item : places.split(";"))
+                if (!item.isEmpty() && !item.startsWith(key)) updated.append(item).append(';');
+        return updated.append(key).append((control.x - areaLeft) / areaWidth).append(',')
+            .append((control.y - areaTop) / areaHeight).append(';').toString();
+    }
+
     void mode(boolean enabled, boolean menu) {
         if (this.enabled != enabled || this.menu != menu) clear();
         this.enabled = enabled; this.menu = menu;

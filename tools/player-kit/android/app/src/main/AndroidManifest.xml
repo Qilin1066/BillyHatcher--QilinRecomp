@@ -18,6 +18,7 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <activity android:name=".ArrangeActivity" android:exported="false" android:screenOrientation="sensorLandscape" />
         <activity android:name=".GameActivity" android:exported="false" android:screenOrientation="sensorLandscape" android:process="${qilinGameProcess}"
             android:configChanges="keyboard|keyboardHidden|orientation|screenLayout|screenSize|smallestScreenSize|uiMode|navigation|density|fontScale|fontWeightAdjustment|locale|layoutDirection|colorMode|touchscreen|mcc|mnc|grammaticalGender"
             android:theme="@android:style/Theme.NoTitleBar.Fullscreen" />

@@ -14,6 +14,21 @@ public final class TouchLayoutTest {
         return found;
     }
     public static void main(String[] args) {
+        TouchLayout custom = new TouchLayout(1920, 1080, 3, 40, 0, 0, 24);
+        TouchLayout.Button movable = custom.stick;
+        float oldX = movable.x;
+        custom.applyPlaces("malformed=NaN,0.2;");
+        check(movable.x == oldX, "invalid saved positions leave the usual place");
+        custom.moveButton(movable, 960, 480);
+        String savedPosition = custom.placesWith(null, movable);
+        TouchLayout restored = new TouchLayout(1920, 1080, 3, 40, 0, 0, 24);
+        restored.applyPlaces(savedPosition);
+        check(Math.abs(restored.stick.x - 960) < .01f && Math.abs(restored.stick.y - 480) < .01f,
+            "saved positions use the same layout as gameplay");
+        restored.moveButton(restored.stick, -50, -50);
+        check(restored.stick.x - restored.stick.radius >= 39.99f && restored.stick.y - restored.stick.radius >= -.01f,
+            "moved controls stay inside display insets");
+
         TouchLayout l=new TouchLayout(1920,1080,3,40,0,0,24);
         l.mode(true,false);
         TouchLayout.Button a=button(l,TouchLayout.A), b=button(l,TouchLayout.B), x=button(l,TouchLayout.X), y=button(l,TouchLayout.Y);

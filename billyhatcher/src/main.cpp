@@ -55,6 +55,7 @@
 #include "enhance.hpp"
 #include "hud.hpp"
 #include "interp.hpp"
+#include "between_load.hpp"
 #include "input.hpp"
 #include "input_map.hpp"
 #include "latency.hpp"
@@ -346,6 +347,11 @@ static std::unique_ptr<billy::gx::Frame> present_wait_until(uint64_t target_ns) 
     return nullptr;
 }
 
+// Main-thread statistics for deciding how many optional pictures to submit.
+static billy::interp::BetweenLoad between_load;
+static double requested_picture_hz = 0.0;
+static uint64_t between_ns_before = 0, between_timed_before = 0;
+
 static void report_timing(qilin::host::Display* display, billy::Menu* menu, qilin::host::AudioOut* audio, billy::Renderer* renderer = nullptr) {
     namespace rt = qilin::rt;
     using clock = std::chrono::steady_clock;
@@ -374,6 +380,23 @@ static void report_timing(qilin::host::Display* display, billy::Menu* menu, qili
     const uint64_t shown_now = g_pictures_shown.load(std::memory_order_relaxed);
     const unsigned shown_fps = unsigned(shown_now - shown_last);
     shown_last = shown_now;
+    const uint64_t between_ns = renderer ? renderer->between_gpu_ns() : 0;
+    const uint64_t between_timed = renderer ? renderer->between_timed() : 0;
+    const uint64_t ns_before = std::exchange(between_ns_before, between_ns);
+    const uint64_t timed_before = std::exchange(between_timed_before, between_timed);
+    billy::interp::BetweenLoad::Second sample;
+    sample.between = renderer && requested_picture_hz > 0 && between_ns >= ns_before && between_timed >= timed_before;
+    sample.frames = logic_fps;
+    sample.tick_hz = g_retrace_hz;
+    sample.picture_hz = requested_picture_hz;
+    sample.pictures = shown_fps;
+    // The primary renderer's timestamps exclude synthesis for the pictures between frames.
+    if (sample.between && logic_fps && gpu_ms > 0) sample.gpu_ms = gpu_ms + double(between_ns - ns_before) / 1e6 / logic_fps;
+    if (sample.between && between_timed > timed_before) sample.picture_ms = double(between_ns - ns_before) / 1e6 / double(between_timed - timed_before);
+    if (between_load.second(sample)) {
+        if (between_load.off()) rt::log("GPU load: using the game's own frame rate for now");
+        else rt::log("GPU load: showing one picture in %u at the requested display rate", between_load.share());
+    }
     const bool between = renderer && g_between_shown;
     const billy::interp::Blender::Counts pairs = between ? renderer->pairing() : billy::interp::Blender::Counts{};
     double present_wait = 0.0;
@@ -1175,6 +1198,8 @@ int main(int argc, char** argv) {
         menu.reset();
         if (display) display->set_pipeline_cache(VK_NULL_HANDLE);
         renderer.reset();
+        between_load.reset();
+        between_ns_before = between_timed_before = 0;
         // The driver may be away for a while (being updated): the window waits for it, and can be closed.
         if (display && losses.size() < kLosses) {
             main_doing("waiting for a graphics card after the device was lost");
@@ -1639,17 +1664,40 @@ int main(int argc, char** argv) {
         const double display_hz = present_hz_override > 0 ? present_hz_override : billy::g_display_hz.load(std::memory_order_relaxed);
         // While the phone saves its battery or is hot, no pictures between the game's beyond 60 a second: each of its own as it comes.
         const bool saving = billy::g_saves_power.load(std::memory_order_relaxed);
-        const billy::FrameRate rate_now = saving && settings.frame_rate != billy::FrameRate::sixty && (settings.frame_rate != billy::FrameRate::custom || settings.frame_rate_hz > 60)
+        const billy::FrameRate requested_rate = saving && settings.frame_rate != billy::FrameRate::sixty && (settings.frame_rate != billy::FrameRate::custom || settings.frame_rate_hz > 60)
                                            ? billy::FrameRate::original : settings.frame_rate;
+        const bool adaptive = display->sdl_window() && requested_rate != billy::FrameRate::unlimited &&
+                              requested_rate != billy::FrameRate::original && billy::enhance::frame_rate_supported();
+        double full_picture_hz = requested_rate == billy::FrameRate::custom ? double(settings.frame_rate_hz) : display_hz;
+        if (requested_rate == billy::FrameRate::sixty) full_picture_hz = 0.0;
+        if (display->picture().vsync && display_hz > 0) full_picture_hz = std::min(full_picture_hz, display_hz);
+        requested_picture_hz = adaptive && full_picture_hz > g_retrace_hz * 1.01 ? full_picture_hz : 0.0;
+        const auto request = std::pair{requested_rate, requested_picture_hz};
+        static auto previous_request = request;
+        if (previous_request != request) {
+            previous_request = request;
+            between_load.reset();
+            next_present_ns = 0;
+            seen_at.forget();
+        }
+        const unsigned adaptive_share = requested_picture_hz > 0 && !between_load.off() ? between_load.share() : 1;
+        static unsigned previous_share = 1;
+        if (std::exchange(previous_share, adaptive_share) != adaptive_share) {
+            next_present_ns = 0;
+            seen_at.forget();
+        }
+        const bool reduced = adaptive_share > 1;
+        const billy::FrameRate rate_now = requested_picture_hz > 0 && between_load.off() ? billy::FrameRate::original : requested_rate;
         const bool custom_rate = rate_now == billy::FrameRate::custom;
-        const double present_hz = custom_rate ? double(settings.frame_rate_hz) : display_hz;
+        const double chosen_hz = custom_rate ? double(settings.frame_rate_hz) : display_hz;
+        const double present_hz = reduced ? requested_picture_hz / adaptive_share : chosen_hz;
         // The rate pictures are really presented at, which their phases step by: a number of the
         // player's own above the display's, with vsync, is presented once a refresh (below). Told
         // the number itself, the phases stepped by its fractions of a tick at the display's rate
         // (240 on a 144 Hz display: quarter ticks, a step held for one refresh and two by turns).
         const bool vsync_now = display && display->sdl_window() && display->picture().vsync;
         const double paced_hz = custom_rate && vsync_now && display_hz > 0 && present_hz > display_hz + 0.5 ? display_hz : present_hz;
-        if (billy::enhance::frame_rate_supported()) billy::enhance::set_frame_rate(rate_now, paced_hz);
+        if (billy::enhance::frame_rate_supported()) billy::enhance::set_frame_rate(reduced ? billy::FrameRate::custom : rate_now, paced_hz);
         billy::interp::set_delay(settings.interpolation_delay / 100.0);
         // (At the display's rate on a display no faster than the game there is nothing to put
         // between: the frames as they come, with no tick of latency added.)
