@@ -464,7 +464,7 @@ if(BUILD_TESTING)
     add_test(NAME billyhatcher_pad_test COMMAND billyhatcher_pad_test)
     # The Android touch controller's bridge (android_touch.cpp) without Android: what PADRead gets.
     add_executable(billyhatcher_touch_test billyhatcher/tests/touch_test.cpp ${billy_src}/android_touch.cpp)
-    target_include_directories(billyhatcher_touch_test PRIVATE ${billy_src})
+    target_include_directories(billyhatcher_touch_test PRIVATE ${billy_src} host/include)
     target_link_libraries(billyhatcher_touch_test PRIVATE qilin_warnings)
     add_test(NAME billyhatcher_touch_test COMMAND billyhatcher_touch_test)
     # (With an ARAM block of its own: the real one is the audio layer's.)

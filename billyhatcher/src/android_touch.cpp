@@ -59,6 +59,7 @@ void set_resumed(bool resumed) {
     g_resumed.store(resumed);
 }
 bool settings_open() { return g_settings.load(); }
+bool enabled() { return g_enabled.load(std::memory_order_relaxed); }
 void request_menu() {
     g_input.store(0), g_taps.store(0);
     g_blocked.store(true);

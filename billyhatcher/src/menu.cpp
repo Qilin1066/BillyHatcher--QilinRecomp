@@ -51,6 +51,8 @@ namespace ImGui = qilin::widgets;  // (each text shown is said in the menu's lan
 namespace {
 
 constexpr uint64_t kHintMs = 10000;    // how long the hint shows at the start
+constexpr uint64_t kRestAfterMs = 700, kRestingMs = 250;  // the open menu, untouched (tick)
+constexpr uint64_t kReadoutMs = 125;                      // what lies over the running game
 constexpr uint64_t kBannerMs = 6000;   // and a capture's file name
 constexpr uint64_t kCaptureMs = 6000;  // how long a control waits to be pressed
 constexpr unsigned kCaptureFrames = 4; // F9: this many pictures in a row
@@ -406,6 +408,7 @@ bool Menu::take_reload_textures() {
 }
 
 void Menu::notify(const std::string& text, uint64_t ms) {
+    built_ms_ = 0;  // (shown at once)
     banner_ = text;
     banner_until_ = SDL_GetTicks() + ms;
 }
@@ -432,6 +435,7 @@ bool Menu::save(bool wait) {
 
 bool Menu::handle(const void* event) {
     const SDL_Event& e = *static_cast<const SDL_Event*>(event);
+    if (open_) active_ms_ = SDL_GetTicks();
     if (!ok_) return false;
     if (e.type == SDL_EVENT_LOCALE_CHANGED && s_.menu_language == 0) qilin::text::choose_language(0);
     // Back and Start together open the menu (alone, each is the game's); with the menu open, Start
@@ -647,6 +651,7 @@ void Menu::tick() {
     if (opening_ && game_parked()) {
         opening_ = false, open_ = true, hint_until_ = 0;
         focus_next_ = true;
+        active_ms_ = SDL_GetTicks();
         ImGui::GetIO().ClearInputKeys();
     }
     run_script();
@@ -677,7 +682,17 @@ void Menu::tick() {
         finish_capture();
         capture_stuck_ = false;
     }
+    built_ = false;
     if (open_) {
+        // Untouched for a while the menu is built again four times a second only (a controller plugged
+        // in, a note's end); its last drawing stays. Drawn at the display's rate all the time it was open,
+        // it kept a phone or handheld as busy as the game does.
+        const uint64_t now = SDL_GetTicks();
+        const bool busy = !sdl_backend_ || capture_ >= 0 || wait_release_ || quit_ || close_asked_ || frames_wanted_ || focus_next_ || !drawn_ ||
+                          display_.buttons_for_menu() != 0 || SDL_GetMouseState(nullptr, nullptr) != 0;
+        if (busy) active_ms_ = now;
+        if (now - active_ms_ > kRestAfterMs && now - built_ms_ < kRestingMs) return;
+        built_ = true, built_ms_ = now;
         new_frame();
         if (!peek_) draw_menu();
         ImGui::Render();
@@ -697,6 +712,7 @@ void Menu::tick() {
     }
     const bool hint = SDL_GetTicks() < hint_until_ || SDL_GetTicks() < banner_until_;
     if ((hint || starting_ || s_.performance_overlay) && sdl_backend_) {  // (a scripted menu draws only itself)
+        if (!overlay_due(hint)) return;  // (the last drawing is shown again)
         new_frame();
         if (starting_) draw_starting();
         if (hint) draw_hint();
@@ -706,6 +722,19 @@ void Menu::tick() {
         return;
     }
     drawn_ = false;
+}
+
+// Whether what lies over the running game is built anew: its lines change once a second and its graph is
+// read by eye, so not for each picture (with the slowest frames of twenty seconds sorted out each time).
+// At once when it comes, changes, or the window does.
+bool Menu::overlay_due(bool hint) {
+    const uint64_t now = SDL_GetTicks();
+    const unsigned what = (hint ? 1u : 0u) | (starting_ ? 2u : 0u) | (s_.performance_overlay ? 4u : 0u);
+    int w = 0, h = 0;
+    if (auto* window = static_cast<SDL_Window*>(display_.sdl_window())) SDL_GetWindowSizeInPixels(window, &w, &h);
+    if (drawn_ && what == built_what_ && w == built_w_ && h == built_h_ && now - built_ms_ < kReadoutMs) return false;
+    built_ms_ = now, built_what_ = what, built_w_ = w, built_h_ = h;
+    return true;
 }
 
 bool Menu::frame_times_shown() const { return s_.performance_overlay; }
@@ -870,6 +899,50 @@ void Menu::draw_frame_times() {
     }
     for (const std::string& line : frame_details_) ImGui::TextUnformatted(line.c_str());
     ImGui::End();
+}
+
+// What each player's controller does now: which of the game's controls it presses, its sticks and battery.
+void Menu::live_input() {
+    if (!ImGui::TreeNode("Test the controllers")) return;
+    for (unsigned p = 0; p < kPlayers; ++p) {
+        if (!display_.pad_connected(int(p))) continue;
+        host::PadState pad = display_.pad_state(int(p));
+        const uint32_t down = display_.pad_buttons_for_menu(int(p));
+        int charge = -1;
+        SDL_PowerState power = SDL_POWERSTATE_UNKNOWN;
+        if (SDL_Gamepad* g = SDL_GetGamepadFromID(pad.id)) power = SDL_GetGamepadPowerInfo(g, &charge);
+        ::ImGui::Text("%u: %s", p + 1, display_.player_controller_name(int(p)).c_str());
+        if (charge >= 0 && power != SDL_POWERSTATE_NO_BATTERY) {
+            ImGui::SameLine();
+            ImGui::TextDisabled(power == SDL_POWERSTATE_ON_BATTERY ? "battery %d%%" : "battery %d%%, charging", charge);
+        }
+        std::string pressed;
+        for (unsigned c = 0; c < kControlCount; ++c)
+            for (const Binding& b : s_.players[p].controls[c])
+                if (b.kind == Binding::kPad && (down & b.pad)) {
+                    pressed += std::string(pressed.empty() ? "" : ", ") + qilin::text::say(control_label(Control(c)));
+                    break;
+                }
+        ImGui::TextUnformatted(pressed.empty() ? "-" : pressed.c_str());
+        // The sticks with their dead zone, the triggers as bars.
+        const float r = ImGui::GetFontSize() * 2.0f;
+        const ImVec2 at = ImGui::GetCursorScreenPos();
+        ImDrawList* list = ImGui::GetWindowDrawList();
+        const ImU32 rim = ImGui::GetColorU32(ImGuiCol_TextDisabled), mark = ImGui::GetColorU32(ImGuiCol_CheckMark);
+        const float xs[] = {pad.lx, pad.rx}, ys[] = {pad.ly, pad.ry}, ts[] = {pad.lt, pad.rt};
+        for (int i = 0; i < 2; ++i) {
+            const ImVec2 centre(at.x + r + float(i) * r * 2.5f, at.y + r);
+            list->AddCircle(centre, r, rim);
+            list->AddCircle(centre, r * float(s_.stick_deadzone) / 100.0f, rim);
+            list->AddCircleFilled(ImVec2(centre.x + xs[i] * r, centre.y - ys[i] * r), r * 0.12f, mark);
+            const ImVec2 low(at.x + r * 5.2f + float(i) * r * 0.7f, at.y + 2 * r);
+            list->AddRectFilled(ImVec2(low.x, low.y - 2 * r * ts[i]), ImVec2(low.x + r * 0.45f, low.y), mark);
+            list->AddRect(ImVec2(low.x, at.y), ImVec2(low.x + r * 0.45f, low.y), rim);
+        }
+        ImGui::Dummy(ImVec2(r * 7.0f, 2 * r));
+        ImGui::TextDisabled("A stick resting outside the inner ring drifts: raise the dead zone.");
+    }
+    ImGui::TreePop();
 }
 
 void Menu::draw_hint() {
@@ -1078,6 +1151,7 @@ void Menu::controls_page() {
     ImGui::EndDisabled();
     display_.set_input_thresholds(s_.stick_threshold, s_.trigger_threshold);
 
+    live_input();
     ImGui::SeparatorText("The GameCube controller's controls");
     for (unsigned p = 0; p < kPlayers; ++p) {
         if (p) ImGui::SameLine();
@@ -1398,7 +1472,7 @@ void Menu::display_page() {
         int rate = int(s_.frame_rate);
         ImGui::BeginDisabled(!can);
         if (ImGui::Combo("Frame rate", &rate, kRates, 5)) s_.frame_rate = FrameRate(rate);
-        if (g_saves_power.load(std::memory_order_relaxed)) ImGui::TextDisabled("(60 at most while this device saves its battery)");
+        if (g_saves_power.load(std::memory_order_relaxed)) ImGui::TextDisabled("(60 at most while this device is hot or saves its battery)");
         if (s_.frame_rate == FrameRate::custom) {
             int hz = int(std::clamp(s_.frame_rate_hz, kFrameRateLeast, kFrameRateMost));
             if (ImGui::SliderInt("Pictures a second", &hz, int(kFrameRateLeast), int(kFrameRateMost), "%d", ImGuiSliderFlags_AlwaysClamp | ImGuiSliderFlags_Logarithmic))

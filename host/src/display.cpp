@@ -1411,6 +1411,10 @@ bool Display::poll() {
 }
 
 uint32_t Display::buttons() const { return impl_->buttons; }
+uint32_t Display::pad_buttons_for_menu(int place) const {
+    const Impl::Pad* p = impl_->pad_at(place);
+    return p ? p->state.buttons | p->menu_tapped | p->consumed_buttons : 0;
+}
 uint32_t Display::buttons_for_menu() const {
     uint32_t buttons = impl_->buttons | impl_->menu_pad_buttons;
     if (impl_->menu_mouse_buttons & SDL_BUTTON_LMASK) buttons |= kPadClick;
@@ -1440,6 +1444,22 @@ bool Display::focused() const { return impl_->window && !impl_->background; }
 bool Display::focused() const { return impl_->window && !impl_->background && (SDL_GetWindowFlags(impl_->window) & SDL_WINDOW_INPUT_FOCUS); }
 #endif
 bool Display::in_background() const { return impl_->background; }
+void Display::rest(unsigned ms) {
+    Impl& d = *impl_;
+    // With a controller open SDL's own wait looks at it (and at every window message) a thousand times a second.
+    // Looked at here, every 8 ms; the keyboard, the mouse and the window end the wait at once as ever.
+    if (std::none_of(d.pads.begin(), d.pads.end(), [](const Impl::Pad& pad) { return pad.pad != nullptr; })) {
+        SDL_WaitEventTimeout(nullptr, int(ms));
+        return;
+    }
+    SDL_SetHint(SDL_HINT_AUTO_UPDATE_JOYSTICKS, "0");
+    for (const uint64_t end = SDL_GetTicks() + ms;;) {
+        SDL_UpdateGamepads();
+        const uint64_t now = SDL_GetTicks();
+        if (now >= end || SDL_WaitEventTimeout(nullptr, int(std::min<uint64_t>(end - now, 8)))) break;
+    }
+    SDL_SetHint(SDL_HINT_AUTO_UPDATE_JOYSTICKS, "1");
+}
 std::vector<Display::Controller> Display::controllers() const {
     std::vector<Controller> out;
     for (const Impl::Pad& pad : impl_->pads) {
@@ -1504,7 +1524,10 @@ void Display::set_rumble_strength(unsigned percent) {
 }
 PadState Display::pad_state(int place) const {
     const Impl::Pad* p = impl_->pad_at(place);
-    return p ? p->state : PadState{};
+    if (!p) return {};
+    PadState state = p->state;
+    state.id = SDL_GetGamepadID(p->pad);
+    return state;
 }
 
 // SDL's rumble runs for a set time: each call asks for a quarter of a second,

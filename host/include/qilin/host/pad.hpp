@@ -67,6 +67,7 @@ struct PadState {
     bool connected = false;
     uint32_t buttons = 0;
     float lx = 0, ly = 0, rx = 0, ry = 0, lt = 0, rt = 0;
+    uint32_t id = 0;  // the controller's own (SDL_JoystickID), from Display::pad_state
 };
 
 }  // namespace qilin::host

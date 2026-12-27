@@ -5,6 +5,8 @@
 
 #include "android_touch.hpp"
 #include "touch.hpp"
+#include "tuning.hpp"
+#include "qilin/host/power_saving.hpp"
 
 namespace touch = billy::android_touch;
 using namespace billy;
@@ -88,5 +90,11 @@ int main() {
           "touch controls switched off: a controller's pad is left as it is");
     touch::request_menu();
     check(touch::take_menu_request(), "Settings works with the touch controls switched off");
+    // How hot a phone is, and what holds the picture back (power_saving.hpp, tuning.hpp).
+    using qilin::host::hot_after;
+    check(!hot_after(false, 2) && hot_after(false, 3) && hot_after(true, 2) && !hot_after(true, 1), "hot from severe on, until light again");
+    check(what_limits(60, 59.94, 14, 3, 5) == Limit::none && what_limits(45, 59.94, 21, 3, 5) == Limit::graphics &&
+              what_limits(40, 59.94, 6, 9, 23) == Limit::processor && what_limits(30, 59.94, 9, 5, 5) == Limit::none && what_limits(0, 59.94, 0, 0, 0) == Limit::none,
+          "the readout's word on what is slow");
     return failures ? 1 : 0;
 }

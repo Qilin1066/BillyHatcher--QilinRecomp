@@ -105,7 +105,7 @@ public final class GameActivity extends SDLActivity {
         boolean enabled = chosen.getBoolean("touch", true);
         nativeConfigure(enabled);
         lookAtPower();
-        controls = new TouchControls(this, enabled, chosen.getInt("touchSize", 100), chosen.getInt("touchOpacity", 100));
+        controls = new TouchControls(this, enabled, chosen.getInt("touchSize", 100), chosen.getInt("touchOpacity", 100), chosen.getBoolean("touchBuzz", false));
         if (mSurface!=null) mSurface.getHolder().addCallback(new SurfaceHolder.Callback() {
             @Override public void surfaceCreated(SurfaceHolder holder) { askPictureRate(); }  // (a new one after each time away)
             @Override public void surfaceChanged(SurfaceHolder holder,int format,int width,int height) {}

@@ -45,6 +45,7 @@
 #include <vector>
 
 #include "boot.hpp"
+#include "tuning.hpp"
 #include "qilin/disc/disc.hpp"
 #include "audio.hpp"
 #include "background.hpp"
@@ -80,6 +81,7 @@
 #include "qilin/host/audio.hpp"
 #include "qilin/host/display.hpp"
 #include "qilin/host/pacing.hpp"
+#include "qilin/host/phone_motor.hpp"
 #include "qilin/host/power_saving.hpp"
 #include "qilin/host/screen_rest.hpp"
 #include "qilin/host/quit_request.hpp"
@@ -141,6 +143,7 @@ extern const unsigned kWrappedCount;
 
 namespace {
 bool g_display_locked = false;  // the retraces run at the display's refresh (or a whole fraction of it)
+double g_retrace_hz = 59.94;    // (the main thread's: report_timing)
 
 // Vblank steering (Beat the Beat's, Windows): with the retraces locked to the
 // display, nudge their speed (within 0.2%) so each frame is presented a few
@@ -209,6 +212,7 @@ void match_retrace_to_display(qilin::host::Display& display) {
     const double display_hz = n && d ? double(n) / double(d) : 0;
     const qilin::host::RetraceRate r = qilin::host::retrace_rate(n, d, display.picture().vsync, display.picture().variable_refresh);
     g_display_locked = r.locked;
+    g_retrace_hz = r.hz();
     billy::g_display_hz.store(display_hz, std::memory_order_relaxed);
     billy::interp::set_retrace_hz(r.hz());  // (the pictures between frames go by the game's tick)
     const uint64_t key = uint64_t(r.num) << 32 | r.den;
@@ -398,7 +402,10 @@ static void report_timing(qilin::host::Display* display, billy::Menu* menu, qili
                           shown_fps, pairs.paired, pairs.loads, pairs.alone, pairs.jumped, pairs.cuts);
         else
             std::snprintf(c, sizeof c, "logic %u fps  shown %u fps", logic_fps, shown_fps);
-        menu->set_frame_details({a, b, c});
+        std::vector<std::string> lines{a, b, c};
+        if (const auto l = billy::what_limits(logic_fps, g_retrace_hz, gpu_ms, record, draw); l != billy::Limit::none)
+            lines.emplace_back(billy::limit_text(l));
+        menu->set_frame_details(std::move(lines));
     }
     static unsigned logic_sum = 0, shown_sum = 0;
     logic_sum += logic_fps, shown_sum += shown_fps;
@@ -1410,6 +1417,10 @@ int main(int argc, char** argv) {
                 let_go.ask();
                 rest_pads();
                 display->rumble_off();
+                if (menu->resting()) {  // nothing to show anew: until the next input, or the menu's next look
+                    display->rest(100);
+                    continue;
+                }
                 display->present_again();
                 // A scripted menu's picture (BILLY_MENU's shot), beside BILLY_DUMP's.
                 if (const std::string shot = menu->take_shot(); !shot.empty()) {
@@ -1443,7 +1454,7 @@ int main(int argc, char** argv) {
                 rest_pads();
                 display->rumble_off();
                 display->present_again();
-                SDL_Delay(16);
+                display->rest(500);  // (a still picture: twice a second, and at once when something comes)
                 continue;
             }
         }
@@ -1581,6 +1592,12 @@ int main(int argc, char** argv) {
                 billy::set_gc_pad(int(p), pads[p]);
                 if (display) display->rumble_pad(int(p), settings.players[p].rumble && billy::gc_rumble_wanted(int(p)));
             }
+#if defined(QILIN_ANDROID)
+            // Played by touch, without a controller: the phone's own motor.
+            if (display)
+                qilin::host::rumble_phone(!let_go.waiting() && billy::android_touch::enabled() && !display->pad_connected(0) && settings.players[0].rumble && billy::gc_rumble_wanted(0),
+                                          settings.rumble_strength);
+#endif
         };
         sample_input();
         // The input again just before the next retrace, after which the game's pass reads the
@@ -1611,7 +1628,7 @@ int main(int argc, char** argv) {
         // looked at (below), or the stand-in.
         // A frame rate of the player's own (custom) is the rate presents are made at instead.
         const double display_hz = present_hz_override > 0 ? present_hz_override : billy::g_display_hz.load(std::memory_order_relaxed);
-        // While the phone saves its battery, no pictures between the game's beyond 60 a second: each of its own as it comes.
+        // While the phone saves its battery or is hot, no pictures between the game's beyond 60 a second: each of its own as it comes.
         const bool saving = billy::g_saves_power.load(std::memory_order_relaxed);
         const billy::FrameRate rate_now = saving && settings.frame_rate != billy::FrameRate::sixty && (settings.frame_rate != billy::FrameRate::custom || settings.frame_rate_hz > 60)
                                            ? billy::FrameRate::original : settings.frame_rate;
@@ -1630,7 +1647,7 @@ int main(int argc, char** argv) {
         // (Above the game's own rate by more than 1%: a PAL game's 50 on a 60 Hz display has pictures
         // between its frames too, rather than every fifth frame shown twice.)
         const bool between = billy::interp::between_frames() &&
-                             (billy::interp::unlimited() || billy::interp::custom() || present_hz > billy::interp::game_hz() * 1.01);
+                             (billy::interp::unlimited() || billy::interp::custom() || present_hz > g_retrace_hz * 1.01);
         if (between != was_between) {
             // (The frames held before are no history for the pictures to come, nor are their times.)
             renderer->discard_held();
@@ -1737,9 +1754,11 @@ int main(int argc, char** argv) {
             static auto next_match = std::chrono::steady_clock::time_point{};
             if (const auto t = std::chrono::steady_clock::now(); t >= next_match) {
                 next_match = t + std::chrono::seconds(1);
-#if defined(QILIN_ANDROID)
+#if defined(QILIN_ANDROID) || defined(QILIN_IOS)
                 static unsigned looks = 0;
                 if (looks++ % 5 == 0) billy::g_saves_power.store(qilin::host::saves_power(), std::memory_order_relaxed);
+#endif
+#if defined(QILIN_ANDROID)
                 // (Twice the game's with FSR 3's frames between: made on a screen fast enough only.)
                 const bool generated = settings.fsr3_frame_generation && !saving && billy::fsr3_in_effect(settings, renderer->scale()) != billy::Fsr3::off;
                 wish_refresh(rate_now != billy::FrameRate::original,

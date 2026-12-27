@@ -13,7 +13,8 @@ import android.view.WindowInsets;
 // view's fingers; what it holds goes to the game's first controller port
 // (billyhatcher/src/android_touch.cpp).
 final class TouchControls extends View {
-    private final boolean enabled;
+    private final boolean enabled, buzz;  // (buzz: a tick at each press)
+    private int felt;
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private Insets safe = Insets.NONE;
     private TouchLayout layout;
@@ -22,8 +23,8 @@ final class TouchControls extends View {
     private boolean idle;
     // The player's own size and strength of the controls (LauncherActivity's sliders), as parts of the usual.
     private final float size, opacity;
-    TouchControls(Context context, boolean enabled, int sizePercent, int opacityPercent) {
-        super(context); this.enabled=enabled;
+    TouchControls(Context context, boolean enabled, int sizePercent, int opacityPercent, boolean buzz) {
+        super(context); this.enabled=enabled; this.buzz=buzz;
         size=Math.max(50,Math.min(150,sizePercent))/100f; opacity=Math.max(20,Math.min(100,opacityPercent))/100f;
         setContentDescription("Game controls and settings");
         setFocusable(false);
@@ -46,6 +47,9 @@ final class TouchControls extends View {
     }
     @Override protected void onSizeChanged(int w, int h, int oldw, int oldh) { super.onSizeChanged(w,h,oldw,oldh); rebuild(); }
     private void send() {
+        int held = layout == null ? 0 : layout.held;
+        if (buzz && (held & ~felt) != 0) performHapticFeedback(android.view.HapticFeedbackConstants.VIRTUAL_KEY);
+        felt = held;
         if (layout == null) GameActivity.nativeTouch(0,0,0,0,0);
         else GameActivity.nativeTouch(layout.held,layout.stickX,layout.stickY,layout.cameraX,layout.cameraY);
     }

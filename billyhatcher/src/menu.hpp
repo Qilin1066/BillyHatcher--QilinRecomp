@@ -59,6 +59,8 @@ public:
     // Open and showing: the main loop shows the paused picture under it
     // (present_again) and gives the game no input.
     bool is_open() const { return open_; }
+    // Open, and untouched for a while: its last drawing is on the screen, and nothing is to be shown anew.
+    bool resting() const { return open_ && !built_; }
     // Open, or opening (waiting for the game to park).
     bool is_active() const { return open_ || opening_; }
     // Opens or closes it as F1 does (Android's Settings button).
@@ -156,6 +158,13 @@ private:
     std::string about_note_;
     bool drawn_ = false, peek_ = false, controls_changed_ = false, reload_textures_ = false;
     std::vector<std::string> frame_details_;
+    uint64_t active_ms_ = 0;   // the last input or window event, in SDL ticks (the open menu is built anew after one)
+    uint64_t built_ms_ = 0;    // the menu or what lies over the game last built
+    bool built_ = false;       // and whether that was in this tick
+    unsigned built_what_ = 0;  // which of the things over the game it showed, and the window's size then
+    int built_w_ = 0, built_h_ = 0;
+    bool overlay_due(bool hint);
+    void live_input();
     uint64_t hint_until_ = 0;    // SDL ticks (ms)
     bool starting_ = false;      // no picture from the game yet (set_starting)
     uint64_t starting_since_ = 0;

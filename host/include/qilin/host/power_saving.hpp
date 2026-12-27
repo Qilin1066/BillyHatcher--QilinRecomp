@@ -1,16 +1,42 @@
-// Whether the player asked an Android phone or tablet to save its battery: the system's battery saver, or Android's battery
-// mode for this game (GameActivity.java's savesPower). False elsewhere. On the thread SDL's events are read on; every few
-// seconds is enough.
+// Whether an Android phone or tablet, or an iPad, should do less: the player asked it to save its battery (the system's
+// battery saver, or Android's battery mode for this game: GameActivity.java's savesPower), or it is so hot that the system
+// takes its clocks down. False elsewhere. On the thread SDL's events are read on; every few seconds is enough.
 #pragma once
 
 #if defined(__ANDROID__)
 #include <SDL3/SDL_system.h>
+#include <android/thermal.h>
 #include <jni.h>
+#elif defined(QILIN_IOS)
+#include <objc/message.h>
+#include <objc/runtime.h>
 #endif
 
 namespace qilin::host {
 
+// Android's thermal status, 0 none to 6 shutdown. Hot from "severe" on, until it is "light" again: not to and fro at the edge.
+constexpr bool hot_after(bool hot, int status) { return hot ? status >= 2 : status >= 3; }
+
+inline int thermal_status() {
+#if defined(__ANDROID__)
+    static AThermalManager* const manager = AThermal_acquireManager();  // (for as long as the program runs)
+    const int status = manager ? static_cast<int>(AThermal_getCurrentThermalStatus(manager)) : 0;
+    return status > 0 ? status : 0;
+#elif defined(QILIN_IOS)
+    // [NSProcessInfo.processInfo thermalState]: 0 nominal, 1 fair, 2 serious (Android's severe), 3 critical.
+    const auto type = objc_getClass("NSProcessInfo");
+    const id info = type ? reinterpret_cast<id (*)(id, SEL)>(objc_msgSend)(reinterpret_cast<id>(type), sel_registerName("processInfo")) : id{};
+    if (!info) return 0;
+    const long state = reinterpret_cast<long (*)(id, SEL)>(objc_msgSend)(info, sel_registerName("thermalState"));
+    return state <= 0 ? 0 : state == 1 ? 1 : static_cast<int>(state) + 1;
+#else
+    return 0;
+#endif
+}
+
 inline bool saves_power() {
+    static bool hot = false;
+    if (hot = hot_after(hot, thermal_status()); hot) return true;
 #if defined(__ANDROID__)
     auto* const env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
     auto* const activity = static_cast<jobject>(SDL_GetAndroidActivity());

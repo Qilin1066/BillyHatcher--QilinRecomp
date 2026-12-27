@@ -84,6 +84,8 @@ public:
     int joined_pads() const;  // how many have had a button pressed
     bool pad_connected(int place) const;
     std::string player_controller_name(int place) const;
+    // The controller's inputs held, those kept from the game for the menu's shortcut too.
+    uint32_t pad_buttons_for_menu(int place) const;
     std::string player_controller_key(int place) const;  // its Controller::key; empty: none there
     // The controller at a place, as of the last poll (not connected: at rest).
     PadState pad_state(int place) const;
@@ -129,6 +131,8 @@ public:
     // Show the last picture again (for a menu over a paused game). Not
     // counted in frame_times().
     void present_again();
+    // Waits until something happens (a key, the mouse, a controller, the window), `ms` at most: for a still picture.
+    void rest(unsigned ms);
     // The intervals between new pictures presented (present and
     // present_image), over the last 20 s (frame_times.hpp).
     const FrameTimes& frame_times() const;
