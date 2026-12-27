@@ -17,6 +17,8 @@
 #include <vector>
 
 #include "settings.hpp"
+#include "qilin/host/file_worker.hpp"
+#include "qilin/rt/file.hpp"
 #include "qilin/host/pad.hpp"
 
 namespace {
@@ -659,6 +661,7 @@ int main(int argc, char** argv) {
         // %LOCALAPPDATA%; this test has no UTF-8 manifest.)
         std::filesystem::path dir = std::filesystem::temp_directory_path() / u8"billy_settings_test_設定_Ærø";
         dir += "-" + std::to_string(std::random_device{}());  // this run's own: runs at once can't share it
+        qilin::host::file_writes().wait();
         std::filesystem::remove_all(dir);
         std::filesystem::create_directories(dir);
         const billy::Settings s = billy::load_settings(dir);
@@ -667,6 +670,21 @@ int main(int argc, char** argv) {
         changed.look = host::Look::crt;
         changed.players[1].controls[billy::kCtlA] = {{Binding::kKey, 0, "Q"}};
         const billy::Settings again = billy::save_settings(dir, changed) ? billy::load_settings(dir) : s;
+        {   // The last good copy, for a file a power cut emptied; a file the player removed is still the defaults.
+            const auto waited = [] { qilin::host::file_writes().wait(); };
+            const auto same_text = [](const billy::Settings& a, const billy::Settings& b) { return billy::settings_text(a) == billy::settings_text(b); };
+            waited();
+            check(std::filesystem::exists(dir / "billy.ini.good"), "a file that read whole is kept as the last good one");
+            const std::string whole = billy::settings_text(changed);
+            const std::string holed = whole.substr(0, 4096) + std::string(whole.size() - 4096, '\0'), cut = whole.substr(0, whole.find("[player1]") - 7);
+            for (const std::string& left : {std::string(), std::string(4096, '\0'), std::string("\r\n"), holed, cut}) {
+                check(qilin::rt::write_file_atomically(dir / "billy.ini", left), "an emptied file");
+                std::vector<std::string> told;
+                check(same_text(billy::load_settings(dir, &told), changed) && told.size() == 1 && same_text(billy::load_settings(dir), changed),
+                      "an emptied or cut billy.ini is read from its last good copy, and written back");
+                waited();
+            }
+        }
         check(again.look == host::Look::crt && same(again, changed), "saving, then loading, keeps a change");
         check(!std::filesystem::exists(dir / "billy.ini.tmp"), "the temporary file is gone");
         check(s.first_start && !again.first_start, "the start that writes the file is the first, the next isn't");
@@ -791,6 +809,7 @@ int main(int argc, char** argv) {
                       "billy.ini in UTF-16 or with CR line ends is read, and left as it is");
             }
         }
+        qilin::host::file_writes().wait();
         std::filesystem::remove_all(dir);
     }
     {
