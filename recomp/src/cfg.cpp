@@ -568,7 +568,12 @@ bool Cfg::resolve_table(uint32_t start, uint32_t bound, uint32_t fend, uint32_t 
             } else if (!falls) {
                 uint32_t q = p - 4;
                 while (q > start && !(insn(q).op == Op::bcctr && !insn(q).lk())) q -= 4;
-                if (q <= start || !from(q)) return std::nullopt;
+                if (q <= start) {
+                    // An unreferenced nop after a return can be alignment padding before a branch target.
+                    if (insn(p).word == 0x60000000) continue;
+                    return std::nullopt;
+                }
+                if (!from(q)) return std::nullopt;
             }
         }
         if (found) regions.emplace_back(*seen.begin(), *seen.rbegin());

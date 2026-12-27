@@ -4571,15 +4571,15 @@ int pack_test() {
               back == px,
           "packs: a PNG file reads back as written, alpha too " + error);
 #if defined(_WIN32)
-    // A folder with half a UTF-16 pair in its name, which Windows allows and UTF-8 can't spell: SDL can't
-    // open what is in it. The picture is refused in words, where the name ended the program.
+    // Native file access reads a PNG even when a folder's UTF-16 name has no UTF-8 spelling.
     {
         const fs::path odd = root / fs::path(L"half-\xD83D");
         const bool made = fs::create_directories(odd, ec) && fs::copy_file(root / "round.png", odd / "round.png", ec);
         std::string opened, missing;
-        const bool refused = !host::load_png(odd / "round.png", w, h, back, opened) && !host::load_png(odd / "none.png", w, h, back, missing);
-        check(made && refused && !opened.empty() && missing.find("half-\xEF\xBF\xBD") != std::string::npos,
-              "packs: a PNG in a folder Windows names with half a character is refused, no more: " + missing);
+        const bool read = host::load_png(odd / "round.png", w, h, back, opened) && w == 3 && h == 2 && back == px;
+        const bool refused = !host::load_png(odd / "none.png", w, h, back, missing);
+        check(made && read && refused && missing.find("half-\xEF\xBF\xBD") != std::string::npos,
+              "packs: PNG loading uses the native path and reports a missing file: " + missing);
         fs::remove_all(odd, ec);
     }
 #endif

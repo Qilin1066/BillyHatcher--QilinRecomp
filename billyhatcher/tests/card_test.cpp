@@ -49,7 +49,8 @@ namespace qilin::host {
 fs::path user_folder() { return folder; }
 }
 
-int main(int argc, char** argv) {
+int main(int argc, char** argv) try {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
     qilin::set_running_build(qilin::pinned_build());  // (the places of GEZE8P, the build these tests are written for: builds.cpp)
     // A data folder named outside the system's code page (Japanese, accents), as a player's own
     // %LOCALAPPDATA% can be, and no UTF-8 manifest in this test: every card file and message goes
@@ -122,13 +123,22 @@ int main(int argc, char** argv) {
         call("CARDInit");
         billy::g_card_off_thread = true;
         const fs::path card = folder / "card-a", file = card / "GEZE8P-OffThread.gci";
-        // Each millisecond of the game's is one of this computer's: what the other thread does takes real time.
+        // Match guest ticks to elapsed host time: the file worker runs in real time,
+        // and the host can sleep much longer than one millisecond.
         const auto until = [&](const auto& so) {
-            for (int tries = 0; !so() && tries < 4000; ++tries) {
-                advance(cpu, ms(1));
+            using Clock = std::chrono::steady_clock;
+            using GuestTicks = std::chrono::duration<uint64_t, std::ratio<1, billy::kTimerHz>>;
+            const auto from = Clock::now();
+            const auto deadline = from + std::chrono::seconds(4);
+            uint64_t elapsed = 0;
+            for (;;) {
+                if (so()) return true;
+                if (Clock::now() >= deadline) return false;
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                const auto ticks = std::chrono::duration_cast<GuestTicks>(Clock::now() - from).count();
+                advance(cpu, ticks - elapsed);
+                elapsed = ticks;
             }
-            return so();
         };
         int32_t ended = 0;
         const auto finished = [&](int32_t returned) {
@@ -147,7 +157,13 @@ int main(int argc, char** argv) {
         const auto mounted = [&] { return finished(call("CARDMountAsync", 0, buffer, 0, done)); };
         set(name2, "OffThread");
         const uint64_t began = now;
-        check(mounted() == 0 && finished(call("CARDCreateAsync", 0, name2, 8192, info2, done)) == 0 && now - began >= ms(600) && fs::exists(file),
+        const int32_t mount_result = mounted();
+        const int32_t create_result = mount_result == 0 ? finished(call("CARDCreateAsync", 0, name2, 8192, info2, done)) : mount_result;
+        if (create_result != 0 || !fs::exists(file)) {
+            std::fprintf(stderr, "mount result %d, create result %d, expected file %s\n", mount_result, create_result, file.filename().string().c_str());
+            return 1;
+        }
+        check(now - began >= ms(600),
               "a call ends once its file is there, and not before the card's own time");
         std::memset(rt::guest_ptr(buffer), 0x5A, 8192);
         const int32_t started = call("CARDWriteAsync", info2, buffer, 8192, 0, done);
@@ -779,4 +795,9 @@ int main(int argc, char** argv) {
     fs::remove_all(folder);
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;
+}
+
+catch (const std::filesystem::filesystem_error& e) {
+    std::fprintf(stderr, "%s\n", e.what());
+    return 1;
 }
