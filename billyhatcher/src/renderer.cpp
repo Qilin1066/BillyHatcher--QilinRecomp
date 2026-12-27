@@ -57,6 +57,9 @@
 #include <filesystem>
 #include <map>
 #include <mutex>
+#include <string_view>
+#include <span>
+#include <new>
 #include <optional>
 #include <set>
 #include <thread>
@@ -1112,7 +1115,15 @@ struct Renderer::Impl {
     host::SaveFailures save_failures;    // under spec_lock
     std::atomic<bool> saves_off{false};  // (save_failures gave up: nothing is written again)
     std::vector<uint8_t> keys_to_write;  // under spec_lock
-    std::chrono::steady_clock::time_point last_save{};
+    std::chrono::steady_clock::time_point last_save = std::chrono::steady_clock::now(), last_keys = last_save;
+    // The driver hands the whole cache over as one piece, tens of megabytes to copy, hash and write: not while a
+    // 3D scene is played (kLongestPlay at most) but in a menu, a film or a pause, and then at growing distances.
+    // The keys, a few kilobytes, don't wait: with them the next start compiles what a crash lost.
+    static constexpr std::chrono::minutes kLongestPlay{10};
+    std::chrono::seconds save_every{20};
+    bool save_cache_too = false;    // under spec_lock
+    static inline thread_local bool tl_compile_worker = false;  // a pipeline refused for want of memory is left out here
+    std::map<std::filesystem::path, size_t> cache_bytes;  // of each cache file, as read or last written (under save_io, after the start)
     uint64_t stalls = 0;      // pipelines compiled on the drawing thread
     double stall_ms = 0;
     VkPipelineCache pipeline_cache = VK_NULL_HANDLE;
@@ -1812,7 +1823,13 @@ struct Renderer::Impl {
         pci.pDynamicState = &dy;
         pci.layout = layout;
         VkPipeline p;
-        check(vkCreateGraphicsPipelines(gpu.device, pipeline_cache, 1, &pci, nullptr, &p), "vkCreateGraphicsPipelines");
+        const VkResult made = vkCreateGraphicsPipelines(gpu.device, pipeline_cache, 1, &pci, nullptr, &p);
+        if (tl_compile_worker && (made == VK_ERROR_OUT_OF_HOST_MEMORY || made == VK_ERROR_OUT_OF_DEVICE_MEMORY)) {
+            static std::atomic<bool> said{false};
+            if (!said.exchange(true)) rt::log("render: no memory for a pipeline just now: the general one draws in its place");
+            return VK_NULL_HANDLE;
+        }
+        check(made, "vkCreateGraphicsPipelines");
         return p;
     }
 
@@ -2132,6 +2149,7 @@ struct Renderer::Impl {
     // A worker: compiles queued pipelines, in order.
     void compile_specialized() {
         set_this_thread_priority(Priority::background);  // the ubershaders cover it meanwhile
+        tl_compile_worker = true;
         host::throw_lost(true);
         try {
             compile_queued();
@@ -2166,6 +2184,7 @@ struct Renderer::Impl {
                 p = build_gx(job.key.k, &w, job.key.flags, job.key.samples);
             }
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            if (!p) continue;
             std::lock_guard lock(spec_lock);
             if (job.uber) {
                 uber_done.push_back({{job.key.k, job.key.samples}, p});
@@ -2194,19 +2213,33 @@ struct Renderer::Impl {
     // Main thread, each frame: take what the workers finished; now and then
     // have the cache and the new keys written, so the next run starts with
     // them compiled.
-    void collect_specialized() {
+    // A frame of a 3D scene: a perspective projection in one of its states.
+    static bool plays(const gx::Frame& f) {
+        for (size_t i = 0; i < f.states.size(); ++i)
+            if (interp::scene_state(f, i)) return true;
+        return false;
+    }
+    void collect_specialized(const gx::Frame& f) {
         take_done();
         const size_t have = specialized.size() + pipelines.size();
         const auto now = std::chrono::steady_clock::now();
-        if (!cache_path.empty() && !saves_off.load(std::memory_order_relaxed) && (have > cache_saved_at || keys_waiting.load(std::memory_order_relaxed) || save_retry.load(std::memory_order_relaxed)) && now - last_save > std::chrono::seconds(20)) {
-            last_save = now;
-            cache_saved_at = have;
-            std::lock_guard lock(spec_lock);
-            keys_to_write.insert(keys_to_write.end(), keys_new.begin(), keys_new.end());
-            keys_new.clear();
-            keys_waiting.store(false, std::memory_order_relaxed);
-            save_wanted = true;
-            save_wake.notify_all();
+        const bool saving = !cache_path.empty() && !saves_off.load(std::memory_order_relaxed);
+        const bool keys_due = saving && keys_waiting.load(std::memory_order_relaxed) && now - last_keys > std::chrono::seconds(20);
+        const bool cache_due = saving && (have > cache_saved_at || save_retry.load(std::memory_order_relaxed)) && now - last_save > save_every &&
+                               (now - last_save > kLongestPlay || !plays(f));
+        if (keys_due || cache_due) {
+            if (std::unique_lock lock(spec_lock, std::try_to_lock); lock.owns_lock()) {  // (else at the next frame)
+                last_keys = now;
+                if (cache_due) {
+                    last_save = now, cache_saved_at = have, save_cache_too = true;
+                    save_every = std::min(save_every * 2, std::chrono::seconds(320));
+                }
+                keys_to_write.insert(keys_to_write.end(), keys_new.begin(), keys_new.end());
+                keys_new.clear();
+                keys_waiting.store(false, std::memory_order_relaxed);
+                save_wanted = true;
+                save_wake.notify_all();
+            }
         }
         if (frames % 600 == 0 && draws_total) {
             std::set<uint32_t> shapes;  // (the pipelines a shape has: its outputs' flags and blend keys)
@@ -2234,16 +2267,17 @@ struct Renderer::Impl {
             // one's batch, or put the header after records (a file the next start throws away).
             const std::lock_guard io(save_io);
             std::vector<uint8_t> keys;
-            bool quit;
+            bool quit, cache_too;
             {
                 std::lock_guard lock(spec_lock);
                 quit = save_quit;
+                cache_too = std::exchange(save_cache_too, false) || quit;
                 keys.swap(keys_to_write);
                 save_wanted = false;
                 save_retry.store(false, std::memory_order_relaxed);
             }
             if (!saves_off.load(std::memory_order_relaxed)) {
-                const auto [keys_written, cache_written] = save_now(keys);
+                const auto [keys_written, cache_written] = save_now(keys, cache_too);
                 std::lock_guard lock(spec_lock);
                 if (save_failures.record(keys_written && cache_written)) {
                     saves_off.store(true, std::memory_order_relaxed);
@@ -2257,17 +2291,106 @@ struct Renderer::Impl {
             if (quit) return;
         }
     }
-    std::pair<bool, bool> save_now(const std::vector<uint8_t>& keys) {  // (under save_io)
+    std::pair<bool, bool> save_now(const std::vector<uint8_t>& keys, bool cache_too = true) {  // (under save_io)
         const bool keys_written = keys.empty() || keys_path.empty() ||
             host::cache_file::append(keys_path, {reinterpret_cast<const char*>(keys.data()), keys.size()});
-        if (cache_path.empty()) return {keys_written, true};
-        std::vector<char> data;
-        if (!host::pipeline_cache_bytes(data, [&](size_t* size, void* bytes) {
-                return vkGetPipelineCacheData(gpu.device, pipeline_cache, size, bytes);
-            }))
-            return {keys_written, false};
-        if (data.empty()) return {keys_written, true};  // (nothing in it yet: the file there is kept)
-        return {keys_written, host::cache_file::write_sealed(cache_path, {data.data(), data.size()})};
+        if (!cache_too) return {keys_written, true};
+        return {keys_written, save_cache(pipeline_cache, cache_path)};
+    }
+    bool save_cache(VkPipelineCache cache, const std::filesystem::path& path) {  // (under save_io)
+        if (path.empty()) return true;
+        const auto get = [&](size_t* size, void* bytes) { return vkGetPipelineCacheData(gpu.device, cache, size, bytes); };
+        // As large as the file's: nothing is new (a driver never drops what it was given), and the megabytes
+        // needn't be fetched, hashed and written over themselves.
+        size_t size = 0;
+        if (get(&size, nullptr) == VK_SUCCESS && size != 0 && size == cache_bytes[path]) return true;
+        try {
+            std::vector<char> data;
+            if (!host::pipeline_cache_bytes(data, get)) return false;
+            if (data.empty()) return true;  // (nothing in it yet: the file there is kept)
+            size = data.size();
+            const uint64_t stamp = shaders_hash();
+            data.insert(data.end(), reinterpret_cast<const char*>(&stamp), reinterpret_cast<const char*>(&stamp) + sizeof stamp);
+            if (!host::cache_file::write_sealed(path, {data.data(), data.size()})) return false;
+        } catch (const std::bad_alloc&) {
+            return false;  // (no memory for the copy just now: tried again at the next save)
+        }
+        cache_bytes[path] = size;
+        return true;
+    }
+    // This program's shaders: a cache of another version's holds nothing these can use, and would be read,
+    // kept and written with this one's for good.
+    static uint64_t shaders_hash() {
+        static const uint64_t hash = [] {
+            uint64_t h = 1469598103934665603ull;  // FNV-1a over the words
+            const auto add = [&](std::span<const uint32_t> code) { for (const uint32_t w : code) h = (h ^ w) * 1099511628211ull; };
+            add(kGxVert), add(kGxFrag), add(kGxFragDepth), add(kGxFragCoverage);
+            add(kGxFragCoverStages1), add(kGxFragCoverStages2), add(kGxFragCoverStages3), add(kGxFragCoverStages4);
+            add(kGxFragStages1), add(kGxFragStages2), add(kGxFragStages3), add(kGxFragStages4);
+            add(kGxFragStages5), add(kGxFragStages6), add(kGxFragStages7), add(kGxFragStages8);
+            add(kGxFragStages9), add(kGxFragStages10), add(kGxFragStages11), add(kGxFragStages12);
+            add(kGxFragStages13), add(kGxFragStages14), add(kGxFragStages15), add(kGxFragStages16);
+            add(kFullscreenVert), add(kClearFrag), add(kCopyFrag);
+            return h;
+        }();
+        return hash;
+    }
+    // A saved cache without its stamp; nothing of another version's, or of one grown past all use (it is read
+    // whole at each start, and kept in memory).
+    static std::string_view of_these_shaders(std::string_view saved) {
+        constexpr size_t kMostSaved = size_t{128} << 20;
+        const uint64_t stamp = shaders_hash();
+        if (saved.empty()) return saved;
+        if (saved.size() <= sizeof stamp || std::memcmp(saved.data() + saved.size() - sizeof stamp, &stamp, sizeof stamp) != 0) {
+            rt::log("render: the saved pipelines (%zu KB) are of another version's shaders: starting without them", saved.size() >> 10);
+            return {};
+        }
+        saved.remove_suffix(sizeof stamp);
+        if (saved.size() <= kMostSaved) return saved;
+        rt::log("render: the saved pipelines are %zu MB: starting them again", saved.size() >> 20);
+        return {};
+    }
+    // Images of a feature that hasn't been used for ten seconds (FSR 3 or the pictures between frames, switched
+    // off in the menu) go: tens of megabytes at the higher render resolutions. Waits for the GPU, once.
+    static constexpr uint64_t kUnusedFrames = 600;
+    uint64_t between_used = 0, fsr3_used = 0, no_room_since = 0;  // the frame each last was
+    void give_back_unused() {
+        if (fsr3_ratio > 0.0f) fsr3_used = frames;
+        if (keep_replay || held) between_used = frames;
+        // (Another program may have let go of the memory meanwhile.)
+        if (!no_room_between) no_room_since = frames;
+        else if (frames - no_room_since > 3 * kUnusedFrames) no_room_between = 0;
+        const bool fsr3 = scene_depth.image && frames - fsr3_used > kUnusedFrames;
+        const bool pictures = efb_between.image && frames - between_used > kUnusedFrames;
+        if (!fsr3 && !pictures) return;
+        vkDeviceWaitIdle(gpu.device);
+        const auto drop = [&](Image& im) {
+            if (im.image && im.image != shown) im.destroy(gpu);
+        };
+        if (fsr3) {
+            join_fsr3();
+            qilin::gfx::fsr3_upscale_release();
+            qilin::gfx::fsr3_fg_release();
+            fsr3_inputs.release_images();
+            for (Image* im : {&scene_depth, &fg_hudless, &fg_with_hud, &fg_out, &made_picture}) drop(*im);
+            made_for = 0;
+            scene.reset = true;
+        }
+        if (pictures) {
+            efb_between.destroy(gpu), destroy_depth(efb_depth_between, efb_depth_between_rt);
+            destroy_samples(efb_ms_between, efb_depth_ms_between, efb_depth_ms_between_rt);
+            for (Image& x : between_xfb) drop(x);
+        }
+        rt::log("render: the graphics memory of %s given back", fsr3 && pictures ? "FSR 3 and the pictures between frames" : fsr3 ? "FSR 3" : "the pictures between frames");
+    }
+    // The app goes to the background, where the system may end it without a word, or the menu has the game
+    // stand still: what play has put off is saved now, by the saver's own thread.
+    void save_soon() {
+        if (cache_path.empty() || saves_off.load(std::memory_order_relaxed) || std::chrono::steady_clock::now() - last_save < std::chrono::seconds(20)) return;
+        last_save = last_keys = std::chrono::steady_clock::now();
+        std::lock_guard lock(spec_lock);
+        save_wanted = save_cache_too = true;
+        save_wake.notify_all();
     }
 
     // The pipeline cache, from disk if there (the driver checks it's its own
@@ -2308,6 +2431,7 @@ struct Renderer::Impl {
             rt::log("render: the saved pipelines are another GPU's or driver's, or damaged: starting without them");
             saved = {};
         }
+        saved = of_these_shaders(saved);
         VkPipelineCacheCreateInfo ci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
         ci.initialDataSize = saved.size();
         ci.pInitialData = saved.empty() ? nullptr : saved.data();
@@ -2316,6 +2440,7 @@ struct Renderer::Impl {
             ci.pInitialData = nullptr;
             check(vkCreatePipelineCache(gpu.device, &ci, nullptr, &pipeline_cache), "vkCreatePipelineCache");
         }
+        cache_bytes[cache_path] = ci.initialDataSize;
         if (specialize == Specialize::kAsync) {
             // Leave a core each for the game and the drawing thread; at most 8.
             const unsigned cores = std::max(1u, std::thread::hardware_concurrency());
@@ -3638,7 +3763,8 @@ struct Renderer::Impl {
     void render(gx::Frame& f) {
         if (!keep_replay) discard_held();  // (back to the game's own frames: the frames held are history no pair may start from)
         apply_scale();
-        collect_specialized();
+        collect_specialized(f);
+        give_back_unused();
         poll_readbacks();  // the last frame's, if the GPU is done with it
         publish_z();       // (likewise)
         // Pictures between frames read the slots' buffers, sets and images: none may be left drawing.
@@ -4427,6 +4553,8 @@ bool Renderer::early_cover() {
 }
 unsigned Renderer::msaa() const { return impl_->wanted_samples; }
 unsigned Renderer::max_msaa() const { return impl_->max_samples; }
+VkPipelineCache Renderer::pipeline_cache() const { return impl_->pipeline_cache; }
+void Renderer::save_soon() { impl_->save_soon(); }
 void Renderer::save_now() {
     if (impl_->saves_off.load(std::memory_order_relaxed)) return;
     // The records the saver hasn't taken, and those the drawing thread hasn't handed it yet (the

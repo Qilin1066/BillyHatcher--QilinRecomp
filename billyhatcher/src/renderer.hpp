@@ -131,6 +131,10 @@ public:
     // Write the pipeline cache and the keys met since the last save, now (the
     // program is about to end without its destructors).
     void save_now();
+    // The same by the saver's own thread, not waited for (the menu opened, the app gone to the background).
+    void save_soon();
+    // The cache kept on the disk, for the window's own pipelines (Display::set_pipeline_cache).
+    VkPipelineCache pipeline_cache() const;
     // Tests: the next work given to the GPU is answered with VK_ERROR_DEVICE_LOST.
     void lose_device();
     // Whether draws may use pipelines specialised to their shape (on unless

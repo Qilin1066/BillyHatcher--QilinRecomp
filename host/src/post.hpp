@@ -34,13 +34,22 @@ public:
     // layout; the result is left in it.
     void record(VkCommandBuffer cmd);
 
+    // For the pipelines made from now on (Display::set_pipeline_cache).
+    void set_pipeline_cache(VkPipelineCache cache) { cache_ = cache; }
+
 private:
     void make_shared();
     void make_smaa();
     void make_fsr();
-    bool fit(std::span<Image> images, uint32_t w, uint32_t h, VkImageUsageFlags usage, std::pair<uint32_t, uint32_t>& refused, const char* what);
+    bool fit(std::span<Image> images, uint32_t w, uint32_t h, VkImageUsageFlags usage, std::pair<uint32_t, uint32_t>& refused, uint32_t& waits, const char* what);
+    void drop_unused(bool smaa, bool fsr);
 
+    // SMAA's and FSR's images go this many pictures after either was last wanted; a size the memory had no
+    // room for is asked for again after as many as kAskAgain.
+    static constexpr uint32_t kUnused = 120, kAskAgain = 600;
+    uint32_t smaa_unused_ = 0, fsr_unused_ = 0, smaa_waits_ = 0, fsr_waits_ = 0;
     const Gpu* gpu_ = nullptr;
+    VkPipelineCache cache_ = VK_NULL_HANDLE;
     bool compute_ = false;
     VkSampler linear_ = VK_NULL_HANDLE, nearest_ = VK_NULL_HANDLE;
     VkDescriptorPool pool_ = VK_NULL_HANDLE;

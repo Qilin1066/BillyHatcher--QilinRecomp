@@ -33,6 +33,7 @@ namespace tables {
 }  // namespace tables
 
 constexpr VkFormat kFormat = VK_FORMAT_R8G8B8A8_UNORM;
+constexpr VkFormat kEdgesFormat = VK_FORMAT_R8G8_UNORM;  // (SMAA's edges to the left and above: two channels, half the memory and traffic)
 constexpr uint32_t kAreaW = 160, kAreaH = 560, kSearchW = 64, kSearchH = 16;
 
 VkShaderModule module(const Gpu& gpu, std::span<const uint32_t> code) {
@@ -157,7 +158,7 @@ void Post::make_smaa() {
         dyn.pDynamicStates = dynamic;
         VkPipelineRenderingCreateInfo ri{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
         ri.colorAttachmentCount = 1;
-        ri.pColorAttachmentFormats = &kFormat;
+        ri.pColorAttachmentFormats = pass ? &kFormat : &kEdgesFormat;
         VkGraphicsPipelineCreateInfo info{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &ri};
         info.stageCount = 2;
         info.pStages = stages;
@@ -169,7 +170,7 @@ void Post::make_smaa() {
         info.pColorBlendState = &cb;
         info.pDynamicState = &dyn;
         info.layout = smaa_layout_;
-        check(vkCreateGraphicsPipelines(gpu.device, VK_NULL_HANDLE, 1, &info, nullptr, &smaa_pipelines_[pass]), "vkCreateGraphicsPipelines");
+        check(vkCreateGraphicsPipelines(gpu.device, cache_, 1, &info, nullptr, &smaa_pipelines_[pass]), "vkCreateGraphicsPipelines");
         for (const auto& s : stages) vkDestroyShaderModule(gpu.device, s.module, nullptr);
     }
     const VkDescriptorSetLayout layouts[3] = {smaa_set_layout_, smaa_set_layout_, smaa_set_layout_};
@@ -216,7 +217,7 @@ void Post::make_fsr() {
         ci.stage.module = module(gpu, code[i]);
         ci.stage.pName = "main";
         ci.layout = fsr_layout_;
-        check(vkCreateComputePipelines(gpu.device, VK_NULL_HANDLE, 1, &ci, nullptr, &fsr_pipelines_[i]), "vkCreateComputePipelines");
+        check(vkCreateComputePipelines(gpu.device, cache_, 1, &ci, nullptr, &fsr_pipelines_[i]), "vkCreateComputePipelines");
         vkDestroyShaderModule(gpu.device, ci.stage.module, nullptr);
     }
     const VkDescriptorSetLayout layouts[2] = {fsr_set_layout_, fsr_set_layout_};
@@ -228,20 +229,33 @@ void Post::make_fsr() {
 }
 
 // `images` at this size, made anew where they aren't. False, with one line in the log, where there isn't
-// the graphics memory: the picture is shown without that pass, and it is tried again at another size.
-bool Post::fit(std::span<Image> images, uint32_t w, uint32_t h, VkImageUsageFlags usage, std::pair<uint32_t, uint32_t>& refused, const char* what) {
+// the graphics memory: the picture is shown without that pass, and it is tried again at another size, or a while later.
+bool Post::fit(std::span<Image> images, uint32_t w, uint32_t h, VkImageUsageFlags usage, std::pair<uint32_t, uint32_t>& refused, uint32_t& waits, const char* what) {
     if (images[0].width == w && images[0].height == h) return true;
-    if (refused == std::pair{w, h}) return false;
+    const bool again = refused == std::pair{w, h};
+    if (again && ++waits < kAskAgain) return false;
+    waits = 0;
     for (Image& im : images) im.destroy(*gpu_);
     for (Image& im : images) {
-        if (Image::try_create(im, *gpu_, w, h, kFormat, usage)) continue;
+        if (Image::try_create(im, *gpu_, w, h, &im == &smaa_images_[0] ? kEdgesFormat : kFormat, usage)) continue;
         for (Image& made : images) made.destroy(*gpu_);
         refused = {w, h};
-        note("display: %s is off at %ux%u: not enough graphics memory", what, w, h);
+        if (!again) note("display: %s is off at %ux%u: not enough graphics memory", what, w, h);
         return false;
     }
     refused = {};
     return true;
+}
+
+// The images of a pass switched off some pictures ago (with nothing in flight: prepare).
+void Post::drop_unused(bool smaa, bool fsr) {
+    const auto drop = [&](std::span<Image> images, bool wanted, uint32_t& unused) {
+        if (wanted) unused = 0;
+        else if (images[0].image && ++unused > kUnused)
+            for (Image& im : images) im.destroy(*gpu_);
+    };
+    drop(smaa_images_, smaa, smaa_unused_);
+    drop(fsr_images_, fsr, fsr_unused_);
 }
 
 Post::Result Post::prepare(VkImageView source, uint32_t w, uint32_t h, bool smaa, bool fsr, uint32_t out_w, uint32_t out_h, float sharpness) {
@@ -249,12 +263,13 @@ Post::Result Post::prepare(VkImageView source, uint32_t w, uint32_t h, bool smaa
     fsr = fsr && compute_ && out_w && out_h;
     smaa_ = smaa, fsr_ = fsr, w_ = w, h_ = h, sharpness_ = sharpness;
     Result r{source, w, h};
+    drop_unused(smaa, fsr);
     if (!smaa && !fsr) return r;
     make_shared();
     constexpr VkImageLayout read = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     constexpr VkDescriptorType sampled = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     if (smaa) {
-        smaa_ = smaa = fit(smaa_images_, w, h, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, smaa_refused_, "SMAA");
+        smaa_ = smaa = fit(smaa_images_, w, h, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, smaa_refused_, smaa_waits_, "SMAA");
     }
     if (smaa) {
         make_smaa();
@@ -267,7 +282,7 @@ Post::Result Post::prepare(VkImageView source, uint32_t w, uint32_t h, bool smaa
         r.view = smaa_images_[2].view;
     }
     if (fsr) {
-        fsr_ = fsr = fit(fsr_images_, out_w, out_h, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, fsr_refused_, "FSR 1");
+        fsr_ = fsr = fit(fsr_images_, out_w, out_h, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, fsr_refused_, fsr_waits_, "FSR 1");
     }
     if (fsr) {
         make_fsr();

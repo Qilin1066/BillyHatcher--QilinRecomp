@@ -810,6 +810,7 @@ int main(int argc, char** argv) {
         rt::log("initialising the renderer on %s", display->device_name().c_str());
         renderer = std::make_unique<billy::Renderer>(display->gpu(), scale, settings.anisotropy, settings.msaa);
         pipelines_of = renderer.get();
+        display->set_pipeline_cache(renderer->pipeline_cache());  // (the window's own pipelines kept with the game's)
         billy::g_before_exit = [] {
             if (billy::Renderer* r = pipelines_of) r->save_now();
         };
@@ -1059,6 +1060,11 @@ int main(int argc, char** argv) {
         // closed with the menu open lost them.
         if (menu && menu->is_open()) menu->close_now();
         if (menu) menu->finish_pending_capture();  // (F9 just before: with the pictures it has)
+        // Closed for the player now: the pipelines' last save goes on behind it.
+        if (audio) audio->set_paused(true);
+#if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)
+        if (display && display->sdl_window()) SDL_HideWindow(static_cast<SDL_Window*>(display->sdl_window()));
+#endif
         billy::before_exit();
         rt::flush_log();
         std::fflush(nullptr);
@@ -1146,6 +1152,7 @@ int main(int argc, char** argv) {
         drop_frames();
         pipelines_of = nullptr;
         menu.reset();
+        if (display) display->set_pipeline_cache(VK_NULL_HANDLE);
         renderer.reset();
         // The driver may be away for a while (being updated): the window waits for it, and can be closed.
         if (display && losses.size() < kLosses) {
@@ -1303,6 +1310,7 @@ int main(int argc, char** argv) {
             const billy::Background::Act act =
                 background.look({display->in_background(), billy::card_saving(kCardQuietNs), billy::game_parked(), SDL_GetTicks()});
             if (act.enter) {  // (the menu's changes are saved already: put_away_step)
+                if (renderer) renderer->save_soon();
                 if (audio) audio->set_paused(true);
                 display->rumble_off();
                 rest_pads();
@@ -1389,6 +1397,7 @@ int main(int argc, char** argv) {
             if (menu->take_reload_textures()) apply_texture_packs(true);  // (read now; drawn from once the menu closes)
             qilin::host::rest_screen(menu->is_open() || focus_paused);  // (the game and its sound wait: the screen may go off)
             if (menu->is_open()) {  // the game is parked: the last picture, with the menu over it
+                if (renderer) renderer->save_soon();
                 let_go.ask();
                 rest_pads();
                 display->rumble_off();

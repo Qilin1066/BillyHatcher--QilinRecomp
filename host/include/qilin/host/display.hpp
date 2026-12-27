@@ -144,6 +144,10 @@ public:
     };
     PresentStats take_present_stats();
     Gpu& gpu();
+    // The program's pipeline cache (the renderer's, kept on disk), for the window's own pipelines made from
+    // now on: some phones' drivers keep none themselves and compiled SMAA's and FSR's again at every start.
+    // Null again before the cache is destroyed.
+    void set_pipeline_cache(VkPipelineCache cache);
     // Headless: the last frame presented, as RGBA8 at the target's size.
     std::vector<uint8_t> read_back();
     // The last picture as it is shown (through the settings' passes and look,

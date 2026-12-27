@@ -474,6 +474,7 @@ struct Display::Impl {
     VkPipeline pipelines[2] = {};  // by Look
     // The passes before the look, and a capture's own target (RGBA8 whatever the window's format) with its pipelines.
     Post post;
+    VkPipelineCache pipeline_cache = VK_NULL_HANDLE;  // (set_pipeline_cache)
     Image shot;
     VkPipeline shot_pipelines[2] = {};
 
@@ -596,7 +597,7 @@ struct Display::Impl {
         const VkShaderModule frags[2] = {plain, crt};
         for (int i = 0; i < 2; ++i) {
             stages[1].module = frags[i];
-            check(vkCreateGraphicsPipelines(gpu.device, VK_NULL_HANDLE, 1, &pci, nullptr, &out[i]), "vkCreateGraphicsPipelines");
+            check(vkCreateGraphicsPipelines(gpu.device, pipeline_cache, 1, &pci, nullptr, &out[i]), "vkCreateGraphicsPipelines");
         }
     }
 
@@ -1709,6 +1710,10 @@ void Display::present_again() {
 }
 
 Gpu& Display::gpu() { return impl_->gpu; }
+void Display::set_pipeline_cache(VkPipelineCache cache) {
+    impl_->pipeline_cache = cache;
+    impl_->post.set_pipeline_cache(cache);
+}
 
 // An image of ours (in TRANSFER_SRC_OPTIMAL layout, nothing in flight) as RGBA8 bytes.
 static std::vector<uint8_t> read_image(const Gpu& gpu, VkCommandBuffer cmd, VkFence done, const Image& image) {
