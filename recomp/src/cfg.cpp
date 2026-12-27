@@ -2,8 +2,10 @@
 
 #include <algorithm>
 #include <format>
+#include <map>
 #include <optional>
 #include <ranges>
+#include <set>
 #include <tuple>
 
 namespace qilin {
@@ -379,12 +381,14 @@ std::optional<uint32_t> Cfg::region_constant(uint32_t start, uint32_t fend, uint
 
 // A switch inside a loop whose index the compiler strength-reduced: the
 // table is indexed by rB, which steps by 4, and bounds-checked on rI, which
-// steps by 1. Proven when the last writes of both before the switch zero them
-// together (nothing can branch in between), and that zeroing heads a region
+// steps by 1 (both up, or both down). Proven when the last writes of both
+// before the switch set them together (nothing can branch in between) to 4k
+// and k, or the last write of rB is `slwi rB, rI, 2`, and that heads a region
 // holding the switch that can only be entered through it: the region grows to
-// cover every branch back into it, a branch into it from before the zeroing
+// cover every branch back into it, a branch into it from before the setting
 // fails, and inside it the only writes to either register are one step of
-// each, again together. Then rB == 4 * rI wherever the switch runs. Calls in
+// each, again together. Then rB == 4 * rI (modulo 2^32: the check on rI is
+// unsigned) wherever the switch runs. Calls in
 // the region are allowed only if both registers survive calls. Returns rI.
 std::optional<unsigned> Cfg::scaled_index(uint32_t start, uint32_t fend, uint32_t at, unsigned rb, unsigned ri,
                                           Regions& regions) const {
@@ -401,9 +405,10 @@ std::optional<unsigned> Cfg::scaled_index(uint32_t start, uint32_t fend, uint32_
         if (writes_gpr(in, ri)) ii = p;
     }
     if (!ib) return std::nullopt;
-    auto is_li0 = [&](uint32_t p, unsigned r) {
+    auto constant = [&](uint32_t p, unsigned r) -> std::optional<int32_t> {  // li r, n
         const Insn x = insn(p);
-        return x.op == Op::addi && x.rd() == r && x.ra() == 0 && x.simm() == 0;
+        if (x.op != Op::addi || x.rd() != r || x.ra() != 0) return std::nullopt;
+        return x.simm();
     };
     auto is_step = [&](uint32_t p, unsigned r, int32_t by) {
         const Insn x = insn(p);
@@ -422,10 +427,14 @@ std::optional<unsigned> Cfg::scaled_index(uint32_t start, uint32_t fend, uint32_
     };
     // Either order: the step written last before the switch, at the loop's
     // foot, would also be a last writer if the loop runs downwards. Only
-    // zeroing qualifies here, or `slwi rB, rI, 2` before the loop.
+    // constants qualify here, or `slwi rB, rI, 2` before the loop.
     const Insn from = insn(*ib);
     const bool shifted = from.op == Op::rlwinm && from.ra() == rb && from.rd() == ri && from.rb() == 2 && from.mb() == 0 && from.me() == 29 && !from.rc();
-    if (!shifted && (!ii || !is_li0(*ib, rb) || !is_li0(*ii, ri) || !together(*ib, *ii))) return std::nullopt;
+    if (!shifted) {
+        if (!ii) return std::nullopt;
+        const auto kb = constant(*ib, rb), ki = constant(*ii, ri);
+        if (!kb || !ki || *kb != 4 * *ki || !together(*ib, *ii)) return std::nullopt;
+    }
     const uint32_t init_lo = shifted ? *ib : std::min(*ib, *ii), head = (shifted ? *ib : std::max(*ib, *ii)) + 4;
     if (head > at) return std::nullopt;
     uint32_t end = at;
@@ -436,7 +445,7 @@ std::optional<unsigned> Cfg::scaled_index(uint32_t start, uint32_t fend, uint32_
             if ((b.op != Op::b && b.op != Op::bc) || b.lk()) continue;
             const uint32_t t = b.branch_target(q);
             if (t < head || t > end) continue;
-            if (q < init_lo) return std::nullopt;  // enters without the zeroing
+            if (q < init_lo) return std::nullopt;  // enters without the setting
             if (q > end) {
                 end = q;
                 grew = true;
@@ -518,6 +527,53 @@ bool Cfg::resolve_table(uint32_t start, uint32_t bound, uint32_t fend, uint32_t 
         }
         return std::nullopt;
     };
+    // The one instruction whose value GPR r holds at `before` on every path of the function that comes there
+    // (a loop's head, say, which its last branch reaches too), or none. A switch's cases, which nothing
+    // branches to, come from the bctr above them, and any other switch of the function must have that value
+    // too, as its cases may lie on the way; data that points at code passed is looked for with the regions
+    // (pointed_into).
+    auto reaching = [&](unsigned r, uint32_t before) -> std::optional<uint32_t> {
+        std::map<uint32_t, std::vector<uint32_t>> branches_to;
+        for (uint32_t q = before; q < at; q += 4)  // (this switch's own cases bring the same value back)
+            if (writes_gpr(insn(q), r)) return std::nullopt;
+        std::vector<uint32_t> work{before};
+        for (uint32_t q = start; q < fend; q += 4) {
+            const Insn b = insn(q);
+            if (b.op == Op::bcctr && !b.lk() && q != at) work.push_back(q);
+            if ((b.op == Op::b || b.op == Op::bc) && !b.lk()) branches_to[b.branch_target(q)].push_back(q);
+        }
+        std::optional<uint32_t> found;
+        std::set<uint32_t> seen;
+        while (!work.empty()) {
+            const uint32_t p = work.back();
+            work.pop_back();
+            if (!seen.insert(p).second) continue;
+            if (p <= start) return std::nullopt;  // as the caller left it
+            // Instruction q ran before p: it wrote the register, or what is before q did.
+            const auto from = [&](uint32_t q) {
+                const Insn in = insn(q);
+                if (!in.valid()) return false;
+                if (r < 14 && (ppc::spec(in.op).flags & ppc::kLk) && in.lk() && !not_calls_.contains(q)) return false;
+                if (!writes_gpr(in, r)) return work.push_back(q), true;
+                if (found && *found != q) return false;
+                found = q;
+                return true;
+            };
+            const bool falls = !ends_straight_line(insn(p - 4));
+            if (falls && !from(p - 4)) return std::nullopt;
+            const auto joined = branches_to.find(p);
+            if (joined != branches_to.end()) {
+                for (const uint32_t q : joined->second)
+                    if (!from(q)) return std::nullopt;
+            } else if (!falls) {
+                uint32_t q = p - 4;
+                while (q > start && !(insn(q).op == Op::bcctr && !insn(q).lk())) q -= 4;
+                if (q <= start || !from(q)) return std::nullopt;
+            }
+        }
+        if (found) regions.emplace_back(*seen.begin(), *seen.rbegin());
+        return found;
+    };
     // mtctr rT, with nothing else writing CTR in between.
     std::optional<uint32_t> mt;
     for (uint32_t p = at; p > lo && !mt;) {
@@ -554,6 +610,10 @@ bool Cfg::resolve_table(uint32_t start, uint32_t bound, uint32_t fend, uint32_t 
             } else {
                 high_value = constant_reg(start, at, high_reg);  // a data-pool base set up earlier
                 if (!high_value) high_value = region_constant(start, fend, at, high_reg, regions);  // ... or at a loop's head
+                if (!high_value) {  // ... or further up, and on all ways here by the same lis
+                    const auto def = reaching(high_reg, *base_def);
+                    if (def && insn(*def).op == Op::addis && insn(*def).ra() == 0) high_value = insn(*def).uimm() << 16;
+                }
             }
             if (!high_value) return false;
             table = base.op == Op::ori ? (*high_value | low) : (*high_value + low);

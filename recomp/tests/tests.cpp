@@ -2266,6 +2266,48 @@ void test_cfg_switches() {
         const auto g = run_switch(other);
         CHECK(g && g->jtabs.empty());
     }
+    // The same (F-Zero AX has one), counting down from the last case.
+    for (const int16_t start : {int16_t{4}, int16_t{8}}) {
+        SwitchCase c{loop_scaled, {0x80003284, 0x8000328C}};
+        c.code.push_back({0x80003260, P::li(24, 1)});
+        c.code.push_back({0x80003264, P::li(19, start)});
+        c.code.push_back({0x80003290, 0x3B18FFFF});                           // addi r24,r24,-1
+        c.code.push_back({0x80003294, 0x3A73FFFC});                           // addi r19,r19,-4
+        c.code.push_back({0x80003298, 0x2C180000});                           // cmpwi r24,0
+        c.code.push_back({0x8000329C, P::bc(0x8000329C, 4, 0, 0x80003268)});  // bge loop top
+        const auto f = run_switch(c);
+        if (start == 4) CHECK(proven_two(f, 0x80003284, 0x8000328C));
+        else CHECK(f && f->jtabs.empty());  // r19 starts at 8: not 4 * r24
+    }
+    // The table's upper half set once above several paths, one of which uses the register for another address and
+    // leaves: found, unless a path that skips the lis comes to the switch too, or that other path goes on into it.
+    for (const int way : {0, 1, 2}) {
+        SwitchCase c{{{0x80003260, 0x3CA08001},                                                 // lis r5,0x8001
+                      {0x80003264, way == 1 ? P::bc(0x80003264, 12, 6, 0x8000327C) : 0x60000000u},  // beq cr1, past the lis
+                      {0x80003268, 0x3CA08000},                                                 // lis r5,0x8000
+                      {0x8000326C, P::bc(0x8000326C, 12, 2, 0x8000327C)},                       // beq to the switch
+                      {0x80003270, 0x3CA08002},                                                 // lis r5,0x8002
+                      {0x80003274, way == 2 ? P::b(0x80003274, 0x8000327C) : blr},
+                      {0x80003278, 0x60000000},
+                      {0x8000327C, 0x28030001},                                                 // cmplwi r3,1
+                      {0x80003280, P::bc(0x80003280, 12, 1, 0x800032A8)},                       // bgt default
+                      {0x80003284, 0x5460103A},                                                 // slwi r0,r3,2
+                      {0x80003288, 0x38855040},                                                 // addi r4,r5,0x5040
+                      {0x8000328C, 0x7C04002E},                                                 // lwzx r0,r4,r0
+                      {0x80003290, 0x7C0903A6},                                                 // mtctr r0
+                      {0x80003294, bctr},
+                      {0x80003298, P::li(3, 0)},
+                      {0x8000329C, P::b(0x8000329C, 0x800032A8)},
+                      {0x800032A0, P::li(3, 1)},
+                      {0x800032A4, 0x60000000},
+                      {0x800032A8, 0x2C060000},                                                 // cmpwi r6,0
+                      {0x800032AC, P::bc(0x800032AC, 12, 0, 0x8000327C)},                       // blt, to the switch again
+                      {0x800032B0, blr}},
+                     {0x80003298, 0x800032A0}};
+        const auto f = run_switch(c);
+        if (way == 0) CHECK(proven_two(f, 0x80003298, 0x800032A0));
+        else CHECK(f && f->jtabs.empty());
+    }
     // The GameCube SDK's shape (GXSetVtxDescv): the table's whole address in a
     // register set before a loop that is entered by a jump to its condition
     // at the foot, so nothing on the straight line above the switch defines it.
