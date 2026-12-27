@@ -41,6 +41,8 @@ int Display::joined_pads() const { return 1; }
 std::vector<Display::Controller> Display::controllers() const { return {{"a", "Xbox Wireless Controller", 1}, {"b", "DualSense Edge Wireless Controller", 2}}; }
 void Display::set_player_controllers(const std::array<std::string, kPlayerPlaces>&) {}
 bool Display::pad_connected(int place) const { return place == 0; }
+PadState Display::pad_state(int) const { return {}; }
+uint32_t Display::pad_buttons_for_menu(int) const { return 0; }
 std::string Display::player_controller_name(int) const { return "Xbox Wireless Controller"; }
 std::string Display::player_controller_key(int) const { return "a"; }
 void Display::reset_player_order() {}
