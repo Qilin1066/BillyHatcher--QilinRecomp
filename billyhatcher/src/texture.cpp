@@ -9,6 +9,7 @@
 #include "texture.hpp"
 #include "os.hpp"
 #include "recorder.hpp"
+#include "qilin/rt/memory_fault.hpp"
 
 #include <algorithm>
 #include <array>
@@ -390,7 +391,8 @@ LONG CALLBACK on_access_violation(EXCEPTION_POINTERS* e) {
 #else
 struct sigaction g_old_segv, g_old_bus;
 void on_fault(int sig, siginfo_t* info, void* context) {
-    if (info && fault_ours(info->si_addr)) return;
+    // Only a refused store: a jump into watched memory or a misaligned atomic there is a crash, and was made again without end.
+    if (rt::write_refused(sig, info, context) && fault_ours(info->si_addr)) return;
     // Not ours: whatever handled it before (report.cpp's crash report), or the default.
     const struct sigaction& old = sig == SIGBUS ? g_old_bus : g_old_segv;
     if ((old.sa_flags & SA_SIGINFO) && old.sa_sigaction) return old.sa_sigaction(sig, info, context);

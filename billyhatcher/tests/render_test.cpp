@@ -55,6 +55,7 @@
 #include "qilin/host/display.hpp"
 #include "qilin/host/image.hpp"
 #include "qilin/host/vulkan.hpp"
+#include "qilin/rt/memory_fault.hpp"
 #include "qilin/rt/options.hpp"
 #include "qilin/rt/report.hpp"
 #include "qilin/rt/system.hpp"
@@ -4491,6 +4492,19 @@ int watch_test() {
     check(!w.fault(base + 4 * page) && !w.fault(base - 1) && !other.fault(base + 3 * page), "watch: a fault outside a watch isn't its");
     reinterpret_cast<volatile uint8_t*>(base)[2 * page] = 9;
     check(!w.written_since(base + 2 * page, page, a), "watch: a page never protected isn't marked when written");
+    // Two threads can write to a page at once: the first opens it, and the second's fault may be told long after, on a
+    // busy computer. It is still the watch's, and changes nothing.
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    const uint64_t told = other.faults();
+    check(other.fault(base + 6 * page + 2) && other.fault(base + 6 * page + 2) && other.faults() == told, "watch: a fault told late, its page open by then, is the watch's");
+    using rt::FaultAccess;
+    check(rt::x86_fault(0x7) == FaultAccess::write && rt::x86_fault(0x5) == FaultAccess::other && rt::x86_fault(0x15) == FaultAccess::other && rt::x86_fault(0) == FaultAccess::other,
+          "watch: x86-64's store is told from its load, fetch or misaligned access");
+    check(rt::arm64_fault(0x9200004F) == FaultAccess::write && rt::arm64_fault(0x9200000F) == FaultAccess::other && rt::arm64_fault(0x8200000F) == FaultAccess::other &&
+              rt::arm64_fault(0x92000061) == FaultAccess::other && rt::arm64_fault(0x9200014F) == FaultAccess::other,
+          "watch: ARM64's store is told from its load, fetch, misaligned atomic or cache maintenance");
+    check(rt::arm32_fault(0x80F) == FaultAccess::write && rt::arm32_fault(0x00F) == FaultAccess::other && rt::arm32_fault(0x8000080F) == FaultAccess::other,
+          "watch: 32-bit ARM's store is told from its load or fetch");
     other.stop(), w.stop();
     std::puts(g_failures ? "FAILED" : "all passed");
     return g_failures ? 1 : 0;
