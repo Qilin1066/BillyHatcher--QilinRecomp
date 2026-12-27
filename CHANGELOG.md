@@ -2,6 +2,29 @@
 
 ## [Unreleased]
 
+- Settings menu, Controls page: "Test the controllers" shows each controller's sticks, triggers and buttons as you move them, and its battery.
+- Sound can be switched off and on with a key or button of your choice (Controls page) or in the menu. The volume stays as it was.
+- Sound: the same on both sides (mono), a balance between left and right, and a night mode that makes loud moments quieter and quiet ones louder. All are off until you choose them.
+- Picture: brightness, contrast, gamma, saturation, and an aid for weak red, green or blue. All are off until you choose them.
+- Display page: a "Balanced" button between "Low-end" and the fast one, and "Least delay" for the shortest way from your press to the picture.
+- F3 also says what holds the frame rate back: the graphics card or the processor.
+- A single Joy-Con held sideways and an arcade stick can be played with without setting anything up.
+- Android: without a controller, the phone's own motor plays the rumble. "Feel each press" makes the touch buttons tick, and is off by default.
+- Phones and iPads that are hot draw no more than 60 pictures a second until they have cooled down.
+- The settings menu needs less of the processor and graphics card while you don't touch it, and so does the F3 readout.
+- Shaders that were compiled while you play are saved in the menu and after you quit, not in the middle of play, and the window closes at once.
+- SMAA, FSR and the pictures between frames give their graphics memory back soon after you switch them off.
+- Grey textures take a quarter or half of the graphics memory they took, with the same picture.
+- Texture packs take less work to load, and screenshots and dumped textures are smaller files.
+- Pictures between frames: each is drawn for the refresh of the display it is shown at. Now and then two showed the same moment.
+- A short lack of graphics memory (a screenshot, a texture, an effect) no longer ends the game.
+- If the settings file is found empty or cut short, your last good settings come back.
+- Memory cards on a network folder or a slow drive no longer hold the game up.
+- A stick or key that hangs after the settings menu closes no longer blocks the other controls.
+- Short knocks of rumble between two pictures are felt.
+- A texture that the game changes while it is being drawn from another thread can no longer end the game.
+- A rare kind of jump in the game's code (a table with a shifted index) is translated correctly.
+
 ## [0.7.0] - 2026-12-27
 
 - A piece of the game's own code that turns numbers into text is translated in full. The game would have stopped with an error if it had come to it.

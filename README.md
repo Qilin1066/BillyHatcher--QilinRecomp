@@ -56,6 +56,8 @@ The USA release is the one this port is made from and played on. There is no map
 
 In F1, tick **Original** to compare the original picture with your current display settings. Untick it to restore your settings.
 
+Something doesn't work? [Troubleshooting](docs/troubleshooting.md) goes through the messages and what helps.
+
 ## Status
 
 The game boots and gets as far as the start of the first stage:
@@ -225,7 +227,7 @@ build/qilin-dsp lift path/to/main.dol -o dsp_ucode.cpp            # the DSP micr
 | `billyhatcher/` | The game's runtime: OS, threads, disc, video, controllers, memory cards, ARAM, sound, the GX renderer, settings and the menu |
 | `data/GEZE8P/` | `plan.tsv`: which of the game's code is lifted, replaced natively or dropped |
 | `tools/player-kit/` | The downloads: the shared launcher (`launcher/`), the prebuilt runtime's CMake (`kit.cmake`), the game's details (`game.sh`), packaging and checks; the experimental Android kit (`android.cmake`, `android/`, `android-builder/`) |
-| `docs/` | The design (`design.md`) and where the code came from (`provenance.md`) |
+| `docs/` | [What helps when something is wrong](docs/troubleshooting.md), the design (`design.md`) and where the code came from (`provenance.md`) |
 
 Before changing anything, read [docs/shared-lessons.md](docs/shared-lessons.md): how faults are found, how improvements are judged, and what each fault taught, for all 18 sister ports.
 
