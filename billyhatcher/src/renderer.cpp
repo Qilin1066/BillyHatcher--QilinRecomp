@@ -1229,6 +1229,47 @@ struct Renderer::Impl {
     // thread only records the copies. A few textures (an animation's, a movie's) are left to it,
     // which has the spare images.
     static constexpr size_t kAheadTextures = 16, kAheadBytes = size_t(4) << 20;  // from this many, or this much
+    // What a texture's pixels need: all four channels; one, which all four are (I4, I8); or grey and alpha (IA4,
+    // IA8). A quarter or half the memory to keep and to read for the same samples.
+    enum class Texels : uint8_t { kColour, kGrey, kGreyAlpha };
+    static constexpr VkFormat kTexelFormats[3] = {kColor, VK_FORMAT_R8_UNORM, VK_FORMAT_R8G8_UNORM};
+    static constexpr size_t kTexelBytes[3] = {4, 1, 2};
+    static Texels texels_of(std::span<const uint8_t> rgba) {
+        uint32_t coloured = 0, apart = 0;
+        for (size_t at = 0; at < rgba.size() && !coloured;) {  // (a colour texture is known by its first pixels, mostly)
+            for (const size_t end = std::min(rgba.size(), at + 1024); at < end; at += 4) {
+                uint32_t p;
+                std::memcpy(&p, rgba.data() + at, sizeof p);
+                coloured |= (p ^ (p >> 8)) & 0xFFFFu, apart |= (p ^ (p >> 24)) & 0xFFu;  // (little-endian: red lowest)
+            }
+        }
+        return coloured ? Texels::kColour : apart ? Texels::kGreyAlpha : Texels::kGrey;
+    }
+    static void put_texels(uint8_t* to, std::span<const uint8_t> rgba, Texels texels) {
+        const uint8_t* const from = rgba.data();
+        const size_t n = rgba.size() / 4;
+        if (texels == Texels::kColour) std::memcpy(to, from, rgba.size());
+        else if (texels == Texels::kGrey) for (size_t i = 0; i < n; ++i) to[i] = from[4 * i];
+        else for (size_t i = 0; i < n; ++i) to[2 * i] = from[4 * i], to[2 * i + 1] = from[4 * i + 3];
+    }
+    // The bytes a texture takes in an upload buffer, four at a time (never more than its own).
+    static VkDeviceSize texel_room(const gx::Texture& t, Texels texels) {
+        return (t.rgba.size() / 4 * kTexelBytes[size_t(texels)] + 3) & ~VkDeviceSize{3};
+    }
+    // A grey image's view, read as the four channels it stands for.
+    void grey_view(Image& im, Texels texels) const {
+        if (texels == Texels::kColour) return;
+        vkDestroyImageView(gpu.device, im.view, nullptr);
+        im.view = VK_NULL_HANDLE;
+        VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        vci.image = im.image;
+        vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vci.format = kTexelFormats[size_t(texels)];
+        vci.components = {VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_R,
+                          texels == Texels::kGrey ? VK_COMPONENT_SWIZZLE_R : VK_COMPONENT_SWIZZLE_G};
+        vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, im.levels, 0, 1};
+        check(vkCreateImageView(gpu.device, &vci, nullptr, &im.view), "vkCreateImageView");
+    }
     struct Ahead;
     struct AheadHome {  // what the Aheads share: outlives the renderer while frames hold any
         std::mutex lock;
@@ -1241,6 +1282,7 @@ struct Renderer::Impl {
         Buffer staging;
         std::vector<Image> images;        // one for each of the frame's textures; none once upload has them
         std::vector<VkDeviceSize> at;     // where in `staging` each one's texels are
+        std::vector<Texels> texels;       // and how they lie there
         explicit Ahead(std::shared_ptr<AheadHome> h) : home(std::move(h)) {
             std::lock_guard l(home->lock);
             home->live.insert(this);
@@ -1285,16 +1327,19 @@ struct Renderer::Impl {
         auto made = std::make_shared<Ahead>(ahead_home);
         made->staging = staging;
         if (!staging.buffer) made->staging = Buffer::host_visible(gpu, total, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
-        made->images.reserve(f.textures.size()), made->at.reserve(f.textures.size());
+        made->images.reserve(f.textures.size()), made->at.reserve(f.textures.size()), made->texels.reserve(f.textures.size());
         VkDeviceSize at = 0;
         for (gx::Texture& t : f.textures) {
             Image im;
-            while (!Image::try_create(im, gpu, t.width, t.height, kColor, kUploaded, t.levels, VK_SAMPLE_COUNT_1_BIT, &image_memory) && halve(t)) {}
-            if (!im.image) im = Image::create(gpu, t.width, t.height, kColor, kUploaded, t.levels, VK_SAMPLE_COUNT_1_BIT, &image_memory);
+            const Texels texels = texels_of(t.rgba);
+            const VkFormat format = kTexelFormats[size_t(texels)];
+            while (!Image::try_create(im, gpu, t.width, t.height, format, kUploaded, t.levels, VK_SAMPLE_COUNT_1_BIT, &image_memory) && halve(t)) {}
+            if (!im.image) im = Image::create(gpu, t.width, t.height, format, kUploaded, t.levels, VK_SAMPLE_COUNT_1_BIT, &image_memory);
             made->images.push_back(im);
-            std::memcpy(static_cast<uint8_t*>(made->staging.mapped) + at, t.rgba.data(), t.rgba.size());
-            made->at.push_back(at);
-            at += t.rgba.size();
+            grey_view(made->images.back(), texels);
+            put_texels(static_cast<uint8_t*>(made->staging.mapped) + at, t.rgba, texels);
+            made->at.push_back(at), made->texels.push_back(texels);
+            at += texel_room(t, texels);
         }
         gx::recorder_stats().images_made.fetch_add(f.textures.size(), std::memory_order_relaxed);
         for (gx::Texture& t : f.textures) std::vector<uint8_t>().swap(t.rgba);
@@ -1337,27 +1382,29 @@ struct Renderer::Impl {
     }
     // An image of this size and use: a spare one if there is one. `texture`: the one it is for, made
     // smaller where there is no room for it (halve; its own width, height and levels are then the image's).
-    Image obtain(uint32_t w, uint32_t h, uint32_t levels, VkImageUsageFlags usage, gx::Texture* texture = nullptr) {
+    Image obtain(uint32_t w, uint32_t h, uint32_t levels, VkImageUsageFlags usage, gx::Texture* texture = nullptr, Texels texels = Texels::kColour) {
+        const VkFormat format = kTexelFormats[size_t(texels)];
         Image made;
         for (;;) {
             for (size_t i = 0; i < spares.size(); ++i) {
                 const Image& im = spares[i].image;
-                if (spares[i].usage == usage && im.width == w && im.height == h && im.levels == levels && im.image != shown) {
+                if (spares[i].usage == usage && im.width == w && im.height == h && im.levels == levels && im.format == format && im.image != shown) {
                     Image found = im;
                     spares[i] = spares.back();
                     spares.pop_back();
                     return found;
                 }
             }
-            if (Image::try_create(made, gpu, w, h, kColor, usage, levels, VK_SAMPLE_COUNT_1_BIT, &image_memory)) break;
+            if (Image::try_create(made, gpu, w, h, format, usage, levels, VK_SAMPLE_COUNT_1_BIT, &image_memory)) break;
             if (give_back_spares()) continue;
             if (texture && halve(*texture)) {
                 w = texture->width, h = texture->height, levels = texture->levels;
                 continue;
             }
-            made = Image::create(gpu, w, h, kColor, usage, levels, VK_SAMPLE_COUNT_1_BIT, &image_memory);  // (stops the program if there still isn't)
+            made = Image::create(gpu, w, h, format, usage, levels, VK_SAMPLE_COUNT_1_BIT, &image_memory);  // (stops the program if there still isn't)
             break;
         }
+        grey_view(made, texels);
         gx::recorder_stats().images_made.fetch_add(1, std::memory_order_relaxed);
         return made;
     }
@@ -2997,8 +3044,11 @@ struct Renderer::Impl {
         if (!made) ensure(s.staging, total, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
         std::vector<Image> images;
         images.reserve(list.size());
+        std::vector<Texels> own;
+        if (!made) for (const gx::Texture& t : list) own.push_back(texels_of(t.rgba));
+        const std::vector<Texels>& texels = made ? ahead->texels : own;
         for (size_t i = 0; i < list.size(); ++i)
-            images.push_back(made ? ahead->images[i] : obtain(list[i].width, list[i].height, list[i].levels, kUploaded, &list[i]));
+            images.push_back(made ? ahead->images[i] : obtain(list[i].width, list[i].height, list[i].levels, kUploaded, &list[i], texels[i]));
         // The images' layouts changed all at once, before the copies and after.
         std::vector<VkImageMemoryBarrier2> layouts(list.size());
         const auto change = [&](VkImageLayout from, VkImageLayout to) {
@@ -3023,7 +3073,7 @@ struct Renderer::Impl {
         std::vector<VkBufferImageCopy> regions;
         for (size_t i = 0; i < list.size(); ++i) {
             const gx::Texture& t = list[i];
-            if (!made) std::memcpy(static_cast<uint8_t*>(s.staging.mapped) + at, t.rgba.data(), t.rgba.size());
+            if (!made) put_texels(static_cast<uint8_t*>(s.staging.mapped) + at, t.rgba, texels[i]);
             regions.clear();
             VkDeviceSize off = made ? ahead->at[i] : at;
             for (uint32_t l = 0, w = t.width, h = t.height; l < t.levels; ++l, w = std::max(1u, w / 2), h = std::max(1u, h / 2)) {
@@ -3032,11 +3082,11 @@ struct Renderer::Impl {
                 r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, l, 0, 1};
                 r.imageExtent = {w, h, 1};
                 regions.push_back(r);
-                off += VkDeviceSize(w) * h * 4;
+                off += VkDeviceSize(w) * h * kTexelBytes[size_t(texels[i])];
             }
             vkCmdCopyBufferToImage(cmd, made ? ahead->staging.buffer : s.staging.buffer, images[i].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                                    uint32_t(regions.size()), regions.data());
-            at += t.rgba.size();
+            at += texel_room(t, texels[i]);
         }
         change(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         for (size_t i = 0; i < list.size(); ++i) {

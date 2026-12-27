@@ -71,4 +71,26 @@ inline uint64_t next_vblank(uint64_t now_ns, uint64_t vblank_ns, uint64_t period
     return vblank_ns + ((now_ns - vblank_ns) / period_ns + 1) * period_ns;
 }
 
+// When a picture presented now is seen, each taking a refresh of its own (vsync): the next vblank (`next_ns`,
+// next_vblank above), or the one after the picture before. The loop comes round twice between two
+// vblanks now and then, or not at all: both pictures had the first one's phase, or the second was a step short.
+class SeenAt {
+public:
+    uint64_t operator()(uint64_t next_ns, uint64_t period_ns) {
+        // (Within half a refresh the two are the same vblank: neither clock is exact. More than two queued: not so.)
+        const uint64_t after = last_ + period_ns;
+        if (last_ && period_ns && after > next_ns + period_ns / 2 && after < next_ns + period_ns * 5 / 2) next_ns = after;
+        return last_ = next_ns;
+    }
+    // A display that follows the game: at once, or a (shortest) refresh after the one before.
+    uint64_t at_once(uint64_t now_ns, uint64_t period_ns) {
+        const uint64_t after = last_ + period_ns;
+        return last_ = last_ && after > now_ns && after < now_ns + period_ns * 5 / 2 ? after : now_ns;
+    }
+    void forget() { last_ = 0; }
+
+private:
+    uint64_t last_ = 0;
+};
+
 }  // namespace qilin::host

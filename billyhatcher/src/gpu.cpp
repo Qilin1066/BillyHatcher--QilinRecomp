@@ -39,6 +39,12 @@
 #include <thread>
 #include <vector>
 
+#if defined(__x86_64__) || defined(_M_X64)
+#include <emmintrin.h>
+#elif defined(__aarch64__) || defined(_M_ARM64)
+#include <arm_neon.h>
+#endif
+
 #include "os.hpp"
 #include "gx.hpp"
 #include "recorder.hpp"
@@ -738,6 +744,43 @@ constexpr std::array<bool, 256> kBpActs = [] {
     return t;
 }();
 
+// `count` words of a load into XF memory: whether one of them changed.
+bool write_xf(uint32_t addr, const uint8_t* source, unsigned count) {
+    if (addr >= g_xf.size()) return false;
+    const size_t words = std::min<size_t>(count, g_xf.size() - addr);
+    uint32_t* dst = g_xf.data() + addr;
+    size_t i = 0;
+    bool different = false;
+    // (Four words at a time: most loads are matrices, by the dozen.)
+#if defined(__x86_64__) || defined(_M_X64)
+    __m128i differ = _mm_setzero_si128();
+    for (; i + 4 <= words; i += 4) {
+        const __m128i in = _mm_loadu_si128(reinterpret_cast<const __m128i*>(source + 4 * i));
+        const __m128i halves = _mm_or_si128(_mm_slli_epi16(in, 8), _mm_srli_epi16(in, 8));  // (each half's bytes, then the halves)
+        const __m128i v = _mm_shufflehi_epi16(_mm_shufflelo_epi16(halves, _MM_SHUFFLE(2, 3, 0, 1)), _MM_SHUFFLE(2, 3, 0, 1));
+        auto* const to = reinterpret_cast<__m128i*>(dst + i);
+        differ = _mm_or_si128(differ, _mm_xor_si128(v, _mm_loadu_si128(to)));
+        _mm_storeu_si128(to, v);
+    }
+    different = _mm_movemask_epi8(_mm_cmpeq_epi8(differ, _mm_setzero_si128())) != 0xFFFF;
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    uint32x4_t differ = vdupq_n_u32(0);
+    for (; i + 4 <= words; i += 4) {
+        const uint32x4_t v = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(source + 4 * i)));
+        differ = vorrq_u32(differ, veorq_u32(v, vld1q_u32(dst + i)));
+        vst1q_u32(dst + i, v);
+    }
+    different = vmaxvq_u32(differ) != 0;
+#endif
+    uint32_t changed = 0;
+    for (; i < words; ++i) {
+        const uint32_t word = be32(source + 4 * i);
+        changed |= dst[i] ^ word;
+        dst[i] = word;
+    }
+    return different || changed != 0;
+}
+
 // An XF load reaching past XF's registers (0x1057): the words there are dropped. Said once.
 void xf_past_end(uint32_t address, uint32_t words) {
     static bool said = false;
@@ -789,17 +832,11 @@ void decode(Cpu& c, const uint8_t* data, size_t size, size_t& used, bool in_disp
             if (left < 5) return stop();
             const uint32_t h = be32(p + 1), count = ((h >> 16) & 0xF) + 1, addr = h & 0xFFFF;
             if (left < 5 + 4 * count) return stop();
-            bool changed = false;
-            for (uint32_t i = 0; i < count; ++i)
-                if (addr + i < g_xf.size()) {
-                    const uint32_t v = be32(p + 5 + 4 * i);
-                    changed |= g_xf[addr + i] != v;
-                    g_xf[addr + i] = v;
-                }
+            const bool changed = write_xf(addr, p + 5, count);
             if (addr + count > g_xf.size()) [[unlikely]] xf_past_end(addr, count);
             // The matrix indices, XF's 0x1018 and 0x1019, are the CP's 0x30 and 0x40 as well: a vertex
             // without indices of its own takes the last written of either (as Dolphin's XF state has it).
-            for (uint32_t i = 0; i < count; ++i)
+            for (uint32_t i = 0; addr >= 0x1009 && i < count; ++i)
                 if (addr + i == 0x1018 || addr + i == 0x1019) {
                     const uint32_t reg = addr + i == 0x1018 ? 0x30 : 0x40;
                     if (g_cpmem[reg] != g_xf[addr + i]) g_cpmem[reg] = g_xf[addr + i], cp_register_written(reg);
@@ -823,14 +860,7 @@ void decode(Cpu& c, const uint8_t* data, size_t size, size_t& used, bool in_disp
             const uint32_t src = (g_cpmem[0xA0 + array] + index * g_cpmem[0xB0 + array]) & 0x03FFFFFFu;
             if (!gx::in_memory(src, 4 * words)) rt::fatal(reported(c), "GX indexed load from %08X is outside MEM1", src);
             if (g_dff_recording) gx::dff_use_memory(src, 4 * words);
-            const uint8_t* m = rt::guest_ptr(0x80000000u | src);
-            bool changed = false;
-            for (uint32_t i = 0; i < words; ++i)
-                if (addr + i < g_xf.size()) {
-                    const uint32_t word = be32(m + 4 * i);
-                    changed |= g_xf[addr + i] != word;
-                    g_xf[addr + i] = word;
-                }
+            const bool changed = write_xf(addr, rt::guest_ptr(0x80000000u | src), words);
             if (addr + words > g_xf.size()) [[unlikely]] xf_past_end(addr, words);
             if (changed || addr < 120) gx::xf_changed(addr, words);
             if (addr < 120 && words == 12) gx::matrix_loaded(addr, &g_xf[addr], src | 1u, nullptr);  // tagged by where it comes from

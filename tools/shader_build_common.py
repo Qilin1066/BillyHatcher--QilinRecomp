@@ -67,6 +67,18 @@ def check_generated(text, names, target):
     return generated
 
 
+def without_names(words):
+    """SPIR-V without its debug names and sources, an eighth of a shader: drivers read over them."""
+    out = list(words[:5])
+    offset = 5
+    while offset < len(words):
+        count = words[offset] >> 16
+        if words[offset] & 0xFFFF not in (2, 3, 4, 5, 6, 7, 330):  # OpSourceContinued to OpString, OpModuleProcessed
+            out += words[offset:offset + count]
+        offset += count
+    return tuple(out)
+
+
 def compile_words(compiler, src, out, extra=()):
     # A compiler wrapper may report success without an output. Remove the previous
     # pass before compiling so it cannot be reused for a different shader.
@@ -79,7 +91,7 @@ def compile_words(compiler, src, out, extra=()):
     binary = out.read_bytes()
     if len(binary) % 4:
         raise ValueError(f"{src}: compiler output is missing a complete SPIR-V word")
-    return checked_words(struct.unpack(f"<{len(binary) // 4}I", binary), src)
+    return without_names(checked_words(struct.unpack(f"<{len(binary) // 4}I", binary), src))
 
 
 def write_generated(target, lines):

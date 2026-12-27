@@ -282,6 +282,16 @@ int main() {
               "touched: a minute after that");
         check(!rest.may(722 * kSecond, 661 * kSecond, false) && !rest.may(723 * kSecond, 661 * kSecond, true), "a new pause begins a new minute");
     }
+    // The loop twice round between two vblanks, then not at all: each picture still has a refresh of its own.
+    {
+        const uint64_t p = 7'000'000;
+        qilin::host::SeenAt seen;
+        const uint64_t a = seen(100 * p, p), b = seen(100 * p, p), c = seen(102 * p, p), e = seen(102 * p + 9, p), f = seen(120 * p, p);
+        check(a == 100 * p && b == 101 * p && c == 102 * p && e == 103 * p && f == 120 * p, "pictures queued for the display are seen one a vblank");
+        seen.forget();
+        const uint64_t g = seen.at_once(50 * p, p), h = seen.at_once(50 * p + 1000, p), i = seen.at_once(60 * p, p);
+        check(g == 50 * p && h == 51 * p && i == 60 * p, "a display that follows the pictures: at once, a refresh apart at the least");
+    }
     if (failures) return EXIT_FAILURE;
     std::puts("frame_times_test: ok");
     return EXIT_SUCCESS;

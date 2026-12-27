@@ -37,6 +37,7 @@
 #include "input.hpp"
 #include "priority.hpp"
 #include "threads.hpp"
+#include "qilin/rt/pause.hpp"
 #include "qilin/rt/options.hpp"
 #include "qilin/rt/report.hpp"
 #include "qilin/rt/thread.hpp"
@@ -1196,7 +1197,7 @@ static void idle_sleep_for(uint64_t ns, bool on_time) {
     const Spin spin;
     while (clock::now() < end) {  // the last stretch, as below
         if (g_idle_woken.exchange(false, std::memory_order_acq_rel)) return;
-        std::this_thread::yield();
+        rt::cpu_pause();  // (yielded, the core comes back milliseconds later on a busy computer)
     }
 }
 void wake_idle() {
@@ -1224,7 +1225,7 @@ static void idle_sleep_for(uint64_t ns, bool on_time) {
             g_idle_cv.wait_until(l, os_end, [] { return g_idle_woken.load(std::memory_order_relaxed); });
         if (g_idle_woken.exchange(false, std::memory_order_relaxed) || !on_time) return;
     }
-    // The last stretch: yield until the deadline or a wake. A retrace posted
+    // The last stretch: spin until the deadline or a wake. A retrace posted
     // a millisecond late is a frame paced a millisecond late; this costs at
     // most kSleepSlack of a core per deadline.
     const Spin spin;
@@ -1234,7 +1235,7 @@ static void idle_sleep_for(uint64_t ns, bool on_time) {
             g_idle_woken.store(false, std::memory_order_relaxed);
             return;
         }
-        std::this_thread::yield();
+        rt::cpu_pause();  // (yielded, the core comes back milliseconds later on a busy computer)
     }
 }
 void wake_idle() {

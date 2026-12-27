@@ -71,6 +71,7 @@
 #include "qilin/host/paths.hpp"
 #include "qilin/host/player_language.hpp"
 #include "qilin/path.hpp"
+#include "qilin/rt/pause.hpp"
 #include "qilin/rt/file.hpp"
 #include "qilin/rt/options.hpp"
 #include "qilin/rt/report.hpp"
@@ -310,13 +311,13 @@ constexpr uint64_t kPresentSlackNs = 250'000;
 // every quarter of a millisecond: one that comes is handed back at once (null: the time came), so
 // that its arrival is timed as before. On Windows the slices are a high-resolution waitable timer's
 // (Windows 10 1803 on; within about 0.1 ms, where a plain sleep ends on the 1 ms tick), elsewhere
-// OS sleeps; the last 0.3 ms is yielded. A present on time to a fraction of a millisecond is a
+// OS sleeps; the last 0.3 ms is spun (yielded, the core may come back milliseconds late). A present on time to a fraction of a millisecond is a
 // picture whose phase is what is seen, not one up to 2 ms off.
 static std::unique_ptr<billy::gx::Frame> present_wait_until(uint64_t target_ns) {
     const auto now_ns = [] {
         return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
     };
-    constexpr uint64_t kSliceNs = 250'000, kYieldNs = 300'000;
+    constexpr uint64_t kSliceNs = 250'000, kSpinNs = 300'000;
 #if defined(_WIN32)
     struct Timer {
         HANDLE h = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
@@ -328,11 +329,11 @@ static std::unique_ptr<billy::gx::Frame> present_wait_until(uint64_t target_ns) 
 #endif
     for (uint64_t now = now_ns(); now < target_ns; now = now_ns()) {
         if (auto f = billy::gx::next_frame_us(0)) return f;
-        if (now + kYieldNs >= target_ns) {
-            std::this_thread::yield();
+        if (now + kSpinNs >= target_ns) {
+            qilin::rt::cpu_pause();
             continue;
         }
-        const uint64_t slice = std::min(kSliceNs, target_ns - kYieldNs - now);
+        const uint64_t slice = std::min(kSliceNs, target_ns - kSpinNs - now);
 #if defined(_WIN32)
         LARGE_INTEGER due;
         due.QuadPart = -static_cast<LONGLONG>(std::max<uint64_t>(1, slice / 100));
@@ -1019,6 +1020,7 @@ int main(int argc, char** argv) {
         return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
     };
     uint64_t arrived_ns = 0, next_present_ns = 0;
+    qilin::host::SeenAt seen_at;                       // the vblank each picture between takes
     uint32_t vi_xfb = 0, vi_h = 0;
     bool was_between = false, was_unlimited = false;
     double shown_phase = 1.0;
@@ -1211,7 +1213,7 @@ int main(int argc, char** argv) {
         look_up_controls();
         xfb_frame.clear();
         newest_xfb = 0, newest_foretold = vi_pending = was_between = was_unlimited = false;
-        arrived_ns = next_present_ns = 0;
+        arrived_ns = next_present_ns = 0, seen_at.forget();
         billy::interp::restart_cadence();
         let_go.ask();
         drawing_again_at = billy::frame_count();
@@ -1356,7 +1358,7 @@ int main(int argc, char** argv) {
                 if (!background_frames.empty()) {
                     for (; !background_frames.empty(); background_frames.pop_front()) draw_apart(std::move(background_frames.front()));
                     renderer->discard_held();  // (no history for the pictures to come)
-                    arrived_ns = next_present_ns = 0;
+                    arrived_ns = next_present_ns = 0, seen_at.forget();
                     billy::interp::restart_cadence();
                 }
             }
@@ -1651,7 +1653,7 @@ int main(int argc, char** argv) {
         if (between != was_between) {
             // (The frames held before are no history for the pictures to come, nor are their times.)
             renderer->discard_held();
-            arrived_ns = next_present_ns = 0;
+            arrived_ns = next_present_ns = 0, seen_at.forget();
             billy::interp::restart_cadence();
             vi_pending = false;
             rt::log(between ? "frame rate: pictures between the game's frames (%s)" : "frame rate: the game's own%s",
@@ -1826,6 +1828,7 @@ int main(int argc, char** argv) {
         main_doing("showing the picture (presenting to the display)");
         if (newest && vi_xfb && !cpu_xfb) {
             const bool vsynced = display->sdl_window() && display->picture().vsync;
+            const qilin::host::SeenAt seen_before = seen_at;  // (a pass that shows nothing takes no vblank)
             uint64_t now = clock_ns(), seen = now;
             // A rate of the player's own below the display's is paced by the clock below, vsync or not.
             const bool clocked = billy::interp::custom() && (display_hz <= 0 || present_hz < display_hz - 0.5);
@@ -1834,7 +1837,8 @@ int main(int argc, char** argv) {
             } else if (vsynced && !clocked) {
                 // The present itself waits for the display; the picture is seen at the next vblank.
                 uint64_t vblank = 0, period = 0;
-                if (billy::display_vblank(vblank, period)) seen = qilin::host::next_vblank(now, vblank, period);
+                if (display->picture().variable_refresh && display_hz > 0) seen = seen_at.at_once(now, uint64_t(1e9 / display_hz));  // (the display follows the pictures)
+                else if (billy::display_vblank(vblank, period)) seen = seen_at(qilin::host::next_vblank(now, vblank, period), period);
             } else {
                 // No vsync, or no window, or a rate of the player's own: a clock at the display's rate
                 // (59.94 if that isn't known) or the player's.
@@ -1876,10 +1880,16 @@ int main(int argc, char** argv) {
             } else {
                 shown_phase = phase;
             }
-            if (!x) continue;  // (no picture of it yet)
+            if (!x) {  // (no picture of it yet)
+                seen_at = seen_before;
+                continue;
+            }
             renderer->set_shown(x);  // (kept for the menu and a capture: renderer.hpp)
             if (!display->present_image(x->image, x->view, x->width, x->height, billy::enhance::shown_aspect(),
-                                        vi_h ? vi_h : x->height / renderer->scale())) continue;
+                                        vi_h ? vi_h : x->height / renderer->scale())) {
+                seen_at = seen_before;
+                continue;
+            }
             billy::latency::presented(taken);  // (blended or whole, the newest frame is in it)
             if ((billy::latency::checking() || billy::latency::hashing()) && !display->sdl_window()) {
                 const std::vector<uint8_t> px = display->read_back();
