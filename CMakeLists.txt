@@ -326,7 +326,7 @@ if(BUILD_TESTING)
     add_test(NAME qilin_quit_request_test COMMAND qilin_quit_request_test)
     set_tests_properties(qilin_quit_request_test PROPERTIES TIMEOUT 60)
     # The F9 archive and its PNGs (capture.hpp), made on the file thread as on the one that presents.
-    add_executable(qilin_capture_test host/tests/capture_test.cpp host/src/capture.cpp)
+    add_executable(qilin_capture_test host/tests/capture_test.cpp host/src/capture.cpp host/src/png_write.cpp)
     target_include_directories(qilin_capture_test PRIVATE host/include)
     target_link_libraries(qilin_capture_test PRIVATE qilin_warnings Threads::Threads)
     add_test(NAME qilin_capture_test COMMAND qilin_capture_test)

@@ -52,6 +52,7 @@
 #include <unistd.h>
 #endif
 
+#include "hash_bytes.hpp"
 #include "priority.hpp"
 #include "qilin/host/image.hpp"
 #include "qilin/path.hpp"
@@ -787,32 +788,6 @@ uint64_t guest_writes_seen() { return g_watch.writes_seen(); }
 
 namespace {
 
-// Whether texture data changed: four independent lanes of 8 bytes, so the
-// multiplies overlap (about 3x a single chain); every single-bit change
-// changes the result.
-uint64_t hash_bytes(const uint8_t* p, size_t n) {
-    constexpr uint64_t k = 0x9E3779B97F4A7C15ull, m = 0xFF51AFD7ED558CCDull;
-    uint64_t a = k ^ n, b = ~k, c = k * 3, d = n;
-    size_t i = 0;
-    for (; i + 32 <= n; i += 32) {
-        uint64_t v[4];
-        std::memcpy(v, p + i, 32);
-        a = (a ^ v[0]) * m;
-        a ^= a >> 32;
-        b = (b ^ v[1]) * m;
-        b ^= b >> 32;
-        c = (c ^ v[2]) * m;
-        c ^= c >> 32;
-        d = (d ^ v[3]) * m;
-        d ^= d >> 32;
-    }
-    uint64_t h = a ^ (b * 31) ^ (c * 131) ^ (d * 1031);
-    for (; i < n; ++i) h = (h ^ p[i]) * 0x100000001B3ull;
-    h ^= h >> 33;
-    h *= m;
-    h ^= h >> 33;
-    return h;
-}
 
 // Texture data hashed, by address and length. Watching (PageWatch), a hash
 // holds until a page under the data is written. Else it holds until the GPU's
@@ -835,7 +810,9 @@ uint64_t hash_texture(uint32_t address, const uint8_t* src, uint32_t bytes) {
     }
     const uint64_t mark = watch ? g_watch.protect(src, bytes) : 0;  // (before reading: a write from now on is seen)
     recorder_stats().hashed_bytes.fetch_add(bytes, std::memory_order_relaxed);
+    const uint64_t from = now_ns();
     const uint64_t h = hash_bytes(src, bytes);
+    recorder_stats().hash_ns.fetch_add(now_ns() - from, std::memory_order_relaxed);
     g_hashed[key] = {h, mark, g_hash_frame};
     return h;
 }
@@ -1832,10 +1809,8 @@ static int32_t texture_lookup(const uint32_t*, unsigned map, Frame& frame, uint3
     }
     RecorderStats& st = recorder_stats();
     st.texture_lookups.fetch_add(1, std::memory_order_relaxed);
-    const uint64_t h0 = now_ns();
     // (TMEM is no guest memory to watch: a preloaded texture is hashed whole each time it is looked up.)
     const uint64_t hash = preloaded ? hash_bytes(src, bytes) : hash_texture(address, src, bytes);
-    st.hash_ns.fetch_add(now_ns() - h0, std::memory_order_relaxed);
     const Key key{address, format, w, h, levels, palette_hash};
     auto it = g_cache.find(key);
     if (it != g_cache.end() && it->second.hash == hash) {

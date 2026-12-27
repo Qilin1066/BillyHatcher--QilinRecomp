@@ -1,5 +1,6 @@
 // PNG and tar, the little of each a capture needs (capture.hpp).
 #include "qilin/host/capture.hpp"
+#include "png_write.hpp"
 
 #include <algorithm>
 #include <array>
@@ -46,30 +47,6 @@ bool capture_destination_vacant(const std::filesystem::path& path) {
 
 bool valid_path(const std::filesystem::path& path) {
     return !path.empty() && path.native().find(std::filesystem::path::value_type{}) == std::filesystem::path::string_type::npos;
-}
-uint32_t crc32(const uint8_t* p, size_t n) {
-    static const std::array<uint32_t, 256> table = [] {
-        std::array<uint32_t, 256> t{};
-        for (uint32_t i = 0; i < 256; ++i) {
-            uint32_t c = i;
-            for (int k = 0; k < 8; ++k) c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
-            t[i] = c;
-        }
-        return t;
-    }();
-    uint32_t crc = 0xFFFFFFFFu;
-    for (size_t i = 0; i < n; ++i) crc = table[(crc ^ p[i]) & 0xFF] ^ (crc >> 8);
-    return ~crc;
-}
-void put32(std::vector<uint8_t>& v, uint32_t x) {
-    for (int s = 24; s >= 0; s -= 8) v.push_back(uint8_t(x >> s));
-}
-void chunk(std::vector<uint8_t>& png, const char* type, const std::vector<uint8_t>& data) {
-    put32(png, uint32_t(data.size()));
-    const size_t from = png.size();
-    png.insert(png.end(), type, type + 4);
-    png.insert(png.end(), data.begin(), data.end());
-    put32(png, crc32(png.data() + from, png.size() - from));
 }
 std::FILE* open_staged_tar(const std::filesystem::path& file, std::filesystem::path& stage) {
     static std::atomic<uint64_t> next{0};
@@ -183,49 +160,7 @@ bool sync_capture(std::FILE* file) {
 
 std::vector<uint8_t> png_rgb(std::span<const uint8_t> rgba, uint32_t width, uint32_t height) {
     if (width == 0 || height == 0 || width > 16384 || height > 16384 || size_t{width} * height * 4 != rgba.size()) return {};
-    std::vector<uint8_t> png = {0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A};  // "\x89PNG", CR LF, ^Z, LF
-    std::vector<uint8_t> header;
-    put32(header, width), put32(header, height);
-    header.insert(header.end(), {8, 2, 0, 0, 0});  // 8 bits a channel, RGB, deflate, the one filter set, not interlaced
-    chunk(png, "IHDR", header);
-    // The colours are sRGB's (the window's own space, as shown): said, so a viewer that manages
-    // colour (a browser on a wide-gamut screen, an image editor) doesn't take them for another space's.
-    chunk(png, "sRGB", {0});  // perceptual intent
-    // Write the stored zlib blocks directly into IDAT, buffering one RGB row
-    // rather than keeping both a full unfiltered image and a second zlib stream.
-    const size_t stride = size_t{width} * 3 + 1;
-    constexpr size_t kBlock = 65535, kAdlerBatch = 5552;
-    size_t remaining = stride * height, block_left = 0;
-    const size_t idat_size = remaining + ((remaining + kBlock - 1) / kBlock) * 5 + 6;
-    png.reserve(png.size() + idat_size + 24);  // IDAT overhead and IEND
-    put32(png, static_cast<uint32_t>(idat_size));
-    const size_t idat = png.size();
-    png.insert(png.end(), {'I', 'D', 'A', 'T', 0x78, 0x01});
-    std::vector<uint8_t> row(stride);
-    uint32_t a = 1, b = 0;
-    for (uint32_t y = 0; y < height; ++y) {
-        const uint8_t* line = rgba.data() + size_t{y} * width * 4;
-        uint8_t* out = row.data() + 1;  // first byte is filter 0
-        for (uint32_t x = 0; x < width; ++x, out += 3, line += 4) out[0] = line[0], out[1] = line[1], out[2] = line[2];
-        for (size_t i = 0; i < stride;) {
-            if (!block_left) {
-                block_left = std::min(remaining, kBlock);
-                remaining -= block_left;
-                png.insert(png.end(), {uint8_t(remaining == 0), uint8_t(block_left), uint8_t(block_left >> 8),
-                                       uint8_t(~block_left), uint8_t(~block_left >> 8)});
-            }
-            const size_t count = std::min({stride - i, block_left, kAdlerBatch});
-            png.insert(png.end(), row.data() + i, row.data() + i + count);
-            block_left -= count;
-            const size_t end = i + count;
-            for (; i < end; ++i) a += row[i], b += a;
-            a %= 65521, b %= 65521;
-        }
-    }
-    put32(png, b << 16 | a);
-    put32(png, crc32(png.data() + idat, png.size() - idat));
-    chunk(png, "IEND", {});
-    return png;
+    return png_file(rgba.data(), width, height, false, true);
 }
 
 static bool write_capture(const std::filesystem::path& file, const std::function<bool(std::FILE*)>& emit, bool replace) {

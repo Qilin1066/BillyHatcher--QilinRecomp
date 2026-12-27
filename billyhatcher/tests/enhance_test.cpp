@@ -1,3 +1,4 @@
+#include <random>
 #include <array>
 // The widened picture without the game (enhance.cpp, hud.cpp): the aspect the
 // perspective setter's wrapper passes on, which frames are shown wide, cameras
@@ -15,6 +16,7 @@
 #include <string>
 #include <vector>
 
+#include "hash_bytes.hpp"
 #include "enhance.hpp"
 #include "gx.hpp"
 #include "hud.hpp"
@@ -1044,6 +1046,33 @@ void test_rgba8_tiles() {
     check(image.front() == 0xD1 && image.back() == 0xE2, "GX RGBA8 decode stays inside the output rectangle");
 }
 
+void test_hashes() {
+    std::mt19937 random(1);
+    std::vector<uint8_t> bytes(1000);
+    for (uint8_t& b : bytes) b = uint8_t(random());
+    // The vector form makes the plain one's lanes.
+    uint64_t vector[8] = {1, 2, 3, 4, 5, 6, 7, 8}, plain[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    billy::hash_detail::stripes(bytes.data() + 1, 15, vector), billy::hash_detail::stripes_plain(bytes.data() + 1, 15, plain);
+    check(std::equal(std::begin(vector), std::end(vector), std::begin(plain)), "hash: SSE2 or NEON makes the lanes the plain form does");
+    // Every bit counts, wherever it is; so does the length; so does the order of two pieces.
+    unsigned missed = 0;
+    for (const size_t n : {size_t{1}, size_t{63}, size_t{64}, size_t{65}, size_t{200}, size_t{1000}}) {
+        const uint64_t h = billy::hash_bytes(bytes.data(), n);
+        for (size_t bit = 0; bit < 8 * n; ++bit) {
+            bytes[bit / 8] ^= uint8_t(1u << (bit % 8));
+            missed += billy::hash_bytes(bytes.data(), n) == h;
+            bytes[bit / 8] ^= uint8_t(1u << (bit % 8));
+        }
+    }
+    check(missed == 0, "hash: a change of any one bit changes it");
+    const std::vector<uint8_t> zeros(256);
+    check(billy::hash_bytes(zeros.data(), 64) != billy::hash_bytes(zeros.data(), 128) && billy::hash_bytes(zeros.data(), 3) != billy::hash_bytes(zeros.data(), 4),
+          "hash: zeros of another length are something else");
+    std::vector<uint8_t> turned(bytes.begin() + 64, bytes.begin() + 128);
+    turned.insert(turned.end(), bytes.begin(), bytes.begin() + 64);
+    check(billy::hash_bytes(turned.data(), 128) != billy::hash_bytes(bytes.data(), 128), "hash: the same pieces in another order are something else");
+}
+
 // The intensity formats and the palettes' three, against a plain reading of each texel: whole tiles
 // (taken many texels at a time) and clipped ones.
 void test_tiles_against_texels() {
@@ -1136,6 +1165,7 @@ void test_frame_buffer_lines() {
 int main() {
     qilin::set_running_build(qilin::pinned_build());  // (the places of GEZE8P, the build these tests are written for: builds.cpp)
     test_rgba8_tiles();
+    test_hashes();
     test_tiles_against_texels();
     test_rgb16_tiles();
     test_cmpr_palette_modes();

@@ -1,5 +1,7 @@
 // A capture's files (capture.hpp): the PNG's structure and checksums read
 // back, and the tar's headers, by an independent reading of each format.
+#include <set>
+#include <array>
 #include <thread>
 #include <chrono>
 #include <algorithm>
@@ -15,6 +17,7 @@
 #include <vector>
 
 #include "qilin/host/capture.hpp"
+#include "../src/png_write.hpp"
 
 namespace {
 int g_failures = 0;
@@ -32,11 +35,134 @@ uint32_t crc_slow(const uint8_t* p, size_t n) {
     }
     return ~c;
 }
+
+// A deflate stream read back by RFC 1951, a bit at a time (the writer goes by whole words): false if anything in
+// it is out of place. `at`: where it begins, then the byte after it.
+bool inflate(const std::vector<uint8_t>& in, size_t& at, std::vector<uint8_t>& out) {
+    size_t bit = at * 8;
+    bool ok = true;
+    const auto bits = [&](unsigned n) {
+        uint32_t v = 0;
+        for (unsigned i = 0; i < n; ++i, ++bit) {
+            if (bit / 8 >= in.size()) return ok = false, 0u;
+            v |= uint32_t(in[bit / 8] >> (bit % 8) & 1) << i;
+        }
+        return v;
+    };
+    struct Table {
+        std::vector<uint8_t> length;
+        // The symbol whose code (first bit highest) of `n` bits is `code`, or -1.
+        std::vector<std::array<int, 3>> codes;  // length, code, symbol
+        bool full = false;
+        void make() {
+            uint32_t next = 0, used = 0;
+            for (int n = 1; n <= 15; ++n, next <<= 1)
+                for (size_t s = 0; s < length.size(); ++s)
+                    if (length[s] == n) codes.push_back({n, int(next++), int(s)}), used += 1u << (15 - n);
+            full = used == 1u << 15;
+        }
+    };
+    const auto symbol = [&](const Table& t) {
+        int code = 0, n = 0;
+        for (const auto& c : t.codes) {
+            while (n < c[0]) code = code << 1 | int(bits(1)), ++n;
+            if (code == c[1]) return c[2];
+        }
+        ok = false;
+        return 0;
+    };
+    for (bool last = false; ok && !last;) {
+        last = bits(1) != 0;
+        if (bits(2) != 2) return false;  // (the writer makes no other kind)
+        const size_t literals = bits(5) + 257, distances = bits(5) + 1, metas = bits(4) + 4;
+        const int order[19] = {16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15};
+        Table meta, lit, dist;
+        meta.length.resize(19);
+        for (size_t i = 0; i < metas; ++i) meta.length[size_t(order[i])] = uint8_t(bits(3));
+        meta.make();
+        std::vector<uint8_t> lengths;
+        while (ok && lengths.size() < literals + distances) {
+            const int s = symbol(meta);
+            if (s < 16) lengths.push_back(uint8_t(s));
+            else if (s == 16 && lengths.empty()) return false;
+            else {
+                const uint8_t what = s == 16 ? lengths.back() : uint8_t{0};
+                const size_t times = s == 16 ? 3 + bits(2) : s == 17 ? 3 + bits(3) : 11 + bits(7);
+                lengths.insert(lengths.end(), times, what);
+            }
+        }
+        if (!ok || lengths.size() != literals + distances) return false;
+        lit.length.assign(lengths.begin(), lengths.begin() + std::ptrdiff_t(literals));
+        dist.length.assign(lengths.begin() + std::ptrdiff_t(literals), lengths.end());
+        lit.make(), dist.make();
+        if (!meta.full || !lit.full || !dist.full || !lit.length[256]) return false;
+        while (ok) {
+            const int s = symbol(lit);
+            if (s == 256) break;
+            if (s < 256) {
+                out.push_back(uint8_t(s));
+                continue;
+            }
+            size_t length = 3;
+            if (s == 285) length = 258;
+            else {
+                for (int k = 257; k < s; ++k) length += size_t{1} << (k < 265 ? 0 : (k - 261) / 4);
+                length += bits(s < 265 ? 0 : unsigned(s - 261) / 4);
+            }
+            const int d = symbol(dist);
+            size_t distance = 1;
+            for (int k = 0; k < d; ++k) distance += size_t{1} << (k < 4 ? 0 : k / 2 - 1);
+            distance += bits(d < 4 ? 0 : unsigned(d) / 2 - 1);
+            if (distance > out.size() || distance > 32768) return false;
+            for (size_t k = 0; k < length; ++k) out.push_back(out[out.size() - distance]);
+        }
+    }
+    at = (bit + 7) / 8;
+    return ok;
+}
+
+// A PNG of 8-bit RGB or RGBA read back: its rows with the filters undone, or nothing if it breaks the format.
+std::vector<uint8_t> unpacked(const std::vector<uint8_t>& png, uint32_t w, uint32_t h) {
+    std::vector<uint8_t> z, raw;
+    size_t pixel = 0;
+    for (size_t at = 8; at + 12 <= png.size();) {
+        const size_t len = be32(&png[at]);
+        if (at + 12 + len > png.size() || crc_slow(&png[at + 4], len + 4) != be32(&png[at + 8 + len])) return {};
+        const std::string type(reinterpret_cast<const char*>(&png[at + 4]), 4);
+        if (type == "IHDR") {
+            if (be32(&png[at + 8]) != w || be32(&png[at + 12]) != h) return {};
+            pixel = png[at + 17] == 6 ? 4 : png[at + 17] == 2 ? 3 : 0;
+        }
+        if (type == "IDAT") z.insert(z.end(), png.begin() + std::ptrdiff_t(at + 8), png.begin() + std::ptrdiff_t(at + 8 + len));
+        at += 12 + len;
+    }
+    size_t at = 2;
+    if (!pixel || z.size() < 6 || (z[0] * 256 + z[1]) % 31 || !inflate(z, at, raw)) return {};
+    uint32_t a = 1, b = 0;
+    for (const uint8_t v : raw) a = (a + v) % 65521, b = (b + a) % 65521;
+    const size_t bytes = w * pixel;
+    if (at + 4 != z.size() || be32(&z[at]) != (b << 16 | a) || raw.size() != (bytes + 1) * h) return {};
+    std::vector<uint8_t> out(bytes * h);
+    for (size_t y = 0; y < h; ++y)
+        for (size_t x = 0; x < bytes; ++x) {
+            const uint8_t* const line = &raw[y * (bytes + 1)];
+            const int left = x >= pixel ? out[y * bytes + x - pixel] : 0, up = y ? out[(y - 1) * bytes + x] : 0;
+            const int corner = x >= pixel && y ? out[(y - 1) * bytes + x - pixel] : 0;
+            const int p = left + up - corner, pl = std::abs(p - left), pu = std::abs(p - up), pc = std::abs(p - corner);
+            const int by = line[0] == 0   ? 0
+                           : line[0] == 1 ? left
+                           : line[0] == 2 ? up
+                           : line[0] == 4 ? (pl <= pu && pl <= pc ? left : pu <= pc ? up : corner)
+                                          : 1000;
+            if (by == 1000) return {};
+            out[y * bytes + x] = uint8_t(line[1 + x] + by);
+        }
+    return out;
+}
 }  // namespace
 
 int main() {
     using namespace qilin::host;
-    // 300x250: more than one stored block (225,250 bytes of lines).
     const uint32_t w = 300, h = 250;
     std::vector<uint8_t> rgba(size_t{w} * h * 4);
     for (uint32_t y = 0; y < h; ++y)
@@ -51,8 +177,7 @@ int main() {
     check(png_rgb(std::span(rgba).first(rgba.size() - 1), w, h).empty() && png_rgb(rgba, 1, 1).empty(),
           "source pixels must match the dimensions");
     check(png.size() > 8 && std::memcmp(png.data(), signature, 8) == 0, "the PNG signature");
-    // Walk the chunks: lengths, CRCs, and the image data inflated by hand (stored blocks).
-    std::vector<uint8_t> z;
+    // Walk the chunks: lengths and CRCs.
     bool chunks_ok = true, saw_end = false, saw_srgb = false;
     uint32_t pw = 0, ph = 0;
     for (size_t at = 8; at + 12 <= png.size();) {
@@ -67,37 +192,32 @@ int main() {
             pw = be32(&png[at + 8]), ph = be32(&png[at + 12]);
             chunks_ok = chunks_ok && len == 13 && png[at + 16] == 8 && png[at + 17] == 2;
         }
-        if (type == "IDAT") z.insert(z.end(), png.begin() + std::ptrdiff_t(at + 8), png.begin() + std::ptrdiff_t(at + 8 + len));
         if (type == "IEND") saw_end = at + 12 == png.size();
         if (type == "sRGB") saw_srgb = len == 1 && png[at + 8] == 0;
         at += 12 + len;
     }
     check(saw_srgb, "the PNG says its colours are sRGB's");
     check(chunks_ok && saw_end && pw == w && ph == h, "chunks: IHDR, IDAT, IEND, each CRC right");
-    std::vector<uint8_t> raw;
-    bool z_ok = z.size() > 6 && z[0] == 0x78 && (z[0] * 256 + z[1]) % 31 == 0;
-    size_t at = 2;
-    for (bool last = false; z_ok && !last;) {
-        if (at + 5 > z.size()) {
-            z_ok = false;
-            break;
-        }
-        last = z[at] == 1;
-        const uint32_t n = z[at + 1] | uint32_t(z[at + 2]) << 8, inv = z[at + 3] | uint32_t(z[at + 4]) << 8;
-        z_ok = (z[at] == 0 || z[at] == 1) && (n ^ inv) == 0xFFFF && at + 5 + n <= z.size();
-        if (z_ok) raw.insert(raw.end(), z.begin() + std::ptrdiff_t(at + 5), z.begin() + std::ptrdiff_t(at + 5 + n));
-        at += 5 + n;
+    // The pictures themselves, of every kind the writer meets: a gradient, one colour, noise (which nothing makes
+    // smaller, and whose rare codes pass 15 bits unless they are cut), a mix longer than the window, one pixel.
+    const auto same = [&](std::span<const uint8_t> of, uint32_t iw, uint32_t ih) {
+        std::vector<uint8_t> rgb;
+        for (size_t i = 0; i < of.size(); i += 4) rgb.insert(rgb.end(), of.begin() + std::ptrdiff_t(i), of.begin() + std::ptrdiff_t(i + 3));
+        return unpacked(png_file(of.data(), iw, ih, false), iw, ih) == rgb &&
+               unpacked(png_file(of.data(), iw, ih, true), iw, ih) == std::vector<uint8_t>(of.begin(), of.end());
+    };
+    check(same(rgba, w, h), "a gradient reads back as given, with alpha and without");
+    std::mt19937 random(20261225);
+    std::vector<uint8_t> flat(size_t{640} * 200 * 4, 9), noise(size_t{200} * 300 * 4), mixed(size_t{500} * 400 * 4);
+    for (uint8_t& v : noise) v = uint8_t(random());
+    for (size_t i = 0; i < mixed.size(); ++i) {
+        const size_t line = i / 2000, kind = line / 40 % 4;
+        mixed[i] = kind == 0 ? uint8_t(random() % 3) : kind == 1 ? uint8_t(i / 4 * 5) : kind == 2 ? uint8_t(200) : line > 60 ? mixed[i - 2000 * 50] : uint8_t(random());
     }
-    uint32_t a = 1, b = 0;
-    for (uint8_t v : raw) a = (a + v) % 65521, b = (b + a) % 65521;
-    check(z_ok && at + 4 == z.size() && be32(&z[at]) == (b << 16 | a), "the zlib stream: stored blocks and Adler-32");
-    bool pixels = raw.size() == (size_t{w} * 3 + 1) * h;
-    for (uint32_t y = 0; pixels && y < h; y += 37)
-        for (uint32_t x = 0; pixels && x < w; x += 41) {
-            const uint8_t* p = &raw[size_t{y} * (w * 3 + 1)];
-            pixels = p[0] == 0 && p[1 + x * 3] == uint8_t(x) && p[2 + x * 3] == uint8_t(y) && p[3 + x * 3] == uint8_t(x ^ y);
-        }
-    check(pixels, "the lines: unfiltered RGB, as given");
+    check(same(flat, 640, 200) && png_rgb(flat, 640, 200).size() < 2000, "one colour reads back, from a small file");
+    check(same(noise, 200, 300) && png_rgb(noise, 200, 300).size() < noise.size() * 3 / 4 * 102 / 100, "noise reads back, from a file hardly larger than it");
+    check(same(mixed, 500, 400) && same(std::span(mixed).first(4), 1, 1) && same(std::span(noise).first(1200), 300, 1) && same(std::span(noise).first(1200), 1, 300),
+          "a mix, a pixel, a row and a column read back");
 
     // Named for this run: the sister projects' tests, run at once, wrote and removed one file of that name.
     const std::filesystem::path file =
