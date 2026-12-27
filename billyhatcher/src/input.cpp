@@ -24,7 +24,8 @@ namespace {
 // A port's pad in one word, so a reader never sees half of one: buttons (bit
 // 15, which the SDK doesn't use, is "connected"), then the six analogue bytes.
 std::atomic<uint64_t> g_pads[kGcPorts];
-std::atomic<bool> g_motor[kGcPorts];
+constexpr uint8_t kMotorOn = 1, kMotorUnseen = 2;  // (the second until the main loop has looked: gc_rumble_wanted)
+std::atomic<uint8_t> g_motor[kGcPorts];
 // The presses between two reads (input.hpp): the buttons last written, those pressed since the
 // last read and when the first of them was, and the triggers' farthest with their clicks.
 struct Presses {
@@ -104,7 +105,9 @@ GcPad gc_pad(int port) {
     return unpack(g_pads[port].load(std::memory_order_relaxed));
 }
 void gc_rumble(int port, bool on) {
-    if (port >= 0 && port < kGcPorts) g_motor[port].store(on, std::memory_order_relaxed);
+    if (port < 0 || port >= kGcPorts) return;
+    if (on) g_motor[port].store(kMotorOn | kMotorUnseen, std::memory_order_relaxed);
+    else g_motor[port].fetch_and(uint8_t(~kMotorOn), std::memory_order_relaxed);  // (an unseen one stays to be felt)
 }
 GcPad consume_gc_pad(int port) {
     if (port < 0 || port >= kGcPorts) return GcPad{};
@@ -142,7 +145,15 @@ void set_gc_pad(int port, const GcPad& pad) {
     }
     g_pads[port].store(pack(pad), std::memory_order_relaxed);
 }
-bool gc_rumble_wanted(int port) { return port >= 0 && port < kGcPorts && g_motor[port].load(std::memory_order_relaxed); }
+bool gc_rumble_wanted(int port) {
+    if (port < 0 || port >= kGcPorts) return false;
+    using clock = std::chrono::steady_clock;
+    static clock::time_point until[kGcPorts];
+    const uint8_t motor = g_motor[port].fetch_and(uint8_t(~kMotorUnseen), std::memory_order_relaxed);
+    if (motor & kMotorOn) return until[port] = {}, true;
+    if (motor & kMotorUnseen) return until[port] = clock::now() + std::chrono::milliseconds(17), true;
+    return until[port] != clock::time_point{} && clock::now() < until[port];
+}
 
 GcPad map_gc_pad(const BoundControls& bound, const host::PadState& pad, const KeySource& keys, unsigned stick_deadzone,
                  unsigned trigger_threshold, uint8_t& clicks) {

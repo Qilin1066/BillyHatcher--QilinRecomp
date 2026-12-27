@@ -1009,13 +1009,8 @@ int main(int argc, char** argv) {
     bool was_between = false, was_unlimited = false;
     double shown_phase = 1.0;
     uint8_t trigger_clicks[billy::kPlayers] = {};
-    bool wait_control_release = false;
-    // Every button let go but a stick or trigger still off centre after the menu: whether so, and since
-    // when. One that rests there (drift past the threshold, a trigger resting at mid-range) stops
-    // holding the gate after a moment. (A flag and a time, not a std::optional: GCC's
-    // -Wmaybe-uninitialized can't follow an optional's value across the loop's passes.)
-    bool analog_waiting = false;
-    std::chrono::steady_clock::time_point analog_wait_since{};
+    billy::LetGo let_go;  // after the menu: what is held then isn't the game's
+    bool reset_hangs = false;
     uint64_t sequence = 0;
     // The wait for a frame to draw ends at VI's next retrace too, which is then shown at once: a
     // retrace while the main thread waited showed its picture only when a frame came or the wait
@@ -1198,7 +1193,7 @@ int main(int argc, char** argv) {
         newest_xfb = 0, newest_foretold = vi_pending = was_between = was_unlimited = false;
         arrived_ns = next_present_ns = 0;
         billy::interp::restart_cadence();
-        wait_control_release = true, analog_waiting = false;
+        let_go.ask();
         drawing_again_at = billy::frame_count();
         if (audio && !focus_paused) audio->set_paused(false);
         billy::request_background_pause(false);
@@ -1333,7 +1328,7 @@ int main(int argc, char** argv) {
                 slept = qilin::host::slept_ms();  // (a phone asleep with the app away: not a computer that slept)
                 billy::request_background_pause(false);
                 if (audio && !focus_paused) audio->set_paused(false);
-                wait_control_release = true;
+                let_go.ask();
                 if (!background_frames.empty()) {
                     for (; !background_frames.empty(); background_frames.pop_front()) draw_apart(std::move(background_frames.front()));
                     renderer->discard_held();  // (no history for the pictures to come)
@@ -1385,7 +1380,7 @@ int main(int argc, char** argv) {
             menu->tick();
 #if defined(QILIN_ANDROID)
             // The touch controller gives the game nothing while the menu is up, nor until it is let go after.
-            billy::android_touch::update_ui(menu->is_active(), menu->is_active() || wait_control_release);
+            billy::android_touch::update_ui(menu->is_active(), menu->is_active() || let_go.waiting());
 #endif
             // A save the host couldn't write (card.cpp): why, on screen, as the game says only that it failed.
             if (const std::string problem = billy::take_card_problem(); !problem.empty()) menu->notify(problem);
@@ -1394,8 +1389,7 @@ int main(int argc, char** argv) {
             if (menu->take_reload_textures()) apply_texture_packs(true);  // (read now; drawn from once the menu closes)
             qilin::host::rest_screen(menu->is_open() || focus_paused);  // (the game and its sound wait: the screen may go off)
             if (menu->is_open()) {  // the game is parked: the last picture, with the menu over it
-                wait_control_release = true;
-                analog_waiting = false;
+                let_go.ask();
                 rest_pads();
                 display->rumble_off();
                 display->present_again();
@@ -1427,7 +1421,7 @@ int main(int argc, char** argv) {
                 rt::log(away ? "the window lost the focus: the game is paused (pause_unfocused)" : "the window has the focus: the game goes on");
             }
             if (focus_paused) {
-                wait_control_release = true, analog_waiting = false;
+                let_go.ask();
                 rest_pads();
                 display->rumble_off();
                 display->present_again();
@@ -1539,24 +1533,15 @@ int main(int argc, char** argv) {
             }
             any = any || reset;
             // After the menu: nothing reaches the game until everything is let go (the press that closed it).
-            // A stick or trigger still off centre holds the gate too, but only for 1.5 s of wall time after
-            // the last button is let go: one that rests off centre (drift past the threshold, a trigger
-            // resting at mid-range) would otherwise keep every control from the game until the menu reopened.
-            if (wait_control_release) {
-                using clock = std::chrono::steady_clock;
-                constexpr auto kAnalogWait = std::chrono::milliseconds(1500);
-                bool open = !any;
-                if (!open || !analog) {
-                    analog_waiting = false;
-                } else {
-                    const clock::time_point at = clock::now();
-                    if (!analog_waiting) analog_waiting = true, analog_wait_since = at;
-                    open = at - analog_wait_since >= kAnalogWait;
-                    if (open) rt::log("controls: a stick or trigger still rests off centre after the menu: the game reads it again");
-                }
-                if (open) wait_control_release = false, analog_waiting = false;
+            // Only for so long (LetGo): a stick that rests off centre, or a key that hangs, would otherwise keep
+            // every control from the game until the menu reopened. The reset button alone is never taken so.
+            if (let_go.waiting()) {
+                (void)let_go.look(any || analog, SDL_GetTicks());
+                if (!let_go.waiting() && (any || analog)) rt::log("controls: one is still held after the menu: the game reads it as it is");
+                reset_hangs = reset;
             }
-            if (wait_control_release) reset = false;
+            reset_hangs = reset_hangs && reset;
+            if (let_go.waiting() || reset_hangs) reset = false;
             if (!billy::deterministic() && billy::g_reset_button.exchange(reset, std::memory_order_relaxed) != reset)
                 rt::log("the reset button %s", reset ? "pressed" : "let go");
             billy::ScriptWorld world;  // (a script's Walk and Goto)
@@ -1565,7 +1550,7 @@ int main(int argc, char** argv) {
                 world.player = billy::mtxtag::player_position(world.at[0], world.at[1]);
             }
             for (unsigned p = 0; p < billy::kPlayers; ++p) {
-                if (wait_control_release) pads[p] = billy::GcPad{pads[p].connected, 0, 0, 0, 0, 0, 0, 0};
+                if (let_go.waiting()) pads[p] = billy::GcPad{pads[p].connected, 0, 0, 0, 0, 0, 0, 0};
                 if (!billy::deterministic() || !scripted[p]) billy::apply_input_script(scripts[p], now, pads[p], &world);
                 if (p == 0) billy::latency::sample(pads[p], now);  // BILLY_LATENCY: the probe's press
                 billy::set_gc_pad(int(p), pads[p]);
