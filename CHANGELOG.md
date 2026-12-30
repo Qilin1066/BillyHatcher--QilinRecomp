@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+- The test of the controllers shows every button, those the menu uses too. Hold B for a second to end it.
+- Full screen taken to another monitor picks the refresh rate that suits that one.
+- Android: a touch control can no longer be put under the Settings button.
+- Android: uninstalling the app offers to keep your saves.
+- Android: saves are restored only once the game you just left has closed, so its last save no longer replaces them.
 - Closing the game while it saves to a slow drive no longer loses the save.
 - Restarting the game from the settings menu in the middle of a save lets the save finish first, and the memory cards can't be changed there until it has.
 - Load PNG images with short repeating patterns faster.

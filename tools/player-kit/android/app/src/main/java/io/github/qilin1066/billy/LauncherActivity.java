@@ -493,6 +493,8 @@ public final class LauncherActivity extends Activity {
                         SaveArchive.write(saveFolder(app), out);
                     }
                 } else if (request == IMPORT_SAVES) {
+                    // A game just left still wrote its last save, over the one restored.
+                    if (!DeviceBuild.endGameProcess(app)) throw new java.io.IOException("The last game is still closing. Try again in a moment.");
                     try (InputStream in = app.getContentResolver().openInputStream(uri)) {
                         if (in == null) throw new java.io.IOException("Cannot read the saves' file.");
                         int restored = SaveArchive.restore(in, app.getFilesDir().toPath());

@@ -2,6 +2,7 @@ package io.github.qilin1066.billy;
 
 import android.app.ActivityManager;
 import android.content.Context;
+import android.os.SystemClock;
 import java.io.BufferedInputStream;
 import java.io.File;
 import java.io.IOException;
@@ -43,6 +44,30 @@ final class DeviceBuild {
     }
 
     static boolean installed(Context context) { return context.getPackageName().endsWith(".device"); }
+
+    // The game's own process, should it still be ending (its last save is written then), waited for, and ended if it
+    // lingers: the wait outlasts the game's own (GameActivity.EXIT_WAIT_MS). False if it would not end.
+    static boolean endGameProcess(Context context) throws InterruptedException {
+        ActivityManager manager = context.getSystemService(ActivityManager.class);
+        String name = context.getPackageName() + ":game";
+        long deadline = SystemClock.uptimeMillis() + GameActivity.EXIT_WAIT_MS + 3000;
+        boolean ended = false;
+        for (;;) {
+            int pid = 0;
+            List<ActivityManager.RunningAppProcessInfo> processes = manager.getRunningAppProcesses();
+            if (processes != null)
+                for (ActivityManager.RunningAppProcessInfo process : processes)
+                    if (name.equals(process.processName)) pid = process.pid;
+            if (pid == 0) return true;
+            if (SystemClock.uptimeMillis() >= deadline) {
+                if (ended) return false;
+                android.os.Process.killProcess(pid);
+                ended = true;
+                deadline = SystemClock.uptimeMillis() + 3000;
+            }
+            Thread.sleep(50);
+        }
+    }
 
     static File log(Context context) { return new File(context.getFilesDir(), "device-build.log"); }
 

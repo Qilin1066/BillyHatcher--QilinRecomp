@@ -28,6 +28,13 @@ public final class TouchLayoutTest {
         restored.moveButton(restored.stick, -50, -50);
         check(restored.stick.x - restored.stick.radius >= 39.99f && restored.stick.y - restored.stick.radius >= -.01f,
             "moved controls stay inside display insets");
+        // The Settings button lies over the top right corner: a control put there took no touches.
+        for (float[] at : new float[][] {{1920,0},{1700,0},{1920,200},{1560,100}}) {
+            restored.moveButton(restored.stick, at[0], at[1]);
+            check(restored.stick.x + restored.stick.radius < 1920-108*3 || restored.stick.y - restored.stick.radius > 56*3,
+                "a moved control stays clear of Settings");
+            check(restored.stick.x + restored.stick.radius <= 1920 && restored.stick.y + restored.stick.radius <= 1080-24, "and inside");
+        }
 
         TouchLayout l=new TouchLayout(1920,1080,3,40,0,0,24);
         l.mode(true,false);

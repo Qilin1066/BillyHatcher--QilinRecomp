@@ -26,7 +26,7 @@ import android.widget.RelativeLayout;
 // button for the settings menu (billyhatcher/src/android_touch.cpp's JNI side).
 public final class GameActivity extends SDLActivity {
     // How long the game is given to end in when Android closes its screen (onDestroy).
-    private static final long EXIT_WAIT_MS = 5000;
+    static final long EXIT_WAIT_MS = 5000;
     static native void nativeTouch(int buttons, int x, int y, int cameraX, int cameraY);
     static native void nativeConfigure(boolean touch);
     static native void nativeResumed(boolean resumed);
