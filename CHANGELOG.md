@@ -25,7 +25,7 @@
 - Display page: a "Balanced" button between "Low-end" and the fast one, and "Least delay" for the shortest way from your press to the picture.
 - F3 also says what holds the frame rate back: the graphics card or the processor.
 - A single Joy-Con held sideways and an arcade stick can be played with without setting anything up.
-- Android: without a controller, the phone's own motor plays the rumble. "Feel each press" makes the touch buttons tick, and is off by default.
+- Android: the phone itself can rumble while you play by touch, without a controller. The switch is on the menu's Controls page, off at first. "Feel each press" makes the touch buttons tick, and is off by default.
 - Phones and iPads that are hot draw no more than 60 pictures a second until they have cooled down.
 - The settings menu needs less of the processor and graphics card while you don't touch it, and so does the F3 readout.
 - Shaders that were compiled while you play are saved in the menu and after you quit, not in the middle of play, and the window closes at once.

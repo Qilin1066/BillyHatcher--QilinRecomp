@@ -1,5 +1,6 @@
 // An Android phone's own motor, for touch play without a controller. On the thread SDL's events are read on, each pass;
-// `strength` 0-100. It runs out by itself 0.3 s after the last call. Elsewhere there is none.
+// `strength` 0-100. It runs out by itself 0.3 s after the last call. Display::rumble_off stops it with the
+// controllers'. Elsewhere, and on a device without one, there is none.
 #pragma once
 
 #if defined(__ANDROID__)
@@ -9,11 +10,9 @@
 namespace qilin::host {
 
 #if defined(__ANDROID__)
-inline void rumble_phone(bool on, unsigned strength) {
-    static SDL_Haptic* motor = nullptr;  // (for as long as the program runs)
-    static bool asked = false, playing = false;
-    static Uint64 again = 0;
-    if (!on && !playing) return;
+inline SDL_Haptic* phone_motor() {  // null: none (opened when first asked for, as long as the program runs)
+    static SDL_Haptic* motor = nullptr;
+    static bool asked = false;
     if (!asked) {
         asked = true;
         int count = 0;
@@ -24,6 +23,14 @@ inline void rumble_phone(bool on, unsigned strength) {
         }
         SDL_free(ids);
     }
+    return motor;
+}
+inline bool phone_has_motor() { return phone_motor() != nullptr; }
+inline void rumble_phone(bool on, unsigned strength) {
+    static bool playing = false;
+    static Uint64 again = 0;
+    if (!on && !playing) return;
+    SDL_Haptic* const motor = phone_motor();
     if (!motor) return;
     const Uint64 now = SDL_GetTicks();
     if (!on || strength == 0) {
@@ -35,6 +42,7 @@ inline void rumble_phone(bool on, unsigned strength) {
     }
 }
 #else
+inline bool phone_has_motor() { return false; }
 inline void rumble_phone(bool, unsigned) {}
 #endif
 

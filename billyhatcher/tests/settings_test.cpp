@@ -45,7 +45,7 @@ bool same(const billy::Settings& a, const billy::Settings& b) {
         a.colour_aid_strength != b.colour_aid_strength || a.mute_unfocused != b.mute_unfocused ||
         a.sound_output != b.sound_output || a.sound_device != b.sound_device || a.sound_latency_ms != b.sound_latency_ms || a.sound_exclusive != b.sound_exclusive || a.stick_deadzone != b.stick_deadzone ||
         a.stick_threshold != b.stick_threshold || a.trigger_threshold != b.trigger_threshold ||
-        a.rumble_strength != b.rumble_strength || a.language != b.language || a.sound != b.sound ||
+        a.rumble_strength != b.rumble_strength || a.phone_rumble != b.phone_rumble || a.language != b.language || a.sound != b.sound ||
         a.eu_rgb60 != b.eu_rgb60 || a.disc_speed != b.disc_speed || a.reset != b.reset ||
         a.texture_dump != b.texture_dump || a.texture_load != b.texture_load)
         return false;
@@ -480,6 +480,17 @@ int main(int argc, char** argv) {
     check(error_has("[controls]\nstick_deadzone = 51\n", "from 0 to 50") && error_has("[controls]\nrumble_strength = 101\n", "from 0 to 100"),
           "dead zone and rumble strength ranges");
     {
+        // The phone's own motor: off, also for a file from before the switch, until it is ticked.
+        billy::Settings s, back;
+        std::string e;
+        check(!s.phone_rumble && billy::parse_settings("[controls]\nrumble_strength = 60\n[player1]\nrumble = true\n", s, e) && !s.phone_rumble,
+              "the phone's own rumble is off by default and in an older file");
+        check(billy::parse_settings("[controls]\nphone_rumble = true\n", s, e) && s.phone_rumble &&
+                  billy::parse_settings(billy::settings_text(s), back, e) && back.phone_rumble,
+              "switched on, it is kept");
+        check(error_has("[controls]\nphone_rumble = maybe\n", "phone_rumble is true or false"), "and is true or false");
+    }
+    {
         billy::Settings s;
         std::string e;
         check(billy::parse_settings("[controls]\nstick_deadzone = 0\nstick_threshold = 20\ntrigger_threshold = 95\nrumble_strength = 0\n", s, e) &&
@@ -618,7 +629,7 @@ int main(int argc, char** argv) {
         s.muted = s.mono = s.night = true, s.balance = -35, s.mute = {{Binding::kKey, 0, "M"}, {Binding::kPad, host::kPadL3, {}}};
         s.brightness = 50, s.contrast = 150, s.gamma = 200, s.saturation = 0, s.colour_aid = 3, s.colour_aid_strength = 40;
         s.volume = 65, s.mute_unfocused = true, s.sound_output = host::SoundOutput::device, s.sound_device = "Speakers (Realtek Audio) #2"; s.sound_latency_ms = 15, s.sound_exclusive = true;
-        s.stick_deadzone = 5, s.stick_threshold = 20, s.trigger_threshold = 30, s.rumble_strength = 45;
+        s.stick_deadzone = 5, s.stick_threshold = 20, s.trigger_threshold = 30, s.rumble_strength = 45, s.phone_rumble = true;
         s.lod_bias = -3; s.interpolation_delay = 25;
         for (unsigned p = 0; p < billy::kPlayers; ++p) {  // every control of every player away from its default
             s.players[p].rumble = false;

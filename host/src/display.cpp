@@ -12,6 +12,7 @@
 #include "qilin/host/window_watch.hpp"
 #include "qilin/host/analog.hpp"
 #include "qilin/host/rumble.hpp"
+#include "qilin/host/phone_motor.hpp"
 #include <array>
 
 #include <SDL3/SDL.h>
@@ -1561,6 +1562,7 @@ void Display::rumble_pad(int place, bool on) {
                        [&](Uint16 low, Uint16 high) { return SDL_RumbleGamepad(pad->pad, low, high, low || high ? 250 : 0); });
 }
 void Display::rumble_off() {
+    rumble_phone(false, 0);
     for (auto& pad : impl_->pads)
         if (pad.rumble.on() && !pad.trying_until) pad.rumble.update(SDL_GetTicks(), 0, 0, [&](Uint16, Uint16) { return SDL_RumbleGamepad(pad.pad, 0, 0, 0); });
 }
@@ -1887,6 +1889,7 @@ bool Display::Impl::app_event_watch(void* user, SDL_Event* event) {
     case SDL_EVENT_DID_ENTER_BACKGROUND:
     case SDL_EVENT_TERMINATING:
         if (std::this_thread::get_id() != d.loop_thread) break;
+        rumble_phone(false, 0);  // (at once: what follows may take a second)
         // iPadOS allows no GPU work in the background, and Android takes the window's surface away: from "will enter the
         // background" (the app no longer in front: Control Centre, a call, the home screen) nothing is presented, and what
         // was submitted is let finish. The caller stops its own drawing too (in_background).

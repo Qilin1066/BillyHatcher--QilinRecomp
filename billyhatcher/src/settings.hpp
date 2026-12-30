@@ -180,6 +180,7 @@ struct Settings {
     unsigned stick_threshold = 50;    // a stick's direction bound to a button presses it past this, 5-95
     unsigned trigger_threshold = 50;  // L and R click (their digital press) past this much of a trigger's travel, 5-95
     unsigned rumble_strength = 100;   // 0-100
+    bool phone_rumble = false;        // Android: ... on the phone itself while playing by touch
     bool pause_on_disconnect = false; // the settings menu opens (pausing) when a playing controller is unplugged
     // The console's reset button, held while one of these is (a pad's input on any controller).
     // None by default: a stray press throws away anything not yet saved.

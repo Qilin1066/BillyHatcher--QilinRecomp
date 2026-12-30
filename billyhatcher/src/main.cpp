@@ -1644,9 +1644,9 @@ int main(int argc, char** argv) {
                 if (display) display->rumble_pad(int(p), settings.players[p].rumble && billy::gc_rumble_wanted(int(p)));
             }
 #if defined(QILIN_ANDROID)
-            // Played by touch, without a controller: the phone's own motor.
+            // Played by touch, without a controller: the phone's own motor ([controls] phone_rumble).
             if (display)
-                qilin::host::rumble_phone(!let_go.waiting() && billy::android_touch::enabled() && !display->pad_connected(0) && settings.players[0].rumble && billy::gc_rumble_wanted(0),
+                qilin::host::rumble_phone(settings.phone_rumble && !let_go.waiting() && billy::android_touch::enabled() && !display->pad_connected(0) && settings.players[0].rumble && billy::gc_rumble_wanted(0),
                                           settings.rumble_strength);
 #endif
         };
