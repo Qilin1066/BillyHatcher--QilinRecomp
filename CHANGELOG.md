@@ -2,45 +2,39 @@
 
 ## [Unreleased]
 
-- The European disc: the game is told the language and the 60 Hz choice from the settings, instead of stopping when it asks.
-- The test of the controllers shows every button, those the menu uses too. Hold B (Circle) for a second to end it.
-- Full screen taken to another monitor picks the refresh rate that suits that one.
-- Android: a touch control can no longer be put under the Settings button.
-- Android: uninstalling the app offers to keep your saves.
-- Android: saves are restored only once the game you just left has closed, so its last save no longer replaces them.
+- The European disc: the game is told the language and the 60 Hz choice from the settings, instead of stopping when it asks. The game is built once more for this disc.
 - Closing the game while it saves to a slow drive no longer loses the save.
 - Restarting the game from the settings menu in the middle of a save lets the save finish first, and the memory cards can't be changed there until it has.
-- Load PNG images with short repeating patterns faster.
-- Skip the gamma calculation when copying a picture at gamma 1.0.
-
+- Putting an earlier save back that was cut off (a power cut, say) is finished at the next start.
+- Android: saves are restored only once the game you just left has closed, so its last save no longer replaces them.
+- Android: uninstalling the app offers to keep your saves.
+- If the settings file is found empty or cut short, your last good settings come back.
+- Memory cards on a network folder or a slow drive no longer hold the game up.
+- A short lack of graphics memory (a screenshot, a texture, an effect) no longer ends the game.
+- Linux and macOS, and Android: some rare crashes left the game hanging. It now ends as after any other crash.
+- A stick or key that hangs after the settings menu closes no longer blocks the other controls.
+- Short knocks of rumble between two pictures are felt.
+- Full screen taken to another monitor picks the refresh rate that suits that one.
 - PNG textures and captures work in long Windows paths.
-- An interrupted save restoration can finish after its staged file has been moved.
-- Android: choose where each touch control sits before playing.
-- On iPad, Low Power Mode can reduce optional frames.
-- When the GPU falls behind with interpolation enabled, the game draws fewer extra frames.
-
-- Settings menu, Controls page: "Test the controllers" shows each controller's sticks, triggers and buttons as you move them, and its battery.
+- Pictures between frames move more evenly: each is made for the refresh it is shown at. Now and then two showed the same moment.
+- When the graphics card can't keep up, fewer pictures are drawn between the game's frames, so the game itself stays on time.
+- Phones and iPads that are hot, and iPads in Low Power Mode, draw no more than 60 pictures a second meanwhile.
+- Settings menu, Controls page: "Test the controllers" shows each controller's sticks, triggers and buttons as you move them, and its battery. Every button can be tried: the controllers leave the menu alone meanwhile, and B (Circle) held for a second ends the test.
 - Sound can be switched off and on with a key or button of your choice (Controls page) or in the menu. The volume stays as it was.
 - Sound: the same on both sides (mono), a balance between left and right, and a night mode that makes loud moments quieter and quiet ones louder. All are off until you choose them.
 - Picture: brightness, contrast, gamma, saturation, and an aid for weak red, green or blue. All are off until you choose them.
 - Display page: a "Balanced" button between "Low-end" and the fast one, and "Least delay" for the shortest way from your press to the picture.
 - F3 also says what holds the frame rate back: the graphics card or the processor.
 - A single Joy-Con held sideways and an arcade stick can be played with without setting anything up.
+- Android: choose where each touch control sits before playing.
 - Android: the phone itself can rumble while you play by touch, without a controller. The switch is on the menu's Controls page, off at first. "Feel each press" makes the touch buttons tick, and is off by default.
-- Phones and iPads that are hot draw no more than 60 pictures a second until they have cooled down.
 - The settings menu needs less of the processor and graphics card while you don't touch it, and so does the F3 readout.
 - Shaders that were compiled while you play are saved in the menu and after you quit, not in the middle of play, and the window closes at once.
 - SMAA, FSR and the pictures between frames give their graphics memory back soon after you switch them off.
 - Grey textures take a quarter or half of the graphics memory they took, with the same picture.
+- A little less work for the graphics card where the game copies its picture; the picture is the same.
 - Texture packs take less work to load, and screenshots and dumped textures are smaller files.
-- Pictures between frames: each is drawn for the refresh of the display it is shown at. Now and then two showed the same moment.
-- A short lack of graphics memory (a screenshot, a texture, an effect) no longer ends the game.
-- If the settings file is found empty or cut short, your last good settings come back.
-- Memory cards on a network folder or a slow drive no longer hold the game up.
-- A stick or key that hangs after the settings menu closes no longer blocks the other controls.
-- Short knocks of rumble between two pictures are felt.
-- A texture that the game changes while it is being drawn from another thread can no longer end the game.
-- A rare kind of jump in the game's code (a table with a shifted index) is translated correctly.
+- A troubleshooting page (docs/troubleshooting.md): what the launcher's and the game's messages mean and what helps.
 
 ## [0.7.0] - 2026-12-27
 
