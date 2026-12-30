@@ -2444,6 +2444,10 @@ struct Renderer::Impl {
         if (cache_path.empty() || saves_off.load(std::memory_order_relaxed) || std::chrono::steady_clock::now() - last_save < std::chrono::seconds(20)) return;
         last_save = last_keys = std::chrono::steady_clock::now();
         std::lock_guard lock(spec_lock);
+        // (With the records of what was met since the last save: they waited 20 s more, or were lost with the app.)
+        keys_to_write.insert(keys_to_write.end(), keys_new.begin(), keys_new.end());
+        keys_new.clear();
+        keys_waiting.store(false, std::memory_order_relaxed);
         save_wanted = save_cache_too = true;
         save_wake.notify_all();
     }
