@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- Closing the game while it saves to a slow drive no longer loses the save.
 - Load PNG images with short repeating patterns faster.
 - Skip the gamma calculation when copying a picture at gamma 1.0.
 

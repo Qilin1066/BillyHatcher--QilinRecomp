@@ -387,7 +387,7 @@ static void report_timing(qilin::host::Display* display, billy::Menu* menu, qili
     billy::interp::BetweenLoad::Second sample;
     sample.between = renderer && requested_picture_hz > 0 && between_ns >= ns_before && between_timed >= timed_before;
     sample.frames = logic_fps;
-    sample.tick_hz = g_retrace_hz;
+    sample.tick_hz = billy::interp::game_hz();  // (a PAL game's 50, whatever the retraces are made at)
     sample.picture_hz = requested_picture_hz;
     sample.pictures = shown_fps;
     // The primary renderer's timestamps exclude synthesis for the pictures between frames.
@@ -427,7 +427,7 @@ static void report_timing(qilin::host::Display* display, billy::Menu* menu, qili
         else
             std::snprintf(c, sizeof c, "logic %u fps  shown %u fps", logic_fps, shown_fps);
         std::vector<std::string> lines{a, b, c};
-        if (const auto l = billy::what_limits(logic_fps, g_retrace_hz, gpu_ms, record, draw); l != billy::Limit::none)
+        if (const auto l = billy::what_limits(logic_fps, billy::interp::game_hz(), gpu_ms, record, draw); l != billy::Limit::none)
             lines.emplace_back(billy::limit_text(l));
         menu->set_frame_details(std::move(lines));
     }
@@ -1096,9 +1096,23 @@ int main(int argc, char** argv) {
             if (menu && menu->is_open()) menu->close_now();
             return;
         }
-        if (!still && quit_by && billy::card_saving(kCardQuietNs) && std::chrono::steady_clock::now() < *quit_by) return;
-        if (quit_by) rt::log(billy::card_saving(kCardQuietNs) ? "the save didn't finish in time: leaving anyway" : "the save is done");
-        else rt::log("%s", why);
+        if (!still && quit_by && billy::card_saving(kCardQuietNs)) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now < *quit_by) {
+                if (menu && menu->is_open()) menu->close_now();  // (opened again meanwhile: the save would stand still)
+                return;
+            }
+            // A change to the card still under way (a slow drive's) is made whole with the game parked, as a
+            // restart from the menu does it: left so, it was dropped.
+            billy::request_background_pause(true);
+            if (!billy::game_parked() && now < *quit_by + std::chrono::milliseconds(soon ? 700 : 2000)) return;
+            const unsigned made = billy::game_parked() ? billy::card_finish_now() : 0;
+            rt::log("the save didn't finish in time: leaving anyway (%u memory card change%s under way made first)", made, made == 1 ? "" : "s");
+        } else if (quit_by) {
+            rt::log("the save is done");
+        } else {
+            rt::log("%s", why);
+        }
         qilin::host::start_done();  // (the player's own way out, not a start that failed)
         // The window's size and place kept for the next start (each start opened at 960x720 again).
         if (display && billy::remember_window(*display, settings) && !(menu && menu->is_open())) billy::save_settings_later(data, settings);  // (before_exit waits for it)
@@ -1673,7 +1687,7 @@ int main(int argc, char** argv) {
         double full_picture_hz = requested_rate == billy::FrameRate::custom ? double(settings.frame_rate_hz) : display_hz;
         if (requested_rate == billy::FrameRate::sixty) full_picture_hz = 0.0;
         if (display->picture().vsync && display_hz > 0) full_picture_hz = std::min(full_picture_hz, display_hz);
-        requested_picture_hz = adaptive && full_picture_hz > g_retrace_hz * 1.01 ? full_picture_hz : 0.0;
+        requested_picture_hz = adaptive && full_picture_hz > billy::interp::game_hz() * 1.01 ? full_picture_hz : 0.0;
         const auto request = std::pair{requested_rate, requested_picture_hz};
         static auto previous_request = request;
         if (previous_request != request) {
@@ -1706,7 +1720,7 @@ int main(int argc, char** argv) {
         // (Above the game's own rate by more than 1%: a PAL game's 50 on a 60 Hz display has pictures
         // between its frames too, rather than every fifth frame shown twice.)
         const bool between = billy::interp::between_frames() &&
-                             (billy::interp::unlimited() || billy::interp::custom() || present_hz > g_retrace_hz * 1.01);
+                             (billy::interp::unlimited() || billy::interp::custom() || present_hz > billy::interp::game_hz() * 1.01);
         if (between != was_between) {
             // (The frames held before are no history for the pictures to come, nor are their times.)
             renderer->discard_held();
