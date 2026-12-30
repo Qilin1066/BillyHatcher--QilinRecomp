@@ -1081,7 +1081,7 @@ int main(int argc, char** argv) {
     // is parked or once the program has ended, so leaving at once dropped the save. The game runs on
     // (the menu closed, frames shown) until the card has been quiet a moment, a few seconds at most.
     std::optional<std::chrono::steady_clock::time_point> quit_by;
-    constexpr uint64_t kCardQuietNs = 500'000'000;
+    constexpr uint64_t kCardQuietNs = billy::kCardQuietNs;
     const auto leave = [&](const char* why) {
         bool soon = false;  // (the system ends the program itself in about five seconds)
         (void)qilin::host::quit_requested(&soon);
@@ -1211,6 +1211,7 @@ int main(int argc, char** argv) {
         if (billy::game_parked()) (void)billy::card_finish_now();
         drop_frames();
         pipelines_of = nullptr;
+        if (menu) menu->restart_if_waiting();  // (the player asked for one: the program started next has a device of its own)
         menu.reset();
         if (display) display->set_pipeline_cache(VK_NULL_HANDLE);
         renderer.reset();

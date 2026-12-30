@@ -92,6 +92,11 @@ public:
     bool frame_times_shown() const;
     // Closes the menu, its settings saved, and lets the game run on (a quit waiting for a save to end).
     void close_now() { close(); }
+    // The restart that waits for the game's save, made now if there is one (with the game parked): the
+    // menu is about to go, and the restart was forgotten with it.
+    void restart_if_waiting() {
+        if (restart_by_) restart_now();
+    }
     // The settings as the menu has them saved now, the menu left as it is (the app sent to the
     // background, where the system may end it without another word). On the file thread: the caller waits for it.
     void save_now() { (void)save(); }
@@ -138,6 +143,9 @@ private:
     void cards_section_defaults();  // the cards' saves read again, the export folder's default
     // The game started again (the settings saved, a card change under way made first): a restore, an import.
     void restart_game();
+    void restart_when_saved();
+    [[noreturn]] void restart_now();
+    uint64_t restart_by_ = 0;  // a restart waiting for the game's save to end, until this time (SDL's ms; 0: none)
     void draw_hint();
     void draw_starting();
     void draw_frame_times();

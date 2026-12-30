@@ -32,6 +32,8 @@ unsigned card_finish_now();
 // ended less than `quiet_ns` ago, so that more of the same save is likely to follow: any thread
 // (main.cpp's quit lets a save finish first).
 bool card_saving(uint64_t quiet_ns);
+// The quiet that says a save is done: a save is several calls, with a moment between them.
+inline constexpr uint64_t kCardQuietNs = 500'000'000;
 // Why the last save, new save or delete the host couldn't carry out failed (a full disk, a file held
 // open), in words for the player, once; empty when nothing has since it was last asked: any thread
 // (main.cpp shows it on screen, as the game itself says only that the save failed).
