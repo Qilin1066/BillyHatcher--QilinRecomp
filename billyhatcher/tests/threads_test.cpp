@@ -57,6 +57,8 @@ constexpr uint32_t kCreateThread = 0x801D8CD4u, kResumeThread = 0x801D915Cu, kSu
 // (GEZE8P's OSInit and the four it calls: builds.cpp's OSInit, EXIInit, SIInit, DVDInit and __OSInitAudioSystem)
 constexpr uint32_t kOSInit = 0x801D2154u, kEXIInit = 0x8023DB40u, kSIInit = 0x8023B390u, kDVDInit = 0x801DC6B8u,
                    kInitAudioSystem = 0x801D36F8u;
+// GEZP8P's own, in main's stand-in for its description: the 60 Hz ones where GEZE8P has progressive scan's.
+constexpr uint32_t kGetLanguage = 0x801D8220u, kGetEuRgb60 = 0x801D8230u, kSetEuRgb60 = 0x801D82A0u;
 struct Named {
     uint32_t address;
     const char* name;
@@ -328,6 +330,9 @@ const rt::FunctionEntry kFunctions[] = {  // sorted at start-up
     STUB(kGetSoundMode),
     STUB(kSetSoundMode),
     STUB(kLockSram),
+    STUB(kGetLanguage),
+    STUB(kGetEuRgb60),
+    STUB(kSetEuRgb60),
     STUB(kUnlockSram),
     STUB(kReschedule),
     STUB(kGetResetCode),
@@ -841,6 +846,18 @@ void test_sram(Cpu& c) {
     expect("SRAM: the sound mode, the lock, the checksum", {"1", "0", "off", "locked", "checksum", "on"});
 }
 
+// What only the European disc's SDK has: the language and the 60 Hz mode, as set_console was told
+// (main's --pal-sram).
+void test_pal_sram(Cpu& c, unsigned language, unsigned expected) {
+    note(std::to_string(os(c, kGetLanguage)));
+    note(std::to_string(os(c, kGetEuRgb60)));
+    os(c, kSetEuRgb60, 0);
+    note(std::to_string(os(c, kGetEuRgb60)));
+    note(std::to_string(os(c, kGetLanguage)));
+    const std::string answer = std::to_string(expected), what = "SRAM: the European disc's language " + std::to_string(language) + " and 60 Hz";
+    expect(what.c_str(), {answer, "1", "0", answer});
+}
+
 // OSTicksToCalendarTime and OSGetTime: dates from the time base, which
 // counts from 1 January 2000 local time as on the console.
 std::string calendar(Cpu& c, int64_t ticks) {
@@ -907,6 +924,21 @@ void test_memory_map(Cpu& c) {
 
 int main(int argc, char** argv) {
     qilin::set_running_build(qilin::pinned_build());  // (the places of GEZE8P, the build these tests are written for: builds.cpp)
+    // --pal-sram <language>: the European release, with GEZE8P's places and the three its SDK has of its own.
+    static qilin::Build pal;
+    static std::vector<qilin::Place> pal_places;
+    const bool pal_sram = argc == 3 && std::strcmp(argv[1], "--pal-sram") == 0;
+    const unsigned language = pal_sram ? static_cast<unsigned>(std::atoi(argv[2])) : 0;
+    if (pal_sram) {
+        for (const qilin::Place& p : qilin::pinned_build().places)
+            if (p.name != "OSGetProgressiveMode" && p.name != "OSSetProgressiveMode") pal_places.push_back(p);
+        pal_places.push_back({"OSGetLanguage", kGetLanguage, true});
+        pal_places.push_back({"OSGetEuRgb60Mode", kGetEuRgb60, true});
+        pal_places.push_back({"OSSetEuRgb60Mode", kSetEuRgb60, true});
+        pal = *qilin::region_for("GEZP8P", 0);
+        pal.places = pal_places;
+        qilin::set_running_build(pal);
+    }
     billy::set_command_line(argc, argv);
     // The addresses here are the replacements' own, by name.
     for (const Named& n : kNamed) {
@@ -936,9 +968,15 @@ int main(int argc, char** argv) {
     billy::init_threads(main_cpu);
     // OSInit, with the little of low memory it reads: an empty BI2.
     rt::poke32(0x800000F4u, kBi2);
-    billy::set_console(0, true, false, false);
+    billy::set_console(language, true, false, pal_sram);
     Cpu& c = main_cpu;
     rt::call(c, kOSInit);
+    if (pal_sram) {
+        test_pal_sram(c, language, language < 5 ? language : 0);  // (5, Dutch, isn't on the disc: its default)
+        std::printf("%s\n", g_failures ? "FAILED" : "all passed");
+        std::fflush(nullptr);
+        std::_Exit(g_failures ? 1 : 0);
+    }
 
     // The game's way out, OSResetSystem: a hot reset to the console's menu
     // closes the program; a restart starts it again with the same command line.

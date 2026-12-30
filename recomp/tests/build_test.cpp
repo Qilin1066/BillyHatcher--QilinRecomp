@@ -4,9 +4,12 @@
 // its code and the shape matcher (sdk_match.hpp): every place found again where the table has it.
 #include <cstdio>
 #include <cstring>
+#include <fstream>
+#include <iterator>
 #include <set>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "builds.hpp"
 #include "dol.hpp"
@@ -85,6 +88,47 @@ int main(int argc, char** argv) {
     check(shares("GEZE8P") && shares("GEZP8P") && shares("GEZJ8P"), "a card file of any region of the game is shared");
     check(!shares("GEZX8P") && !shares("GEZP01") && !shares("GMSE01"), "nor another game's, or another maker's");
 
+    // PAL's own settings in SRAM, in a program written here: the sound mode's getter, two functions that
+    // aren't settings of PAL's, then the three that are, each like the SDK's in its calls and its byte.
+    {
+        constexpr uint32_t kText = 0x80004000u, kOff = kText, kOn = kText + 8, kUnlock = kText + 16, kBlr = 0x4E800020u;
+        std::vector<uint32_t> code{kBlr, kBlr, kBlr, kBlr, kBlr, kBlr};
+        const auto here = [&] { return kText + 4 * static_cast<uint32_t>(code.size()); };
+        const auto bl = [&](uint32_t to) { code.push_back(0x48000001u | ((to - here()) & 0x03FFFFFCu)); };
+        const auto accessor = [&](uint32_t offset, bool sets, uint32_t unlock) {
+            const uint32_t at = here();
+            bl(kOff), bl(kOn);
+            code.push_back(0x881F0000u | offset);  // lbz r0, offset(r31)
+            if (sets) bl(unlock), code.push_back(0x981F0000u | offset);  // stb r0, offset(r31)
+            bl(unlock);
+            code.push_back(kBlr);
+            return at;
+        };
+        const uint32_t sound = accessor(0x13, false, kUnlock);
+        accessor(0x13, true, kUnlock);
+        accessor(0x12, false, kOn);  // (gives nothing back: no setting's)
+        const uint32_t language = accessor(0x12, false, kUnlock), get60 = accessor(0x11, false, kUnlock), set60 = accessor(0x11, true, kUnlock);
+        const uint32_t wireless = here();
+        const uint32_t second = accessor(0x12, false, kUnlock);
+        std::vector<uint8_t> file(0x100 + 4 * code.size());
+        const auto put = [&](size_t at, uint32_t v) {
+            for (int i = 0; i < 4; ++i) file[at + size_t(i)] = static_cast<uint8_t>(v >> (24 - 8 * i));
+        };
+        put(0x00, 0x100), put(0x48, kText), put(0x90, static_cast<uint32_t>(4 * code.size())), put(0xE0, kText);
+        for (size_t i = 0; i < code.size(); ++i) put(0x100 + 4 * i, code[i]);
+        const auto dol = Dol::parse(file);
+        if (!dol) std::printf("%s\n", dol.error().c_str());
+        const auto at = [&](uint32_t to, std::string_view name) {
+            if (dol)
+                for (const auto& [n, a] : sdk::pal_settings(*dol, sound, sound, to))
+                    if (n == name) return a;
+            return 0u;
+        };
+        check(at(wireless, "OSGetLanguage") == language && at(wireless, "OSGetEuRgb60Mode") == get60 && at(wireless, "OSSetEuRgb60Mode") == set60,
+              "PAL's language and 60 Hz settings found by what they do");
+        check(second && at(here(), "OSGetLanguage") == 0 && at(here(), "OSGetEuRgb60Mode") == get60, "one that could be two functions is left out");
+    }
+
     if (argc >= 2) {  // GEZE8P's main.dol
         const auto dol = Dol::load(argv[1]);
         check(dol && build_for(*dol) == &pinned, "the disc's main.dol is GEZE8P's");
@@ -104,6 +148,30 @@ int main(int argc, char** argv) {
             });
             if (!verify.empty()) std::printf("%s", verify.c_str());
             check(verify.empty(), "and verify_build agrees with its code");
+            // Its progressive scan functions made to touch another byte of SRAM: PAL's, as the real SDK writes them.
+            const auto touching = [&](uint32_t offset) {
+                std::ifstream in(argv[1], std::ios::binary);
+                std::vector<uint8_t> file{std::istreambuf_iterator<char>(in), {}};
+                const uint32_t get = pinned.address("OSGetProgressiveMode"), to = pinned.address("OSGetWirelessID");
+                const DolSection* text = dol->text_section_at(get);
+                for (uint32_t a = get; a < to; a += 4) {
+                    const uint32_t w = dol->u32(a), op = w >> 26;
+                    if ((op == 34 || op == 38) && (w & 0xFFFFu) == 0x13) file[text->offset + (a - text->address) + 3] = static_cast<uint8_t>(offset);
+                }
+                const auto changed = Dol::parse(file);
+                return changed ? find_by_shape(*pal, *changed) : FoundBuild{};
+            };
+            const FoundBuild sixty = touching(0x11), language = touching(0x12);
+            const auto place = [](const FoundBuild& f, std::string_view name) {
+                for (const Place& p : f.places)
+                    if (p.name == name) return p.address;
+                return 0u;
+            };
+            check(place(sixty, "OSGetEuRgb60Mode") == pinned.address("OSGetProgressiveMode") &&
+                      place(sixty, "OSSetEuRgb60Mode") == pinned.address("OSSetProgressiveMode") && !place(sixty, "OSGetLanguage"),
+                  "PAL's 60 Hz settings found in the SDK's own code");
+            check(place(language, "OSGetLanguage") == pinned.address("OSGetProgressiveMode") && !place(language, "OSGetEuRgb60Mode"),
+                  "and its language");
         }
     }
     std::printf(g_failed ? "%d failed\n" : "all passed\n", g_failed);

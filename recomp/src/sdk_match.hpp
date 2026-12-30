@@ -99,6 +99,13 @@ struct Result {
 // Match `dol` with the shapes. Fails (problem) only for a main.dol with no text.
 Result match(const Dol& dol, const Fingerprints& data = fingerprints());
 
+// PAL's SDK has settings in SRAM that the pinned build's hasn't (OSRtc.c): OSGetLanguage, and
+// OSGet/SetEuRgb60Mode where NTSC's has OSGet/SetProgressiveMode. No shape of theirs is in the
+// fingerprints, so they are known by what they do: between `from` (a function of OSRtc.c) and `to`
+// (a later one), the function that takes the SRAM and gives it back by the calls OSGetSoundMode (at
+// `sound_mode`) makes, and reads or writes the one byte. Only those found, each once.
+std::vector<std::pair<std::string_view, uint32_t>> pal_settings(const Dol& dol, uint32_t sound_mode, uint32_t from, uint32_t to);
+
 // Everything the pinned build's own main.dol must give: its table and anchors
 // exactly. Empty if it does, else what differs, one line each.
 std::string check_pinned(const Dol& dol, const Fingerprints& data = fingerprints());

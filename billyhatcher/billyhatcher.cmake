@@ -363,6 +363,10 @@ if(BUILD_TESTING)
     target_include_directories(billyhatcher_threads_test PRIVATE ${billy_src} host/include)  # (priority.cpp: phone_cores.hpp)
     target_link_libraries(billyhatcher_threads_test PRIVATE qilin_dol qilin_rt qilin_warnings)
     add_test(NAME billyhatcher_threads_test COMMAND billyhatcher_threads_test)
+    foreach(language 0 1 4 5)  # the European console's SRAM: English, German, Italian, and one the disc hasn't
+        add_test(NAME billyhatcher_pal_sram_test_${language} COMMAND billyhatcher_threads_test --pal-sram ${language})
+        set_tests_properties(billyhatcher_pal_sram_test_${language} PROPERTIES TIMEOUT 60)
+    endforeach()
     # The thread model's tests: 0.3 s on an idle computer, 107 s measured (2026-12-17, Wii Sports) while a
     # parallel build (-j 32 on 16 cores) loaded every core: each guest thread switch waits for a host thread
     # to be woken. 300 s leaves room for a slower runner.

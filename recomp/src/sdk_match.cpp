@@ -272,6 +272,58 @@ Result match(const Dol& dol, const Fingerprints& data) {
     return r;
 }
 
+std::vector<std::pair<std::string_view, uint32_t>> pal_settings(const Dol& dol, uint32_t sound_mode, uint32_t from, uint32_t to) {
+    constexpr uint32_t kBlr = 0x4E800020u, kMostWords = 64;
+    struct Accessor {
+        std::vector<uint32_t> calls;
+        bool one_byte = true, stores = false;
+        uint32_t offset = 0;  // of the bytes read and written, off anything but the stack pointer
+        uint32_t end = 0;     // 0: no end found
+    };
+    const auto read = [&](uint32_t start) {
+        Accessor f;
+        for (uint32_t a = start; a < start + 4 * kMostWords && dol.mapped(a, 4); a += 4) {
+            const uint32_t w = dol.u32(a), op = w >> 26;
+            if (w == kBlr) {
+                f.end = a + 4;
+                break;
+            }
+            if (op == 18 && (w & 3u) == 1) {  // bl
+                uint32_t distance = w & 0x03FFFFFCu;
+                if (distance & 0x02000000u) distance |= 0xFC000000u;
+                f.calls.push_back(a + distance);
+            }
+            if ((op == 34 || op == 38) && (w >> 16 & 31) != 1) {  // lbz, stb
+                const uint32_t offset = w & 0xFFFFu;
+                if (f.offset && f.offset != offset) f.one_byte = false;
+                f.offset = offset;
+                f.stores = f.stores || op == 38;
+            }
+        }
+        return f;
+    };
+    std::vector<std::pair<std::string_view, uint32_t>> found;
+    if (!sound_mode || !from || from >= to || to - from > 0x1000) return found;
+    // (interrupts off, on again where the SRAM is locked already, and the unlock; a setter has two of those)
+    const Accessor sound = read(sound_mode);
+    if (!sound.end || sound.calls.size() != 3) return found;
+    std::map<std::string_view, std::vector<uint32_t>> all;
+    for (uint32_t a = from; a < to;) {
+        const Accessor f = read(a);
+        if (!f.end) break;
+        const bool same = f.calls.size() == (f.stores ? 4u : 3u) && std::equal(sound.calls.begin(), sound.calls.end(), f.calls.begin()) &&
+                          f.calls.back() == sound.calls.back();
+        if (same && f.one_byte) {
+            if (f.offset == 0x12 && !f.stores) all["OSGetLanguage"].push_back(a);
+            if (f.offset == 0x11) all[f.stores ? "OSSetEuRgb60Mode" : "OSGetEuRgb60Mode"].push_back(a);
+        }
+        a = f.end;
+    }
+    for (const auto& [name, at] : all)
+        if (at.size() == 1) found.emplace_back(name, at[0]);
+    return found;
+}
+
 std::string check_pinned(const Dol& dol, const Fingerprints& data) {
     std::string problems;
     if (dol.sha256 != data.source_sha256)

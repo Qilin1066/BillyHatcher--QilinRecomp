@@ -192,6 +192,7 @@ void set_sram_bit(uint32_t address, uint8_t bit, bool on) {
 }
 void OSGetSoundMode(Cpu& c) { c.r[3] = (sram_flags() & 0x04) ? 1 : 0; }  // 0 mono, 1 stereo
 void OSSetSoundMode(Cpu& c) { set_sram_bit(kSramFlags, 0x04, c.r[3] & 1); }
+void OSGetLanguage(Cpu& c) { c.r[3] = *rt::guest_ptr(kSram + 0x12); }  // (PAL's SDK: builds.hpp has the codes)
 void OSGetProgressiveMode(Cpu& c) { c.r[3] = sram_flags() >> 7; }  // (NTSC's SDK)
 void OSSetProgressiveMode(Cpu& c) {
     set_sram_bit(kSramFlags, 0x80, c.r[3] & 1);  // (the game's own; progressive scan is set at every start anyway: vi.cpp)
@@ -894,8 +895,9 @@ const build::Native kReplacements[] = {
     {"OSSetSoundMode", OSSetSoundMode},
     {"OSGetProgressiveMode", OSGetProgressiveMode, nullptr, true},  // (NTSC's SDK)
     {"OSSetProgressiveMode", OSSetProgressiveMode, nullptr, true},
-    {"OSGetEuRgb60Mode", OSGetEuRgb60Mode, nullptr, true},  // (PAL's SDK, at their place: not described yet)
+    {"OSGetEuRgb60Mode", OSGetEuRgb60Mode, nullptr, true},  // (PAL's SDK: sdk::pal_settings finds them)
     {"OSSetEuRgb60Mode", OSSetEuRgb60Mode, nullptr, true},
+    {"OSGetLanguage", OSGetLanguage, nullptr, true},
     {"OSGetWirelessID", OSGetWirelessID},
     {"OSSetWirelessID", OSSetWirelessID},
     {"OSGetGbsMode", OSGetGbsMode},

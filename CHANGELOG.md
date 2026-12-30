@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- The European disc: the game is told the language and the 60 Hz choice from the settings, instead of stopping when it asks.
 - The test of the controllers shows every button, those the menu uses too. Hold B (Circle) for a second to end it.
 - Full screen taken to another monitor picks the refresh rate that suits that one.
 - Android: a touch control can no longer be put under the Settings button.

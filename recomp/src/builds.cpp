@@ -138,7 +138,7 @@ constexpr Place kGeze8pPlaces[] = {
     {"__OSSyncSram", 0x801D7FD8u, true},
     {"OSGetSoundMode", 0x801D810Cu, true},
     {"OSSetSoundMode", 0x801D818Cu, true},
-    // NTSC's SDK: the PAL one has OSGet/SetEuRgb60Mode in their place (not described yet).
+    // NTSC's SDK: the PAL one has OSGet/SetEuRgb60Mode in their place, and OSGetLanguage (sdk::pal_settings).
     {"OSGetProgressiveMode", 0x801D8230u, true, {}, true},
     {"OSSetProgressiveMode", 0x801D82A0u, true, {}, true},
     {"OSGetWirelessID", 0x801D8344u, true},
@@ -431,6 +431,9 @@ FoundBuild find_by_shape(const Build& region, const Dol& dol) {
         if (a) out.places.push_back({p.name, a, p.code, p.witness, p.optional});
         else if (!p.optional) out.missing.push_back(p.name);
     }
+    // What only PAL's SDK has: beside the sound mode's functions, before the wireless pads'.
+    for (const auto& [name, a] : sdk::pal_settings(dol, r["OSGetSoundMode"], r["OSGetSoundMode"], r["OSGetWirelessID"]))
+        out.places.push_back({name, a, true});
     for (const auto& [from, to] : r.anchors) {
         out.anchor_from.push_back(from);
         out.anchor_to.push_back(to);
