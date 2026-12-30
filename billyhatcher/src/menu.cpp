@@ -912,16 +912,36 @@ void Menu::draw_frame_times() {
     ImGui::End();
 }
 
+// Whether a controller's button marked B (or Circle) is held, which ends their test: by its letter, as the
+// text names it. kPadB is a place: a Nintendo pad has its A there.
+static bool end_button_held() {
+    int count = 0;
+    SDL_JoystickID* const ids = SDL_GetGamepads(&count);
+    bool held = false;
+    for (int i = 0; ids && i < count; ++i) {
+        SDL_Gamepad* const pad = SDL_GetGamepadFromID(ids[i]);  // (null: one the display hasn't opened)
+        if (!pad) continue;
+        SDL_GamepadButton end = SDL_GAMEPAD_BUTTON_EAST;
+        for (const SDL_GamepadButton b : {SDL_GAMEPAD_BUTTON_SOUTH, SDL_GAMEPAD_BUTTON_EAST, SDL_GAMEPAD_BUTTON_WEST, SDL_GAMEPAD_BUTTON_NORTH}) {
+            const SDL_GamepadButtonLabel label = SDL_GetGamepadButtonLabel(pad, b);
+            if (label == SDL_GAMEPAD_BUTTON_LABEL_B || label == SDL_GAMEPAD_BUTTON_LABEL_CIRCLE) end = b;
+        }
+        held = held || SDL_GetGamepadButton(pad, end);
+    }
+    SDL_free(ids);
+    return held;
+}
+
 // What each player's controller does now: which of the game's controls it presses, its sticks and battery.
 void Menu::live_input() {
     if (std::exchange(test_close_, false)) ImGui::SetNextItemOpen(false);
     if (!ImGui::TreeNode("Test the controllers")) return;
     test_shown_ = true;
     // (Opened with a controller's A, its next press closed it again: every button is only shown here, and B held ends it.)
-    if (!(display_.buttons_for_menu() & host::kPadB)) test_b_since_ = 0;
+    if (!display_.focused() || !end_button_held()) test_b_since_ = 0;
     else if (!test_b_since_) test_b_since_ = SDL_GetTicks();
     else if (SDL_GetTicks() - test_b_since_ >= 1000) test_shown_ = false;
-    ImGui::TextDisabled("Hold B for a second to end the test.");
+    ImGui::TextDisabled("Hold B (Circle) for a second to end the test.");
     for (unsigned p = 0; p < kPlayers; ++p) {
         if (!display_.pad_connected(int(p))) continue;
         host::PadState pad = display_.pad_state(int(p));

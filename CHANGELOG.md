@@ -2,7 +2,7 @@
 
 ## [Unreleased]
 
-- The test of the controllers shows every button, those the menu uses too. Hold B for a second to end it.
+- The test of the controllers shows every button, those the menu uses too. Hold B (Circle) for a second to end it.
 - Full screen taken to another monitor picks the refresh rate that suits that one.
 - Android: a touch control can no longer be put under the Settings button.
 - Android: uninstalling the app offers to keep your saves.
