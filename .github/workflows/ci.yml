@@ -162,9 +162,21 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq g++-14 libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxss-dev \
             libxtst-dev libxfixes-dev libxkbcommon-dev libwayland-dev libdecor-0-dev libegl-dev libdrm-dev libgbm-dev \
-            libasound2-dev libpulse-dev libudev-dev libdbus-1-dev xvfb xauth libvulkan1 mesa-vulkan-drivers llvm-18
+            libasound2-dev libpulse-dev libudev-dev libdbus-1-dev xvfb xauth libvulkan1 mesa-vulkan-drivers llvm-18 ccache
           sudo apt-get install -y -qq locales
           sudo locale-gen de_DE.UTF-8
+      # Compiled files kept between runs, as the build job's: a push compiles only what it changed (the
+      # lifted test cases, two files, are a third of the whole build).
+      - name: Cache compiled files
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-linux-x64-asan-ubsan-${{ github.sha }}
+          restore-keys: ccache-linux-x64-asan-ubsan-
+      - name: Use the cache
+        run: |
+          { echo "CMAKE_C_COMPILER_LAUNCHER=ccache"; echo "CMAKE_CXX_COMPILER_LAUNCHER=ccache"
+            echo "CCACHE_DIR=$HOME/.cache/ccache"; echo "CCACHE_MAXSIZE=600M"; } >> "$GITHUB_ENV"
       - name: Configure
         run: |
           # The test that draws preloads lavapipe (after the ASan runtime, which must come first): the Vulkan
@@ -177,7 +189,10 @@ jobs:
             -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14 \
             "-DQILIN_GRAPHICS_TEST_ENV=LD_PRELOAD=$(gcc-14 -print-file-name=libasan.so):$lvp"
       - name: Build
-        run: cmake --build build --parallel 1
+        # Two at once: one at a time took 63 of the job's 90 minutes, 27 of them for two files (the lifted
+        # test cases), and with a slow install the tests ran out of time. Should their compilers not fit in
+        # the runner's memory together, what is left is built one at a time.
+        run: cmake --build build --parallel 2 || cmake --build build --parallel 1
       - name: Test
         env:
           # Whole stacks through code built without frame pointers (the driver's), symbolised by LLVM's.
