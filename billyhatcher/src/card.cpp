@@ -121,16 +121,15 @@ struct Card {
 };
 std::array<Card, kSlots> g_cards;
 fs::path g_user;
-// For the main thread's quit (card_saving): the calls that change a card under way, and the
-// steady clock's ns when the last of them ended.
+// For the main thread's quit (card_saving): the calls that change a card under way, and when the
+// last of them ended, by the game's clock. (By the host's, a game parked by the menu between two
+// writes of one save was taken for done with it half a second later.)
 std::atomic<unsigned> g_changes_under_way{0};
-std::atomic<int64_t> g_last_change_ns{-(int64_t{1} << 62)};  // (long ago)
-int64_t steady_now_ns() {
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
-}
+constexpr uint64_t kNoChange = ~uint64_t{0};
+std::atomic<uint64_t> g_last_change{kNoChange};
 void change_begins() { g_changes_under_way.fetch_add(1); }
 void change_ends() {
-    g_last_change_ns.store(steady_now_ns());
+    g_last_change.store(time_base());
     g_changes_under_way.fetch_sub(1);
 }
 
@@ -1583,16 +1582,23 @@ std::string take_card_problem() {
 }
 
 bool card_saving(uint64_t quiet_ns) {
-    return g_changes_under_way.load() != 0 || steady_now_ns() - g_last_change_ns.load() < int64_t(quiet_ns);
+    if (g_changes_under_way.load() != 0) return true;
+    const uint64_t last = g_last_change.load();
+    if (last == kNoChange) return false;
+    const uint64_t now = time_base();  // (another thread may have ended one since the load)
+    return (now > last ? now - last : 0) < ticks_from_us(quiet_ns / 1000);
 }
+
+bool card_in_use() { return card_busy() || card_saving(kCardQuietNs); }
 
 // ---- the settings menu's card manager (card.hpp)
 namespace {
 // What the card manager can't do now, if anything: a card in a call has a change on its way to
-// the folder (made when the game's thread runs again), which a change from here would cross.
+// the folder (made when the game's thread runs again), which a change from here would cross; and
+// between the calls of one save, the rest of it would go into a save changed from here.
 bool manager_refuses(uint32_t slot, std::string& error) {
     if (slot >= kSlots) error = "there is no such slot";
-    else if (card_busy()) error = "the game is using the memory card: close the menu a moment, then try again";
+    else if (card_in_use()) error = "the game is using the memory card: close the menu a moment, then try again";
     else if (!card_present(slot)) error = std::string("there is no card in slot ") + char('A' + slot);
     else return false;
     return true;
@@ -1748,7 +1754,7 @@ bool set_card_inserted(uint32_t slot, bool in, std::string& error) {
         error = "slot A always holds a card";
         return false;
     }
-    if (card_busy()) {
+    if (card_in_use()) {
         error = "the game is using the memory card: close the menu a moment, then try again";
         return false;
     }

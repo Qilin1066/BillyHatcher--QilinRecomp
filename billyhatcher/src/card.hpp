@@ -29,11 +29,14 @@ bool card_busy();
 // wait for it doesn't lose it; its callback still comes then, with the result it had. How many.
 unsigned card_finish_now();
 // Whether a call that changes a card (a write, a create, a delete) is under way, or the last one
-// ended less than `quiet_ns` ago, so that more of the same save is likely to follow: any thread
+// ended less than `quiet_ns` of the game's time ago, so that more of the same save is likely to follow: any thread
 // (main.cpp's quit lets a save finish first).
 bool card_saving(uint64_t quiet_ns);
-// The quiet that says a save is done: a save is several calls, with a moment between them.
+// How long a card is quiet, by the game's clock, before a save made of several calls is taken as done.
 inline constexpr uint64_t kCardQuietNs = 500'000'000;
+// Whether the game is in the middle of a save, as far as can be told: a call under way, or one that
+// changed a card just ended (the menu's changes to the cards, and its restarts, wait for it).
+bool card_in_use();
 // Why the last save, new save or delete the host couldn't carry out failed (a full disk, a file held
 // open), in words for the player, once; empty when nothing has since it was last asked: any thread
 // (main.cpp shows it on screen, as the game itself says only that the save failed).
@@ -46,7 +49,7 @@ using DiskSpaceQuery = std::optional<uint64_t> (*)(const std::filesystem::path& 
 void set_disk_space_query(DiskSpaceQuery query);
 
 // ---- the memory card manager in the settings menu (menu.cpp). Only while the game is parked (the
-// menu open: its thread is stopped), and refused while a card is in a call (card_busy): what it
+// menu open: its thread is stopped), and refused while the game is saving (card_in_use): what it
 // changes on a card the game has mounted is in the card's directory at once, as if the card had
 // been taken out and put back.
 struct CardSave {

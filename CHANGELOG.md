@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 - Closing the game while it saves to a slow drive no longer loses the save.
+- Restarting the game from the settings menu in the middle of a save lets the save finish first, and the memory cards can't be changed there until it has.
 - Load PNG images with short repeating patterns faster.
 - Skip the gamma calculation when copying a picture at gamma 1.0.
 

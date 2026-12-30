@@ -1730,7 +1730,7 @@ void Menu::cards_section() {
     ImGui::SeparatorText("Memory cards");
     if (!cards_loaded_) cards_section_defaults();
     const auto changed = [&] { cards_loaded_ = false, history_loaded_ = false; };
-    const bool busy = card_busy();
+    const bool busy = card_in_use();
     if (busy) ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.3f, 1.0f), "The game is using the memory card: close the menu a moment to let it finish, then come back.");
     ImGui::BeginDisabled(busy);
     for (uint32_t slot = 0; slot < 2; ++slot) {

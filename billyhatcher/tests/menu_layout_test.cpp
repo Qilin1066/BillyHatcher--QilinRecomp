@@ -80,7 +80,8 @@ bool unlimited() { return false; }
 
 // Its memory cards: a save of its own, two files of one, another game's.
 bool card_present(uint32_t slot) { return slot == 0; }
-bool card_busy() { return true; }
+bool card_in_use() { return true; }
+bool card_saving(uint64_t) { return false; }
 unsigned card_finish_now() { return 0; }
 std::filesystem::path card_folder(uint32_t) { return "C:/Users/Player/Saved Games/Billy Hatcher/card-a"; }
 std::filesystem::path card_export_folder() { return "C:/Users/Player/Saved Games/Billy Hatcher/exported-saves"; }

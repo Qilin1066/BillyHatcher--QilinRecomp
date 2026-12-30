@@ -747,6 +747,13 @@ int main(int argc, char** argv) try {
               "the manager lists a save with its blocks and game");
         fs::path exported;
         std::string said;
+        check(write(info2, buffer2, 8192, 0) == 0 && !billy::card_delete(0, card / "GEZE8P-FromSav.gci", error) &&
+                  error.find("using the memory card") != std::string::npos && billy::card_saving(billy::kCardQuietNs) &&
+                  fs::exists(card / "GEZE8P-FromSav.gci"),
+              "just after a write the save may go on: the manager changes nothing, however long the menu is open");
+        advance(cpu, ms(500));
+        check(!billy::card_in_use(), "and may once the card has been quiet for half a second of the game's time");
+        std::ofstream(card / "GEZE8P-FromSav.gci", std::ios::binary | std::ios::trunc) << sav_save;
         check(billy::card_export(card / "GEZE8P-FromGcs.gci", folder / "exports", exported, error) && bytes(exported) == gcs_save,
               "a save is exported as its .gci");
         fs::path again;
