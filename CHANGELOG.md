@@ -5,7 +5,6 @@
 - The European disc: the game is told the language and the 60 Hz choice from the settings, instead of stopping when it asks. The game is built once more for this disc.
 - Closing the game while it saves to a slow drive no longer loses the save.
 - Restarting the game from the settings menu in the middle of a save lets the save finish first, and the memory cards can't be changed there until it has.
-- Putting an earlier save back that was cut off (a power cut, say) is finished at the next start.
 - Android: saves are restored only once the game you just left has closed, so its last save no longer replaces them.
 - Android: uninstalling the app offers to keep your saves.
 - If the settings file is found empty or cut short, your last good settings come back.
