@@ -145,7 +145,6 @@ extern const unsigned kWrappedCount;
 
 namespace {
 bool g_display_locked = false;  // the retraces run at the display's refresh (or a whole fraction of it)
-double g_retrace_hz = 59.94;    // (the main thread's: report_timing)
 
 // Vblank steering (Beat the Beat's, Windows): with the retraces locked to the
 // display, nudge their speed (within 0.2%) so each frame is presented a few
@@ -214,7 +213,6 @@ void match_retrace_to_display(qilin::host::Display& display) {
     const double display_hz = n && d ? double(n) / double(d) : 0;
     const qilin::host::RetraceRate r = qilin::host::retrace_rate(n, d, display.picture().vsync, display.picture().variable_refresh);
     g_display_locked = r.locked;
-    g_retrace_hz = r.hz();
     billy::g_display_hz.store(display_hz, std::memory_order_relaxed);
     billy::interp::set_retrace_hz(r.hz());  // (the pictures between frames go by the game's tick)
     const uint64_t key = uint64_t(r.num) << 32 | r.den;
