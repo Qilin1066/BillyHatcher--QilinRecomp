@@ -581,7 +581,7 @@ bool remember_window(const host::Display& display, Settings& s) {
 }
 
 void Menu::pause_for(const std::string& why) {
-    if (!ok_ || is_active()) return;
+    if (!ok_ || is_active() || restart_by_) return;
     toggle();
     notify(why, 60'000);
 }

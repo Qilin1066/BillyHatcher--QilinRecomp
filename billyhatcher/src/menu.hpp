@@ -97,6 +97,9 @@ public:
     void restart_if_waiting() {
         if (restart_by_) restart_now();
     }
+    // Whether one waits (the game must run on for it), and it given up: the player quits instead.
+    bool restart_waits() const { return restart_by_ != 0; }
+    void drop_restart() { restart_by_ = 0; }
     // The settings as the menu has them saved now, the menu left as it is (the app sent to the
     // background, where the system may end it without another word). On the file thread: the caller waits for it.
     void save_now() { (void)save(); }
