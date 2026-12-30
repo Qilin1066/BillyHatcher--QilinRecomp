@@ -35,7 +35,7 @@ with zipfile.ZipFile(a.kit) as z:
     assert int(vulkan.get(ns+'version'), 0) == (1 << 22) | (3 << 12)
     assert vulkan.get(ns+'required') == 'true'
     gradle = z.read(top + 'app/build.gradle').decode()
-    assert "abiFilters 'arm64-v8a'" in gradle and 'minSdk 33' in gradle
+    assert "getOrElse('arm64-v8a')" in gradle and 'minSdk 33' in gradle
 symbols = subprocess.check_output([a.readelf, '--dyn-syms', '--wide', a.library], text=True)
 for name in ('JNI_OnLoad', 'SDL_main', 'Java_io_github_qilin1066_billy_GameActivity_nativeTouch',
              'Java_io_github_qilin1066_billy_GameActivity_nativeConfigure', 'Java_io_github_qilin1066_billy_GameActivity_nativeResumed',
