@@ -448,7 +448,7 @@ bool Menu::handle(const void* event) {
     if ((e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || e.type == SDL_EVENT_GAMEPAD_BUTTON_UP) &&
         (e.gbutton.button == SDL_GAMEPAD_BUTTON_BACK || e.gbutton.button == SDL_GAMEPAD_BUTTON_START))
         pad_shortcut = menu_shortcut_.button(e.gbutton.which, e.gbutton.button == SDL_GAMEPAD_BUTTON_START, e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN,
-                                             open_, display_.focused() && !peek_ && !preview_input_.waiting() && capture_ < 0, SDL_GetTicks());
+                                             open_, display_.focused() && !peek_ && !preview_input_.waiting() && capture_ < 0 && !testing_, SDL_GetTicks());
     if (!display_.focused() && (e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_KEY_UP ||
         e.type == SDL_EVENT_MOUSE_BUTTON_DOWN || e.type == SDL_EVENT_MOUSE_BUTTON_UP ||
         e.type == SDL_EVENT_MOUSE_MOTION || e.type == SDL_EVENT_MOUSE_WHEEL ||
@@ -600,6 +600,8 @@ void Menu::toggle() {
 void Menu::close() {
     if (open_) save();
     open_ = opening_ = peek_ = false;
+    if (std::exchange(testing_, false)) test_close_ = true;
+    test_b_since_ = 0;
     preview_input_.clear();
     capture_ = -1;
     drawn_ = false;
@@ -678,6 +680,7 @@ void Menu::tick() {
         io.ConfigFlags = (io.ConfigFlags | ImGuiConfigFlags_NavEnableGamepad) & ~ImGuiConfigFlags_NoMouse;
         wait_release_ = false;
     }
+    if (testing_) io.ConfigFlags &= ~ImGuiConfigFlags_NavEnableGamepad;
     // A paused or stalled game may stop before all requested frames arrive.
     if (frames_wanted_ && (open_ || SDL_GetTicks() - capture_last_frame_ms_ >= 1000)) {
         capture_stuck_ = !open_;
@@ -692,13 +695,16 @@ void Menu::tick() {
         // in, a note's end); its last drawing stays. Drawn at the display's rate all the time it was open,
         // it kept a phone or handheld as busy as the game does.
         const uint64_t now = SDL_GetTicks();
-        const bool busy = !sdl_backend_ || capture_ >= 0 || wait_release_ || quit_ || close_asked_ || frames_wanted_ || focus_next_ || !drawn_ ||
+        const bool busy = !sdl_backend_ || capture_ >= 0 || wait_release_ || testing_ || quit_ || close_asked_ || frames_wanted_ || focus_next_ || !drawn_ ||
                           display_.buttons_for_menu() != 0 || SDL_GetMouseState(nullptr, nullptr) != 0;
         if (busy) active_ms_ = now;
         if (now - active_ms_ > kRestAfterMs && now - built_ms_ < kRestingMs) return;
         built_ = true, built_ms_ = now;
         new_frame();
+        test_shown_ = false;
         if (!peek_) draw_menu();
+        // (Its page left, or the test closed: the pads are the menu's again once let go, and it is closed the next time.)
+        if (std::exchange(testing_, test_shown_) && !testing_) wait_release_ = test_close_ = true, test_b_since_ = 0;
         ImGui::Render();
         drawn_ = true;
         // Shown at once, under the menu; with Unlimited in effect, without vsync as the main loop
@@ -907,7 +913,14 @@ void Menu::draw_frame_times() {
 
 // What each player's controller does now: which of the game's controls it presses, its sticks and battery.
 void Menu::live_input() {
+    if (std::exchange(test_close_, false)) ImGui::SetNextItemOpen(false);
     if (!ImGui::TreeNode("Test the controllers")) return;
+    test_shown_ = true;
+    // (Opened with a controller's A, its next press closed it again: every button is only shown here, and B held ends it.)
+    if (!(display_.buttons_for_menu() & host::kPadB)) test_b_since_ = 0;
+    else if (!test_b_since_) test_b_since_ = SDL_GetTicks();
+    else if (SDL_GetTicks() - test_b_since_ >= 1000) test_shown_ = false;
+    ImGui::TextDisabled("Hold B for a second to end the test.");
     for (unsigned p = 0; p < kPlayers; ++p) {
         if (!display_.pad_connected(int(p))) continue;
         host::PadState pad = display_.pad_state(int(p));
@@ -918,7 +931,7 @@ void Menu::live_input() {
         ::ImGui::Text("%u: %s", p + 1, display_.player_controller_name(int(p)).c_str());
         if (charge >= 0 && power != SDL_POWERSTATE_NO_BATTERY) {
             ImGui::SameLine();
-            ImGui::TextDisabled(power == SDL_POWERSTATE_ON_BATTERY ? "battery %d%%" : "battery %d%%, charging", charge);
+            ImGui::TextDisabled(power == SDL_POWERSTATE_CHARGING ? "battery %d%%, charging" : "battery %d%%", charge);
         }
         std::string pressed;
         for (unsigned c = 0; c < kControlCount; ++c)

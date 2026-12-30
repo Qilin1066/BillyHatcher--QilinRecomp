@@ -174,6 +174,9 @@ private:
     int built_w_ = 0, built_h_ = 0;
     bool overlay_due(bool hint);
     void live_input();
+    // The controllers' test: open, the pads' buttons are only shown, not the menu's (navigation, Start).
+    bool testing_ = false, test_shown_ = false, test_close_ = false;
+    uint64_t test_b_since_ = 0;  // since when B is held on it (SDL's ms; 0: it isn't)
     uint64_t hint_until_ = 0;    // SDL ticks (ms)
     bool starting_ = false;      // no picture from the game yet (set_starting)
     uint64_t starting_since_ = 0;
