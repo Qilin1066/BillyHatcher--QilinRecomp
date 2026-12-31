@@ -41,6 +41,7 @@ bool call_interrupt_handler(qilin::rt::Cpu& c, uint32_t n) {
     return true;
 }
 }  // namespace billy
+static constexpr uint64_t us_ticks(uint64_t us) { return us * billy::kTimerHz / 1'000'000; }
 int main(int argc, char**) {
     using namespace harness;
     namespace rt = qilin::rt;
@@ -151,6 +152,32 @@ int main(int argc, char**) {
     constexpr uint64_t long_seconds = 200ull * 24 * 60 * 60;
     now += long_seconds * billy::kTimerHz;
     check(counter() == static_cast<uint32_t>(long_seconds * billy::kTimerHz * 2 / two48), "the AI sample counter tracks long runs modulo 32 bits");
+
+    // The game's start (AIInit's __AI_SRC_INIT) as it is, on a computer that sees every step `late`
+    // ticks after its time: the 32 and the 48 kHz step timed until they are the right time apart.
+    const auto tries_when = [&](uint64_t late) {
+        const auto us = [](double t) { return uint64_t(t * billy::kTimerHz / 1e6); };
+        const auto step = [&](uint32_t rate) {
+            ai_write(0x40 | rate), ai_write(0x41 | rate);
+            const uint32_t from = counter();
+            while (counter() == from) now = std::max(now, std::min(billy::ai_counter_next_step(), now + ms(1))) + late;
+            return billy::ai_step_time(now);
+        };
+        for (unsigned tries = 1; tries <= 1000; ++tries) {
+            ai_write(0x60);
+            const uint64_t at32 = step(0), at48 = step(2), apart = at48 - at32;
+            check(at48 >= at32 && at48 <= now, "the time told is never ahead of the clock, nor back");
+            ai_write(0x42), ai_write(0x42);
+            if (apart < us(28.524) || (apart >= us(34.524) && apart < us(39.024))) return tries;
+        }
+        return 0u;
+    };
+    check(tries_when(0) == 1 && tries_when(us_ticks(3)) == 1, "a step seen on time is timed right the first time");
+    for (const uint64_t late : {us_ticks(12), us_ticks(150), ms(1), ms(16)}) {
+        const unsigned tries = tries_when(late);
+        check(tries > 1 && tries <= billy::kAiTries + 1, "however late the steps are seen, the start goes on");
+    }
+    check(billy::ai_step_time(now) == now, "and nobody else's time is touched");
 
     billy::dsp::trace::take_lateness();
     ai_write(0x40);

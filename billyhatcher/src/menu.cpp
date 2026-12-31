@@ -1362,7 +1362,7 @@ void Menu::display_page() {
     ImGui::SeparatorText("Window");
     bool full = qilin::host::steam_game_mode() ? s_.fullscreen : display_.fullscreen();
     if (ImGui::Checkbox("Full screen (F11 or Alt+Enter)", &full)) {
-        display_.set_fullscreen(full);
+        if (!qilin::host::steam_game_mode()) display_.set_fullscreen(full);  // (there for the desktop only: a window would be blurred)
         s_.fullscreen = full;
     }
     {

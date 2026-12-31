@@ -15,6 +15,8 @@
 - A window whose picture stays black: closed within a minute, the next start leaves other programs' overlays and recorders out of the game.
 - A display that is unplugged or a graphics driver being changed, so that the window can't be drawn into for a moment, no longer ends the game.
 - Steam Deck: playing in game mode no longer switches the settings to full screen for the desktop.
+- Steam Deck: in game mode the full screen box in the menu is the desktop's setting only, and the game leaves the screen's refresh rate to game mode.
+- The start no longer hangs on how soon the computer sees the sound chip's timing steps: seen late every time (a virtual machine, a clock that is slow to read), they kept the window black, as on Linux before 0.5.0.
 - When the graphics card stops answering, the log says why where the driver tells.
 - If the settings file is found empty or cut short, your last good settings come back.
 - Memory cards on a network folder or a slow drive no longer hold the game up.

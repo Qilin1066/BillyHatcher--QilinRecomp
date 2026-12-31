@@ -164,6 +164,11 @@ uint64_t g_ai_counter_t0 = 0;
 uint32_t g_ai_seen = 0;  // the counter as the interrupt timing was last compared with it (ai_poll)
 constexpr uint32_t kAiRun = 1u << 0, kAiIntEnable = 1u << 2, kAiInt = 1u << 3, kAiIntValid = 1u << 4;
 std::atomic<uint64_t> g_ai_counter_read_at{0};  // time base of the last read of the counter (ai_counter_next_step)
+// A loop timing the counter's steps (ai_step_time). The game's threads run one at a time.
+uint32_t g_ai_last_read = 0;    // the counter as last read since it was started or changed
+bool g_ai_was_read = false, g_ai_stepped = false;  // whether it was, and whether a read since then was another
+uint64_t g_ai_step_at_32 = 0;   // when the 32 kHz step was seen, until the 48 kHz one is
+unsigned g_ai_tries = 0;        // pairs of the two timed so far
 
 // Lateness, to tell a busy host from a fault of ours (time-base ticks; the worst since last asked):
 // the longest stretch without the timers being polled at all (the game's thread not running, or
@@ -851,7 +856,12 @@ uint32_t ai_read(Cpu& c, uint32_t a, unsigned size) {
         case 0x04: return g_ai_volume;
         case 0x08:
             g_ai_counter_read_at.store(time_base(), std::memory_order_relaxed);
-            return ai_counter();
+            {
+                const uint32_t n = ai_counter();
+                g_ai_stepped = g_ai_was_read && n != g_ai_last_read;
+                g_ai_last_read = n, g_ai_was_read = true;
+                return n;
+            }
         case 0x0C: return g_ai_timing;
         default: rt::fatal(&c, "load from AI register %08X: not handled", a);
     }
@@ -861,6 +871,7 @@ void ai_write(Cpu& c, uint32_t a, uint32_t v, unsigned size) {
     switch (a & 0x1F) {
         case 0x00: {
             const uint32_t was = g_ai_control;
+            g_ai_was_read = g_ai_stepped = false;
             if (g_trace && ((v ^ g_ai_control) & 0x46)) dsp::trace::event("AI control written (rates or the interrupt changed)", v);
             ai_poll();  // (counts up to now compared under the old control)
             const uint32_t counter = ai_counter();
@@ -911,6 +922,17 @@ void ai_write(Cpu& c, uint32_t a, uint32_t v, unsigned size) {
 
 }  // namespace
 
+uint64_t ai_step_time(uint64_t now) {
+    if (!g_ai_stepped) [[likely]] return now;
+    g_ai_stepped = false;
+    if (!(g_ai_control & 2)) return g_ai_step_at_32 = now;
+    const uint64_t from = std::exchange(g_ai_step_at_32, 0);
+    if (!from || ++g_ai_tries <= kAiTries) return now;
+    g_ai_tries = 0;
+    rt::log("audio: the sample counter's steps were seen late %u times in a row (a very busy computer, or one whose clock is slow to read): "
+            "timed as the console has them", kAiTries);
+    return std::min(now, from + kTwoFramesAt48 / 2);
+}
 uint64_t ai_counter_next_step() {
     if (!(g_ai_control & 1)) return UINT64_MAX;
     const uint64_t now = time_base(), read = g_ai_counter_read_at.load(std::memory_order_relaxed);

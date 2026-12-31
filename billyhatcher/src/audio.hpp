@@ -27,6 +27,12 @@ void dsp_interrupt_enables(uint32_t os_mask);
 // millisecond, so the step was always seen late and the SDK tried again for 30 to 100 s of black
 // window at every start.
 uint64_t ai_counter_next_step();
+// What OSGetTime answers a loop that has just seen the counter step: `now`, but where the same loop has timed the
+// 32 and the 48 kHz step kAiTries times and tries again, the 48 kHz one comes when the console's does. However late a
+// computer sees every step (a virtual machine whose clock takes microseconds to read, a clock that moves by
+// milliseconds, a processor nearly stopped to save power), the start then goes on: it was a black window for good.
+inline constexpr unsigned kAiTries = 100;
+uint64_t ai_step_time(uint64_t now);
 
 // Where the audio DMA's samples go: interleaved left, right, host byte
 // order, at `rate` Hz. Called on a guest thread. Without a sink, sound is

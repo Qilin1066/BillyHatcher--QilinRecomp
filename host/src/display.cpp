@@ -2041,7 +2041,8 @@ void Display::set_fullscreen(bool on) {
 // A mode is its display's: SDL takes the window to the display of the mode it's given.
 void Display::fullscreen_on(bool on, uint32_t display) {
     std::string why;
-    const SDL_DisplayMode* mode = on ? even_mode(display, impl_->picture, why) : nullptr;
+    // (Steam's game mode has the screen itself and only pretends to change its mode.)
+    const SDL_DisplayMode* mode = on && !steam_game_mode() ? even_mode(display, impl_->picture, why) : nullptr;
     impl_->mode_note = why;
     impl_->mode_display = display;
     if (const SDL_DisplayMode* desk = SDL_GetDesktopDisplayMode(display)) {

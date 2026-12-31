@@ -697,7 +697,7 @@ void LCDisable(Cpu&) { g_hid2 &= ~kHid2Lce; }
 
 // ---- time: the time base counts at a quarter of the bus clock, from 1 January 2000 (time_base).
 void OSGetTime(Cpu& c) {
-    const uint64_t t = time_base();
+    const uint64_t t = ai_step_time(time_base());  // (the sound library's timing of its chip at the start)
     c.r[3] = static_cast<uint32_t>(t >> 32);
     c.r[4] = static_cast<uint32_t>(t);
 }

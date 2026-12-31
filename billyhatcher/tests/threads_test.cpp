@@ -40,6 +40,8 @@ uint64_t ai_counter_next_step() {
     if (!g_counter_rate) return UINT64_MAX;
     return g_counter_from + ((counter_now() + 1) * kTimerHz + g_counter_rate - 1) / g_counter_rate;
 }
+uint64_t g_step_time = 0;
+uint64_t ai_step_time(uint64_t now) { return g_step_time ? g_step_time : now; }
 bool card_busy() { return false; }      // nor memory cards
 unsigned card_finish_now() { return 0; }
 void set_audio_sink(AudioSink, void*) {}  // nor sound
@@ -933,6 +935,11 @@ void test_calendar(Cpu& c) {
     }
     note(match ? "today" : got + " but it's " + want);
     expect("OSGetTime is the local date and time", {"today"});
+    billy::g_step_time = 0x123456789ull;  // (dsp.cpp's answer to a loop timing the sound chip)
+    rt::call(c, kGetTime);
+    note(c.r[3] == 1 && c.r[4] == 0x23456789u ? "the step's" : "the clock's");
+    billy::g_step_time = 0;
+    expect("OSGetTime tells a loop timing the sample counter when it stepped", {"the step's"});
 }
 
 // The memory map as lifted code reaches it (cpu.hpp's loads and stores): the
