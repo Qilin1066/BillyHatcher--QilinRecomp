@@ -48,6 +48,9 @@ struct Container {
 // `kind`, where given, is told what it is in even if it can't be read.
 Result<Container> open_container(const std::filesystem::path& path, const OpenOptions& options = {}, std::string* kind = nullptr);
 
+// What to say of an image that ends too soon (`error`, which names the file first): that its next part isn't beside it, where
+// the file is one of an image in parts (.001, .part1). Any other error, and any other file's, is given back as it is.
+std::string or_missing_part(const std::filesystem::path& path, std::string error);
 // Unpacks the image into `to` (a new file) rather than the cache. False: it needs no unpacking, or what
 // is in it begins as no disc image (opening it says what that is); nothing was written.
 Result<bool> unpack_container(const std::filesystem::path& path, const std::filesystem::path& to, const Progress& progress);

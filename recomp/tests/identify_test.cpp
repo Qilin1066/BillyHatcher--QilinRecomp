@@ -334,6 +334,7 @@ int main() {
         put(rar, 0, "Rar!");
         says("game.rar", rar, "This is a RAR archive, which isn't read here: unpack it first");
         says("lost.iso.002", Bytes(right.begin() + half, right.end()), "This is one part of an image in several, and lost.iso.001 isn't beside it");
+        says("first.iso.001", Bytes(right.begin(), right.begin() + half), "This is one part of an image in several, and first.iso.002 isn't beside it");
     }
     // A folder (an extracted disc's, or any), a missing file, a file that
     // isn't a disc (two bytes, with a Unicode name), an image cut short.

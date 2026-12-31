@@ -204,7 +204,13 @@ Identity identify(const fs::path& input, std::string_view want, std::span<const 
     const disc::OpenOptions look{{}, false};
     std::string kind_of;
     const auto container = extracted ? disc::Result<disc::Container>{} : disc::open_container(input, look, &kind_of);
+    // Of an image in parts, the next part missing: said alone, not as a damaged image.
+    const auto part = [&](const std::string& error) {
+        const std::string why = reason(error, input);
+        return why.starts_with("one part ") ? "This is " + why : std::string();
+    };
     if (!container) {
+        if (const std::string missing = part(container.error()); !missing.empty()) return answer(2, missing);
         if (!kind_of.empty()) return answer(2, "This " + kind_of + " can't be read as a disc: " + reason(container.error(), input));
         const std::string why = reason(container.error(), input);  // ("a RAR archive, ...", "one part of ..." or what went wrong)
         if (why.starts_with("a ") || why.starts_with("one part ")) return answer(2, "This is " + why);
@@ -221,6 +227,7 @@ Identity identify(const fs::path& input, std::string_view want, std::span<const 
         const std::string what = !container->kind.empty() ? container->kind : container->parts > 1 ? "image in parts" : ".tgc";
         as = container->parts > 1 && container->kind.empty() ? ", in parts" : ", in a " + what;
         const auto inside = disc::Disc::open(input, look);
+        if (!inside && !part(inside.error()).empty()) return answer(2, part(inside.error()));
         if (!inside) return answer(2, "This " + what + " can't be read as a disc: " + reason(inside.error(), input));
         header.emplace(inside->boot_bin().begin(), inside->boot_bin().end());
     } else if (const auto format = compressed::detect(*start)) {
@@ -236,6 +243,8 @@ Identity identify(const fs::path& input, std::string_view want, std::span<const 
                 return true;
             },
             size_ec ? 0 : size);
+        if (!image)
+            if (const auto again = disc::Disc::open(input, look); !again && !part(again.error()).empty()) return answer(2, part(again.error()));
         if (!image) return answer(2, "This " + kind + " image can't be read: " + image.error() + "." + unfinished);
         header.emplace(image->header().begin(), image->header().end());
     } else if (starts(*start, 0, "CISO")) {
@@ -264,6 +273,7 @@ Identity identify(const fs::path& input, std::string_view want, std::span<const 
 
     // A GameCube disc: opened as the game will open it.
     auto disc = disc::Disc::open(input, look);
+    if (!disc && !part(disc.error()).empty()) return answer(2, part(disc.error()));
     if (!disc)
         return answer(2, std::string(extracted ? "This extracted disc can't be read: " : "This disc image can't be read: ") + reason(disc.error(), input) +
                              " It may be cut short or damaged: make the image from your disc again.");

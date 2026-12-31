@@ -773,7 +773,10 @@ Result<Disc> Disc::open(const fs::path& path, const OpenOptions& options) {
     // There, perhaps, but not to be looked at (a folder without permission, a drive that doesn't
     // answer): the system's reason, not "no such file", which would send the player looking for it.
     if (!fs::exists(status)) return fail(show(path) + ": can't be looked at: " + (ec ? ec.message() : std::string("an unknown error")));
-    return fs::is_directory(status) ? Opener::folder(path) : Opener::image(path, options);
+    if (fs::is_directory(status)) return Opener::folder(path);
+    auto disc = Opener::image(path, options);
+    if (!disc) return fail(or_missing_part(path, disc.error()));
+    return disc;
 }
 
 Disc::Disc(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}

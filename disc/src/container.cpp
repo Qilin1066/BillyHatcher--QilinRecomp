@@ -755,7 +755,24 @@ Result<Container> open_in(const fs::path& path, const OpenOptions& options, cons
 
 }  // namespace
 
-Result<Container> open_container(const fs::path& path, const OpenOptions& options, std::string* kind) { return open_in(path, options, {}, kind); }
+Result<Container> open_container(const fs::path& path, const OpenOptions& options, std::string* kind) {
+    auto r = open_in(path, options, {}, kind);
+    if (!r) return fail(or_missing_part(path, r.error()));
+    return r;
+}
+
+std::string or_missing_part(const fs::path& path, std::string error) {
+    if (!error.contains("cut short") && !error.contains("too short for a disc")) return error;
+    const auto name = part_name(show(path.filename()));
+    const auto parts = parts_of(path);
+    if (!name || !parts) return error;
+    const auto there = [&](unsigned n) { return is_file(path.parent_path() / utf8(name->of(n))); };
+    const unsigned first = there(0) ? 0 : 1, next = first + static_cast<unsigned>(parts->size());
+    // (One file alone, not the first: whole, or another thing whose name ends in a number.)
+    if (name->number >= next || there(next)) return error;
+    return show(path) + ": one part of an image in several, and " + name->of(next) + " isn't beside it: put all the parts in one folder (or, if there are no more, " +
+           name->of(next - 1) + " is unfinished)";
+}
 
 Result<bool> unpack_container(const fs::path& path, const fs::path& to, const Progress& progress) {
     std::error_code ec;

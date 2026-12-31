@@ -1052,6 +1052,25 @@ void test_containers(const fs::path& parent, const Bytes& image, const Disc& iso
     }(), "archives inside archives");
     write(dir / "lost.iso.002", part(image, 0x100, 0x5000));
     CHECK(!Disc::open(dir / "lost.iso.002") && Disc::open(dir / "lost.iso.002").error().contains("lost.iso.001 isn't beside it"));
+    // The next part missing, not the first: that, not a damaged image.
+    const auto missing = [&](const char* first, const Bytes& bytes, const char* next) {
+        write(dir / first, bytes);
+        const auto disc = Disc::open(dir / first);
+        CHECK(!disc && disc.error().contains(std::string(next) + " isn't beside it") && !disc.error().contains("cut short"));
+        if (!disc && !disc.error().contains(next)) std::println(stderr, "{}", disc.error());
+    };
+    missing("first.iso.001", part(image, 0, 0x5000), "first.iso.002");
+    missing("first.part1.iso", part(image, 0, 0x5000), "first.part2.iso");
+    missing("first.gcz.001", part(t::write_gcz(image, 0x800), 0, 0x3000), "first.gcz.002");
+    const Bytes packed = m::write_7z({{"a.iso", image}}, Coder::copy);
+    missing("first.7z.001", part(packed, 0, 0x5000), "first.7z.002");
+    write(dir / "third.iso.002", part(image, 0x5000, 0x5000));
+    missing("third.iso.001", part(image, 0, 0x5000), "third.iso.003");
+    // Another file cut short, and a whole image whose name ends in a number.
+    write(dir / "cut.iso", part(image, 0, 0x5000));
+    CHECK(!Disc::open(dir / "cut.iso") && Disc::open(dir / "cut.iso").error().contains("cut short"));
+    write(dir / "whole.iso.001", image);
+    CHECK(opens(dir / "whole.iso.001", __LINE__));
     write(dir / "alone.z01", part(image, 0x100, 0x5000));
     CHECK(!Disc::open(dir / "alone.z01") && Disc::open(dir / "alone.z01").error().contains("alone.zip"));
     // Two whole discs called part 1 and 2 aren't joined.
