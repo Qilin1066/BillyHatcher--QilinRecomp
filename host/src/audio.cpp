@@ -26,6 +26,14 @@ struct StreamLock {
     explicit StreamLock(SDL_AudioStream* s) : stream(s) { if (!SDL_LockAudioStream(stream)) fail("sound lock failed"); }
     ~StreamLock() { SDL_UnlockAudioStream(stream); }
 };
+// The device `stream` plays on, as it is now. While playing only from its own callback, which has the device
+// (playing_device.hpp).
+PlayingDevice::Format device_of(SDL_AudioStream* stream) {
+    SDL_AudioSpec spec{};
+    int frames = 0;
+    if (!SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(stream), &spec, &frames)) return {};
+    return {spec.freq, frames, spec.channels};
+}
 // The playback devices, each by a name of its own: of two that SDL calls the same (two screens with
 // speakers, two alike USB cards) the second is "<name> (2)". The settings keep these names, so one saved
 // before names the first, as it did.
@@ -241,12 +249,10 @@ bool AudioOut::open(bool fallback) {
     if (!stream_) stream_ = SDL_OpenAudioDeviceStream(id, &spec, feed_it, this);
     if (!stream_) return false;
     // A device that takes its sound in large pieces needs more queued than one that takes 10 ms at a time.
-    SDL_AudioSpec device{};
-    int piece = 0;
-    device_period_ms_ = 0;
-    if (SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(stream_), &device, &piece) && device.freq > 0 && piece > 0)
-        device_period_ms_ = double(piece) * 1000.0 / double(device.freq);
-    device_rate_ = device.freq > 0 ? static_cast<unsigned>(device.freq) : 0;
+    const PlayingDevice::Format device = device_of(stream_);  // (just opened)
+    device_.set(device);
+    device_period_ms_ = device.known() ? double(device.frames) * 1000.0 / double(device.rate) : 0;
+    device_rate_ = device.rate > 0 ? static_cast<unsigned>(device.rate) : 0;
     band_limit_.set(rate_, device_rate_);
     set_target();
     if (!SDL_ResumeAudioStreamDevice(stream_)) {
@@ -337,7 +343,8 @@ std::string AudioOut::keep_playing() {
             if (std::string back = return_to_chosen(now); !back.empty()) return back;
             return follow_device_period();
         }
-        if (stream_ && ++silent_ < 2) return {};
+        const bool on_default = options_.device.empty() || on_fallback_;
+        if (stream_ && ++silent_ < (on_default ? kSilentLooksOnDefault : kSilentLooks)) return {};
         if (!stream_ && now - retry_ns_ < 3'000'000'000) return {};
     }
     retry_ns_ = now;
@@ -406,14 +413,12 @@ std::string AudioOut::follow_device_period() {
 #if defined(_WIN32)
     if (exclusive_) return {};  // (its own device, never moved)
 #endif
-    SDL_AudioSpec device{};
-    int piece = 0;
-    if (!stream_ || !SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(stream_), &device, &piece) || device.freq <= 0 || piece <= 0)
-        return {};
-    const double period = double(piece) * 1000.0 / double(device.freq), was = device_period_ms_;
-    if (static_cast<unsigned>(device.freq) != device_rate_) {
+    const PlayingDevice::Format device = device_.get();
+    if (!stream_ || !device.known()) return {};
+    const double period = double(device.frames) * 1000.0 / double(device.rate), was = device_period_ms_;
+    if (static_cast<unsigned>(device.rate) != device_rate_) {
         const StreamLock stream_lock(stream_);
-        device_rate_ = static_cast<unsigned>(device.freq), band_limit_.set(rate_, device_rate_);
+        device_rate_ = static_cast<unsigned>(device.rate), band_limit_.set(rate_, device_rate_);
     }
     if (std::fabs(period - was) < 0.5) return {};
     set_device_period(period);
@@ -451,6 +456,10 @@ void AudioOut::stop_device_for_test() {
 // The device's thread: SDL needs `bytes` more of the stream's own format.
 void AudioOut::feed(SDL_AudioStream* stream, int bytes) {
     feeds_.fetch_add(1, std::memory_order_relaxed);  // (alive: keep_playing)
+#if defined(_WIN32)
+    if (!exclusive_)  // (its stream is on no device of SDL's)
+#endif
+        device_.set(device_of(stream));
     if (bytes <= 0) return;
     const size_t frame_bytes = size_t{2} * channels_;
     const size_t frames = (static_cast<size_t>(bytes) + frame_bytes - 1) / frame_bytes;

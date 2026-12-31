@@ -46,6 +46,8 @@
 - Texture packs take less work to load, and screenshots and dumped textures are smaller files.
 - When a start stays black, the log also names what the game waits for in the console's own set-up steps. It left out the one that kept Linux and the Steam Deck black before 0.5.0.
 - A troubleshooting page (docs/troubleshooting.md): what the launcher's and the game's messages mean and what helps.
+- Sound: when the system changes to another playback device (a Bluetooth headset connecting), the game no longer stands still until that one is open.
+- Steam Deck: in game mode F11 leaves the game over the whole screen, where it became a blurred window.
 
 ## [0.7.0] - 2026-12-27
 

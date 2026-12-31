@@ -2036,6 +2036,8 @@ void Display::set_fullscreen(bool on) {
     (void)on;
     return;  // the whole screen, always: no modes to choose
 #endif
+    // (In Steam's game mode over the whole screen whatever is asked: a smaller window would be blurred up to it.)
+    on = on || steam_game_mode();
     fullscreen_on(on, SDL_GetDisplayForWindow(impl_->window));
 }
 // A mode is its display's: SDL takes the window to the display of the mode it's given.

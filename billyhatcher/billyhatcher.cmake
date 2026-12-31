@@ -424,7 +424,7 @@ if(BUILD_TESTING)
                          PASS_REGULAR_EXPRESSION "the game chose the console's menu: closing" FAIL_REGULAR_EXPRESSION "FAIL")
     add_test(NAME billyhatcher_threads_test_restart COMMAND billyhatcher_threads_test)
     set_tests_properties(billyhatcher_threads_test_restart PROPERTIES TIMEOUT 300 ENVIRONMENT THREADS_TEST_LEAVE=restart
-                         PASS_REGULAR_EXPRESSION "OSResetSystem started the program again(.|\n)*all passed")
+                         PASS_REGULAR_EXPRESSION "all passed after OSResetSystem started the program again" FAIL_REGULAR_EXPRESSION "FAIL")
 
     add_executable(billyhatcher_dsp_dma_test billyhatcher/tests/dsp_dma_test.cpp host/src/dsp_core.cpp)
     target_include_directories(billyhatcher_dsp_dma_test PRIVATE host/src)
