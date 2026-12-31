@@ -30,3 +30,5 @@ ENXIO (
 ENOTCONN (
 Android refused the service
 Android refused the notification
+the game isn't told of a new surface: it was built by an older app
+played while another window has the focus: the game goes on
