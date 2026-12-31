@@ -11,6 +11,9 @@
 # identify answers the launcher's contract for a stand-in file; and the
 # launcher, the tools and the game need nothing newer than the given glibc,
 # and no C++ or SDL library from the system.
+# QILIN_ARM64_BASELINE_TEST=1 also runs what was compiled under QEMU's Cortex-A53
+# (without SVE/LSE), so an ARM build runner's extensions cannot hide a bad CPU
+# target in the player's compile or link.
 set -eu
 unset CDPATH  # (set, a relative cd prints where it went: $(cd ... && pwd) would hold two lines)
 if [ "$#" -lt 1 ] || [ "$#" -gt 2 ] || [ -z "$1" ]; then
@@ -96,6 +99,10 @@ ldflags=$(flag ldflags)
 libs=$(flag libs)
 [ -n "$cxxflags" ] && [ -n "$libs" ] || fail "build-flags.txt has no cxxflags or libs"
 [ -n "$native" ] || fail "build-flags.txt has no native line"
+# The target named, for compiling and linking: not this system's own, whatever it is (kit.cmake).
+for f in "$cxxflags" "$ldflags"; do
+    case $f in *"-target $(uname -m)-linux-gnu.$floor "*) ;; *) fail "build-flags.txt doesn't name the target (glibc $floor): $f" ;; esac
+done
 echo "native: $native"
 
 # The kit's library with the lifted code's stand-ins: the launcher's link. The
@@ -110,12 +117,48 @@ for s in link_check dsp_ucode; do
 done
 # shellcheck disable=SC2086
 link_cc '' -o "$exe" link_check.o dsp_ucode.o
+# SDL3 is built without a word when libusb's headers aren't there, and then reads no Switch 2 controller.
+grep -aq 'libusb-1\.0\.so' "$exe" || fail "SDL3 in $exe was built without libusb (Switch 2 controllers)"
 echo "kit link: ok ($(du -h "$exe" | cut -f1))"
 set +e
 "./$exe" > run.txt 2>&1
 code=$?
 set -e
 [ "$code" = 2 ] && grep -q '^usage: ' run.txt || { cat run.txt; fail "the stand-in game ended with $code, not its usage"; }
+
+if [ "${QILIN_ARM64_BASELINE_TEST:-0}" = 1 ]; then
+    command -v qemu-aarch64 >/dev/null || fail "ARM64 baseline check needs qemu-aarch64"
+    # A negative control proves that the emulator really rejects the extension
+    # implicated in MetropolisStreetRacer--QilinRecomp#4; merely running on a
+    # modern ARM build runner cannot.
+    cat > sve-control.cpp <<'EOF'
+int main() { asm volatile("cntb x9" ::: "x9"); return 0; }
+EOF
+    # shellcheck disable=SC2086
+    compile_cc "$cxxflags" -mcpu=cortex_x3 -c sve-control.cpp -o sve-control.o
+    # shellcheck disable=SC2086
+    compile_cc "$ldflags" -o sve-control sve-control.o
+    set +e
+    (ulimit -c 0; qemu-aarch64 -cpu cortex-a53 ./sve-control) > sve-control.txt 2>&1
+    code=$?
+    set -e
+    [ "$code" -eq 132 ] || { cat sve-control.txt; fail "SVE negative control ended with $code instead of SIGILL (132)"; }
+    echo "baseline ARM64 negative control: unsupported SVE is rejected"
+    for program in "$exe"; do
+        set +e
+        qemu-aarch64 -cpu cortex-a53 "./$program" > baseline-run.txt 2>&1
+        code=$?
+        set -e
+        [ "$code" -eq 2 ] && grep -q '^usage: ' baseline-run.txt || { cat baseline-run.txt; fail "baseline ARM64: the stand-in $program ended with $code, not its usage"; }
+    done
+    echo "baseline ARM64: what was compiled and linked runs without SVE/LSE"
+fi
+
+# The launcher starts, inside a frontend's AppImage too, and says what it can do (no window).
+"$top/Play $title" --help | grep -q -e '--setup' || fail "the launcher doesn't start"
+APPDIR=/tmp/.mount_smoke LD_LIBRARY_PATH=/tmp/.mount_smoke/usr/lib "$top/Play $title" --help | grep -q -e '--setup' ||
+    fail "the launcher doesn't start from an AppImage"
+echo "launcher: starts"
 
 # The tools start; identify answers the launcher's contract (JSON on standard
 # output, "ok": false with exit 2 or 3) for a file that isn't a disc.

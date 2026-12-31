@@ -78,7 +78,7 @@ if(WIN32 AND NOT QILIN_PLAYER_KIT AND NOT CMAKE_CROSSCOMPILING)
     file(WRITE "${CMAKE_BINARY_DIR}/launcher/kit/game.txt"
          "# Written by CMake for the source launcher (billyhatcher.cmake): tools/player-kit/launcher/ADOPTING.md.\n"
          "game=billy\ntitle=Billy Hatcher\nexe=billyhatcher.exe\nbuild=Billy Hatcher and the Giant Egg (USA)\n"
-         "product=disc GEZE8P revision 0\ninput=file\ninput_extensions=iso;gcm;ciso;gcz;rvz;wia;zip;7z;tgc;gz;xz;zst;bz2;001\ninput_noun=disc\n"
+         "product=disc GEZE8P revision 0\ninput=file\ninput_extensions=iso;gcm;ciso;gcz;rvz;wia;zip;7z;tgc;gz;xz;zst;bz2;001;part1;z01\ninput_noun=disc\n"
          "input_hint=Choose your disc image.\n"
          "identify={qilin} identify {input} --json --build {game:build}\n")
     file(WRITE "${CMAKE_BINARY_DIR}/launcher/kit/VERSION" "${PROJECT_VERSION}\n")

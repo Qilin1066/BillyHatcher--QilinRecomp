@@ -74,7 +74,7 @@ jobs:
           # What SDL3 (fetched by CMake) builds against on Linux: without X11 or Wayland it refuses to configure.
           sudo apt-get install -y -qq libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxss-dev \
             libxtst-dev libxfixes-dev libxkbcommon-dev libwayland-dev libdecor-0-dev libegl-dev libdrm-dev libgbm-dev \
-            libasound2-dev libpulse-dev libudev-dev libdbus-1-dev
+            libasound2-dev libpulse-dev libudev-dev libdbus-1-dev libusb-1.0-0-dev
           # A software Vulkan device (lavapipe) and a virtual display for the tests that draw.
           sudo apt-get install -y -qq xvfb xauth libvulkan1 mesa-vulkan-drivers ccache
           sudo apt-get install -y -qq locales
@@ -147,6 +147,9 @@ jobs:
       - name: Toolchain pins alike (LLVM-MinGW, zig, the NDK)
         if: matrix.sweep
         run: python3 tools/tests/pins_test.py
+      - name: The file types the README names are offered
+        if: matrix.sweep
+        run: python3 tools/tests/game_txt_test.py
   # Every test with AddressSanitizer (and LeakSanitizer, but for the render test) and
   # UndefinedBehaviorSanitizer: GCC 14, the first report fails the run. The render test draws with
   # Mesa's lavapipe under Xvfb, as the build job's does; what the graphics stack and SDL keep until
@@ -162,7 +165,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq g++-14 libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxss-dev \
             libxtst-dev libxfixes-dev libxkbcommon-dev libwayland-dev libdecor-0-dev libegl-dev libdrm-dev libgbm-dev \
-            libasound2-dev libpulse-dev libudev-dev libdbus-1-dev xvfb xauth libvulkan1 mesa-vulkan-drivers llvm-18 ccache
+            libasound2-dev libpulse-dev libudev-dev libdbus-1-dev libusb-1.0-0-dev xvfb xauth libvulkan1 mesa-vulkan-drivers llvm-18 ccache
           sudo apt-get install -y -qq locales
           sudo locale-gen de_DE.UTF-8
       # Compiled files kept between runs, as the build job's: a push compiles only what it changed (the
@@ -226,7 +229,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq g++-14 clang-19 libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxss-dev \
             libxtst-dev libxfixes-dev libxkbcommon-dev libwayland-dev libdecor-0-dev libegl-dev libdrm-dev libgbm-dev \
-            libasound2-dev libpulse-dev libudev-dev libdbus-1-dev
+            libasound2-dev libpulse-dev libudev-dev libdbus-1-dev libusb-1.0-0-dev
           sudo sysctl vm.mmap_rnd_bits=28
       - name: Configure
         run: |
