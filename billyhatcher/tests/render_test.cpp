@@ -5379,6 +5379,13 @@ void stale_pointers() {
     st.send();
     const auto f = gx::next_frame(0);
     check(f && !f->draws.empty() && gx::State(f->states[f->draws.back().state]).tev_regs[0][0] == 0x55, "stale pointers: the draw after them is there");
+    const auto unseen = [&] {  // (no texture at all is drawn plain white)
+        if (!f || f->draws.empty() || f->draws.front().textures[0] < 0) return false;
+        for (const gx::Texture& t : f->textures)
+            if (t.id == f->draws.front().textures[0]) return !t.rgba.empty() && std::all_of(t.rgba.begin(), t.rgba.end(), [](uint8_t b) { return b == 0; });
+        return false;
+    };
+    check(unseen(), "a texture that isn't in memory reads as zeros, not white");
     rt::Cpu cpu{};
     unsigned colour = 0;
     for (const billy::MmioRange& m : billy::g_mapped)

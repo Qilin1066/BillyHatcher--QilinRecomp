@@ -819,8 +819,8 @@ uint64_t hash_texture(uint32_t address, const uint8_t* src, uint32_t bytes) {
 
 // `map`: the texture map it is for (0-7), for the report; 8: a palette load's source; 9: an EFB copy's
 // destination; 10: a TMEM preload's source. Null, said once for each kind, where it isn't in memory (a
-// texture object left over from a freed one): it is done without, as the console's GPU goes on. It
-// ended the game.
+// texture object left over from a freed one): it is done without, as the console's GPU goes on (a
+// texture reads as zeros). It ended the game.
 const uint8_t* guest(uint32_t phys, uint32_t size, unsigned map) {
     const uint32_t a = phys & 0x03FFFFFFu;
     if (in_memory(a, size)) [[likely]] return rt::guest_ptr(0x80000000u | a);
@@ -1749,6 +1749,7 @@ static int32_t texture_lookup(const uint32_t*, unsigned map, Frame& frame, uint3
     uint32_t bytes = 0;
     const uint8_t* src;
     thread_local std::vector<uint8_t> staged;  // a preloaded texture's levels, laid out as in memory
+    bool cut = false;                          // not all in memory: staged too
     if (preloaded) {
         // From TMEM as GXPreLoadEntireTexture put it: RGBA8's tiles split, their first 32 bytes in the
         // even bank and the rest in the odd, level after level; the other formats' levels by turns in
@@ -1792,8 +1793,14 @@ static int32_t texture_lookup(const uint32_t*, unsigned map, Frame& frame, uint3
             bytes += more;
         }
         src = guest(address, bytes, map);
-        if (!src) return -1;
-        if (g_dff_use) [[unlikely]] dff_use_memory(address, bytes);
+        if (!src) [[unlikely]] {
+            // What isn't in memory reads as zeros: black, or nothing to see in a format with an alpha. (With no
+            // texture at all the draw was plain white.)
+            const uint32_t a = address & 0x03FFFFFFu, have = a < kMem1Size ? kMem1Size - a : 0u;
+            staged.assign(bytes, 0);
+            if (have) std::memcpy(staged.data(), rt::guest_ptr(0x80000000u | a), have);
+            src = staged.data(), cut = true;
+        } else if (g_dff_use) [[unlikely]] dff_use_memory(address, bytes);
     }
     const uint8_t* palette = nullptr;
     uint32_t palette_bytes = 0;
@@ -1819,7 +1826,7 @@ static int32_t texture_lookup(const uint32_t*, unsigned map, Frame& frame, uint3
     RecorderStats& st = recorder_stats();
     st.texture_lookups.fetch_add(1, std::memory_order_relaxed);
     // (TMEM is no guest memory to watch: a preloaded texture is hashed whole each time it is looked up.)
-    const uint64_t hash = preloaded ? hash_bytes(src, bytes) : hash_texture(address, src, bytes);
+    const uint64_t hash = preloaded || cut ? hash_bytes(src, bytes) : hash_texture(address, src, bytes);
     const Key key{address, format, w, h, levels, palette_hash};
     auto it = g_cache.find(key);
     if (it != g_cache.end() && it->second.hash == hash) {
