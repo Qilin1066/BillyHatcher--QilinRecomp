@@ -19,6 +19,9 @@
 #include <vector>
 
 #include "qilin/rt/cpu.hpp"
+#if !defined(_MSC_VER) && defined(__cpuid)
+#error "cpu.hpp brings <cpuid.h>: its macro __cpuid breaks MinGW's <intrin.h> in the files that include SDL.h after it"
+#endif
 #include "qilin/rt/memory.hpp"
 
 namespace {

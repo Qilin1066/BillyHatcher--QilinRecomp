@@ -22,9 +22,6 @@
 #include <immintrin.h>  // fused(): MSVC's std::fma is a call even with /arch:AVX2
 #endif
 #endif
-#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__) && !defined(__FMA__)
-#include <cpuid.h>      // fused(): is the FMA instruction there?
-#endif
 #if defined(__x86_64__) || defined(_M_X64)
 #include <emmintrin.h>  // SSE2
 #endif
@@ -733,9 +730,15 @@ inline bool detect_fma() {
 QILIN_INLINE double fma_instruction(double a, double b, double c) { return _mm_cvtsd_f64(_mm_fmadd_sd(_mm_set_sd(a), _mm_set_sd(b), _mm_set_sd(c))); }
 QILIN_INLINE float fma_instruction(float a, float b, float c) { return _mm_cvtss_f32(_mm_fmadd_ss(_mm_set_ss(a), _mm_set_ss(b), _mm_set_ss(c))); }
 #else
-inline bool detect_fma() {  // (cpuid itself: not every runtime library fills in __builtin_cpu_supports)
-    unsigned a, b, c, d;
-    if (!__get_cpuid(1, &a, &b, &c, &d) || !(c & (1u << 12)) || !(c & (1u << 27)) || !(c & (1u << 28))) return false;  // FMA, OSXSAVE, AVX
+// (cpuid itself: not every runtime library fills in __builtin_cpu_supports. And not by <cpuid.h>, whose macro __cpuid
+// breaks MinGW's <intrin.h> in every file that includes it, or SDL.h, after this one.)
+inline bool detect_fma() {
+    unsigned a = 0, b, c = 0, d;
+    __asm__("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));  // the highest leaf there is
+    if (a < 1) return false;
+    a = 1, c = 0;
+    __asm__("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
+    if (!(c & (1u << 12)) || !(c & (1u << 27)) || !(c & (1u << 28))) return false;  // FMA, OSXSAVE, AVX
     __asm__("xgetbv" : "=a"(a), "=d"(d) : "c"(0));
     return (a & 6) == 6;  // the OS keeps the registers
 }
