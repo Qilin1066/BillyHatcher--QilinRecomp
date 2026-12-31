@@ -267,7 +267,10 @@ static void start_watchdog() {
             std::this_thread::sleep_for(std::chrono::seconds(1));
             const uint32_t f = billy::frame_count();
             if (f != frames || billy::game_parked()) {
-                if (game_still >= 10) rt::log("watchdog: the game draws again, after %u s without a new frame", game_still);
+                if (game_still >= 10) {
+                    rt::log("watchdog: the game draws again, after %u s without a new frame", game_still);
+                    billy::request_masked_poll_report(false);
+                }
                 frames = f, game_still = 0;
             } else if (++game_still == 10 || game_still == 60) {
                 // With what the game was doing: its threads and the drive at the next retrace

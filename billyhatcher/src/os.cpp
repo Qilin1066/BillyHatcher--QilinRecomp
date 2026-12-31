@@ -1475,7 +1475,7 @@ void deliver_restored(Cpu& c) {
 namespace {
 std::atomic<bool> g_masked_poll_report{false};
 }  // namespace
-void request_masked_poll_report() { g_masked_poll_report.store(true, std::memory_order_release); }
+void request_masked_poll_report(bool on) { g_masked_poll_report.store(on, std::memory_order_release); }
 
 void poll_loop(Cpu& c) {
     if (g_enabled && !g_in_interrupt) {
