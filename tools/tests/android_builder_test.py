@@ -366,6 +366,26 @@ class BuildTests(unittest.TestCase):
         self.disc = self.root / "my disc.rvz"; self.disc.write_bytes(b"synthetic disc")
         self.create_app(already_ready=True)
 
+    def test_an_unpacked_archive_goes_again_and_one_that_was_there_stays(self):
+        cache = self.root / "cach\u00e9"; cache.mkdir()
+        there, new = cache / "old-0123456789abcdef.image", cache / "a disc-fedcba9876543210.image"
+        there.write_bytes(b"")
+        def listed(*a, **k):
+            lines = "".join(f"{f} (1392 MB)\n" for f in sorted(cache.iterdir())) or f"nothing is unpacked in {cache}\n"
+            return subprocess.CompletedProcess([], 0, lines, "")
+        for fault in (None, RuntimeError("no room")):
+            with patch.object(build.subprocess, "run", side_effect=listed), contextlib.suppress(RuntimeError):
+                with build.without_leftovers(self.tools):
+                    new.write_bytes(b"")
+                    if fault: raise fault
+            self.assertEqual(list(cache.iterdir()), [there])
+
+    def test_the_disc_check_waits_for_an_archive_to_be_unpacked(self):
+        # (A .bz2 or .zst is unpacked whole before it can say which disc it is: more than a minute on a slow PC.)
+        with patch.object(setup.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, '{"ok": true}', "")) as run:
+            setup.validate_disc(self.disc, self.tools)
+        self.assertGreaterEqual(run.call_args.kwargs["timeout"], 1800)
+
     def test_setup_says_plainly_when_the_disc_check_gives_no_answer(self):
         for output in ("", "[]", "null"):
             with patch.object(setup.subprocess, "run", return_value=subprocess.CompletedProcess([], 1, output, "")):

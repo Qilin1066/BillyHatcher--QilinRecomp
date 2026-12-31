@@ -58,7 +58,7 @@
 - "This download is incomplete" is said only when a file is gone. A file that an antivirus holds for a moment is waited for.
 - The launcher starts faster from FAT and exFAT drives (many USB sticks and cards): the game's files are no longer read whole each time.
 - Files that Finder or Explorer leave in the download's folder no longer have the game built again.
-- The launcher also takes a disc in parts named .part1 or .z01, as the README says. Building from source, the window that asks for the disc offers archives and parts too.
+- The launcher also takes a disc in parts named .part1 or .z01, as the README says. Building from source, the window that asks for the disc offers archives and parts too. The Android builder takes them as well, waits as long as an archive needs to be unpacked, and leaves no unpacked image behind.
 
 ## [0.7.0] - 2026-12-27
 
