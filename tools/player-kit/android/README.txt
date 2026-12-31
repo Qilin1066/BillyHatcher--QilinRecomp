@@ -26,8 +26,8 @@ This is an experimental Android build; physical-device testing is needed.
 1. Download the release's android-setup-windows-x64.zip and extract the
    WHOLE ZIP. Open Set up Billy Hatcher for Android.exe on your Windows PC.
 2. Choose your game image: .iso, .gcm, .ciso, .gcz, .rvz, .wia or .tgc, also in
-   an archive (.zip, .7z) or in parts (.001, .part1, .z01). The phone takes one
-   file: an image in parts has to be put together before step 4.
+   an archive (.zip, .7z) or in parts (.001, .part1, .z01). For the phone,
+   unpack an archive and put parts together before step 4.
 3. Click Create Android app. Missing tools are installed automatically:
    this first setup downloads Python, Java and the Android build tools
    from their official sources; allow time for it to finish.
