@@ -15,8 +15,7 @@
 - A leftover of a scene that is gone (a texture, a palette, a model outside the memory) no longer ends the game: it is left out, and the log says so.
 - A window whose picture stays black: closed within a minute, the next start leaves other programs' overlays and recorders out of the game.
 - A display that is unplugged or a graphics driver being changed, so that the window can't be drawn into for a moment, no longer ends the game.
-- Steam Deck: playing in game mode no longer switches the settings to full screen for the desktop.
-- Steam Deck: in game mode the full screen box in the menu is the desktop's setting only, and the game leaves the screen's refresh rate to game mode.
+- Steam Deck: in game mode F11 leaves the game over the whole screen, where it became a blurred window, and the screen's refresh rate is left to game mode. The menu's full screen box is the desktop's setting only, and playing in game mode no longer switches it on.
 - The start no longer hangs on how soon the computer sees the sound chip's timing steps: seen late every time (a virtual machine, a clock that is slow to read), they kept the window black, as on Linux before 0.5.0.
 - When the graphics card stops answering, the log says why where the driver tells.
 - If the settings file is found empty or cut short, your last good settings come back.
@@ -48,12 +47,11 @@
 - When a start stays black, the log also names what the game waits for in the console's own set-up steps. It left out the one that kept Linux and the Steam Deck black before 0.5.0.
 - A troubleshooting page (docs/troubleshooting.md): what the launcher's and the game's messages mean and what helps.
 - Sound: when the system changes to another playback device (a Bluetooth headset connecting), the game no longer stands still until that one is open.
-- Steam Deck: in game mode F11 leaves the game over the whole screen, where it became a blurred window.
 - Setting the game up in Recomp Launcher, or with `--setup`, says at once, not minutes later, that Vulkan 1.3 or room on the drive is missing. A folder with too long a path is named as the reason when a build fails.
 - Linux: started by a program that is an AppImage, the launcher no longer takes that program's libraries for a missing graphics driver.
 - Linux: the game is compiled for one C library version (2.35) instead of your system's own. It keeps starting after Bazzite, Silverblue or SteamOS go back to an earlier image, and inside a Flatpak's or Steam's container.
 - Linux on ARM64: the game is compiled for every ARM64 processor, not for the one yours is known as. Where the system doesn't offer all that processor's instructions (some Snapdragons), such a game ends with "illegal instruction".
-- Linux and Steam Deck: the downloads read Nintendo's Switch 2 controllers by USB cable (they need the system's libusb).
+- Linux and Steam Deck: the downloads read Nintendo's Switch 2 controllers by USB cable (they need the system's libusb, and leave to open the controller, which the `steam-devices` rules give).
 - The launcher says where the compiled files go as you choose your disc, and lets you pick another folder there.
 - Reports leave out your account name in Windows' short form (`ALICES~1`), where the home folder is reached by a link, and where the name has accents, too.
 - When the game froze and Windows closed it, the launcher says so.
