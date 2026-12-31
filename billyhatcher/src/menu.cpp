@@ -534,7 +534,10 @@ bool Menu::handle(const void* event) {
     }
     // ImGui's SDL side opens the controllers it reads at a controller's coming or going only: one
     // plugged in (or in again) while the menu was closed couldn't work it.
-    if (open_ || e.type == SDL_EVENT_GAMEPAD_ADDED || e.type == SDL_EVENT_GAMEPAD_REMOVED) ImGui_ImplSDL3_ProcessEvent(&e);
+    // (A key held since before the menu or a question came up only repeats: ImGui would take that for a new press, and
+    // answer. It makes its own repeats of the keys it has seen pressed.)
+    const bool repeated = e.type == SDL_EVENT_KEY_DOWN && e.key.repeat;
+    if (!repeated && (open_ || e.type == SDL_EVENT_GAMEPAD_ADDED || e.type == SDL_EVENT_GAMEPAD_REMOVED)) ImGui_ImplSDL3_ProcessEvent(&e);
     if (!shown) return false;
     switch (e.type) {  // the game doesn't see input while the menu is up
         case SDL_EVENT_KEY_DOWN:
@@ -1040,7 +1043,10 @@ void Menu::draw_menu() {
     ImGui::SetNextWindowBgAlpha(0.88f);
     // (Closing takes the focus from it, and nothing gave it back: from the second opening on a controller
     // or the arrow keys did nothing until the mouse had clicked in it.)
-    if (std::exchange(focus_next_, false)) ImGui::SetNextWindowFocus();
+    if (std::exchange(focus_next_, false)) {
+        ImGui::SetNextWindowFocus();
+        ImGui::SetNavCursorVisible(true);  // (the first press of a controller's A or Enter counts: a hidden highlight takes none)
+    }
     ImGui::Begin("Settings", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
     // Every line of text wraps at the window's edge: the explanations ran on past it in a window
     // narrower than they are (640 pixels cut most of them), out of sight with no way to scroll.
