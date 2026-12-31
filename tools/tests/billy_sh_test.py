@@ -92,7 +92,7 @@ class BillySh(unittest.TestCase):
         r = self.run_billy("--help")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("./billy.sh update", r.stdout)
-        self.assertIn(".rvz or .wia", r.stdout)
+        self.assertIn(".rvz, .wia or .tgc, also in an archive or in parts", r.stdout)
         self.assertNotIn("set -eu", r.stdout)
 
     def test_unknown_argument(self):
