@@ -24,6 +24,7 @@ CMAKE = "3.31.6"
 PACKAGES = ["platforms;android-35", "build-tools;35.0.0", "ndk;" + NDK,
             "cmake;" + CMAKE, "platform-tools"]
 KIT = Path(__file__).resolve().parent
+DISC_TYPES = (".iso", ".gcm", ".ciso", ".gcz", ".rvz", ".wia", ".zip", ".7z", ".tgc", ".gz", ".xz", ".zst", ".bz2", ".001", ".part1", ".z01")
 
 
 def emit(kind, **fields):
@@ -339,8 +340,8 @@ def main():
             raise RuntimeError("Build an APK first.")
         install_apk(root, args.apk.resolve())
     else:
-        if not args.disc or not args.disc.is_file() or args.disc.suffix.lower() not in (".iso", ".gcm", ".ciso", ".gcz", ".rvz", ".wia"):
-            raise RuntimeError("Choose your USA game image (.iso, .gcm, .ciso, .gcz, .rvz or .wia) first.")
+        if not args.disc or not args.disc.is_file() or args.disc.suffix.lower() not in DISC_TYPES:
+            raise RuntimeError("Choose your USA game image (.iso, .gcm, .ciso, .gcz, .rvz, .wia or .tgc, also in an archive or in parts) first.")
         if args.action == "create":
             emit("status", message="Checking your game image...")
             validate_disc(args.disc, tools)

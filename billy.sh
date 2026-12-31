@@ -12,8 +12,8 @@
 #
 # The disc is your own copy of the game (USA, GEZE8P, revision 0; the European
 # GEZP8P and Japanese GEZJ8P revision 0 experimental, found by shape) as an image:
-# .iso, .gcm, .ciso, .gcz, .rvz or .wia. The build reads main.dol and the movie
-# module from it.
+# .iso, .gcm, .ciso, .gcz, .rvz, .wia or .tgc, also in an archive or in parts. The
+# build reads main.dol and the movie module from it.
 # It is optimised for this machine's own CPU (QILIN_NATIVE) and runs as many
 # compiles at once as the memory allows (about 1.5 GB each: a 4 GB Pi 4 runs
 # two), so the first build takes 10 to 20 minutes on a desktop and about an
@@ -44,11 +44,11 @@ json_message() { tr -d '\r' | sed -n 's/.*"message": *"\(.*\)".*/\1/p' | sed 's/
 # The disc: given, or the one used last.
 remembered=""
 if [ -z "$disc" ] && [ -f "$disc_file" ]; then disc=$(cat "$disc_file"); remembered=yes; fi
-[ -n "$disc" ] || stop "which disc? Run ./billy.sh --disc <your disc image (.iso, .gcm, .ciso, .gcz, .rvz or .wia)>"
+[ -n "$disc" ] || stop "which disc? Run ./billy.sh --disc <your disc image (.iso, .gcm, .ciso, .gcz, .rvz, .wia or .tgc, also in an archive or in parts)>"
 if [ ! -f "$disc" ] && [ -n "$remembered" ]; then
     stop "the disc used last isn't there any more ($disc): moved, renamed, or on a drive that isn't plugged in? Plug it in, or choose it again with ./billy.sh --disc <path>"
 fi
-[ ! -d "$disc" ] || stop "$disc is a folder: the build needs the disc image itself (.iso, .gcm, .ciso, .gcz, .rvz or .wia), not a folder extracted from it"
+[ ! -d "$disc" ] || stop "$disc is a folder: the build needs the disc image itself (.iso, .gcm, .ciso, .gcz, .rvz, .wia or .tgc, also in an archive or in parts), not a folder extracted from it"
 [ -f "$disc" ] || stop "the disc image isn't there: $disc"
 disc=$(cd "$(dirname "$disc")" && pwd)/$(basename "$disc")
 
@@ -117,6 +117,9 @@ if [ "$(uname -s)" = Linux ] && command -v dpkg >/dev/null; then
         dpkg -s "$p" >/dev/null 2>&1 || missing="$missing $p"
     done
     [ -z "$missing" ] || stop "SDL3 needs these to build:$missing. Install them with: sudo apt install$missing"
+    # (SDL3 is built without a word when these aren't there.)
+    dpkg -s libusb-1.0-0-dev >/dev/null 2>&1 ||
+        echo "Without libusb, Switch 2 controllers aren't read by USB. To have them: sudo apt install libusb-1.0-0-dev, then run this again"
 fi
 
 # Parallel compiles: one per core, at most one per 1.5 GB of memory.

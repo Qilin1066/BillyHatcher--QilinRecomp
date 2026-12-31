@@ -252,15 +252,15 @@ class BuildTests(unittest.TestCase):
                          (self.work / "gradle/wrapper/gradle-wrapper.jar").resolve())
 
     def test_compressed_images_are_taken(self):
-        # The kit's qilin-disc and qilin, and the game, read GCZ, RVZ and WIA by their contents, as the desktop does.
-        for suffix in (".gcz", ".rvz", ".wia", ".RVZ"):
+        # The kit's qilin-disc and qilin, and the game, read GCZ, RVZ, WIA, archives and parts by their contents, as the desktop does.
+        for suffix in (".gcz", ".rvz", ".wia", ".RVZ", ".tgc", ".zip", ".7z", ".001", ".part1", ".z01"):
             self.disc = self.root / ("compressed" + suffix); self.disc.write_bytes(b"synthetic disc")
             self.invoke()
             self.assertEqual((self.work / "BillyHatcher-Android.apk").read_bytes(), b"synthetic APK")
             shutil.rmtree(build.file_path(self.work)); self.calls.clear()
 
     def test_other_files_are_still_refused(self):
-        for name in ("game.wbfs", "game.zip", "game"):
+        for name in ("game.wbfs", "game.rar", "game"):
             self.disc = self.root / name; self.disc.write_bytes(b"synthetic")
             with self.assertRaises(SystemExit) as stop:
                 self.invoke()

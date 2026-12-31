@@ -208,10 +208,11 @@ internal sealed class Builder : Form
         row.Controls.Add(box, 0, 0); row.Controls.Add(button, 1, 0); return row;
     }
 
+    static readonly string[] DiscTypes = { ".iso", ".gcm", ".ciso", ".gcz", ".rvz", ".wia", ".zip", ".7z", ".tgc", ".gz", ".xz", ".zst", ".bz2", ".001", ".part1", ".z01" };
     void BrowseDisc(object sender, EventArgs args)
     {
         if (busy) return;
-        using (var picker = new OpenFileDialog { Title = "Choose your USA Billy Hatcher disc", Filter = "GameCube disc image|*.iso;*.gcm;*.ciso;*.gcz;*.rvz;*.wia", CheckFileExists = true })
+        using (var picker = new OpenFileDialog { Title = "Choose your USA Billy Hatcher disc", Filter = "GameCube disc image|*.iso;*.gcm;*.ciso;*.gcz;*.rvz;*.wia;*.zip;*.7z;*.tgc;*.gz;*.xz;*.zst;*.bz2;*.001;*.part1;*.z01|All files|*.*", CheckFileExists = true })
             if (picker.ShowDialog(this) == DialogResult.OK) { disc.Text = picker.FileName; Buttons(); }
     }
     void BrowseWork(object sender, EventArgs args)
@@ -232,7 +233,7 @@ internal sealed class Builder : Form
         foreach (var button in browseButtons) button.Enabled = !busy;
         install.Enabled = !busy && completeKit; disc.ReadOnly = busy; work.ReadOnly = busy; jobs.Enabled = !busy;
         string extension; try { extension = Path.GetExtension(disc.Text).ToLowerInvariant(); } catch (ArgumentException) { extension = ""; }
-        build.Enabled = !busy && completeKit && File.Exists(disc.Text) && (extension == ".iso" || extension == ".gcm" || extension == ".ciso" || extension == ".gcz" || extension == ".rvz" || extension == ".wia");
+        build.Enabled = !busy && completeKit && File.Exists(disc.Text) && Array.IndexOf(DiscTypes, extension) >= 0;
         build.Text = failure != null ? "Try again" : apk != null ? "Create again" : "Create Android app";
         stop.Enabled = busy; reveal.Enabled = !busy && apk != null && File.Exists(apk);
         save.Enabled = reveal.Enabled;
