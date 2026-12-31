@@ -818,16 +818,21 @@ uint64_t hash_texture(uint32_t address, const uint8_t* src, uint32_t bytes) {
 }
 
 // `map`: the texture map it is for (0-7), for the report; 8: a palette load's source; 9: an EFB copy's
-// destination; 10: a TMEM preload's source.
+// destination; 10: a TMEM preload's source. Null, said once for each kind, where it isn't in memory (a
+// texture object left over from a freed one): it is done without, as the console's GPU goes on. It
+// ended the game.
 const uint8_t* guest(uint32_t phys, uint32_t size, unsigned map) {
     const uint32_t a = phys & 0x03FFFFFFu;
     if (in_memory(a, size)) [[likely]] return rt::guest_ptr(0x80000000u | a);
     const uint32_t reg = map < 8 ? (map < 4 ? 0x94u : 0xB4u) + map % 4 : map == 8 ? 0x64u : map == 10 ? 0x60u : 0x4Bu;
+    static std::atomic<uint32_t> said{0};
+    if (const uint32_t kind = map < 8 ? 1u : 1u << map; said.fetch_or(kind) & kind) return nullptr;
     char from[96] = "unknown";
     if (g_bp_source) g_bp_source(reg, from, sizeof from);
-    rt::fatal(static_cast<rt::Cpu*>(g_decoding_cpu), "%s %u: %u bytes at %08X are outside MEM1 (BP %02X, written from %s)",
+    rt::log("textures: %s %u: %u bytes at %08X are outside MEM1 (BP %02X, written from %s): left out",
               map < 8 ? "texture map" : map == 8 ? "the palette load" : map == 10 ? "the TMEM preload" : "the memory under an EFB copy",
               map < 8 ? map : 0u, size, phys, reg, from);
+    return nullptr;
 }
 
 using Key = std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint64_t>;  // address, format, w, h, levels, palette
@@ -885,7 +890,8 @@ uint32_t texture_bits(unsigned format) { return texture_bytes(format, 8, 8) / 8;
 // until those pages are written.
 uint64_t ram_hash(uint32_t address, uint32_t w, uint32_t h, uint32_t bits) {
     const uint32_t n = texture_bytes(bits == 4 ? 0 : bits == 8 ? 1 : bits == 16 ? 3 : 6, w, h);
-    return hash_texture(address, guest(address, n, 9), n);
+    const uint8_t* p = guest(address, n, 9);
+    return p ? hash_texture(address, p, n) : 0;  // (no texture is found there either)
 }
 
 }  // namespace
@@ -1655,6 +1661,7 @@ void load_tlut(uint32_t source, uint32_t tmem_address, uint32_t bytes) {
         if (!said) said = true, rt::log("textures: a palette load runs past TMEM (%u bytes at %X): %u of them kept", bytes, at, kept);
     }
     const uint8_t* src = guest(source, bytes, 8);
+    if (!src) return;
     if (kept) std::memcpy(g_tmem + at, src, kept);
     forget_memo();
     if (g_dff_use) [[unlikely]] dff_use_memory(source, bytes);
@@ -1665,6 +1672,7 @@ void preload_tmem(uint32_t source, uint32_t even, uint32_t odd, uint32_t lines, 
     const bool split = type == 3;
     const uint32_t bytes = lines * kLine * (split ? 2u : 1u);
     const uint8_t* src = guest(source, bytes, 10);
+    if (!src) return;
     bool cut = false;
     if (!split) {
         const uint32_t kept = even < kSize ? std::min(bytes, kSize - even) : 0u;
@@ -1784,6 +1792,7 @@ static int32_t texture_lookup(const uint32_t*, unsigned map, Frame& frame, uint3
             bytes += more;
         }
         src = guest(address, bytes, map);
+        if (!src) return -1;
         if (g_dff_use) [[unlikely]] dff_use_memory(address, bytes);
     }
     const uint8_t* palette = nullptr;
@@ -1884,6 +1893,7 @@ void one_less(uint32_t dest) {  // of those outstanding (under g_cpu_lock)
     if (auto it = g_cpu_outstanding.find(cpu_key(dest)); it != g_cpu_outstanding.end() && --it->second == 0) g_cpu_outstanding.erase(it);
 }
 void write_tile(const CpuCopy& c) {
+    if (!in_memory(cpu_key(c.dest), 64)) return one_less(c.dest);
     uint8_t* tile = rt::guest_ptr(0x80000000u | cpu_key(c.dest));
     for (uint32_t y = 0; c.rgba && y < c.height; ++y)  // (null: one the renderer couldn't read back)
         for (uint32_t x = 0; x < c.width; ++x) {
@@ -2056,6 +2066,11 @@ uint32_t g_age = 0;
 uint32_t textures_age() { return g_age_asked.load(std::memory_order_acquire); }
 void textures_lost() { g_age_asked.fetch_add(1, std::memory_order_release); }
 
+namespace {
+std::atomic<bool> g_short_of_memory{false};
+}  // namespace
+void textures_low_memory() { g_short_of_memory.store(true, std::memory_order_release); }
+
 void textures_end_frame(Frame& frame) {
     frame.textures_age = g_age;
     if (const uint32_t asked = textures_age(); asked != g_age) [[unlikely]] {
@@ -2072,6 +2087,12 @@ void textures_end_frame(Frame& frame) {
     else std::erase_if(g_hashed, [](const auto& e) { return g_hash_frame - e.second.frame > 600; });
     ++g_hash_frame;
     forget_memo();
+    if (g_short_of_memory.load(std::memory_order_relaxed) && g_short_of_memory.exchange(false, std::memory_order_acquire)) [[unlikely]]
+        std::erase_if(g_cache, [&](const auto& e) {  // (all but what the last frames drew: decoded again when drawn again)
+            if (e.second.used + 2 >= g_frame) return false;
+            frame.released.push_back(e.second.id);
+            return true;
+        });
     bound_cache(frame);
     constexpr uint64_t kKeep = 600;  // ten seconds unused
     static uint64_t until_sweep = kKeep + 1;

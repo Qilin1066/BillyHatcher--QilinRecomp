@@ -858,7 +858,15 @@ void decode(Cpu& c, const uint8_t* data, size_t size, size_t& used, bool in_disp
             const uint32_t v = be32(p + 1), index = v >> 16, words = ((v >> 12) & 15) + 1, addr = v & 0xFFF;
             const unsigned array = 12 + (op - 0x20) / 8;
             const uint32_t src = (g_cpmem[0xA0 + array] + index * g_cpmem[0xB0 + array]) & 0x03FFFFFFu;
-            if (!gx::in_memory(src, 4 * words)) rt::fatal(reported(c), "GX indexed load from %08X is outside MEM1", src);
+            if (!gx::in_memory(src, 4 * words)) {
+                // An array left over from a freed scene: the console's GPU reads what is there and goes on.
+                // The load is left out and said once; it ended the game.
+                static std::atomic<bool> said{false};
+                if (!said.exchange(true))
+                    rt::log("gpu: an indexed load of %u words from %08X (array %u, element %u, frame %u), outside MEM1: left out", words, src, array, index, frame_count());
+                n = 5;
+                break;
+            }
             if (g_dff_recording) gx::dff_use_memory(src, 4 * words);
             const bool changed = write_xf(addr, rt::guest_ptr(0x80000000u | src), words);
             if (addr + words > g_xf.size()) [[unlikely]] xf_past_end(addr, words);
@@ -1419,7 +1427,23 @@ uint32_t peek_z_read(Cpu& c, uint32_t a, unsigned size) {
     return 0x00FFFFFFu;
 }
 void peek_z_write(Cpu& c, uint32_t a, uint32_t v, unsigned size) {
-    rt::fatal(&c, "a %u-byte write (%08X) to the EFB's depth at %08X: pokes aren't modelled", size, v, a);
+    // GXPokeZ: the EFB is the renderer's, not the CPU's to write: let go, and said once. It ended the game.
+    if (size != 4) rt::fatal(&c, "a %u-byte write (%08X) to the EFB's depth at %08X", size, v, a);
+    static std::atomic<bool> said{false};
+    if (!said.exchange(true)) rt::log("gpu: the game writes the EFB's depth (GXPokeZ, first at %u,%u): let go", (a >> 2) & 0x3FFu, (a >> 12) & 0x3FFu);
+}
+// The EFB's colour (GXPeekARGB and GXPokeARGB: 0xC8000000 | y << 12 | x << 2): a peek reads opaque
+// black and a poke is let go, each said once. Nothing was mapped there: either ended the game.
+uint32_t peek_color_read(Cpu& c, uint32_t a, unsigned size) {
+    if (size != 4) rt::fatal(&c, "a %u-byte read of the EFB's colour at %08X", size, a);
+    static std::atomic<bool> said{false};
+    if (!said.exchange(true)) rt::log("gpu: the game reads the EFB's colour (GXPeekARGB, first at %u,%u): opaque black", (a >> 2) & 0x3FFu, (a >> 12) & 0x3FFu);
+    return 0xFF000000u;
+}
+void peek_color_write(Cpu& c, uint32_t a, uint32_t v, unsigned size) {
+    if (size != 4) rt::fatal(&c, "a %u-byte write (%08X) to the EFB's colour at %08X", size, v, a);
+    static std::atomic<bool> said{false};
+    if (!said.exchange(true)) rt::log("gpu: the game writes the EFB's colour (GXPokeARGB, first at %u,%u): let go", (a >> 2) & 0x3FFu, (a >> 12) & 0x3FFu);
 }
 }  // namespace
 
@@ -1432,6 +1456,7 @@ void init_gpu() {
     map_mmio({0xCC001000u, 0xCC001080u, "the pixel engine", read_reg, write_reg});
     map_mmio({0xCC003000u, 0xCC003100u, "the processor interface", read_reg, write_reg});
     map_mmio({0xCC008000u, 0xCC008020u, "the write-gather pipe", read_reg, write_reg});
+    map_mmio({0xC8000000u, 0xC8400000u, "the EFB's colour (GXPeekARGB)", peek_color_read, peek_color_write});
     map_mmio({0xC8400000u, 0xC8800000u, "the EFB's depth (GXPeekZ)", peek_z_read, peek_z_write});
     rt::g_pipe_write = pipe_write, rt::g_pipe_send = send_bursts;  // the stores' direct route (cpu.hpp)
     add_timer_source(poll_pe, pe_deadline);

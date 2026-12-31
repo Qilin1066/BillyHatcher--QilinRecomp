@@ -253,7 +253,7 @@ void vreport(Cpu* c, const char* format, va_list args);
 
 // The uncached mirror of MEM1 is the same memory, and the locked cache is
 // 16 KB of memory of its own; hardware registers (the GameCube's, at
-// 0xCC000000-0xCC008FFF) and CPU reads from the EFB depth aperture go
+// 0xCC000000-0xCC008FFF) and what the CPU reads and writes of the EFB go
 // to the MMIO handlers; anything else stops the runtime.
 uint8_t* slow_ptr(Cpu& c, uint32_t a, unsigned size) {
     const uint64_t end = uint64_t{a} + size;
@@ -263,10 +263,11 @@ uint8_t* slow_ptr(Cpu& c, uint32_t a, unsigned size) {
     return nullptr;
 }
 bool is_hardware(uint32_t a) { return a >= 0xCC000000u && a < 0xCC009000u; }
+bool is_efb(uint32_t a) { return a - 0xC8000000u < 0x00800000u; }  // the frame being drawn: its colour, then its depth
 uint32_t on_read(Cpu& c, uint32_t a, unsigned size) {
     if (const uint8_t* p = slow_ptr(c, a, size))
         return size == 1 ? p[0] : size == 2 ? uint32_t{p[0]} << 8 | p[1] : uint32_t{p[0]} << 24 | uint32_t{p[1]} << 16 | uint32_t{p[2]} << 8 | p[3];
-    if ((is_hardware(a) || a - 0xC8400000u < 0x00400000u) && g->mmio_read)
+    if ((is_hardware(a) || is_efb(a)) && g->mmio_read)
         return g->mmio_read(c, a, size);
     fatal(&c, "load of %u bytes from %08X: nothing is there", size, a);
 }
@@ -275,7 +276,7 @@ void on_write(Cpu& c, uint32_t a, uint32_t v, unsigned size) {
         for (unsigned i = 0; i < size; ++i) p[i] = static_cast<uint8_t>(v >> (8 * (size - 1 - i)));
         return;
     }
-    if (is_hardware(a) && g->mmio_write) return g->mmio_write(c, a, v, size);
+    if ((is_hardware(a) || is_efb(a)) && g->mmio_write) return g->mmio_write(c, a, v, size);
     fatal(&c, "store of %u bytes (%08X) to %08X: nothing is there", size, v, a);
 }
 void on_call(Cpu& c, uint32_t target) { call(c, target); }

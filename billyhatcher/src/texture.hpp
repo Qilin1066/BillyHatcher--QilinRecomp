@@ -57,6 +57,8 @@ void set_make_textures(MakeTextures make, void* context);
 // of before (Frame::textures_age other than textures_age()) can't be drawn: main.cpp drops them.
 // Any thread.
 void textures_lost();
+// The system is short of memory: at the next frame's end the textures the last frames didn't draw go.
+void textures_low_memory();
 uint32_t textures_age();
 // BP 0x66: the GPU's texture cache was invalidated (texture data may have changed).
 void textures_invalidated();

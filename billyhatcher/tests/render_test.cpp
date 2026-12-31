@@ -5354,12 +5354,51 @@ void repeated_writes() {
     check(right, "register writes of what is there already change nothing, and masks and shared addresses hold");
 }
 
+// What a game leaves behind in the registers when it frees a scene: a texture, a palette, a preload, matrices and
+// vertices of addresses outside memory, and vertices with no position. The console's GPU goes on, and so do we: the
+// quad after them all is drawn. And the CPU's own reads and writes of the EFB (GXPeekARGB, GXPokeARGB, GXPokeZ).
+void stale_pointers() {
+    constexpr uint32_t kGone = 0x01FFF000u;  // physical, past MEM1
+    Stream st;
+    stream_begin(st);
+    st.texture(kGone, 64, 64, 1);
+    stream_quad(st, 0, 0, 8, 8, -0.5f, 0xFFFFFFFFu, true);
+    st.bp(0x64, kGone >> 5), st.bp(0x65, (1u << 10) | 0x200u);                                          // a palette
+    st.bp(0x60, kGone >> 5), st.bp(0x61, 0), st.bp(0x62, 0x200), st.bp(0x63, 16u | (1u << 15));         // a preload
+    st.cp(0xAC, kGone), st.cp(0xBC, 48), st.u8(0x20), st.u16(1), st.u16((11u << 12) | 0x00u);            // a matrix
+    stream_format(st, false);
+    st.cp(0x50, (3u << 9) | (1u << 13)), st.cp(0xA0, kGone), st.cp(0xB0, 12);                           // vertices
+    st.u8(0x80), st.u16(4);
+    for (uint32_t i = 0; i < 4; ++i) st.u16(i), st.u32(0xFFFFFFFFu);
+    st.cp(0x50, 1u << 13);                                                                             // no position
+    st.u8(0x80), st.u16(4);
+    for (int i = 0; i < 4; ++i) st.u32(0xFFFFFFFFu);
+    st.bp(0xE0, 0x55u);
+    stream_quad(st, 100, 100, 200, 200, -0.5f, 0x12345678u);
+    st.end_frame();
+    st.send();
+    const auto f = gx::next_frame(0);
+    check(f && !f->draws.empty() && gx::State(f->states[f->draws.back().state]).tev_regs[0][0] == 0x55, "stale pointers: the draw after them is there");
+    rt::Cpu cpu{};
+    unsigned colour = 0;
+    for (const billy::MmioRange& m : billy::g_mapped)
+        if (m.begin == 0xC8000000u && m.end == 0xC8400000u) {
+            ++colour;
+            m.write(cpu, 0xC8001004u, 0xFFFFFFFFu, 4);
+            check(m.read(cpu, 0xC8001004u, 4) == 0xFF000000u, "a pixel of the EFB reads opaque black");
+        } else if (m.begin == 0xC8400000u) {
+            m.write(cpu, 0xC8401004u, 0xFFFFFFu, 4);
+        }
+    check(colour == 1, "the EFB's colour is there to be read and written");
+}
+
 int decode_test() {
     using namespace decode;
     const bool force_full = [] { const char* e = std::getenv("BILLY_FULL_VERTICES"); return e && *e && *e != '0'; }();
     billy::init_gpu();
     gx::set_rendering(true);
     repeated_writes();
+    stale_pointers();
     Random r{2026};
     float last[3][3] = {{0, 0, 1}};  // the last normal, tangent and binormal sent (before any: +z, the recorder's)
     unsigned index = 0, layouts_seen[gx::kLayouts] = {};

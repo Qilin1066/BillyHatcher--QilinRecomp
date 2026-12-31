@@ -17,6 +17,7 @@
 #include "latency.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <array>
 #include <bit>
 #include <chrono>
@@ -151,7 +152,13 @@ const uint8_t* array_data(const Registers& r, unsigned array, uint32_t index, ui
     if (g_dff_use) [[unlikely]] note_array(array, index * stride, bytes);
     const uint32_t a = (base + index * stride) & 0x03FFFFFFu;
     if (in_memory(a, bytes)) return rt::guest_ptr(0x80000000u | a);
-    rt::fatal(nullptr, "vertex array %u: element %u (%u bytes at %08X) is outside MEM1", array, index, bytes, base + index * stride);
+    // A stale array, or an index past its end: zeros, said once. It ended the game. (An element is 36
+    // bytes at the most: a normal, tangent and binormal of floats.)
+    static constexpr uint8_t kZeros[64] = {};
+    static std::atomic<bool> said{false};
+    if (!said.exchange(true))
+        rt::log("gx: vertex array %u's element %u (%u bytes at %08X) is outside MEM1: read as zeros", array, index, bytes, base + index * stride);
+    return kZeros;
 }
 
 void read_color(const uint8_t* p, unsigned fmt, uint8_t* out) {
@@ -1900,6 +1907,9 @@ QILIN_RECORDER_INLINE static void new_draw(const Registers& r, Frame& f, unsigne
                                                 bool zf_changed, const float* constant_normal, const Plan& plan);
 constexpr unsigned kRunDraw = 8;  // new_draw's `type` for a kept run: `first` and `count` are its indices in the kept geometry
 
+// Whether the vertices have a position (the vertex descriptor): nothing can be drawn without one.
+static bool has_position(const Registers& r) { return ((r.cp[0x50] >> 9) & 3) != 0; }
+
 // g_kept is vertex format `vat`'s, its arrays resolved.
 QILIN_RECORDER_INLINE static void use_format(const Registers& r, unsigned vat) {
     if (!g_kept.valid || g_kept.vat != vat) {
@@ -1928,6 +1938,11 @@ QILIN_RECORDER_INLINE static bool zero_bytes(const float* v) {
 // (Kept out of line: forced into record_primitive, recording the captured stage measured slower.)
 QILIN_RECORDER_OUT_OF_LINE static void record_primitive_timed(const Registers& r, uint8_t opcode, const uint8_t* data, uint32_t count) {
     if (count == 0) return;
+    if (!has_position(r)) [[unlikely]] {  // (the decoder passes over its bytes)
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true)) rt::log("gx: %u vertices without a position (VCD %08X): not drawn", count, r.cp[0x50]);
+        return;
+    }
     Frame& f = *g_frame;
     const unsigned type = (opcode >> 3) & 7;
     use_format(r, opcode & 7);
@@ -2274,7 +2289,7 @@ QILIN_RECORDER_OUT_OF_LINE void check_run(const Registers& r, const KeptRun& k, 
 bool record_kept_run(const Registers& r, const uint8_t* p, size_t left, uint32_t address, uint32_t serial, RunDrawn& drawn) {
     // (Nor a decal of GXSetCoPlanar's: each primitive's depth is worked out from the triangle before it. Nor
     // what an orthographic projection draws: hud.cpp places a flat draw by its primitives, joined as they were.)
-    if (!g_keep_runs || g_dff_use || ((p[0] >> 3) & 7) > 4 || ((r.bp[0x00] >> 19) & 1) || r.xf[0x1026] != 0) return false;
+    if (!g_keep_runs || g_dff_use || ((p[0] >> 3) & 7) > 4 || !has_position(r) || ((r.bp[0x00] >> 19) & 1) || r.xf[0x1026] != 0) return false;
     const unsigned vat = p[0] & 7;
     use_format(r, vat);
     const Format& fmt = g_kept.fmt;

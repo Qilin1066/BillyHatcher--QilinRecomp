@@ -56,8 +56,8 @@ void init(const Program& program);
 // drops: registering a lifted function is a mistake and stops the runtime.
 void provide(std::span<const Provided> replacements);
 
-// Hardware register accesses and CPU reads from the EFB depth aperture
-// (0xC8400000-0xC87FFFFF) go to these callbacks.
+// Hardware register accesses and the CPU's of the EFB (its colour from
+// 0xC8000000, its depth from 0xC8400000) go to these callbacks.
 using MmioRead = uint32_t (*)(Cpu&, uint32_t address, unsigned size);
 using MmioWrite = void (*)(Cpu&, uint32_t address, uint32_t value, unsigned size);
 void set_mmio(MmioRead read, MmioWrite write);
