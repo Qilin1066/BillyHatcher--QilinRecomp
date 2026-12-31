@@ -3,7 +3,7 @@
 ## [Unreleased]
 
 - This update builds the whole game once more, as at the first start; your saves and settings stay as they are.
-- The European disc: the game is told the language and the 60 Hz choice from the settings, instead of stopping when it asks. The game is built once more for this disc.
+- The European disc: the game is told the language and the 60 Hz choice from the settings, instead of stopping when it asks.
 - Closing the game while it saves to a slow drive no longer loses the save.
 - Restarting the game from the settings menu in the middle of a save lets the save finish first, and the memory cards can't be changed there until it has.
 - Android: saves are restored only once the game you just left has closed, so its last save no longer replaces them.
