@@ -124,6 +124,18 @@ std::string failure_report(const Kit&, const std::string& error, const BuildProg
 
 std::string_view launcher_version() { return QILIN_LAUNCHER_VERSION; }
 
+// The commit build_game recorded.
+std::optional<std::string> built_with(const Kit& kit) {
+    const auto recorded = read_file(kit.work / "source-revision.txt");
+    if (!recorded) return std::nullopt;
+    return std::string(trim(*recorded));
+}
+
+// kit/ is this build's own here: nothing to unpack again.
+std::string unreadable_kit_file(const fs::path& path, std::string_view why) {
+    return "Can't read " + show(path) + ": " + std::string(why) + ". Run tools/build-billy.ps1 -Launcher to build the launcher again.";
+}
+
 std::expected<void, std::string> build_game(const Kit& kit, const fs::path& input, BuildProgress& progress,
                                             const std::atomic<bool>& cancel, const BuildOptions& options) {
     if (cancel) return std::unexpected("The build was stopped.");
