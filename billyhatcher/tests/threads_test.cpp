@@ -32,7 +32,14 @@ using rt::Cpu;
 
 namespace billy {
 void dsp_interrupt_enables(uint32_t) {}  // no DSP here
-uint64_t ai_counter_next_step() { return UINT64_MAX; }  // nor its sample counter
+// Its sample counter alone, while test_counter_timing has it run (dsp.cpp's own: audio_dma_test).
+unsigned g_counter_rate = 0;
+uint64_t g_counter_from = 0;
+uint64_t counter_now() { return (rt::time_base() - g_counter_from) * g_counter_rate / kTimerHz; }
+uint64_t ai_counter_next_step() {
+    if (!g_counter_rate) return UINT64_MAX;
+    return g_counter_from + ((counter_now() + 1) * kTimerHz + g_counter_rate - 1) / g_counter_rate;
+}
 bool card_busy() { return false; }      // nor memory cards
 unsigned card_finish_now() { return 0; }
 void set_audio_sink(AudioSink, void*) {}  // nor sound
@@ -870,6 +877,33 @@ std::string calendar(Cpu& c, int64_t ticks) {
     return out;
 }
 
+// The game's start-up times one step of the AI's sample counter at 32 and at 48 kHz, interrupts off,
+// and does it again until the two are the right few microseconds apart (the audio library's set-up).
+// A polling loop that slept a millisecond saw each step late: on Linux, whose sleeps end evenly, it
+// went on for good, a black window. Whether the loop sees most steps on time, and gets out.
+void test_counter_timing(Cpu& c) {
+    billy::set_interrupts_enabled(false);
+    const auto step = [&](unsigned rate) {
+        billy::g_counter_rate = rate, billy::g_counter_from = rt::time_base();
+        while (billy::counter_now() == 0) billy::poll_loop(c);
+        return rt::time_base();
+    };
+    int tries = 0, right = 0;
+    for (; tries < 400 && right < 20; ++tries) {
+        const uint64_t at32 = step(32000), at48 = step(48000);
+        const double us = double(at48 - at32) * 1e6 / double(billy::kTimerHz);
+        right += us < 28.5 || (us >= 34.5 && us < 39.0);
+    }
+    billy::g_counter_rate = 0;
+    billy::set_interrupts_enabled(true);
+    if (right < 20) {
+        std::printf("FAIL the sample counter's steps are seen late: %d of %d timings right\n", right, tries);
+        ++g_failures;
+    } else {
+        std::printf("ok   the sample counter's steps are seen on time (%d of %d timings)\n", right, tries);
+    }
+}
+
 void test_calendar(Cpu& c) {
     const int64_t s = int64_t(billy::kTimerHz), day = s * 86400;
     note(calendar(c, 0));
@@ -1028,6 +1062,7 @@ int main(int argc, char** argv) {
     test_safe_points(c);
     test_interrupt_thread_calls(c);
     test_sram(c);
+    test_counter_timing(c);
     test_calendar(c);
     test_memory_map(c);
 

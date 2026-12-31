@@ -176,6 +176,8 @@ bool has_pending_interrupts();
 // The back edge of a lifted poll loop (rt::set_idle): deliver what's due, or
 // sleep until the next timed event (a millisecond at most).
 void poll_loop(qilin::rt::Cpu& c);
+// The watchdog's (main.cpp): the next such pass with interrupts off says so in the log, with the game's threads.
+void request_masked_poll_report();
 // A status the game polls (DVDGetDriveStatus, DVDGetCommandBlockStatus): a safe
 // point, and where the same caller asks the same again within a millisecond (`what`:
 // the block asked about, or 0), a loop of the game's own waiting on it: poll_loop's

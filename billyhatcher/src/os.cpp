@@ -1472,6 +1472,11 @@ void deliver_restored(Cpu& c) {
     else next_timer_deadline();  // (published anew: the next calls go by it)
 }
 
+namespace {
+std::atomic<bool> g_masked_poll_report{false};
+}  // namespace
+void request_masked_poll_report() { g_masked_poll_report.store(true, std::memory_order_release); }
+
 void poll_loop(Cpu& c) {
     if (g_enabled && !g_in_interrupt) {
         if (run_pending(c)) {
@@ -1480,6 +1485,14 @@ void poll_loop(Cpu& c) {
         }
     } else {
         poll_timers();  // the hardware's state moves on; delivery waits
+        // A game standing still in a loop with interrupts off (the AI library's timing of the sample
+        // counter: a black window for good on Linux before 0.5.0) never takes the retrace that would
+        // report it: said here.
+        if (g_masked_poll_report.load(std::memory_order_relaxed) && g_masked_poll_report.exchange(false, std::memory_order_acq_rel)) {
+            rt::log("the game's thread is in a loop polling the hardware with interrupts %s (lr %08X); its threads:",
+                    g_in_interrupt ? "being handled" : "off", c.lr);
+            log_threads();
+        }
     }
     // Nothing came: wait for the next timed event, a millisecond at most, rather than spin.
     // Only a timer's own deadline needs meeting on time; the millisecond is a bound. Every
