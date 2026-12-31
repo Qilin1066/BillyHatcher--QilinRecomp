@@ -592,3 +592,12 @@ if(NOT QILIN_SANITIZE)
     endif()
     add_test(NAME qilin_dol_load_test COMMAND qilin_dol_load_test "${CMAKE_CURRENT_BINARY_DIR}/dol-load-check-$<CONFIG>")
 endif()
+
+# No test reads or writes the player's own data folder: each has one of its own. (The renderer's tests saved their
+# pipelines over the player's.) The folders' own tests choose theirs.
+get_property(qilin_all_tests DIRECTORY PROPERTY TESTS)
+foreach(test IN LISTS qilin_all_tests)
+    if(NOT test MATCHES "_paths_")
+        set_property(TEST ${test} APPEND PROPERTY ENVIRONMENT "BILLY_SAVE_DIR=${CMAKE_BINARY_DIR}/test-data/${test}")
+    endif()
+endforeach()
