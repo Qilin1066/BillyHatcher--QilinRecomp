@@ -1159,8 +1159,9 @@ void Cfg::catch_unread_switches() {
         }
     }
     // Whether the code at `a` can stand as a function of its own: it runs to its end, and doesn't come back to the
-    // jump (a loop around a switch, whose cases would call each other ever deeper).
-    const auto runs_alone = [&](uint32_t a, uint32_t start, const std::vector<uint32_t>& jumps) {
+    // jump (a loop around a switch, whose cases would call each other ever deeper; also where the loop's head is a
+    // function others call. A method that calls the whole again looks the same: lifted twice, it does the same).
+    const auto runs_alone = [&](uint32_t a, const std::vector<uint32_t>& jumps) {
         std::set<uint32_t> seen;
         std::vector<uint32_t> work{a};
         while (!work.empty()) {
@@ -1173,7 +1174,7 @@ void Cfg::catch_unread_switches() {
             }
             const Function& f = it->second;
             if (x == a && (!f.bad.empty() || !f.escapes.empty())) return false;
-            if ((x == start && strong(f.origin)) || !seen.insert(x).second) continue;  // (a method that calls the whole again)
+            if (!seen.insert(x).second) continue;
             if (std::ranges::any_of(f.itails, [&](uint32_t at) { return std::ranges::contains(jumps, at); })) return false;
             work.insert(work.end(), f.tails.begin(), f.tails.end());
             if (f.falls_into) work.push_back(f.falls_into);
@@ -1185,7 +1186,7 @@ void Cfg::catch_unread_switches() {
         for (auto it = starts_.upper_bound(start); it != starts_.end() && it->first < bound; ++it)
             if (strong(it->second) || opens_frame(it->first)) bound = it->first;
         const std::vector<uint32_t> near(pointers.upper_bound(start), pointers.lower_bound(bound));
-        if (std::ranges::all_of(near, [&](uint32_t a) { return runs_alone(a, start, jumps); })) {  // (or there are none)
+        if (std::ranges::all_of(near, [&](uint32_t a) { return runs_alone(a, jumps); })) {  // (or there are none)
             table_calls_.insert(table_calls_.end(), jumps.begin(), jumps.end());
             continue;
         }
@@ -1194,27 +1195,30 @@ void Cfg::catch_unread_switches() {
                    static_cast<size_t>(std::ranges::count_if(e.new_tails, [&](const auto& t) { return !funcs_.contains(t.second); }));
         };
         const size_t own = faults(explore(start, bound));  // (its own, whatever is guessed)
-        const auto sound = [&](const Explored& e) { return faults(e) <= own; };
-        std::map<uint32_t, std::vector<uint32_t>> guesses;  // by bctr
-        for (size_t k = 0; k < jumps.size(); ++k) {  // (`jumps` grows by those in the cases)
-            const uint32_t at = jumps[k];
-            std::vector<uint32_t>& mine = guesses[at];
-            mine = near;
-            if (!sound(explore(start, bound, &guesses))) {  // one of them, at least, is no code of this function
-                mine.clear();
-                for (const uint32_t v : near) {
-                    mine.push_back(v);
-                    if (!sound(explore(start, bound, &guesses))) mine.pop_back();
-                }
-            }
-            if (mine.empty()) {
-                guesses.erase(at);
+        // Every jump may go to each of the places: which one leads there changes nothing about what is reached.
+        const auto each_to = [&](const std::vector<uint32_t>& places) {
+            std::map<uint32_t, std::vector<uint32_t>> to;
+            for (const uint32_t at : jumps) to[at] = places;
+            return to;
+        };
+        std::vector<uint32_t> cases = near;
+        auto guesses = each_to(cases);
+        if (faults(explore(start, bound, &guesses)) > own)  // one of them, at least, is no code of this function
+            std::erase_if(cases, [&](uint32_t v) {
+                const auto alone = each_to({v});
+                return faults(explore(start, bound, &alone)) > own;
+            });
+        if (cases.empty()) {
+            for (const uint32_t at : jumps)
                 unread_.push_back({start, std::format("the switch at {:08X} has a table that wasn't found, nor any place it may go to", at)});
-            }
+            continue;
+        }
+        for (size_t known = 0; known < jumps.size();) {  // (`jumps` grows by those in the cases)
+            known = jumps.size();
+            guesses = each_to(cases);
             for (const uint32_t more : explore(start, bound, &guesses).f.itails)
                 if (!std::ranges::contains(jumps, more) && jumps_by_index(start, more)) jumps.push_back(more);
         }
-        if (guesses.empty()) continue;
         Function f = explore(start, bound, &guesses).f;
         std::ranges::sort(f.jtabs, {}, &JumpTable::at);
         for (const JumpTable& t : f.jtabs)

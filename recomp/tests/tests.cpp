@@ -2542,6 +2542,75 @@ void test_cfg_unread_switches() {
             CHECK(lift(lift_input(cfg, f)).ok);
         }
     }
+    // The same where the head is a function that others call; and with a word beside the cases that points to no code, which
+    // is left out alone. Another switch of the function, which can't be read either, gets the same places.
+    for (const bool stray : {false, true}) {
+        Program p;
+        for (const auto& [a, w] : std::initializer_list<std::pair<uint32_t, uint32_t>>{
+                 {0x80003260, 0x7C04182E},                            // lwzx r0,r4,r3: the loop's head
+                 {0x80003264, mtctr_r0},
+                 {0x80003268, P::bc(0x80003268, 12, 2, 0x80003270)},  // beq
+                 {0x8000326C, bctr},
+                 {0x80003270, 0x7C05182E},                            // lwzx r0,r5,r3
+                 {0x80003274, mtctr_r0},
+                 {0x80003278, bctr},
+                 {0x8000327C, P::li(3, 4)},
+                 {0x80003280, P::b(0x80003280, 0x80003260)},
+                 {0x80003284, P::li(3, 5)},
+                 {0x80003288, stray ? 0u : blr},                      // (0: no instruction)
+                 {0x8000328C, P::li(3, 9)},
+                 {0x80003290, blr},
+                 {0x800032A0, P::b(0x800032A0, 0x80003260, true)},    // bl to the head
+                 {0x800032A4, blr},
+                 {0x80005040, 0x8000327C}, {0x80005044, 0x80003284}, {0x80005048, 0x8000328C}})
+            p.word(a, w);
+        const auto dol = Dol::parse(p.bytes);
+        CHECK(dol.has_value());
+        if (dol) {
+            Cfg cfg(*dol);
+            cfg.run();
+            const Function& f = cfg.functions().at(0x80003260);
+            CHECK(f.origin == Origin::Call && cfg.table_calls().empty() && cfg.unread_switches().size() == 2);
+            CHECK(f.jtabs.size() == 2 && f.jtabs[0].at == 0x8000326C && f.jtabs[1].at == 0x80003278 && f.bad.empty());
+            const std::vector<uint32_t> cases = stray ? std::vector<uint32_t>{0x8000327C, 0x8000328C} : std::vector<uint32_t>{0x8000327C, 0x80003284, 0x8000328C};
+            for (const JumpTable& t : f.jtabs) CHECK(t.guessed && t.targets == cases);
+            CHECK(lift(lift_input(cfg, f)).ok);
+        }
+    }
+    // A function that ends in the return block of the one before it (recover_shared_returns), with a switch that can't be
+    // read: both are made good, so the block must be shared after the switch is looked at, which explores the function again.
+    {
+        Program p;
+        for (const auto& [a, w] : std::initializer_list<std::pair<uint32_t, uint32_t>>{
+                 {0x80003260, P::li(4, 1)},
+                 {0x80003264, 0x38630001},                            // addi r3,r3,1: the shared block
+                 {0x80003268, blr},
+                 {0x80003270, P::bc(0x80003270, 12, 2, 0x80003290)},  // beq
+                 {0x80003274, 0x80850000},                            // lwz r4,0(r5)
+                 {0x80003278, 0x7C04182E},                            // lwzx r0,r4,r3
+                 {0x8000327C, mtctr_r0},
+                 {0x80003280, bctr},
+                 {0x80003284, P::li(3, 7)},
+                 {0x80003288, P::li(3, 8)},
+                 {0x8000328C, P::b(0x8000328C, 0x80003284)},
+                 {0x80003290, P::li(3, 9)},
+                 {0x80003294, P::b(0x80003294, 0x80003264)},          // b into the function before
+                 {0x800032A0, P::b(0x800032A0, 0x80003260, true)},
+                 {0x800032A4, P::b(0x800032A4, 0x80003270, true)},
+                 {0x800032A8, blr},
+                 {0x80005040, 0x80003284}, {0x80005044, 0x80003288}})
+            p.word(a, w);
+        const auto dol = Dol::parse(p.bytes);
+        CHECK(dol.has_value());
+        if (dol) {
+            Cfg cfg(*dol);
+            cfg.run();
+            const Function& f = cfg.functions().at(0x80003270);
+            CHECK(f.escapes.empty() && f.jtabs.size() == 1 && f.jtabs[0].guessed && f.jtabs[0].targets == (std::vector<uint32_t>{0x80003284, 0x80003288}));
+            const Lifted l = lift(lift_input(cfg, f));
+            CHECK(l.ok && l.code.contains("goto L_80003264;") && l.code.contains("L_80003264:\n") && l.code.contains("L_80003288:\n"));
+        }
+    }
 }
 
 
