@@ -8,6 +8,7 @@
 - Android: saves are restored only once the game you just left has closed, so its last save no longer replaces them.
 - Android: uninstalling the app offers to keep your saves.
 - Android: when another app's window (a floating panel, a chat bubble, the other half of a split screen) keeps the focus, a touch on the picture goes on with the game, and the picture says why it stands still.
+- Android: after a quick switch to another app and back, the picture goes to the new surface the system gives the game.
 - Android: the picture fills the whole screen from the start, without the system's bars over it.
 - Phones and tablets: when the system runs short of memory, the game gives back what it can do without.
 - A leftover of a scene that is gone (a texture, a palette, a model outside the memory) no longer ends the game: it is left out, and the log says so.
