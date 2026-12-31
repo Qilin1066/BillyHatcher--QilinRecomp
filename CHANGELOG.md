@@ -7,6 +7,14 @@
 - Restarting the game from the settings menu in the middle of a save lets the save finish first, and the memory cards can't be changed there until it has.
 - Android: saves are restored only once the game you just left has closed, so its last save no longer replaces them.
 - Android: uninstalling the app offers to keep your saves.
+- Android: when another app's window (a floating panel, a chat bubble, the other half of a split screen) keeps the focus, a touch on the picture goes on with the game, and the picture says why it stands still.
+- Android: the picture fills the whole screen from the start, without the system's bars over it.
+- Phones and tablets: when the system runs short of memory, the game gives back what it can do without.
+- A leftover of a scene that is gone (a texture, a palette, a model outside the memory) no longer ends the game: it is left out, and the log says so.
+- A window whose picture stays black: closed within a minute, the next start leaves other programs' overlays and recorders out of the game.
+- A display that is unplugged or a graphics driver being changed, so that the window can't be drawn into for a moment, no longer ends the game.
+- Steam Deck: playing in game mode no longer switches the settings to full screen for the desktop.
+- When the graphics card stops answering, the log says why where the driver tells.
 - If the settings file is found empty or cut short, your last good settings come back.
 - Memory cards on a network folder or a slow drive no longer hold the game up.
 - A short lack of graphics memory (a screenshot, a texture, an effect) no longer ends the game.
@@ -33,6 +41,7 @@
 - Grey textures take a quarter or half of the graphics memory they took, with the same picture.
 - A little less work for the graphics card where the game copies its picture; the picture is the same.
 - Texture packs take less work to load, and screenshots and dumped textures are smaller files.
+- When a start stays black, the log also names what the game waits for in the console's own set-up steps. It left out the one that kept Linux and the Steam Deck black before 0.5.0.
 - A troubleshooting page (docs/troubleshooting.md): what the launcher's and the game's messages mean and what helps.
 
 ## [0.7.0] - 2026-12-27

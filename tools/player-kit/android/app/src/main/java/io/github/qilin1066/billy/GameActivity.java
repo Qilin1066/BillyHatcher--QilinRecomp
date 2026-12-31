@@ -32,6 +32,7 @@ public final class GameActivity extends SDLActivity {
     static native void nativeResumed(boolean resumed);
     static native int nativeUiState();
     static native void nativeSettings();
+    static native void nativeSurface();
     private TouchControls controls;
     private Button settings;
     private final Handler handler = new Handler(Looper.getMainLooper());
@@ -108,7 +109,16 @@ public final class GameActivity extends SDLActivity {
         controls = new TouchControls(this, enabled, chosen.getInt("touchSize", 100), chosen.getInt("touchOpacity", 100), chosen.getBoolean("touchBuzz", false));
         controls.setPlaces(chosen.getString("touch-places", null));
         if (mSurface!=null) mSurface.getHolder().addCallback(new SurfaceHolder.Callback() {
-            @Override public void surfaceCreated(SurfaceHolder holder) { askPictureRate(); }  // (a new one after each time away)
+            // A new one after each time away, SDL's window on it already (its callback was there first). SDL's own events
+            // don't say it for sure: a pause and its end within one of the game's frames cancel each other out.
+            @Override public void surfaceCreated(SurfaceHolder holder) {
+                askPictureRate();
+                try {
+                    nativeSurface();
+                } catch (UnsatisfiedLinkError e) {
+                    android.util.Log.w("billy", "the game isn't told of a new surface: it was built by an older app");
+                }
+            }
             @Override public void surfaceChanged(SurfaceHolder holder,int format,int width,int height) {}
             @Override public void surfaceDestroyed(SurfaceHolder holder) {}
         });
@@ -132,12 +142,14 @@ public final class GameActivity extends SDLActivity {
     @Override protected void onResume() {
         super.onResume();
         if (controls != null) {
+            resumed = true;
             nativeResumed(true);
             handler.post(refresh);
             getSystemService(DisplayManager.class).registerDisplayListener(screens, handler);
         }
     }
     @Override protected void onPause() {
+        resumed = false;
         handler.removeCallbacks(refresh);
         getSystemService(DisplayManager.class).unregisterDisplayListener(screens);
         if (controls != null) { controls.release(); nativeResumed(false); }
@@ -168,6 +180,7 @@ public final class GameActivity extends SDLActivity {
     // release. A controller's Back stays the game's button, and a mouse's (a right click on some
     // devices) SDL's. With the game not started (SDL failed), Back closes as before.
     @Override public boolean dispatchKeyEvent(KeyEvent event) {
+        if (event.getAction() == KeyEvent.ACTION_DOWN) playedHere();
         if (controls != null && event.getAction() == KeyEvent.ACTION_DOWN && fromController(event.getSource())) controls.controllerUsed();
         if (event.getKeyCode() == KeyEvent.KEYCODE_BACK && controls != null && !isFinishing() && navigationBack(event)) {
             if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()) openSettings();
@@ -182,8 +195,25 @@ public final class GameActivity extends SDLActivity {
     @Override public boolean dispatchGenericMotionEvent(MotionEvent event) {
         if (controls != null && event.getActionMasked() == MotionEvent.ACTION_MOVE && fromController(event.getSource()))
             for (int axis : CONTROLLER_AXES)
-                if (Math.abs(event.getAxisValue(axis)) > 0.5f) { controls.controllerUsed(); break; }
+                if (Math.abs(event.getAxisValue(axis)) > 0.5f) { playedHere(); controls.controllerUsed(); break; }
         return super.dispatchGenericMotionEvent(event);
+    }
+    // Played while another window has the focus (Focus).
+    @Override public boolean dispatchTouchEvent(MotionEvent event) {
+        int action = event.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) playedHere();
+        return super.dispatchTouchEvent(event);
+    }
+    private boolean resumed;
+    private final Focus focus = new Focus();
+    @Override public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        focus.system(hasFocus);
+    }
+    private void playedHere() {
+        if (!resumed || !focus.input()) return;
+        android.util.Log.i("billy", "played while another window has the focus: the game goes on");
+        nativeFocusChanged(true);
     }
     // A gamepad or a joystick (not a keyboard: a phone's own volume keys are one).
     private static boolean fromController(int source) {

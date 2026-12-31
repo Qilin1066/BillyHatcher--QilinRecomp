@@ -39,7 +39,8 @@ with zipfile.ZipFile(a.kit) as z:
 symbols = subprocess.check_output([a.readelf, '--dyn-syms', '--wide', a.library], text=True)
 for name in ('JNI_OnLoad', 'SDL_main', 'Java_io_github_qilin1066_billy_GameActivity_nativeTouch',
              'Java_io_github_qilin1066_billy_GameActivity_nativeConfigure', 'Java_io_github_qilin1066_billy_GameActivity_nativeResumed',
-             'Java_io_github_qilin1066_billy_GameActivity_nativeUiState', 'Java_io_github_qilin1066_billy_GameActivity_nativeSettings'):
+             'Java_io_github_qilin1066_billy_GameActivity_nativeUiState', 'Java_io_github_qilin1066_billy_GameActivity_nativeSettings',
+             'Java_io_github_qilin1066_billy_GameActivity_nativeSurface'):
     assert re.search(r'\bGLOBAL\s+DEFAULT\s+(?!UND)\S+\s+' + name + r'\b', symbols), name
 headers = subprocess.check_output([a.readelf, '--program-headers', '--wide', a.library], text=True)
 for line in headers.splitlines():
