@@ -747,7 +747,7 @@ bool Cfg::resolve_table(uint32_t start, uint32_t bound, uint32_t fend, uint32_t 
     return attempt(load.ra(), load.rb()) || (load.rb() != 0 && attempt(load.rb(), load.ra()));
 }
 
-Cfg::Explored Cfg::explore(uint32_t start, uint32_t bound) const {
+Cfg::Explored Cfg::explore(uint32_t start, uint32_t bound, const std::map<uint32_t, std::vector<uint32_t>>* guesses) const {
     Explored r;
     Function& f = r.f;
     f.start = start;
@@ -832,6 +832,12 @@ Cfg::Explored Cfg::explore(uint32_t start, uint32_t bound) const {
                         f.jtabs.push_back(std::move(t));
                     } else {
                         f.itails.push_back(a);
+                        if (guesses && guesses->contains(a)) {
+                            t = JumpTable{};
+                            t.at = a, t.targets = guesses->at(a), t.guessed = true;
+                            for (uint32_t target : t.targets) f.leaders.insert(target), work.push_back(target);
+                            f.jtabs.push_back(std::move(t));
+                        }
                     }
                     next = false;
                 } else {
@@ -1045,6 +1051,7 @@ void Cfg::validate() {
         while (explore_all()) {
         }
     }
+    catch_unread_switches();  // (before returns are shared: it explores functions again)
     recover_shared_returns();
     suspects_.clear();
     for (const auto& [start, f] : funcs_) {
@@ -1055,7 +1062,7 @@ void Cfg::validate() {
             suspects_.push_back({start, std::format("branch at {:08X} to {:08X}, inside another function or not code", a,
                                                     insn(a).branch_target(a))});
         for (const JumpTable& t : f.jtabs)
-            if (!t.proven)
+            if (!t.proven && !t.guessed)
                 suspects_.push_back({start, std::format("jump table at {:08X} ({} entries from {:08X}) has no bound check",
                                                         t.at, t.entries.size(), t.table)});
     }
@@ -1086,6 +1093,135 @@ void Cfg::run(std::span<const uint32_t> extra_entries) {
         if (starts_.size() == before) break;
     }
     validate();
+}
+
+// Whether the bctr at `at` jumps to an address read from memory at a sum of registers (lwzx, or add then
+// lwz): a switch does, and a tail call through a table of functions.
+bool Cfg::jumps_by_index(uint32_t start, uint32_t at) const {
+    if (!branch_always(insn(at).rd())) return false;
+    unsigned wanted = 32;  // the register looked for: none yet (mtctr's)
+    bool summed = false;   // ... by the add that made a plain load's address
+    for (uint32_t p = at; p > start && at - p < 4 * kTableWindow;) {
+        p -= 4;
+        const Insn in = insn(p);
+        if (!in.valid()) return false;
+        if (wanted == 32) {
+            if (in.op == Op::mtspr && in.spr() == kCtr) wanted = in.rd();
+            continue;
+        }
+        if (!writes_gpr(in, wanted)) continue;
+        if (summed) return in.op == Op::add;
+        if (in.op == Op::lwzx) return true;
+        if (in.op != Op::lwz) return false;
+        wanted = in.ra(), summed = true;
+    }
+    return false;
+}
+
+// Whether a stack frame is made in the straight run of code at `a`, wherever the scheduler put it: a
+// function's start, never a switch's case.
+bool Cfg::opens_frame(uint32_t a) const {
+    if (!clean_boundary(a)) return false;
+    for (uint32_t p = a; p < a + 8 * 4; p += 4) {
+        const Insn in = insn(p);
+        if (!in.valid() || (ppc::spec(in.op).flags & ppc::kBranch)) return false;
+        if (in.op == Op::stwu && in.rd() == 1 && in.ra() == 1 && in.simm() < 0) return true;
+    }
+    return false;
+}
+
+// A net under resolve_table: a switch whose table it couldn't prove would be lifted as a call through a
+// register, and the first case taken would end the game ("which isn't the start of a function"). So every
+// word of data that points into the function, up to the next one that is called or makes a frame, may be a
+// case, however the code comes to it: that code is lifted into the function too, and the jump goes there,
+// or, for any other address, is the call it was. A switch in a case's code is caught the same way. Where all
+// of those words lead to functions that can run on their own, the jump is a tail call through a table of
+// functions, and stays one. Nothing is taken from any other function (a word may be a method's, in a table
+// beside the switch's), so a wrong guess only makes the program larger.
+void Cfg::catch_unread_switches() {
+    std::map<uint32_t, std::vector<uint32_t>> unread;  // a function's bctrs
+    for (const auto& [start, f] : funcs_)
+        for (const uint32_t at : f.itails)
+            if (jumps_by_index(start, at)) unread[start].push_back(at);
+    if (unread.empty()) return;
+    std::vector<std::pair<uint32_t, uint32_t>> tables;
+    for (const auto& [start, f] : funcs_)
+        for (const JumpTable& t : f.jtabs) tables.emplace_back(t.table, t.end());
+    std::ranges::sort(tables);
+    std::set<uint32_t> pointers;  // the words of data that hold an address of code, but known switches'
+    for (const DolSection& s : dol_.sections) {
+        if (s.text) continue;
+        for (uint32_t a = (s.address + 3) & ~3u; a + 4 <= s.end(); a += 4) {
+            const uint32_t v = dol_.u32(a);
+            if (v % 4 || !in_text(v) || !insn(v).valid()) continue;
+            const auto it = std::ranges::upper_bound(tables, std::pair{a, UINT32_MAX});
+            if (it == tables.begin() || a >= std::prev(it)->second) pointers.insert(v);
+        }
+    }
+    // Whether the code at `a` can stand as a function of its own: it runs to its end, and doesn't come back to the
+    // jump (a loop around a switch, whose cases would call each other ever deeper).
+    const auto runs_alone = [&](uint32_t a, uint32_t start, const std::vector<uint32_t>& jumps) {
+        std::set<uint32_t> seen;
+        std::vector<uint32_t> work{a};
+        while (!work.empty()) {
+            const uint32_t x = work.back();
+            work.pop_back();
+            const auto it = funcs_.find(x);
+            if (it == funcs_.end()) {
+                if (x == a) return false;
+                continue;
+            }
+            const Function& f = it->second;
+            if (x == a && (!f.bad.empty() || !f.escapes.empty())) return false;
+            if ((x == start && strong(f.origin)) || !seen.insert(x).second) continue;  // (a method that calls the whole again)
+            if (std::ranges::any_of(f.itails, [&](uint32_t at) { return std::ranges::contains(jumps, at); })) return false;
+            work.insert(work.end(), f.tails.begin(), f.tails.end());
+            if (f.falls_into) work.push_back(f.falls_into);
+        }
+        return true;
+    };
+    for (auto& [start, jumps] : unread) {
+        uint32_t bound = dol_.text_section_at(start)->end();
+        for (auto it = starts_.upper_bound(start); it != starts_.end() && it->first < bound; ++it)
+            if (strong(it->second) || opens_frame(it->first)) bound = it->first;
+        const std::vector<uint32_t> near(pointers.upper_bound(start), pointers.lower_bound(bound));
+        if (std::ranges::all_of(near, [&](uint32_t a) { return runs_alone(a, start, jumps); })) {  // (or there are none)
+            table_calls_.insert(table_calls_.end(), jumps.begin(), jumps.end());
+            continue;
+        }
+        const auto faults = [&](const Explored& e) {
+            return e.f.bad.size() + e.f.escapes.size() +
+                   static_cast<size_t>(std::ranges::count_if(e.new_tails, [&](const auto& t) { return !funcs_.contains(t.second); }));
+        };
+        const size_t own = faults(explore(start, bound));  // (its own, whatever is guessed)
+        const auto sound = [&](const Explored& e) { return faults(e) <= own; };
+        std::map<uint32_t, std::vector<uint32_t>> guesses;  // by bctr
+        for (size_t k = 0; k < jumps.size(); ++k) {  // (`jumps` grows by those in the cases)
+            const uint32_t at = jumps[k];
+            std::vector<uint32_t>& mine = guesses[at];
+            mine = near;
+            if (!sound(explore(start, bound, &guesses))) {  // one of them, at least, is no code of this function
+                mine.clear();
+                for (const uint32_t v : near) {
+                    mine.push_back(v);
+                    if (!sound(explore(start, bound, &guesses))) mine.pop_back();
+                }
+            }
+            if (mine.empty()) {
+                guesses.erase(at);
+                unread_.push_back({start, std::format("the switch at {:08X} has a table that wasn't found, nor any place it may go to", at)});
+            }
+            for (const uint32_t more : explore(start, bound, &guesses).f.itails)
+                if (!std::ranges::contains(jumps, more) && jumps_by_index(start, more)) jumps.push_back(more);
+        }
+        if (guesses.empty()) continue;
+        Function f = explore(start, bound, &guesses).f;
+        std::ranges::sort(f.jtabs, {}, &JumpTable::at);
+        for (const JumpTable& t : f.jtabs)
+            if (t.guessed)
+                unread_.push_back({start, std::format("the switch at {:08X} has a table that wasn't found: {} places it may go to are lifted", t.at, t.targets.size())});
+        funcs_.at(start) = std::move(f);
+    }
 }
 
 std::vector<Coverage> Cfg::coverage() const {
@@ -1163,7 +1299,8 @@ std::string Cfg::summary() const {
         itails += f.itails.size();
         tails += f.tails.size();
         falls += f.falls_into != 0;
-        for (const JumpTable& t : f.jtabs) ++(t.proven ? proven : heuristic);
+        for (const JumpTable& t : f.jtabs)
+            if (!t.guessed) ++(t.proven ? proven : heuristic);
     }
     std::string s = std::format("{} functions:", funcs_.size());
     for (const auto& [o, n] : by_origin) s += std::format(" {} {},", n, origin_name(o));

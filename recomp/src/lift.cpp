@@ -295,6 +295,7 @@ SingleInfo analyse_single(const LiftInput& f) {
     SingleInfo info;
     const size_t n = f.insns.size();
     if (n == 0 || f.insns[0].first != f.start) return info;
+    if (std::ranges::any_of(f.jtabs, &JumpTable::guessed)) return info;  // (rare: doubles do)
     std::map<uint32_t, size_t> index;
     for (size_t k = 0; k < n; ++k) index[f.insns[k].first] = k;
     std::map<uint32_t, const JumpTable*> tables;
@@ -2312,6 +2313,10 @@ private:
                                                           : std::format("({} & ~3u)", CTR());
                 std::string s = std::format("switch (({} - {}) >> 2) {{", target, hex(base));
                 for (uint32_t t : it->second->targets) s += std::format(" case {}u: goto L_{:08X};", (t - base) / 4, t);
+                if (it->second->guessed) {  // (Cfg::catch_unread_switches: any other address is called, as below)
+                    line(s + std::format(" default: break; }} {{ {} c.hooks->call(c, {} & ~3u); return; }}", sync_out(), CTR()));
+                    return true;
+                }
                 s += std::format(" default: {} }}", trap(pc, "switch to an address outside its table"));
                 line(s);
                 return true;

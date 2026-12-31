@@ -297,6 +297,8 @@ int cmd_cfg(const Args& a) {
     Cfg cfg(dol);
     cfg.run();
     std::print("{}", cfg.summary());
+    for (const Suspect& s : cfg.unread_switches()) std::println("function {:08X}: {}", s.start, s.why);
+    for (const uint32_t at : cfg.table_calls()) std::println("the bctr at {:08X} calls through a table of functions", at);
     if (a.json) {
         write_text_file(native_path(*a.json), cfg.to_json());
     }
@@ -579,6 +581,9 @@ int cmd_lift(const Args& a) {
     }
     Cfg cfg(dol);
     cfg.run(movie ? std::span<const uint32_t>{movie->entries} : std::span<const uint32_t>{});
+    // In the player's build.log: what a report of a game that stops needs.
+    for (const Suspect& s : cfg.unread_switches()) std::println(stderr, "qilin: function {:08X}: {}", s.start, s.why);
+    for (const uint32_t at : cfg.table_calls()) std::println(stderr, "qilin: the bctr at {:08X} calls through a table of functions", at);
     if (build && !build->checked()) {
         const std::string problems = verify_build(*build, dol, [&](uint32_t at) { return cfg.functions().contains(at); });
         if (!problems.empty())
