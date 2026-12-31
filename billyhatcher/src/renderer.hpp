@@ -80,6 +80,8 @@ public:
     // display draws again under the settings menu and for a capture (present_again, capture): it
     // isn't reused or destroyed until another takes its place. Null: the display shows its own.
     void set_shown(const qilin::host::Image* image);
+    // The system is short of memory: the images kept for later go now, and those of features not in use at the next frame.
+    void give_back();
     // The CPU has written the frame buffer at ddress since the last copy to it, and no copy
     // has come for a tenth of a second (a crash screen or debug print): show the
     // frame buffer in guest memory (video.hpp's take_frame), not xfb()'s picture.

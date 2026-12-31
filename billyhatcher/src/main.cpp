@@ -82,6 +82,7 @@
 #include "texture.hpp"
 #include "qilin/host/audio.hpp"
 #include "qilin/host/display.hpp"
+#include "qilin/host/game_mode.hpp"
 #include "qilin/host/pacing.hpp"
 #include "qilin/host/phone_motor.hpp"
 #include "qilin/host/power_saving.hpp"
@@ -90,6 +91,9 @@
 #include "qilin/host/start_mark.hpp"
 #include "qilin/host/thread_priority.hpp"
 #include <SDL3/SDL_hints.h>
+#if defined(__ANDROID__)
+#include <malloc.h>
+#endif
 #include <SDL3/SDL_messagebox.h>
 #include <SDL3/SDL_timer.h>
 #include <SDL3/SDL_video.h>
@@ -272,6 +276,7 @@ static void start_watchdog() {
                 rt::log("watchdog: the game has drawn no new frame for %u s (stuck, or a long load); %s; the main loop: %s", game_still,
                         billy::dvd_last_open().c_str(), g_main_doing.load(std::memory_order_relaxed));
                 billy::request_stuck_report();
+                billy::request_masked_poll_report();  // (a loop with interrupts off, where no retrace comes)
             }
             const uint64_t p = g_main_passes.load(std::memory_order_relaxed);
             if (p != passes) {
@@ -294,7 +299,7 @@ static std::atomic<uint64_t> g_pictures_shown{0};
 static bool g_between_shown = false;
 static void picture_presented() {
     if (g_pictures_shown.fetch_add(1, std::memory_order_relaxed) == 0) qilin::rt::log("first game picture presented");
-    qilin::host::start_done();
+    qilin::host::start_shows(std::chrono::steady_clock::now());
 }
 
 // The F3 readout's details (each second) and the timing log (each 5 s).
@@ -1112,7 +1117,8 @@ int main(int argc, char** argv) {
         } else {
             rt::log("%s", why);
         }
-        qilin::host::start_done();  // (the player's own way out, not a start that failed)
+        // (A window closed at once may have been black: only the menu's own Quit says that the player saw it.)
+        if (menu && menu->quit_requested()) qilin::host::start_done();
         // The window's size and place kept for the next start (each start opened at 960x720 again).
         if (display && billy::remember_window(*display, settings) && !(menu && menu->is_open())) billy::save_settings_later(data, settings);  // (before_exit waits for it)
         // The menu's changes saved, as its own Close saves them: the menu's Quit and the window
@@ -1132,10 +1138,19 @@ int main(int argc, char** argv) {
     };
     // Put away, the app may be ended without another word (iPadOS, Android): the menu's changes and the log's last lines
     // are written before the system hears that it is ready for it, and iPadOS is asked for the time a save under way needs.
+    // The system ends the largest apps first: what the game can do without is given back when memory is short.
+    const auto give_back = [&] {
+        billy::gx::textures_low_memory();
+        if (renderer) renderer->give_back();
+#if defined(__ANDROID__)
+        mallopt(M_PURGE, 0);  // (what the program itself has freed, which its allocator keeps for later)
+#endif
+    };
     const auto put_away_step = [&] {
 #if defined(QILIN_IOS)
         qilin::host::ios::background_time(true);
 #endif
+        give_back();  // (the system ends the largest apps first)
         if (menu && menu->is_open()) menu->save_now();
         (void)qilin::host::file_writes().wait(std::chrono::seconds(1));
         rt::flush_log();
@@ -1361,6 +1376,7 @@ int main(int argc, char** argv) {
             window_closed = false;
             if (!quit_by) leave("window closed");
         }
+        if (display && display->take_low_memory()) give_back();
         if (lost_while_held) throw qilin::host::DeviceLost{lost_while_held};
         if (!quit_by && qilin::host::quit_requested()) leave("asked to end by the system (Ctrl+C, a signal, or the session ending)");
         if (quit_by) leave("");  // (gone once the save is)
@@ -1412,7 +1428,7 @@ int main(int argc, char** argv) {
         }
 #endif
         // Full screen as last left (F11, Alt+Enter), kept for the next start.
-        if (display && display->take_fullscreen_changed() && display->fullscreen() != settings.fullscreen) {
+        if (display && display->take_fullscreen_changed() && !qilin::host::steam_game_mode() && display->fullscreen() != settings.fullscreen) {
             settings.fullscreen = display->fullscreen();
             billy::save_settings_later(data, settings);  // (on the file thread: this one presents)
         }
@@ -1496,6 +1512,13 @@ int main(int argc, char** argv) {
                 focus_paused = away;
                 billy::request_focus_pause(away);
                 if (audio) audio->set_paused(away);
+                // (Said on the picture too: a game standing still for no reason to be seen looked hung.)
+#if defined(QILIN_ANDROID)
+                if (menu && away) menu->pause_note("Paused: another app is in front. Touch the picture to go on.");
+#else
+                if (menu && away) menu->pause_note("Paused: another window is in front.");
+#endif
+                if (menu && !away) menu->pause_note({});
                 rt::log(away ? "the window lost the focus: the game is paused (pause_unfocused)" : "the window has the focus: the game goes on");
             }
             if (focus_paused) {

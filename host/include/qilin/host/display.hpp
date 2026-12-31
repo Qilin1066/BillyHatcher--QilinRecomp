@@ -26,6 +26,10 @@
 
 namespace qilin::host {
 
+// Android gave the window another surface to draw on: the next picture shown makes its images for that. Any thread
+// (GameActivity's surfaceCreated calls it; SDL's events don't say it for sure).
+void surface_replaced();
+
 inline constexpr int kPlayerPlaces = 4;  // the controllers that can each play a port of their own
 
 class Display {
@@ -97,6 +101,8 @@ public:
     // Nothing is presented meanwhile (the system allows no GPU work there);
     // the caller stops its own drawing too. Always false elsewhere.
     bool in_background() const;
+    // The system said it is short of memory (a phone, a tablet) since the last call.
+    bool take_low_memory();
     // Run as the app leaves the front, or the system ends it, before the system may stop it (which it does without another
     // word): what is only in memory is written there. Inside poll().
     void set_background_step(std::function<void()> step);

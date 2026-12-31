@@ -32,11 +32,13 @@
 #include "video.hpp"
 #include "qilin/host/capture.hpp"
 #include "qilin/host/file_worker.hpp"
+#include "qilin/host/game_mode.hpp"
 #include "qilin/host/image.hpp"
 #include "qilin/host/phone_motor.hpp"
 #include "qilin/host/linux_pads.hpp"
 #include "qilin/host/pacing.hpp"
 #include "qilin/host/pad.hpp"
+#include "qilin/host/start_mark.hpp"
 #include "qilin/path.hpp"
 #include "qilin/rt/report.hpp"
 #include "qilin/rt/system.hpp"
@@ -419,7 +421,7 @@ void Menu::notify(const std::string& text, uint64_t ms) {
 // Written on the file thread unless `wait`: this one reads input and presents the picture, and the
 // write's sync (10-150 ms on a hard disk) stopped the game each time F3 or closing the menu saved.
 bool Menu::save(bool wait) {
-    s_.fullscreen = display_.fullscreen();
+    if (!qilin::host::steam_game_mode()) s_.fullscreen = display_.fullscreen();
     (void)remember_window(display_, s_);  // (as it is now, for the next start)
     if (!wait) {
         save_settings_later(folder_, s_);
@@ -721,7 +723,7 @@ void Menu::tick() {
         }
         return;
     }
-    const bool hint = SDL_GetTicks() < hint_until_ || SDL_GetTicks() < banner_until_;
+    const bool hint = SDL_GetTicks() < hint_until_ || SDL_GetTicks() < banner_until_ || !pause_note_.empty();
     if ((hint || starting_ || s_.performance_overlay) && sdl_backend_) {  // (a scripted menu draws only itself)
         if (!overlay_due(hint)) return;  // (the last drawing is shown again)
         new_frame();
@@ -996,8 +998,11 @@ void Menu::draw_hint() {
     ImGui::PushTextWrapPos(std::max(ImGui::GetFontSize() * 10.0f, size.x - 4 * pad));
     if (SDL_GetTicks() < banner_until_) {
         ImGui::TextUnformatted(banner_.c_str());
-        ImGui::TextDisabled("%s", kHint);
-    } else {
+        if (pause_note_.empty()) ImGui::TextDisabled("%s", kHint);
+    }
+    if (!pause_note_.empty()) {
+        ImGui::TextUnformatted(pause_note_.c_str());
+    } else if (SDL_GetTicks() >= banner_until_) {
         ImGui::TextUnformatted(kHint);
     }
     ImGui::PopTextWrapPos();
@@ -1355,7 +1360,7 @@ void Menu::display_page() {
     ImGui::TextDisabled("Least delay: no vsync (the picture may tear), and pictures between frames don't wait for the next frame.");
 #if !defined(QILIN_MENU_HANDHELD)  // iPadOS and Android: the whole screen, always
     ImGui::SeparatorText("Window");
-    bool full = display_.fullscreen();
+    bool full = qilin::host::steam_game_mode() ? s_.fullscreen : display_.fullscreen();
     if (ImGui::Checkbox("Full screen (F11 or Alt+Enter)", &full)) {
         display_.set_fullscreen(full);
         s_.fullscreen = full;
@@ -1727,6 +1732,7 @@ void Menu::restart_now() {
     // lost. (Only with the game parked: the cards are its thread's.)
     if (!game_parked()) qilin::rt::log("restart: the game didn't stop for it");
     else if (const unsigned made = card_finish_now()) qilin::rt::log("restart: %u memory card change%s under way made first", made, made == 1 ? "" : "s");
+    qilin::host::start_done();  // (asked for in the menu: the player saw this start)
     restart_program();
 }
 

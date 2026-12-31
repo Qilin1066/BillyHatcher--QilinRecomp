@@ -74,8 +74,13 @@ int main(int argc, char** argv) {
         const fs::path mark = got / "billy.starting";
         check(qilin::host::begin_start(got).empty() && fs::exists(mark, ec), "a first start leaves its mark, and changes nothing");
         check(!qilin::host::begin_start(got).empty() && fs::exists(mark, ec), "after a start that showed no picture, other programs' overlays are left out");
-        qilin::host::start_done();
-        check(!fs::exists(mark, ec) && qilin::host::begin_start(got).empty(), "the first picture takes the mark away");
+        const auto first = std::chrono::steady_clock::time_point{} + std::chrono::hours(1);
+        qilin::host::start_shows(first);
+        qilin::host::start_shows(first + std::chrono::seconds(59));
+        check(fs::exists(mark, ec) && !qilin::host::begin_start(got).empty(), "a window closed within a minute may have been black: the next start leaves them out");
+        qilin::host::start_shows(first);
+        qilin::host::start_shows(first + std::chrono::seconds(60));
+        check(!fs::exists(mark, ec) && qilin::host::begin_start(got).empty(), "pictures for a minute take the mark away");
         qilin::host::start_done();
     }
     {

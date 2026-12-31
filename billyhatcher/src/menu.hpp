@@ -80,6 +80,8 @@ public:
     bool quit_requested() const { return quit_; }
     // Something the player should know (billy.ini had mistakes, say): shown at the bottom for a while.
     void notify(const std::string& text, uint64_t ms = 20000);
+    // Why the game stands still, on the picture beside that until the next call; "": it goes on.
+    void pause_note(const std::string& why) { pause_note_ = why, built_ms_ = 0; }
     // Whether the controls changed since the last call (the main loop's
     // table of them is rebuilt).
     bool take_controls_changed();
@@ -185,6 +187,7 @@ private:
     uint64_t starting_since_ = 0;
     std::string banner_;         // said in the hint's place for a while (a capture's file)
     uint64_t banner_until_ = 0;
+    std::string pause_note_;     // (apart, so that a pause and its end take no other word away)
     // Setting a control by pressing it.
     unsigned player_ = 0;        // whose controls the page shows
     qilin::MenuPreviewInput preview_input_;  // the press that ends "Look at the picture", until it is let go

@@ -1,5 +1,6 @@
 // Vulkan 1.3 device setup (vulkan.hpp).
 #include "qilin/host/vulkan.hpp"
+#include "qilin/host/device_fault.hpp"
 #include "qilin/host/display_names.hpp"
 
 #include <algorithm>
@@ -91,6 +92,8 @@ bool throw_lost(bool on) {
 
 void check(VkResult r, const char* what) {
     if (r == VK_SUCCESS) return;
+    if (r == VK_ERROR_DEVICE_LOST)
+        if (const std::string why = device_fault::report(); !why.empty()) note("Vulkan: the device was lost (%s): %s", what, why.c_str());
     if (r == VK_ERROR_DEVICE_LOST && tl_throw_lost) throw DeviceLost{what};
     // What a player can do about the commonest: a driver that stopped is the driver's (or the
     // GPU's) failure, not something a restart of this program alone prevents next time.
@@ -380,6 +383,7 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
     number_display_names(names, "Graphics device");
     const int pretend = [] { const char* e = std::getenv("QILIN_REFUSE_DEVICES"); return e ? std::atoi(e) : 0; }();
     const Gpu instance_only = g;
+    bool faults = false;  // the device made tells why it was lost
     for (;;) {
         g = instance_only;
         rejected = refusals;
@@ -588,6 +592,14 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
                 f13.pNext = &fsm1;
             }
         }
+        // Optional: the driver's reason for a lost device, for the log (device_fault.hpp).
+        VkPhysicalDeviceFaultFeaturesEXT ffault;
+        const bool tells_faults = has_extension(g.physical, VK_EXT_DEVICE_FAULT_EXTENSION_NAME) && device_fault::offered(g.physical, ffault);
+        if (tells_faults) {
+            dext.push_back(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
+            ffault.pNext = f13.pNext;
+            f13.pNext = &ffault;
+        }
 #if defined(__APPLE__)
         // (Its structure type's name is only there with every beta extension on, which changes volk's tables.)
         VkPhysicalDevicePortabilitySubsetFeaturesKHR fsubset{static_cast<VkStructureType>(1000163000)};
@@ -607,7 +619,10 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
         dci.enabledExtensionCount = static_cast<uint32_t>(dext.size());
         dci.ppEnabledExtensionNames = dext.data();
         const VkResult made = int(refused.size()) < pretend ? VK_ERROR_INITIALIZATION_FAILED : vkCreateDevice(g.physical, &dci, nullptr, &g.device);
-        if (made == VK_SUCCESS) break;
+        if (made == VK_SUCCESS) {
+            faults = tells_faults;
+            break;
+        }
         // (Memory short or anything else: the same words, by name, for whichever is the last.)
         std::fprintf(stderr, "billy: %s can't be used: vkCreateDevice failed with %s\n", g.name.c_str(), result_name(made));
         refusals += "\n  " + g.name + ": its driver didn't start (" + result_name(made) + "): update or reinstall it";
@@ -615,6 +630,7 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
         refused.push_back(g.physical);
     }
     volkLoadDevice(g.device);
+    if (faults) device_fault::watch(g.device);
     vkGetDeviceQueue(g.device, g.family, 0, &g.queue);
     return g;
 }
@@ -685,6 +701,7 @@ bool Gpu::offered([[maybe_unused]] bool software) {
 }
 
 void Gpu::destroy() {
+    device_fault::forget(device);
     if (device) vkDestroyDevice(device, nullptr);
     if (instance) let_go_of_instance(instance);
     device = VK_NULL_HANDLE;

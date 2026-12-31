@@ -8,12 +8,14 @@
 // the one descriptor set is rewritten for each.
 #include "qilin/host/display.hpp"
 #include "qilin/host/controller_history.hpp"
+#include "qilin/host/game_mode.hpp"
 #include "qilin/host/linux_pads.hpp"
 #include "qilin/host/window_watch.hpp"
 #include "qilin/host/analog.hpp"
 #include "qilin/host/rumble.hpp"
 #include "qilin/host/phone_motor.hpp"
 #include <array>
+#include <atomic>
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
@@ -60,6 +62,8 @@ bool accepts_event(const SDL_Event& event, SDL_WindowID window) {
 
 constexpr VkFormat kFrameFormat = VK_FORMAT_R8G8B8A8_UNORM;
 
+std::atomic<bool> g_surface_replaced{false};
+
 #if !defined(QILIN_IOS)
 #if defined(QILIN_ANDROID)
 // Android takes the window's native surface away while the app isn't in front, and gives another
@@ -75,6 +79,7 @@ VkSurfaceKHR make_sdl_surface(VkInstance instance, void* window) {
     // The app sent to the background as it starts: made once it is in front, ten seconds of tries with a
     // native surface there.
     for (int tries = 0; tries < 200; tries += native_surface(window)) {
+        g_surface_replaced.store(false);  // (the one it is made on)
         if (native_surface(window) && SDL_Vulkan_CreateSurface(static_cast<SDL_Window*>(window), instance, nullptr, &s)) return s;
         SDL_Delay(50);
     }
@@ -271,6 +276,7 @@ struct Display::Impl {
     Image target;     // headless: what's presented
     bool need_rebuild = false;
     bool fullscreen_changed = false;  // (take_fullscreen_changed)
+    std::atomic<bool> low_memory{false};  // (take_low_memory)
     bool vsync_built = true;  // the present mode the swapchain has: vsync's (FIFO) or not
     bool vrr_built = false;   // ... and chosen for a variable-refresh display (present_mode)
     // iPadOS: the app isn't in front (in the background, or the system's view
@@ -683,6 +689,7 @@ struct Display::Impl {
 #if defined(QILIN_IOS)
         surface = make_metal_surface(gpu.instance, window);
 #else
+        g_surface_replaced.store(false);  // (the one it is made on)
         if (!SDL_Vulkan_CreateSurface(window, gpu.instance, nullptr, &surface)) {
             surface = VK_NULL_HANDLE;
             if (surface_loss.losses() == 1) say("the window's surface can't be made yet: %s", SDL_GetError());
@@ -693,7 +700,13 @@ struct Display::Impl {
         surface_stale = false;
 #endif
         VkBool32 can = VK_FALSE;
-        vkGetPhysicalDeviceSurfaceSupportKHR(gpu.physical, gpu.family, surface, &can);
+        const VkResult asked = vkGetPhysicalDeviceSurfaceSupportKHR(gpu.physical, gpu.family, surface, &can);
+        if (surface_gone(asked)) {  // (gone again already, as when an app is left while it comes back: asked for at the next picture)
+            vkDestroySurfaceKHR(gpu.instance, surface, nullptr);
+            surface = VK_NULL_HANDLE;
+            return;
+        }
+        check(asked, "vkGetPhysicalDeviceSurfaceSupportKHR");
         if (!can) die("%s can't show the window any more (it is on a display another graphics adapter drives?)", gpu.name.c_str());
         if (surface_loss.losses() <= 5) say("the window's surface was lost: made again");
         else if (surface_loss.losses() == 6) say("the window's surface keeps being lost: tried for half a minute");
@@ -741,7 +754,13 @@ struct Display::Impl {
         const VkResult asked = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(gpu.physical, surface, &caps);
         if (surface_gone(asked)) return recreate_surface();
         check(asked, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR");
-        if (!(caps.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) die("the window's surface can't be drawn into");
+        // Nothing offered for a window that was drawn in before: its display was unplugged, or the driver is
+        // being changed. Asked again as for a lost surface, for as long; it ended the game.
+        const bool shown_before = swap_format != VK_FORMAT_UNDEFINED;
+        if (!(caps.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) {
+            if (shown_before) return recreate_surface();
+            die("the window's surface can't be drawn into");
+        }
         // The surface's formats (and below, its present modes): lost meanwhile, it is made again as
         // above; a list that changed under the call is read again (detail::enumerate). Neither was
         // looked at. The format first, minimised or not: it doesn't depend on the size, and a game
@@ -754,6 +773,10 @@ struct Display::Impl {
         check(listed, "vkGetPhysicalDeviceSurfaceFormatsKHR");
         const VkSurfaceFormatKHR chosen = choose_surface_format(formats);
         // (None at all was said as "the GPU can't use format 0", which named nothing a player could act on.)
+        if (chosen.format == VK_FORMAT_UNDEFINED && shown_before) {
+            if (surface_loss.losses() <= 1) say("the window offers no pixel format just now: tried again");
+            return recreate_surface();
+        }
         if (chosen.format == VK_FORMAT_UNDEFINED)
             die("the window's surface offers no pixel format to draw in (%zu listed): the graphics driver may need updating", formats.size());
         swap_format = chosen.format;
@@ -1042,20 +1065,14 @@ std::string controller_key(const std::string& family, const char* path, const st
     }
 }
 
-// Steam's game mode (gamescope) shows every window over the whole screen: a smaller one was drawn
-// small and enlarged, blurred. The game starts full screen there.
-static bool steam_game_mode() {
-#if defined(__linux__) && !defined(__ANDROID__)
-    const char* const desktop = SDL_getenv("XDG_CURRENT_DESKTOP");
-    const char* const gamescope = SDL_getenv("GAMESCOPE_WAYLAND_DISPLAY");
-    return (desktop && std::string_view(desktop) == "gamescope") || (gamescope && *gamescope);
-#else
-    return false;
-#endif
-}
-
+// (Steam's game mode shows every window over the whole screen: a smaller one was drawn small and enlarged,
+// blurred. The game starts full screen there.)
 Display::Display(const Options& options) : impl_(std::make_unique<Impl>()) {
+#if defined(QILIN_ANDROID)
+    const bool full_screen = true;  // the whole screen, always: the phone's own bars lay over the picture otherwise
+#else
     [[maybe_unused]] const bool full_screen = options.fullscreen || steam_game_mode();
+#endif
     Impl& d = *impl_;
     d.options = options;
     d.picture = options.picture, d.colours = colours_of(d.picture);
@@ -1464,6 +1481,8 @@ bool Display::focused() const { return impl_->window && !impl_->background; }
 // screen and the touch controls don't.)
 bool Display::focused() const { return impl_->window && !impl_->background && (SDL_GetWindowFlags(impl_->window) & SDL_WINDOW_INPUT_FOCUS); }
 #endif
+void surface_replaced() { g_surface_replaced.store(true); }
+bool Display::take_low_memory() { return impl_->low_memory.exchange(false); }
 bool Display::in_background() const { return impl_->background; }
 void Display::rest(unsigned ms) {
     Impl& d = *impl_;
@@ -1597,6 +1616,12 @@ bool Display::Impl::show(VkImage src, VkImageView view, uint32_t sw, uint32_t sh
         // Minimised: nothing can be shown, and the swapchain is made again once the window is
         // restored (its event asks for that). Asking for one meanwhile waited for the GPU to go idle
         // and asked the surface for its size and lists, every picture (60 a second) while minimised.
+#if defined(QILIN_ANDROID)
+        if (g_surface_replaced.exchange(false)) {
+            d.surface_stale = true;
+            d.need_rebuild = true, d.rebuild_why = "the window has a new surface";
+        }
+#endif
 #if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)
         if (SDL_GetWindowFlags(d.window) & SDL_WINDOW_MINIMIZED) {
             d.need_rebuild = true;
@@ -1910,8 +1935,10 @@ bool Display::Impl::app_event_watch(void* user, SDL_Event* event) {
             say("the app is in front again: the game goes on");
         }
         break;
-    case SDL_EVENT_WILL_ENTER_FOREGROUND:
-    case SDL_EVENT_LOW_MEMORY: break;
+    case SDL_EVENT_LOW_MEMORY:
+        if (!d.low_memory.exchange(true)) say("the system is short of memory: it may end this app when it isn't in front");
+        break;
+    case SDL_EVENT_WILL_ENTER_FOREGROUND: break;
     default: return true;
     }
     // Into the queue, for poll and the menu, in its place among the others. (Not SDL_PushEvent, which would come back here.)

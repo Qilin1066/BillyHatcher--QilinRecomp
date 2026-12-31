@@ -2409,14 +2409,16 @@ struct Renderer::Impl {
     // off in the menu) go: tens of megabytes at the higher render resolutions. Waits for the GPU, once.
     static constexpr uint64_t kUnusedFrames = 600;
     uint64_t between_used = 0, fsr3_used = 0, no_room_since = 0;  // the frame each last was
+    bool short_of_memory = false;  // (Renderer::give_back)
     void give_back_unused() {
         if (fsr3_ratio > 0.0f) fsr3_used = frames;
         if (keep_replay || held) between_used = frames;
         // (Another program may have let go of the memory meanwhile.)
         if (!no_room_between) no_room_since = frames;
         else if (frames - no_room_since > 3 * kUnusedFrames) no_room_between = 0;
-        const bool fsr3 = scene_depth.image && frames - fsr3_used > kUnusedFrames;
-        const bool pictures = efb_between.image && frames - between_used > kUnusedFrames;
+        const uint64_t unused = std::exchange(short_of_memory, false) ? 2 : kUnusedFrames;
+        const bool fsr3 = scene_depth.image && frames - fsr3_used > unused;
+        const bool pictures = efb_between.image && frames - between_used > unused;
         if (!fsr3 && !pictures) return;
         vkDeviceWaitIdle(gpu.device);
         const auto drop = [&](Image& im) {
@@ -4676,6 +4678,10 @@ void Renderer::render(gx::Frame& frame) {
     gx::RecorderStats& st = gx::recorder_stats();
     st.render_ns.fetch_add(gx::now_ns() - t0, std::memory_order_relaxed);
     st.rendered.fetch_add(1, std::memory_order_relaxed);
+}
+void Renderer::give_back() {
+    impl_->short_of_memory = true;  // (the images of what isn't used: at the next frame)
+    (void)impl_->give_back_spares();
 }
 bool Renderer::cpu_wrote_xfb(uint32_t address) { return impl_->cpu_wrote_xfb(address); }
 void Renderer::set_fsr3(float ratio, bool frame_generation, float sharpness) {
