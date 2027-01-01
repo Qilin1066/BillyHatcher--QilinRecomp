@@ -61,6 +61,7 @@
 - The launcher also takes a disc in parts named .part1 or .z01, as the README says. Building from source, the window that asks for the disc offers archives and parts too. The Android builder takes them as well, waits as long as an archive needs to be unpacked, and leaves no unpacked image behind.
 - A disc image in parts whose next part isn't beside it: the message names the missing file. It said the image was cut short or damaged.
 - The first press of Enter, or of a controller's A, does what the menu's highlighted button says, in its questions too, and a key held since the game answers nothing. It did nothing where a mouse or the program itself had opened the question. The same goes for the launcher.
+- Launcher 48: moving the files folder, or unpacked discs, to another place no longer loses the rest of a file the drive couldn't read to its end. Such a file stays where it is, and the launcher names it.
 
 ## [0.7.0] - 2026-12-27
 
